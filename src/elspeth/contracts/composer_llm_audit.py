@@ -40,8 +40,7 @@ ContextBudgetSurface = Literal["compose_loop", "reply", "planner", "hatch"]
 # call earlier in this exchange, the session's stored calls, or neither (the
 # policy's fallback rate).
 ContextBudgetDensitySource = Literal["live_call", "stored_call", "fallback"]
-# How the byte rate was priced: from the previous call, from the policy, or from the authored prefix.
-ContextBudgetPricingMode = Literal["anchored", "conservative", "authored_prefix"]
+ContextBudgetPricingMode = Literal["anchored", "authored_prefix"]
 ReasoningArtifactField = Literal["reasoning_content", "reasoning_details", "thinking_blocks"]
 
 ContextBudgetAnchorStatus = Literal[
@@ -67,6 +66,9 @@ ComposerLLMProviderCostSource = Literal[
     "litellm.cost_per_token",
 ]
 
+ComposerRefusalCostSource = Literal["request_refused", "rate_limited"]
+ComposerCallCostSource = ComposerLLMProviderCostSource | ComposerRefusalCostSource
+
 PROVIDER_COST_SOURCE_NOT_AVAILABLE: ComposerLLMProviderCostSource = "not_available"
 PROVIDER_COST_SOURCE_RESPONSE_USAGE_COST: ComposerLLMProviderCostSource = "response_usage.cost"
 PROVIDER_COST_SOURCE_HIDDEN_PARAMS_RESPONSE_COST: ComposerLLMProviderCostSource = "_hidden_params.response_cost"
@@ -76,6 +78,7 @@ _VALID_PROVIDER_COST_SOURCES = {
     PROVIDER_COST_SOURCE_RESPONSE_USAGE_COST,
     PROVIDER_COST_SOURCE_HIDDEN_PARAMS_RESPONSE_COST,
     PROVIDER_COST_SOURCE_COST_PER_TOKEN,
+    *get_args(ComposerRefusalCostSource),
 }
 
 # Recorded in place of a served-endpoint name that is present but outside the
@@ -167,7 +170,7 @@ class LLMCallRecord(TypedDict):
     reasoning_withholds: list[ReasoningWithholdRecord]
     provider_cost: float | None
     pricing_model: str | None
-    provider_cost_source: ComposerLLMProviderCostSource
+    provider_cost_source: ComposerCallCostSource
     max_completion_tokens_requested: int | None
     planner_policy_hash: str | None
     planner_call_ordinal: int | None
@@ -212,7 +215,7 @@ class LLMCallPublicRecord(TypedDict):
     temperature: float | None
     seed: int | None
     provider_cost: float | None
-    provider_cost_source: ComposerLLMProviderCostSource
+    provider_cost_source: ComposerCallCostSource
     pricing_model: str | None
     max_completion_tokens_requested: int | None
     planner_policy_hash: str | None
@@ -366,11 +369,8 @@ class ComposerContextBudgetRecord:
     shed; never any content. ``bytes_per_token`` records the byte rate the
     estimate applied: the policy fallback, or the anchor's measured density
     when that is denser, for the byte arm (``pricing_mode`` ``authored_prefix``,
-    which since policy schema v4 prices every byte, not only an authored
-    prefix); ``"1.0"`` for anchored pricing, which uses a measured prompt count
-    plus one token per non-shared byte. ``conservative`` (one token per byte)
-    is no longer written. Older records carry the older meanings and remain
-    readable; ``policy_hash`` tells the two apart.
+    which prices every byte). Anchored pricing records ``"1.0"`` and uses a
+    measured prompt count plus one token per non-shared byte.
     ``request_wire_bytes`` is the size of the request this
     call sent: the canonical JSON of its ``{messages, tools}``, which counts
     content, tool-call arguments, thinking blocks and tool definitions. The
@@ -379,7 +379,7 @@ class ComposerContextBudgetRecord:
     UPPER BOUND on the estimate of the request sent, not that estimate: it
     credits each shed segment with a lower bound of what shedding it saves
     and includes the decision's re-render allowance, so it can be larger
-    than ``request_wire_bytes`` over the persisted conservative or fallback
+    than ``request_wire_bytes`` over the persisted byte
     rate. ``request_byte_split`` on the call stays the content split.
     The shed decisions are by position
     (``shed_history_indices``, ``shed_hatch_event_indices``, ascending) or by
@@ -405,9 +405,8 @@ class ComposerContextBudgetRecord:
     authored_refuted: bool | None = None
     # Whether this request was sent although its estimate was above
     # ``max_prompt_tokens`` (the token setting it was judged against), with
-    # everything that could be left out already left out. ``None`` on a record
-    # written before these fields existed, or by a path that still refuses
-    # over the estimate: absence never means "false".
+    # everything that could be left out already left out. Absence means
+    # that the decision did not report this comparison.
     over_estimate: bool | None = None
     max_prompt_tokens: int | None = None
     # ``True`` on the one retry sent after the provider rejected the previous
@@ -420,8 +419,7 @@ class ComposerContextBudgetRecord:
     # margin), set exactly when one was used; ``bytes_per_token`` stays the rate
     # the estimate applied, which an anchor may lower. The call's own status,
     # ``error_message`` and ``rejection_reason_source`` say whether the request
-    # was accepted. ``None`` on a record written before these were kept:
-    # absence means unknown.
+    # was accepted. Absent evidence is unknown.
     surface: ContextBudgetSurface | None = None
     density_source: ContextBudgetDensitySource | None = None
     measured_bytes_per_token: str | None = None
@@ -699,8 +697,7 @@ class ComposerLLMCall:
     (``http_status``), or ELSPETH's fixed-wording match on the provider's
     message (``message_pattern``). ``sdk_class`` is not typed evidence: on some
     routes (Anthropic, Bedrock, OpenAI-compatible) litellm itself assigns that
-    class by matching the provider's wording. ``None`` on every other call, and
-    on records written before it was kept.
+    class by matching the provider's wording. ``None`` on every other call.
     """
 
     model_requested: str
@@ -732,7 +729,7 @@ class ComposerLLMCall:
     provider_cost: float | None = None
     # Catalog identity configured for fallback pricing, independent of routing.
     pricing_model: str | None = None
-    provider_cost_source: ComposerLLMProviderCostSource = PROVIDER_COST_SOURCE_NOT_AVAILABLE
+    provider_cost_source: ComposerCallCostSource = PROVIDER_COST_SOURCE_NOT_AVAILABLE
     max_completion_tokens_requested: int | None = None
     planner_policy_hash: str | None = None
     planner_call_ordinal: int | None = None
@@ -864,7 +861,15 @@ class ComposerLLMCall:
         if self.provider_cost is None and self.provider_cost_source != PROVIDER_COST_SOURCE_NOT_AVAILABLE:
             raise ValueError("provider_cost_source must be not_available when provider_cost is None")
         if self.provider_cost is not None and self.provider_cost_source == PROVIDER_COST_SOURCE_NOT_AVAILABLE:
-            raise ValueError("provider_cost_source must identify the provider metadata field when provider_cost is set")
+            raise ValueError("provider_cost_source must identify the cost evidence when provider_cost is set")
+        if self.provider_cost_source in get_args(ComposerRefusalCostSource):
+            matching_failure = (
+                self.status is ComposerLLMCallStatus.BAD_REQUEST_ERROR
+                if self.provider_cost_source == "request_refused"
+                else self.status is ComposerLLMCallStatus.API_ERROR
+            )
+            if not matching_failure or self.provider_cost != 0.0:
+                raise ValueError("A refusal cost source requires the matching failure and zero cost")
         # The public projection drops private evidence. Reject a contradictory
         # refusal before the quota ledger can receive that narrower projection.
         if self.error_class == InvalidHTTPHeaderValue.__name__ and not self.is_header_refusal:

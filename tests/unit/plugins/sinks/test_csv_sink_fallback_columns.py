@@ -14,14 +14,16 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from elspeth.contracts.sink_effects import (
     SinkEffectCommitResult,
     SinkEffectInspectionRequest,
     SinkEffectPipelineMembersInput,
+    SinkEffectPlan,
     SinkEffectPrepareRequest,
 )
-from elspeth.plugins.sinks.csv_sink import CSVSink
+from elspeth.plugins.sinks.csv_sink import CSVSink, CSVSinkConfig
 from tests.fixtures.base_classes import inject_write_failure
 from tests.unit.plugins.sinks.test_local_file_sink_effects import _CTX, _member
 
@@ -45,6 +47,7 @@ class _File:
         self.options = {"path": str(path), "schema": _OBSERVED, **options}
         self._written: list[Any] = []
         self._last: SinkEffectCommitResult | None = None
+        self._first: SinkEffectPlan | None = None
         self._effects = 0
 
     def plan(self, *rows: Row) -> tuple[CSVSink, Any, tuple[Any, ...]]:
@@ -59,6 +62,9 @@ class _File:
         snapshot = tuple(replace(member, ordinal=ordinal) for ordinal, member in enumerate((*self._written, *members)))
         effect_id = f"{self._effects:064x}"
         sink = inject_write_failure(CSVSink(self.options))
+        if self._last is not None:
+            sink.configure_for_resume()
+            assert sink.validate_output_target().valid
         inspection = sink.inspect_effect(
             SinkEffectInspectionRequest(
                 effect_id=effect_id, target="{}", predecessor_descriptor=None if self._last is None else self._last.descriptor
@@ -72,6 +78,7 @@ class _File:
                     members=members, target_snapshot_members=snapshot, target_delivered_member_count=len(snapshot)
                 ),
                 inspection=inspection,
+                first_publication=self._first,
             ),
             _CTX,
         )
@@ -81,6 +88,8 @@ class _File:
         """Publish ``rows`` and return the ordinals the file refused."""
         sink, plan, members = self.plan(*rows)
         self._last = sink.commit_effect(plan, _CTX)
+        if self._first is None:
+            self._first = plan
         self._written += [members[ordinal] for ordinal in self._last.accepted_ordinals]
         return list(self._last.diverted_ordinals)
 
@@ -97,6 +106,153 @@ def _full(**fields: str) -> dict[str, str]:
 
 
 _WHY_TEXT = {name: str(value) for name, value in _WHY.items()}
+
+
+@pytest.mark.parametrize("reserved", ["other__fallback", "__diversion_reason", "__diverted_from", "__diversion_timestamp"])
+@pytest.mark.parametrize("mode", ["write", "append"])
+def test_settings_name_the_custom_header_to_change(tmp_path: Path, reserved: str, mode: str) -> None:
+    path = tmp_path / "out.csv"
+    options = {"path": str(path), "mode": mode, "schema": _FIXED, "headers": {"id": reserved, "name": "other"}}
+    with pytest.raises(ValidationError) as error:
+        CSVSinkConfig.model_validate(options)
+    message = error.value.errors()[0]["msg"]
+    assert "headers" in message and "'id'" in message and reserved in message and "reserved" in message
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+@pytest.mark.parametrize("schema", [_OBSERVED, _FLEXIBLE], ids=["observed", "flexible"])
+@pytest.mark.parametrize("direct_first", [True, False])
+def test_resume_keeps_fallback_only_fields_out_of_direct_rows(
+    tmp_path: Path, mode: str, schema: dict[str, Any], direct_first: bool
+) -> None:
+    file = _File(tmp_path / "out.csv", mode=mode, schema=schema)
+    direct, fallback = {"id": "1", "name": ""}, _fallback(id="2", other="x")
+    for row in [direct, fallback] if direct_first else [fallback, direct]:
+        assert file.write(row) == []
+    before = file.path.read_bytes()
+
+    assert file.write({"id": "3", "name": "", "other": "no"}, {"id": "4", "name": "yes"}) == [0]
+    assert file.path.read_bytes().startswith(before)
+    assert file.rows()[-1] == _full(id="4", name="yes", other="")
+    assert len(file.rows()) == 3
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+@pytest.mark.parametrize("custom", [False, True])
+def test_first_direct_row_after_fallback_sets_flexible_extras(tmp_path: Path, mode: str, custom: bool) -> None:
+    headers = {"id": "ID", "name": "Name", "extra": "Extra"} if custom else None
+    file = _File(tmp_path / "out.csv", mode=mode, schema=_FLEXIBLE, headers=headers)
+    assert file.write(_fallback(id="1", other="x")) == []
+    assert file.write(_fallback(id="2", more="y")) == []
+    assert file.write({"id": "3", "name": "c", "extra": ""}, {"id": "4", "name": "d"}) == []
+    assert file.write({"id": "5", "name": "e", "extra": "z"}, {"id": "6", "name": "f", "more": "no"}) == [1]
+    assert [row["Extra" if custom else "extra"] for row in file.rows()] == ["", "", "", "", "z"]
+    assert [row["other"] for row in file.rows()] == ["x", "", "", "", ""]
+
+
+@pytest.mark.parametrize("schema", [_OBSERVED, _FLEXIBLE], ids=["observed", "flexible"])
+@pytest.mark.parametrize("fallback", [None, "other", "extra"])
+@pytest.mark.parametrize("custom", [False, True])
+def test_sparse_after_encoding_refusal(tmp_path: Path, schema: dict[str, Any], fallback: str | None, custom: bool) -> None:
+    headers = {"id": "ID", "name": "Name", "extra": "Extra"} if custom else None
+    file = _File(tmp_path / "out.csv", mode="append", schema=schema, encoding="ascii", headers=headers)
+    sparse = {"id": "2", "name": "b"}
+    assert file.write({"id": "1", "name": "a", "extra": "é"}, sparse) == [0]
+    if fallback:
+        assert file.write(_fallback(id="9", **{fallback: "from fallback"})) == []
+    before = file.path.read_bytes()
+    refused = file.write({"id": "3", "name": "c", "extra": "kept"}, {"id": "4", "name": "d"})
+    assert refused == ([0] if fallback == "extra" else [])
+    assert file.path.read_bytes().startswith(before)
+    expected = [("2", "")]
+    if fallback:
+        expected.append(("9", "from fallback" if fallback == "extra" else ""))
+    if fallback != "extra":
+        expected.append(("3", "kept"))
+    expected.append(("4", ""))
+    assert [(row["ID" if custom else "id"], row["Extra" if custom else "extra"]) for row in file.rows()] == expected
+
+
+def test_later_fallback_carries_the_last_unresolved_column(tmp_path: Path) -> None:
+    file = _File(tmp_path / "out.csv", mode="append", encoding="ascii")
+    assert file.write({"id": "1", "extra": "é"}, {"id": "2"}) == [0]
+    assert file.write(_fallback(id="3", other="first")) == []
+    assert file.write(_fallback(id="4", extra="later")) == []
+    assert file.write({"id": "5", "extra": "refused"}, {"id": "6"}) == [0]
+    assert [(row["id"], row["extra"]) for row in file.rows()] == [("2", ""), ("3", ""), ("4", "later"), ("6", "")]
+
+
+@pytest.mark.parametrize("header_exists", [False, True])
+def test_unmapped_first_direct_extra(tmp_path: Path, header_exists: bool) -> None:
+    file = _File(tmp_path / "out.csv", mode="append", schema=_FLEXIBLE, headers={"id": "ID", "name": "Name"})
+    rows = [{"id": "2", "name": "b", "extra": "e"}, {"id": "3", "name": "c"}]
+    if not header_exists:
+        with pytest.raises(ValueError, match="no mapping for field 'extra'"):
+            file.write(*rows)
+        assert not file.path.exists()
+        return
+    assert file.write(_fallback(id="1", other="x")) == []
+    assert file.write(*rows) == [0]
+    assert [(row["ID"], row["Name"], row["other"]) for row in file.rows()] == [("1", "", "x"), ("3", "c", "")]
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_a_real_field_ending_in_fallback_keeps_its_values(tmp_path: Path, custom: bool) -> None:
+    headers = {"id": "x", "x__fallback": "Real"} if custom else None
+    file = _File(tmp_path / "out.csv", mode="append", headers=headers)
+    assert file.write({"id": "1", "x__fallback": "first"}) == []
+    assert file.write(_fallback(id="2", x="diverted")) == []
+    assert file.write({"id": "3", "x__fallback": "last"}) == []
+    real, other = ("Real", "x__fallback") if custom else ("x__fallback", "x")
+    assert [(row[real], row[other]) for row in file.rows()] == [("first", ""), ("", "diverted"), ("last", "")]
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+def test_two_unmapped_fallback_fields_needing_the_same_label_cost_only_the_row(tmp_path: Path, mode: str) -> None:
+    file = _File(tmp_path / "out.csv", mode=mode, schema=_FIXED, headers={"id": "ID", "name": "x"})
+    assert file.write({"id": "1", "name": "a"}) == []
+    assert file.write(_fallback(id="2", x="left", x__fallback="right"), _fallback(id="3", x="good")) == [0]
+    assert [(row["ID"], row["x"], row["x__fallback"]) for row in file.rows()] == [("1", "a", ""), ("3", "", "good")]
+
+
+def test_append_refuses_a_repeated_column_without_changing_the_file(tmp_path: Path) -> None:
+    file = _File(tmp_path / "out.csv", mode="append")
+    before = b"id,name,name\n1,a,b\n"
+    file.path.write_bytes(before)
+    assert not CSVSink(file.options).validate_output_target().valid
+    with pytest.raises(ValueError, match="unique"):
+        file.write({"id": "2", "name": "c"})
+    assert file.path.read_bytes() == before
+
+
+def test_append_keeps_an_existing_direct_prefix_when_a_fallback_arrives_first(tmp_path: Path) -> None:
+    file = _File(tmp_path / "out.csv", mode="append")
+    file.path.write_bytes(b"id,name\n0,\n")
+    assert file.write(_fallback(id="1", other="x")) == []
+    # This output found a file, so the whole current header stays open.
+    # A field outside that header must still be refused.
+    assert file.write({"id": "2", "name": "c"}, {"id": "3", "other": "yes"}, {"id": "4", "absent": "no"}) == [2]
+    assert [(row["id"], row["name"], row["other"]) for row in file.rows()] == [
+        ("0", "", ""),
+        ("1", "", "x"),
+        ("2", "c", ""),
+        ("3", "", "yes"),
+    ]
+
+
+@pytest.mark.parametrize("fallback_first", [False, True])
+def test_existing_flexible_header_limits_new_fields_in_either_order(tmp_path: Path, fallback_first: bool) -> None:
+    file = _File(tmp_path / "out.csv", mode="append", schema=_FLEXIBLE)
+    file.path.write_text("id,name,__diversion_reason,__diverted_from,__diversion_timestamp\n0,,r,out,t\n")
+    fallback = _fallback(id="1")
+    if fallback_first:
+        assert file.write(fallback) == []
+    assert file.write({"id": "2", "name": "a", "extra": "new"}, {"id": "3", "name": "b"}) == [0]
+    if not fallback_first:
+        assert file.write(fallback) == []
+    assert sorted((row["id"], row["name"]) for row in file.rows()) == [("0", ""), ("1", ""), ("3", "b")]
+    assert "extra" not in file.rows()[0]
 
 
 @pytest.mark.parametrize("mode", ["write", "append"])

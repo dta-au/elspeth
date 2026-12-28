@@ -587,7 +587,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         Producer("record hydration helper; its caller is the site"),
     ),
     "web/sessions/dead_site_supersession.py:supersede_dead_site_pending_interpretation_events": (
-        frozenset({_EVENT_TARGET}),
+        frozenset({_EVENT_TARGET, "state_from_committed_record"}),
         Refuses(),
     ),
     "web/sessions/graph_recovery.py:read_editable_checkpoint": (
@@ -928,6 +928,13 @@ _RECEIPT_OBLIGATIONS = {
 # stops the walk and fails the gate until its callers are pinned here.
 _PINNED_CALLERS: dict[str, frozenset[str]] = {
     "web/composer/service.py:ComposerServiceImpl.compose": frozenset({_TURN_RUNNER}),
+    "web/coordination/composer_operation_authority.py:ComposerAsyncOperationAuthority._settle_recovery": frozenset(
+        {
+            "web/coordination/composer_operation_authority.py:ComposerAsyncOperationAuthority.settle_lost",
+            "web/coordination/composer_operation_authority.py:ComposerAsyncOperationAuthority.settle_own_lapsed",
+            "web/coordination/composer_operation_authority.py:ComposerAsyncOperationAuthority.settle_lost_inactive_session",
+        }
+    ),
     "web/execution/service.py:ExecutionServiceImpl.execute": frozenset(
         {"web/execution/routes.py:create_execution_router.execute_pipeline", "web/composer/tutorial_service.py:_run_live_tutorial"}
     ),
@@ -968,12 +975,26 @@ _ARM_REASONS: dict[str, tuple[str, ...]] = {
     ),
     "web/sessions/composer_async_worker.py:ComposerAsyncWorker._run_started": (
         "settles the operation failure through project_composer_operation_error (the refusal's 409), or re-raises",
+        "raises the settlement failure together with the original operation failure",
         "re-raises the failure, combined only with deferred cancellations",
     ),
     "web/sessions/composer_async_worker.py:ComposerAsyncWorker._run_started_under_lease": (
         "keeps the refusal as the failure (only an owned budget expiry is reclassified) and settles it through "
         "project_composer_operation_error, the refusal's 409",
+        "raises the settlement failure together with the original operation failure",
         "records the primary failure and re-raises it",
+    ),
+    "web/sessions/composer_async_worker.py:ComposerAsyncWorker._settle_failure": (
+        "re-raises unless readback proves the operation already has a committed terminal",
+    ),
+    "web/sessions/composer_async_worker.py:ComposerAsyncWorker._recover_failed_adoption": (
+        "retains cancellations and re-raises the recovery failure",
+    ),
+    "web/sessions/composer_async_worker.py:ComposerAsyncWorker._reconcile_failed_adoption": (
+        "re-raises the recovery failure, grouped with any distinct lease close failure",
+    ),
+    "web/sessions/service.py:SessionServiceImpl.fail_composer_async_operation": (
+        "raises ComposerTerminalSQLCompletionUnknown with the failed settlement as its cause",
     ),
     "web/sessions/routes/composer/pipeline_settlement.py:_settle_pipeline_proposal_under_compose_lock": (
         "completes the validation ticket with the error and re-raises it",

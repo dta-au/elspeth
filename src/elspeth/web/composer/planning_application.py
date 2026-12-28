@@ -200,10 +200,11 @@ def _freeform_planner_conversation_context(
     preceding user-authored requests, including earlier amendments. Assistant
     prose is retained separately so answers to clarifying questions have their
     context; it is model synthesis and never user-request authority.
-    A fresh-looking build instruction can still depend on an earlier
-    restriction. Preserve every authenticated request in chronological order;
-    the planner's exact request-byte bound refuses an oversized packet before
-    any provider call instead of silently losing requirements.
+    This projection includes every authenticated request in chronological
+    order. When fitting the provider request, the planner can omit older
+    messages, oldest requests first, and report the omission counts. A size
+    refusal can lead to a retry without any history. The current request
+    must fit whole even when all earlier requests are omitted.
     """
     prior_requests: list[PlannerPriorUserRequest] = []
     prior_assistant_messages: list[PlannerPriorAssistantMessage] = []

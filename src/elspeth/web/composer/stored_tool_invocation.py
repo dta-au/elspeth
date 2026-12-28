@@ -23,14 +23,9 @@ from elspeth.contracts.composer_audit import (
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 
 if TYPE_CHECKING:
     from elspeth.web.sessions.protocol import ChatMessageRecord
-
-
-class EarlierReleaseStoredToolInvocationError(EarlierReleaseStoredDataError):
-    """A stored tool result predates required variant attribution."""
 
 
 class _StoredToolInvocationWire(TypedDict):
@@ -69,7 +64,7 @@ class StoredToolInvocationEnvelope(TypedDict):
 def read_recorded_variant(fields: Mapping[str, JsonValue], key: str, tool_name: JsonValue) -> ToolResultVariant:
     """Read the producing variant of a stored result or its delivery projection."""
     if key not in fields:
-        raise EarlierReleaseStoredToolInvocationError
+        raise AuditIntegrityError(f"Stored tool result is missing {key}")
     return parse_recorded_variant(fields[key], tool_name)
 
 
@@ -317,7 +312,7 @@ def _invocation_fields(envelope: object) -> Mapping[str, JsonValue]:
     if type(payload) is not dict and type(payload) is not MappingProxyType:
         raise AuditIntegrityError("Historical tool audit invocation is malformed")
     if "display_result_variant" not in payload:
-        raise EarlierReleaseStoredToolInvocationError
+        raise AuditIntegrityError("Stored tool invocation is missing display_result_variant")
     return payload
 
 

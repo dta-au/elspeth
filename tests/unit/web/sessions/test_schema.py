@@ -258,6 +258,19 @@ def _seed_session_state(conn) -> tuple[str, str]:
     return session_id, state_id
 
 
+def test_session_can_publish_only_its_own_checkpoint(engine) -> None:
+    with engine.begin() as conn:
+        session_id, checkpoint = _seed_session_state(conn)
+        _, other = _seed_session_state(conn)
+        mark = sessions_table.update().where(sessions_table.c.id == session_id)
+        read = select(sessions_table.c.current_state_id).where(sessions_table.c.id == session_id)
+        assert conn.scalar(read) is None
+        conn.execute(mark.values(current_state_id=checkpoint))
+        with pytest.raises(IntegrityError), conn.begin_nested():
+            conn.execute(mark.values(current_state_id=other))
+        assert conn.scalar(read) == checkpoint
+
+
 def test_preferences_have_no_composer_mode_column(engine) -> None:
     columns = {column["name"] for column in inspect(engine).get_columns("user_preferences")}
     assert "default_composer_mode" not in columns
@@ -529,8 +542,8 @@ def test_current_schema_includes_coordination_hard_cut_tables_and_expiry_indexes
     # Epoch 82 persists independent shared import custody.
     # Epoch 83 changes the stored Composer hint and inventory contracts.
     # Epoch 84 distinguishes the admitted operation from received tool arguments.
-    # Epoch 85 changes the detector version and the advisor checkpoint record.
-    assert SESSION_SCHEMA_EPOCH == 85
+    # Epoch 86 publishes the session head separately from history.
+    assert SESSION_SCHEMA_EPOCH == 86
     assert {"prompt_review_snapshots", "prompt_file_approvals"} <= set(inspector.get_table_names())
     approval_columns = {column["name"]: column for column in inspector.get_columns("prompt_file_approvals")}
     assert approval_columns["blob_id"]["nullable"] is False

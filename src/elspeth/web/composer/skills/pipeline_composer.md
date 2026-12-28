@@ -813,7 +813,7 @@ ask for a file upload, or shrink the workflow after this repairable path error.
 
 To point an existing source at another file, look at the new file first. If its
 layout is the same, call `set_source_from_blob` (or `set_source_from_blobs`)
-without `options` to reuse settings with the same plugin. Check what was kept.
+without `options` to reuse settings with the same plugin. The applied result names the options it kept.
 File-specific settings and column guarantees can drop. Report any change the
 answer names with both values. `set_source_from_blob` refuses detected header
 mismatches by name and changes nothing. If refused, check the named setting and

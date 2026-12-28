@@ -15,12 +15,12 @@ Landscape subsystem.
 ## Schema authority
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
-metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. The current release
-requires Landscape epoch 57 and Sessions epoch 85. Startup accepts an empty
+metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. ELSPETH 0.8.22
+requires Landscape epoch 57 and Sessions epoch 86. Startup accepts an empty
 unstamped target or the exact current schema. Epoch 57 records each run's
 payload mode. Runs with a payload store also record the namespace and
 input roles. Provision both databases and the payload folder together.
-Earlier epoch-85 Sessions stores have a different `shared_imports` layout.
+Sessions records the current version separately from unfinished Composer edits.
 
 Epoch 56 added `cut_short` to `run_sources.lifecycle_state` for a source
 that stopped before the end of its input. `cut_short_error_id` names the
@@ -423,7 +423,8 @@ Preferred read paths:
 - `elspeth explain --run <RUN_ID> --row <ROW_ID> --database <DB>` for operator
   lineage investigations.
 - `QueryRepository` for in-process lineage queries.
-- `LandscapeExporter` for audit export evidence.
+- `LandscapeExporter` for complete export/reimport evidence.
+  **Not yet met in 0.8.21:** ELSPETH verifies a delivered export but has no reimport.
 - `elspeth-mcp` for read-only MCP analysis against a Landscape database.
 
 The MCP Landscape server exposes read-only tools from `src/elspeth/mcp/server.py`,

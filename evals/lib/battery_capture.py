@@ -19,7 +19,7 @@ from typing import Any
 from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError, ListedToolInvocation
+from elspeth.web.composer.stored_tool_invocation import ListedToolInvocation
 from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND, VISIBLE_TOOL_EVENT_SCHEMA, VisibleToolEvent
 
 
@@ -312,7 +312,7 @@ def tool_rows(capture: Capture) -> list[ToolRow]:
             else:
                 try:
                     invocation = ListedToolInvocation.from_envelope(envelope)
-                except (AuditIntegrityError, EarlierReleaseStoredToolInvocationError):
+                except AuditIntegrityError:
                     # Preserve the row for duplicate detection and unknown outcomes.
                     invocation = None
         rows.append(

@@ -28,7 +28,7 @@ from elspeth.engine.orchestrator.types import PipelineConfig, RouteValidationErr
 from elspeth.engine.orchestrator.value_source_validation import ValueSourceValidationError
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError
-from elspeth.plugins.infrastructure.runtime_factory import PluginBundle, PluginPlacementError
+from elspeth.plugins.infrastructure.runtime_factory import OutputConfigError, PluginBundle, PluginPlacementError
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.config import WebSettings
 from elspeth.web.execution._rendered_pipeline_yaml import RenderedPipelineYaml
@@ -320,9 +320,9 @@ def validate_runtime_plugins(
         )
     except PluginConfigError as exc:
         component_type = exc.component_type
-        plugin_name = exc.plugin_name
-        if exc.cause is not None and plugin_name is not None:
-            detail = f"Invalid configuration for {component_type} '{plugin_name}': {exc.cause}"
+        component_id = exc.output_name if isinstance(exc, OutputConfigError) else exc.plugin_name
+        if exc.cause is not None and component_id is not None:
+            detail = f"Invalid configuration for {component_type} '{component_id}': {exc.cause}"
         else:
             detail = str(exc)
         return PhaseFailure(
@@ -330,7 +330,7 @@ def validate_runtime_plugins(
             failed_check=_check(RUNTIME_CHECK_PLUGIN_INSTANTIATION, passed=False, detail=detail),
             errors=(
                 ValidationError(
-                    component_id=plugin_name,
+                    component_id=component_id,
                     component_type=component_type,
                     message=detail,
                     suggestion=None,
@@ -340,7 +340,7 @@ def validate_runtime_plugins(
             readiness=_blocked_readiness(
                 code="plugin_instantiation",
                 detail="Plugin instantiation failed.",
-                component_id=plugin_name,
+                component_id=component_id,
                 component_type=component_type,
             ),
             semantic_contracts=semantic_contracts,

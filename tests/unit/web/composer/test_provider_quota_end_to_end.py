@@ -84,6 +84,7 @@ from tests.unit.web.composer.test_pipeline_planner import (
     _origin,
     _response,
     _ScriptedCompletion,
+    _text_response,
 )
 
 
@@ -206,30 +207,29 @@ async def test_real_admission_settles_spend_before_refusing_next_dispatch(
 
 
 @pytest.mark.asyncio
-async def test_timeout_with_unknown_usage_blocks_next_physical_call(quota_service, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_timeout_with_unknown_usage_allows_next_physical_call(quota_service, monkeypatch: pytest.MonkeyPatch) -> None:
     engine, service, refusals = quota_service
     session = await service.create_session(user_id="alice", title="Quota", auth_provider_type="local")
     dispatches: list[str] = []
 
     async def provider(**kwargs: Any) -> None:
         dispatches.append("sent")
-        raise TimeoutError("provider response lost")
+        if len(dispatches) == 1:
+            raise TimeoutError("provider response lost")
 
     monkeypatch.setattr("litellm.acompletion", provider)
     async with await _lease(service, session.id) as lease:
         with guarded_quota_turn(engine, service, lease.context) as turn:
             with pytest.raises(TimeoutError):
                 await _audited_dispatch(turn, tokens=None)
-            with pytest.raises(ChargeableAdmissionRefused) as caught:
-                await _audited_dispatch(turn, tokens=1)
-    turn.assert_audit(guards=2, calls=1, private=0)
+            await _audited_dispatch(turn, tokens=1)
+    turn.assert_audit(guards=2, calls=2, private=0)
     # The second, identical check reuses the first check's allow in this session.
     assert len(turn.requests) == 1
     with engine.connect() as connection:
-        usage = connection.execute(select(token_usage_ledger_table)).one()
-    assert usage.prompt_tokens is None and usage.completion_tokens is None
-    assert caught.value.decision.refusal_reason is AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE
-    assert dispatches == ["sent"]
+        usage = connection.execute(select(token_usage_ledger_table)).all()
+    assert {(row.prompt_tokens, row.completion_tokens) for row in usage} == {(None, None), (1, 0)}
+    assert dispatches == ["sent", "sent"]
     assert refusals == []
 
 
@@ -282,7 +282,7 @@ async def _run_quota_planner(
 
 
 @pytest.mark.asyncio
-async def test_second_planning_call_503_settles_before_quota_refuses_retry(
+async def test_second_planning_call_503_settles_and_quota_allows_retry_and_fresh_turn(
     quota_service,
     tmp_path: Path,
     tool_context,
@@ -294,6 +294,8 @@ async def test_second_planning_call_503_settles_before_quota_refuses_retry(
     script = _ScriptedCompletion(
         _response(("list_sources", {})),
         ServiceUnavailableError(message=secret, llm_provider="test-provider", model="test/planner"),
+        _text_response("I need a source to build this pipeline."),
+        _text_response("Please specify a source."),
     )
 
     recorder = BufferingRecorder()
@@ -306,7 +308,7 @@ async def test_second_planning_call_503_settles_before_quota_refuses_retry(
             session_operation_context=lease.context,
             session_operation_authority=service.session_operation_authority,
         )
-        with guarded_quota_turn(engine, service, lease.context) as turn, pytest.raises(ChargeableAdmissionRefused) as caught:
+        with guarded_quota_turn(engine, service, lease.context) as turn, pytest.raises(pipeline_planner.PlannerDeclined):
             await _run_quota_planner(
                 turn=turn,
                 completion=script,
@@ -315,7 +317,7 @@ async def test_second_planning_call_503_settles_before_quota_refuses_retry(
                 custody_config=custody,
             )
 
-    turn.assert_audit(guards=3, calls=2, private=4)
+    turn.assert_audit(guards=3, calls=3, private=6)
     rows = await service.get_messages(session.id, limit=None)
     assert [
         envelope["evidence"]["status"]
@@ -323,17 +325,20 @@ async def test_second_planning_call_503_settles_before_quota_refuses_retry(
         if row.role == "audit" and row.tool_calls
         for envelope in row.tool_calls
         if envelope["_kind"] == "composer_diagnostic_evidence"
-    ] == ["provider_request", "received_response", "provider_request", "provider_failure"]
-    assert caught.value.decision.refusal_reason is AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE
-    assert len(script.requests) == 2
-    assert [call.status for call in recorder.llm_calls] == [ComposerLLMCallStatus.SUCCESS, ComposerLLMCallStatus.API_ERROR]
-    assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2]
+    ] == ["provider_request", "received_response", "provider_request", "provider_failure", "provider_request", "received_response"]
+    assert len(script.requests) == 3
+    assert [call.status for call in recorder.llm_calls] == [
+        ComposerLLMCallStatus.SUCCESS,
+        ComposerLLMCallStatus.API_ERROR,
+        ComposerLLMCallStatus.SUCCESS,
+    ]
+    assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2, 3]
     assert recorder.llm_calls[1].error_class == "ServiceUnavailableError"
     assert secret not in repr(recorder.llm_calls)
     with engine.connect() as connection:
         attempts = connection.execute(select(quota_provider_attempts_table)).all()
         usage = connection.execute(select(token_usage_ledger_table)).all()
-    assert len(attempts) == len(usage) == 2
+    assert len(attempts) == len(usage) == 3
     assert all(attempt.settled_at is not None for attempt in attempts)
     assert {call.call_id for call in recorder.llm_calls} == {attempt.attempt_id for attempt in attempts}
     attempts_by_id = {attempt.attempt_id: attempt for attempt in attempts}
@@ -343,10 +348,12 @@ async def test_second_planning_call_503_settles_before_quota_refuses_retry(
     assert (success_usage.prompt_tokens, success_usage.completion_tokens) == (10, 5)
     assert failure_usage.prompt_tokens is None and failure_usage.completion_tokens is None
 
-    # The settled unknown usage remains authoritative for a fresh operation.
+    retry_usage = usage_by_id[attempts_by_id[recorder.llm_calls[2].call_id].ledger_entry_id]
+    assert (retry_usage.prompt_tokens, retry_usage.completion_tokens) == (10, 5)
+
     async with await _lease(service, session.id) as fresh:
         fresh_custody = dataclasses.replace(custody, session_operation_context=fresh.context)
-        with guarded_quota_turn(engine, service, fresh.context) as fresh_turn, pytest.raises(ChargeableAdmissionRefused) as fresh_caught:
+        with guarded_quota_turn(engine, service, fresh.context) as fresh_turn, pytest.raises(pipeline_planner.PlannerDeclined):
             await _run_quota_planner(
                 turn=fresh_turn,
                 completion=script,
@@ -354,9 +361,8 @@ async def test_second_planning_call_503_settles_before_quota_refuses_retry(
                 originating_message=origin,
                 custody_config=fresh_custody,
             )
-    fresh_turn.assert_audit(guards=1, calls=0, private=0)
-    assert fresh_caught.value.decision.refusal_reason is AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE
-    assert len(script.requests) == 2
+    fresh_turn.assert_audit(guards=1, calls=1, private=2)
+    assert len(script.requests) == 4
 
 
 @pytest.mark.asyncio
@@ -543,13 +549,12 @@ async def test_legacy_retry_settlement_failure_preserves_original_provider_evide
 
 
 @pytest.mark.asyncio
-async def test_unsettled_attempt_blocks_a_fresh_operation(quota_service, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_unsettled_attempt_stays_open_and_allows_a_fresh_operation(quota_service, monkeypatch: pytest.MonkeyPatch) -> None:
     engine, service, _ = quota_service
     session = await service.create_session(user_id="alice", title="Quota", auth_provider_type="local")
     async with await _lease(service, session.id) as lease:
         attempt = await service.begin_provider_attempt(session_operation_context=lease.context, source="composer")
-    # Persisted state left by death after dispatch; a new operation cannot
-    # interpret its absent terminal response as an empty day's spend.
+    # A fresh operation leaves the previous operation's dispatch intent intact.
     dispatches: list[str] = []
 
     async def provider(**kwargs: Any) -> None:
@@ -557,15 +562,18 @@ async def test_unsettled_attempt_blocks_a_fresh_operation(quota_service, monkeyp
 
     monkeypatch.setattr("litellm.acompletion", provider)
     async with await _lease(service, session.id) as fresh:
-        with guarded_quota_turn(engine, service, fresh.context) as turn, pytest.raises(ChargeableAdmissionRefused) as caught:
+        with guarded_quota_turn(engine, service, fresh.context) as turn:
             await _audited_dispatch(turn, tokens=1)
-    turn.assert_audit(guards=1, calls=0, private=0)
+    turn.assert_audit(guards=1, calls=1, private=0)
     assert len(turn.requests) == 1
     with engine.connect() as connection:
-        pending = connection.execute(select(quota_provider_attempts_table)).one()
-    assert pending.attempt_id == attempt.attempt_id and pending.settled_at is None
-    assert caught.value.decision.refusal_reason is AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE
-    assert dispatches == []
+        pending = connection.execute(
+            select(quota_provider_attempts_table).where(quota_provider_attempts_table.c.settled_at.is_(None))
+        ).one()
+        usage = connection.execute(select(token_usage_ledger_table)).one()
+    assert pending.attempt_id == attempt.attempt_id and pending.ledger_entry_id is None
+    assert (usage.prompt_tokens, usage.completion_tokens) == (1, 0)
+    assert dispatches == ["sent"]
 
 
 @pytest.mark.asyncio
@@ -916,12 +924,11 @@ async def test_auto_title_physical_transport_attempt_has_one_quota_outcome(
                 if retryable_failure:
                     assert (usage.prompt_tokens, usage.completion_tokens) == (None, None)
                     assert updated.title == "Untitled"
-                    # A midnight rollover legitimately opens a new allowance.
+                    # Check re-admission on the same UTC day.
                     charged_at = usage.recorded_at.replace(tzinfo=UTC)
                     monkeypatch.setattr(chargeable_admission_authority, "database_now", lambda _: charged_at)
-                    with pytest.raises(ChargeableAdmissionRefused) as caught:
-                        await service.begin_provider_attempt(session_operation_context=lease.context, source="auto_title")
-                    assert caught.value.decision.refusal_reason is AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE
+                    fresh = await service.begin_provider_attempt(session_operation_context=lease.context, source="auto_title")
+                    assert fresh.attempt_id != attempt.attempt_id
                     assert len(requests) == 1
                 else:
                     assert (usage.prompt_tokens, usage.completion_tokens) == (11, 3)

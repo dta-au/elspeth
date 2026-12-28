@@ -630,15 +630,10 @@ async def test_title_quota_after_header_correction(monkeypatch: pytest.MonkeyPat
     sdk.side_effect = None
     sdk.return_value = _completion("Daily report")
     await call_auto_title(service=service, user_message="Create a report", model="openai/test", temperature=None, seed=None)
-    if entered:
-        sdk.assert_not_awaited()
-        assert refusals.calls == [(1, {"reason": AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE.value}, None)]
-        assert len(service.attempts) == 1
-    else:
-        sdk.assert_awaited_once()
-        assert refusals.calls == []
-        assert len(service.attempts) == 2
-        assert service.updates == [(service.session_id, "Daily report")]
+    sdk.assert_awaited_once()
+    assert refusals.calls == []
+    assert len(service.attempts) == 2
+    assert service.updates == [(service.session_id, "Daily report")]
 
 
 @pytest.mark.asyncio

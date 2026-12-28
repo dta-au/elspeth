@@ -23,7 +23,6 @@ from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
 from elspeth.web.composer.hint_projection import project_hatch_transcript
 from elspeth.web.composer.provider_thinking import attach_provider_thinking
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.composer.tool_batch import _BatchAssistant
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -338,7 +337,7 @@ def test_historical_recovery_requires_read_variant(representation, variant):
             owner.snapshot()
         assert not calls
     else:
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="lacks its result variant"):
             owner.snapshot()
         assert not calls
 
@@ -426,7 +425,7 @@ def test_visible_transcript_changes_exact_binding_but_repeated_evidence_does_not
 
 
 @pytest.mark.parametrize("stored_role", ["tool", "audit"])
-@pytest.mark.parametrize("tagged", [False, True], ids=["earlier-release", "current"])
+@pytest.mark.parametrize("tagged", [False, True], ids=["missing", "present"])
 def test_audit_recovery_requires_variant_tags_and_canonical_hashes_before_disclosure(stored_role, tagged):
     history, metadata, raw, _text = _read_history()
     events = json.loads(history.events_json)
@@ -451,7 +450,7 @@ def test_audit_recovery_requires_variant_tags_and_canonical_hashes_before_disclo
     tool = _row(sid, stored_role, canonical_result, sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": invocation}])
     current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
     if not tagged:
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
             AdvisorTranscriptHistory.from_records(
                 session_id=str(sid), actor_user_id="actor", current_request_id=str(current.id), request="Continue", records=(tool, current)
             )
@@ -529,7 +528,7 @@ def test_invocation_only_history_refuses_impossible_public_variants(status, has_
         )
 
     if "display_result_variant" not in variants:
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
             read_history()
     else:
         with pytest.raises(AuditIntegrityError, match="invalid stored result variant"):

@@ -446,7 +446,7 @@ def test_sink_effect_protocol_has_independent_kind_capability_and_exact_methods(
                 "reader",
             ),
         ),
-        (SinkEffectPrepareRequest, ("effect_id", "effect_input", "inspection")),
+        (SinkEffectPrepareRequest, ("effect_id", "effect_input", "inspection", "first_publication")),
         (
             SinkEffectPlan,
             (

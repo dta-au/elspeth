@@ -482,6 +482,10 @@ def evidence(n: str) -> dict[str, tuple[str, str]]:
             "Sink name to remove.": ("rejection", "step is not an output"),
         },
         "upsert_node": {
+            "A null route is refused.": (
+                "rejection",
+                "test_upsert_node_routing_only.test_an_explicit_null_route_is_refused_and_names_the_stored_route",
+            ),
             "Default false.": ("effect", "omitting routing_only replaces options and description"),
             "Only for the same node kind, an omitted `on_error` keeps the existing choice.": (
                 "test_upsert_preserves_omitted_existing_choice_and_rejects_null_empty",

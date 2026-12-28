@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import socket
+import time
 from collections.abc import Iterator
 from dataclasses import asdict
 from datetime import UTC, datetime
@@ -26,6 +28,7 @@ from pydantic import ValidationError
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.provider_rejection import SafeRequestRejection
+from elspeth.web.composer.llm_response_parsing import build_llm_call_record
 from elspeth.web.composer.provider_errors import (
     ProviderRequestFailure,
     RetryAfter,
@@ -34,12 +37,130 @@ from elspeth.web.composer.provider_errors import (
     _provider_error_disposition,
     classify_provider_failure,
     observe_rate_limit,
+    refusal_cost_source,
+    request_size_rejection,
 )
 from elspeth.web.composer.provider_retry import retry_delay_seconds
 
 _SECRET = "UPSTREAM-RESPONSE-BODY-SECRET"
 _PROVIDER = "test-provider"
 _MODEL = "test/model"
+
+
+def test_ambiguous_failures_are_not_proof_of_a_free_attempt() -> None:
+    from litellm.exceptions import APIConnectionError, ContentPolicyViolationError
+
+    connection = APIConnectionError(message="connection refused", model=_MODEL, llm_provider=_PROVIDER)
+    policy = ContentPolicyViolationError(message="refused", model=_MODEL, llm_provider=_PROVIDER)
+    assert refusal_cost_source(ComposerLLMCallStatus.API_ERROR, connection, size_rejected=False) is None
+    assert refusal_cost_source(ComposerLLMCallStatus.BAD_REQUEST_ERROR, policy, size_rejected=False) is None
+    assert refusal_cost_source(ComposerLLMCallStatus.API_ERROR, _rate_limit(), size_rejected=False) is None
+    assert refusal_cost_source(ComposerLLMCallStatus.BAD_REQUEST_ERROR, policy, size_rejected=True) is None
+
+
+def test_refusal_chain_stops_on_a_cycle() -> None:
+    failure = _rate_limit()
+    failure.__context__ = failure
+    assert refusal_cost_source(ComposerLLMCallStatus.API_ERROR, failure, size_rejected=False) is None
+
+
+@pytest.mark.parametrize("lost", [None, httpx.ReadTimeout("late"), httpx.ReadError("lost"), httpx.RemoteProtocolError("dropped")])
+def test_a_refusal_after_a_lost_attempt_is_not_free(lost: httpx.TransportError | None) -> None:
+    request = httpx.Request("POST", "https://example.invalid")
+    failure = httpx.HTTPStatusError("busy", request=request, response=httpx.Response(429, request=request))
+    failure.__context__ = lost
+    assert refusal_cost_source(ComposerLLMCallStatus.API_ERROR, failure, size_rejected=False) == ("rate_limited" if lost is None else None)
+
+
+def test_sdk_status_requires_a_real_http_response(monkeypatch: pytest.MonkeyPatch) -> None:
+    response = httpx.Response(429, request=httpx.Request("POST", "https://example.invalid"))
+    failure = APIStatusError(_SECRET, response=response, body=None)
+    monkeypatch.setattr(failure, "response", None)
+    assert refusal_cost_source(ComposerLLMCallStatus.API_ERROR, failure, size_rejected=False) is None
+
+
+@pytest.mark.parametrize(
+    "model",
+    ["openai/gpt-4o", "azure/gpt-4o", "openrouter/openai/gpt-4o", "anthropic/claude-3-5-sonnet-20241022", "groq/llama-3.3-70b-versatile"],
+)
+@pytest.mark.parametrize(
+    ("case", "source"),
+    [
+        ("429", "rate_limited"),
+        ("400", "request_refused"),
+        ("413", "request_refused"),
+        ("500", "not_available"),
+        ("503", "not_available"),
+        ("invalid-200", "not_available"),
+        ("error-200", "not_available"),
+        ("drop-429", "not_available"),
+        ("drop-413", "not_available"),
+        ("connect-429", "not_available"),
+        ("tool-failed", "not_available"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_refusal_cost_through_litellm(monkeypatch: pytest.MonkeyPatch, model: str, case: str, source: str) -> None:
+    sends = 0
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        nonlocal sends
+        sends += 1
+        if case.startswith("drop-") and sends == 1:
+            raise httpx.RemoteProtocolError("lost response", request=request)
+        if case == "connect-429" and sends == 1:
+            raise httpx.ConnectError("connection refused", request=request)
+        if case == "invalid-200":
+            return httpx.Response(200, json={"choices": [{"message": {"content": "rate_limit"}}], "usage": "invalid"})
+        if case == "error-200":
+            return httpx.Response(200, json={"error": {"code": 429, "message": "rate limit"}})
+        if case == "tool-failed":
+            return httpx.Response(400, json={"error": {"code": "tool_use_failed", "message": "Failed to call a function"}})
+        if case == "400":
+            return httpx.Response(400, json={"error": {"code": "context_length_exceeded", "message": "context length exceeded"}})
+        status = int(case.split("-")[-1])
+        return httpx.Response(status, json={"error": {"message": "Request too large" if status == 413 else "rate limit"}})
+
+    def deny_network(*args: object, **kwargs: object) -> None:
+        pytest.fail("unexpected network connection")
+
+    # The HTTP handler can create another client on a disconnect.
+    for target, name in ((socket.socket, "connect"), (socket.socket, "connect_ex"), (socket, "getaddrinfo")):
+        monkeypatch.setattr(target, name, deny_network)
+    transport = httpx.MockTransport(serve)
+    monkeypatch.setattr(httpx.AsyncClient, "_transport_for_url", lambda *_: transport)
+    messages = [{"role": "user", "content": "hello"}]
+    with pytest.raises(OpenAIError) as caught:
+        await litellm.acompletion(
+            model=model,
+            messages=messages,
+            api_key="test-key",
+            api_base="https://example.invalid",
+            api_version="2024-06-01" if model.startswith("azure/") else None,
+            num_retries=0,
+            max_retries=0,
+        )
+    resend = case.startswith(("drop-", "connect-")) and not model.startswith(("openai/", "azure/"))
+    assert sends == (2 if resend else 1)
+    exc = caught.value
+    failure = classify_provider_failure(exc)
+    assert failure is not None
+    size = request_size_rejection(exc)
+    record = build_llm_call_record(
+        model_requested=model,
+        messages=messages,
+        tools=None,
+        status=failure.audit_status,
+        started_at=datetime.now(UTC),
+        started_ns=time.monotonic_ns(),
+        temperature=None,
+        seed=None,
+        failure=exc,
+        error_class=type(exc).__name__,
+        error_message=type(exc).__name__ if size is None else size.reason_code,
+        rejection_reason_source=None if size is None else size.reason_source,
+    )
+    assert (record.provider_cost, record.provider_cost_source) == (None if source == "not_available" else 0.0, source)
 
 
 def test_chained_status_types_import_on_the_resolved_dependencies() -> None:
@@ -183,6 +304,9 @@ def test_openai_provider_chain_uses_its_typed_status(status: int, reason: str | 
     assert result is not None
     assert (None if result.request_rejection is None else result.request_rejection.reason_code) == reason
     assert result.rate_limited is (status == 429)
+    assert refusal_cost_source(result.audit_status, mapped, size_rejected=reason is not None) == (
+        "rate_limited" if status == 429 else "request_refused"
+    )
 
 
 def test_openai_chain_with_non_413_wrapper_keeps_rate_limit_policy() -> None:

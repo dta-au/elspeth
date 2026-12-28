@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, Literal
 
-from elspeth.contracts.composer_llm_audit import ContextBudgetAnchorStatus
+from elspeth.contracts.composer_llm_audit import ContextBudgetAnchorStatus, ContextBudgetPricingMode
 from elspeth.contracts.composer_messages import ComposerMessage
 from elspeth.contracts.prompt_guard import PromptGuardTrust
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -140,7 +140,7 @@ class SheddableSegment:
 class ContextBudgetPricing:
     """Content-free inputs and the selected pricing arm, including refusals."""
 
-    mode: Literal["anchored", "conservative", "authored_prefix"]
+    mode: ContextBudgetPricingMode
     anchor_status: ContextBudgetAnchorStatus
     anchor_tokens: int | None
     anchor_wire_bytes: int
@@ -322,8 +322,8 @@ def decide_context_budget(
         return min(byte_arm(size), anchor_tokens + size - anchor_shared_bytes)
 
     def pricing(size: int) -> ContextBudgetPricing:
-        # "authored_prefix" names the byte arm: every byte now pays the rate only authored bytes paid before.
-        mode: Literal["anchored", "conservative", "authored_prefix"] = "anchored" if anchored(size) else "authored_prefix"
+        # "authored_prefix" is the byte arm. It prices every byte.
+        mode: ContextBudgetPricingMode = "anchored" if anchored(size) else "authored_prefix"
         return ContextBudgetPricing(
             mode, anchor_status, anchor_tokens, anchor_wire_bytes, anchor_shared_bytes, size, authored_bytes, authored_refuted
         )

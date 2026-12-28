@@ -6784,7 +6784,7 @@ _reserve_CANCEL_CONSUMERS = {
     # step 5: this digest holds it.
     # If a damaged lease record prevents recovery after failed adoption, the
     # worker completes the projection, clears pending recovery and re-raises.
-    "src/elspeth/web/sessions/composer_turn.py": "b09e80a6c30154f44b51c80a056e5287f2fc56a5cc598c1f2bfc4433471456de",
+    "src/elspeth/web/sessions/composer_turn.py": "fa6f3788c0ed3255d13c4d3e77f9110c84c80996b50143b1e27eb3af6f964a88",
     "src/elspeth/web/sessions/composer_async_worker.py": "7bd9c6e16f130f0d7e3f03316a02816248d24350b4af68ee14c337421f10113a",
 }
 
@@ -10971,8 +10971,8 @@ def _reserve_captured_composer_receiver(units, dto_read, compose_call):
     ):
         return ["composer turn function annotations have unreviewed definition effects"], None
     title_task, title = title_tasks[0], titles[0]
-    prefix = outer.body[4:index] + outer.body[index + 1 : 21]
-    if index != 15 or not _reserve_composer_receiver.receiver_transfer_prefix(prefix):
+    prefix = outer.body[4:index] + outer.body[index + 1 : 22]
+    if index != 16 or not _reserve_composer_receiver.receiver_transfer_prefix(prefix):
         return ["captured composer receiver interval has an unreviewed effect"], None
     session_service_stores = [
         node
@@ -10988,7 +10988,7 @@ def _reserve_captured_composer_receiver(units, dto_read, compose_call):
     suffix = outer.body[index + 1 : index + 7]
     dispatch = _reserve_composer_receiver.composer_dispatch_calls(suffix[5]) if len(suffix) == 6 else None
     if (
-        index != 15
+        index != 16
         or [type(statement).__name__ for statement in prelude] != ["ImportFrom", "AsyncFunctionDef"]
         or [type(statement).__name__ for statement in suffix] != ["AnnAssign", "AnnAssign", "Assign", "Assign", "If", "Try"]
         or not isinstance(prelude[0], ast.ImportFrom)
@@ -12568,7 +12568,7 @@ def _reserve_retained_failure_transfer_receipts(units):
     failure = _reserve_node_at(index[service_path], "SessionServiceImpl.fail_composer_async_operation")
     # Keep the independently checked history/cancellation structure even when a
     # caller grammar is deliberately rebound by an adversarial control.
-    prefix = turn.body[37].body[4:15] + turn.body[37].body[16:21]
+    prefix = turn.body[37].body[4:16] + turn.body[37].body[17:22]
     if not _reserve_composer_receiver.receiver_transfer_prefix(prefix):
         return ["retained/private transfer history ownership or cancellation changed"], frozenset()
     expected = {
@@ -16243,7 +16243,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Those are the whole difference; locked EMPTY admission, occupancy and stamping are unchanged.
     # The six payload tables change schema requirements only. The stamp still requires locked EMPTY admission.
     "src/elspeth/core/landscape/database.py": "6923bf0b74994424297f903ffa338bb4c2ab40b0d85c18ae82c4b5920cc4e5e8",
-    "src/elspeth/core/schema_shape.py": "5b32f7faf09a03a7c482b48a092eb0f7cf5811eb927302ad72820fde81ceccb0",
+    # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
+    "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
 }
 
 
@@ -19831,7 +19832,9 @@ _FINALIZATION_PAYLOAD_MODULES = {
     # Header identity, prior-run membership and active writer authority.
     f"{_PAYLOAD_LEDGER_PREFIX}admission.py": "4f8a2c8b1d2f68229c881ae045a939ad61dfe86a11ce1f578f19c02289ab60ed",
     f"{_PAYLOAD_LEDGER_PREFIX}inheritance.py": "04b7becd38f0e344dca2de104db79c8621a660975001c1acf8a8eaf59f4483f2",
-    f"{_PAYLOAD_LEDGER_PREFIX}uses.py": "b422dc5e78b8aacec406aa091694ab1e79adc304c4cd254ad8f5c2276ee73e4f",
+    # b422dc5e… -> the value below: recorded_on names the wanted rows through rows_in, a form that every
+    # SQLite version can look up by key. It reads the same rows. No write and no check changed.
+    f"{_PAYLOAD_LEDGER_PREFIX}uses.py": "4aae9124716d8b2b1cb0c63e0ebb3d72a1f234dce5aa9f582ba2f612788ac92d",
     # 1e48edec… -> the value below: LedgerStore.lost_run_on chooses the error of a worker that no longer
     # owns the run, for the write check and the read of a snapshot. What is refused did not change.
     f"{_PAYLOAD_LEDGER_PREFIX}store.py": "fee1fa66c7a479f94d903df29735cb478f0b8782da10b5f79de446fce2a167da",

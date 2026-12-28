@@ -282,8 +282,10 @@ class FakeDeployment:
             assert self.provider is not None
             produced = self.provider(copy.deepcopy(session.state), payload["content"])
             turn = produced if isinstance(produced, FakeTurn) else FakeTurn(state=produced[0], audit=produced[1])
-            session.state = turn.state
-            session.reviews.update(turn.reviews)
+            completed = turn.status == "completed"
+            if completed:
+                session.state = turn.state
+                session.reviews.update(turn.reviews)
             for filename, data in turn.created_files.items():
                 blob_id = str(uuid4())
                 session.blobs[blob_id] = Blob(id=blob_id, filename=filename, data=data)
@@ -312,7 +314,6 @@ class FakeDeployment:
                 session.late_rows.append((turn.audit_after_reads, audit_row))
             else:
                 session.messages.append(audit_row)
-            completed = turn.status == "completed"
             session.operations[operation_id] = {
                 "operation_id": operation_id,
                 "status": turn.status,

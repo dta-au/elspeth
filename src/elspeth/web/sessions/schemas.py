@@ -437,6 +437,7 @@ class CompositionStateVersionResponse(CompositionStateResponse):
     """History-only annotation, outside the immutable revert receipt hash domain."""
 
     is_milestone: bool
+    is_unfinished: bool
 
 
 class UnavailableCompositionStateVersionResponse(_StrictResponse):
@@ -446,7 +447,7 @@ class UnavailableCompositionStateVersionResponse(_StrictResponse):
     session_id: str
     version: int = Field(gt=0)
     created_at: datetime
-    error_type: Literal["composition_state_unavailable", "session_conversation_earlier_release"]
+    error_type: Literal["composition_state_unavailable"]
 
 
 class ForkSessionRequest(_SessionOperationRequest):
@@ -488,15 +489,31 @@ class RevertStateRequest(_SessionOperationRequest):
     state_id: UUID | Literal["empty"]
     # A confirmation binds its observed head into the receipt. Ordinary reverts
     # without a confirmation retain their existing request identity.
-    expected_current_state_id: UUID | None = Field(default=None, exclude_if=lambda value: value is None)
+    expected_current_state_id: UUID | None = None
+
+    @pydantic.model_serializer(mode="wrap")
+    def _serialize_revert(self, handler: pydantic.SerializerFunctionWrapHandler) -> dict[str, str | UUID | None]:
+        """An explicit null fences an empty session. Omission makes no such claim."""
+        data: dict[str, str | UUID | None] = handler(self)
+        if "expected_current_state_id" not in self.model_fields_set and "expected_current_state_id" in data:
+            del data["expected_current_state_id"]
+        return data
 
     @field_validator("expected_current_state_id", mode="before")
     @classmethod
-    def _parse_expected_head(cls, value: object) -> UUID:
+    def _parse_expected_head(cls, value: object) -> UUID | None:
+        if value is None:
+            return None
         head = _canonical_request_uuid(value)
         if head is None:
             raise ValueError("expected_current_state_id must be a canonical UUID")
         return head
+
+    @pydantic.model_validator(mode="after")
+    def _check_empty_target(self) -> RevertStateRequest:
+        if self.state_id == "empty" and "expected_current_state_id" in self.model_fields_set and self.expected_current_state_id is None:
+            raise ValueError("An empty session cannot be reset")
+        return self
 
     @field_validator("state_id", mode="before")
     @classmethod

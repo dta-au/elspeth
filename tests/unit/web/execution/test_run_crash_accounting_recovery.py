@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from elspeth.contracts import NodeType
 from elspeth.contracts.call_governance import LLMCallGovernance
-from elspeth.contracts.chargeable_admission import ChargeableAdmissionPolicy, ChargeableAdmissionRefused
+from elspeth.contracts.chargeable_admission import ChargeableAdmissionPolicy
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.schema import SchemaConfig
@@ -190,11 +190,6 @@ async def test_restart_settles_orphan_from_explicit_call_identity(
         assert ledger.model == "provider/actual"
         assert ledger.recorded_at == observation.token_usage_entries[0].recorded_at.replace(tzinfo=None)
         assert (ledger.prompt_tokens, ledger.completion_tokens) == ((10, 5) if known_usage else (None, None))
-        if known_usage:
-            await run_sync_in_worker(sessions.begin_run_provider_attempt_sync, session_operation_context=recovered.context, run_id=run.id)
-        else:
-            with pytest.raises(ChargeableAdmissionRefused):
-                await run_sync_in_worker(
-                    sessions.begin_run_provider_attempt_sync, session_operation_context=recovered.context, run_id=run.id
-                )
+        # The run goes on after the takeover, also when the lost call had no figures.
+        await run_sync_in_worker(sessions.begin_run_provider_attempt_sync, session_operation_context=recovered.context, run_id=run.id)
     engine.dispose()

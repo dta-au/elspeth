@@ -245,6 +245,7 @@ OUTLINES = {
                 result = settle_composer_operation_on_connection(
                     conn, running, outcome=attempted_failure, authoritative_failure=True, settled_at=frozen_settled_at
                 )
+                self._publish_settled_turn(conn, running.session_operation_context, result, now)
             ...
             return result
         try:
@@ -264,7 +265,7 @@ OUTLINES = {
         except BaseException as exc:
             raise ComposerTerminalSQLCompletionUnknown(...) from exc
         """,
-        ("settle_composer_operation_on_connection", "self._write_audit_cohort_on_connection", "conn.execute"),
+        ("settle_composer_operation_on_connection", "self._publish_settled_turn", "self._write_audit_cohort_on_connection", "conn.execute"),
     ),
     "complete_composer_async_operation": (
         """
@@ -331,12 +332,14 @@ OUTLINES = {
                     raise _ComposerTerminalRetryStateChanged(...)
                 ...
                 result = settle_composer_operation_on_connection(conn, running, outcome=response, settled_at=frozen_created_at)
+                self._publish_settled_turn(conn, context, result, now)
             ...
             return result
         return await self._run_composer_terminal_sql(running, _sync, can_retry=_can_retry, required_work=required_work)
         """,
         (
             "settle_composer_operation_on_connection",
+            "self._publish_settled_turn",
             "self._write_audit_cohort_on_connection",
             "self._insert_chat_message",
             "self._run_composer_terminal_sql",

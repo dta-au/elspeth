@@ -365,30 +365,6 @@ async def test_each_real_composer_transition_has_its_own_settled_provider_eviden
                     )
                 before = len(dispatches)
                 settled = await submit_and_settle(client, app, path=path, body=body)
-                if first_primary_failure is not None and quota_enabled:
-                    # A configured token quota cannot admit another call while
-                    # the failed call's usage is unknown: the retry decision is
-                    # reached on the common path and refused at re-admission.
-                    final = settled.final.json()
-                    assert final["status"] == "failed", settled.final.text
-                    assert final["error"]["body"]["detail"]["failure_code"] == "token_accounting_unavailable", settled.final.text
-                    assert [call.attempt_id for call in dispatches] == failed_attempt_ids
-                    assert {call.operation_id for call in dispatches} == {operation_id}
-                    with engine.connect() as conn:
-                        attempts = conn.execute(select(quota_provider_attempts_table)).mappings().all()
-                        usage = conn.execute(select(token_usage_ledger_table)).mappings().all()
-                    assert [row["attempt_id"] for row in attempts] == failed_attempt_ids
-                    assert all(row["settled_at"] is not None for row in attempts)
-                    assert [(row["prompt_tokens"], row["completion_tokens"]) for row in usage] == [(None, None)]
-                    messages = await service.get_messages(UUID(session_id), limit=None)
-                    assert [
-                        (entry["call"]["call_id"], entry["call"]["status"])
-                        for message in messages
-                        if message.role == "audit" and message.tool_calls is not None
-                        for entry in message.tool_calls
-                        if entry["_kind"] == "llm_call_audit"
-                    ] == [(failed_attempt_ids[0], ComposerLLMCallStatus.API_ERROR)]
-                    return
                 assert settled.final.json()["status"] == "completed", settled.final.text
                 this_transition = dispatches[before:]
                 assert this_transition, "transition bypassed the primary provider"
@@ -595,9 +571,8 @@ async def test_rootless_and_first_turn_retry_a_transient_failure_inside_the_tran
     # "initial" is the empty-session first turn the tutorial takes (PLANNER ->
     # END); "source_missing" is the rootless compose-loop turn. Neither has
     # its own retry: both reach the shared retry decision inside the same
-    # transition, with the failed physical call audited and settled. Without
-    # a token quota the retry runs; with one, the unknown usage of the failed
-    # call refuses re-admission (the existing accounting contract).
+    # transition. With or without a quota, the retry runs and the failed
+    # physical call remains audited and settled with NULL usage.
     await test_each_real_composer_transition_has_its_own_settled_provider_evidence(
         tmp_path, monkeypatch, transition, first_primary_failure=failure_kind, quota_enabled=quota == "quota_on"
     )

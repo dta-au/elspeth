@@ -620,8 +620,10 @@ even after their issuance defaults are removed.
 If Composer refuses a request header before calling the provider SDK, the
 audit records the refusal without a provider measurement. The attempt uses
 zero tokens against the quota. Correct the header and retry. Once the SDK
-starts, an error without usage data leaves the daily total unknown. With an
-applicable token ceiling, that blocks further chargeable work for the UTC day.
+starts, an error without usage data is recorded as unknown usage. It adds
+nothing to the daily total and does not block further work. The daily total
+counts only usage the provider reported, so calls still open can take it over
+the limit, and a provider that never reports usage is not limited.
 
 Storage usage includes retained run outputs and admitted output/stage reservations,
 as well as uploaded blobs, across the identity's sessions. The container ceiling
@@ -1132,6 +1134,15 @@ needs at the right of the header (its own fields, `__diversion_reason`,
 `__diverted_from` and `__diversion_timestamp`), and all other records have
 empty cells there, including those of an earlier file in `mode: append`.
 
+When an output appends to a file that already exists, a direct row may
+use an existing fallback column if its schema permits that field. This also
+applies when another output created the file in the same run. A fixed schema
+limits direct rows to its declared fields.
+
+In a CSV `headers` mapping, do not rename a field to a name ending in
+`__fallback` or to any of the three diversion names above. Settings checks
+identify the output and the header to change. A field may keep its own name.
+
 A failsink's own `on_write_failure` is always `discard`. A row that it cannot
 write either, or that lacks a field its schema requires, is dropped and counted
 as failed. The audit record holds the reason of both sinks, and the run goes on.
@@ -1369,7 +1380,9 @@ Options common to all providers:
 | `max_dispatch_delay_ms` | int | No | `5000` | Ceiling for the delay between dispatches |
 | `backoff_multiplier` | float | No | `2.0` | Delay multiplier applied on a capacity error; must be > 1 |
 | `recovery_step_ms` | int | No | `50` | Delay reduction applied after a success |
-| `max_capacity_retry_seconds` | int | No | `3600` | How long each attempt on a row may wait for a busy or unavailable model service (1 to 3600 seconds) |
+| `max_capacity_retry_seconds` | int | No | `3600` | Per-row ceiling on retrying capacity errors (1 to 3600 seconds) |
+
+**Not yet met in 0.8.22:** each engine retry gives the row a fresh wait for a busy or unavailable model service.
 
 **When the model service gives no answer**, the row waits in this step and asks
 again. Other rows stay where they are, and the run goes on afterwards.
@@ -3146,8 +3159,8 @@ once for `db+quoted://`. The artifact metadata retains the original name.
 Epoch 57 records each run's payload mode and, for runs with a payload
 store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)
 records file use and refusals. For Web, provision a fresh Sessions store
-at epoch 85 alongside Landscape and the new payload folder. Earlier
-epoch-85 stores have a different `shared_imports` layout.
+at epoch 86 alongside Landscape and the new payload folder. The Sessions
+store records the current pipeline version separately from history.
 
 Epoch 56 adds the state `cut_short` to `run_sources.lifecycle_state`, for a
 source that was [not read to its end](#when-a-source-is-not-read-to-its-end),
@@ -3933,11 +3946,13 @@ telemetry:
 
 | Mode | Behavior | Trade-off |
 |------|----------|-----------|
-| `block` | Wait up to 30 seconds for queue space | Drop the incoming event on timeout |
+| `block` | Block pipeline when exporters can't keep up | Complete telemetry, may slow pipeline |
 | `drop` | Evict the oldest queued event to admit the newest when full | No pipeline impact, lossy telemetry |
 | `slow` | Reserved | Refused at runtime |
 
-**Recommendation:** Use `block` for debugging sessions (wait for queue space), `drop` for production (no pipeline impact).
+**Not yet met in 0.8.21:** `block` waits at most 30 seconds for queue space and then drops the incoming event.
+
+**Recommendation:** Use `block` for debugging sessions (complete data), `drop` for production (no pipeline impact).
 
 ### Exporter Configuration
 

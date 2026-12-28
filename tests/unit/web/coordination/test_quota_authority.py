@@ -292,20 +292,25 @@ def test_daily_total_over_a_day_with_no_rows_is_measured_zero(fenced_session: Fe
     )
 
 
-def test_unknown_usage_makes_the_total_unknown_not_zero(fenced_session: FencedSession) -> None:
+def test_daily_total_includes_the_reported_half_of_a_call(fenced_session: FencedSession) -> None:
     _record(fenced_session, _entry(100, 50), at=DAY)
     _record(fenced_session, _entry(None, 50), at=DAY + timedelta(hours=1))
     assert (
         RepositoryQuotaAuthority.daily_token_total(
             fenced_session.connection_token, identity_id=fenced_session.identity_id, day_start_utc=DAY
         )
-        is None
+        == 200
     )
 
 
-def test_unknown_total_derives_from_the_null_measure(fenced_session: FencedSession) -> None:
-    """Mutation-derivation: supply the missing measure on the same row and the day is measured again."""
+def test_supplying_a_missing_measure_adds_only_that_figure(fenced_session: FencedSession) -> None:
     (unknown_id,) = _record(fenced_session, _entry(None, 50), at=DAY)
+    assert (
+        RepositoryQuotaAuthority.daily_token_total(
+            fenced_session.connection_token, identity_id=fenced_session.identity_id, day_start_utc=DAY
+        )
+        == 50
+    )
     _resolve_mutation_connection(fenced_session.connection_token).execute(
         update(token_usage_ledger_table).where(token_usage_ledger_table.c.entry_id == unknown_id).values(prompt_tokens=25)
     )
@@ -453,16 +458,16 @@ def test_r14_empty_ledger_admits_within_the_cap_as_measured_zero(
     assert decision.evidence.usage == 0
 
 
-def test_r14_unknown_usage_refuses_as_accounting_unavailable(
+def test_r14_unknown_usage_alone_leaves_the_allowance_available(
     fenced_session_with_policy: FencedSessionWithPolicy, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fenced = fenced_session_with_policy
     _pin_database_clock(monkeypatch, DAY + timedelta(hours=12))
     _record(fenced, _entry(None, None), at=DAY + timedelta(hours=1))
     decision = _assess(fenced)
-    assert decision.refusal_reason is AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE
-    assert decision.evidence.quota_disposition is QuotaDisposition.ACCOUNTING_UNAVAILABLE
-    assert decision.evidence.usage is None
+    assert decision.allowed
+    assert decision.evidence.quota_disposition is QuotaDisposition.WITHIN_CAP
+    assert decision.evidence.usage == 0
 
 
 def test_r14_required_policy_missing_still_refuses_before_measuring(fenced_session: FencedSession, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -621,20 +626,19 @@ def _operation(fenced: FencedSessionWithPolicy, *, epoch: int = 1) -> SessionOpe
     )
 
 
-def test_pending_attempt_blocks_new_operation_but_allows_same_live_fence(fenced_session_with_policy: FencedSessionWithPolicy) -> None:
-    from elspeth.contracts.chargeable_admission import ChargeableAdmissionRefused
-
+def test_pending_attempt_allows_same_and_new_operations(fenced_session_with_policy: FencedSessionWithPolicy) -> None:
     fenced = fenced_session_with_policy
     conn = _resolve_mutation_connection(fenced.connection_token)
     context = _operation(fenced)
     first = begin_provider_attempt_on_connection(conn, session_operation_context=context, source="composer", policy=NO_REQUIRED_POLICY)
-    assert _assess(fenced).refusal_reason is AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE
+    decision = _assess(fenced)
+    assert decision.allowed and decision.evidence.usage == 0
     second = begin_provider_attempt_on_connection(conn, session_operation_context=context, source="composer", policy=NO_REQUIRED_POLICY)
-    assert first.attempt_id != second.attempt_id
-    with pytest.raises(ChargeableAdmissionRefused):
-        begin_provider_attempt_on_connection(
-            conn, session_operation_context=_operation(fenced, epoch=2), source="composer", policy=NO_REQUIRED_POLICY
-        )
+    third = begin_provider_attempt_on_connection(
+        conn, session_operation_context=_operation(fenced, epoch=2), source="composer", policy=NO_REQUIRED_POLICY
+    )
+    assert len({first.attempt_id, second.attempt_id, third.attempt_id}) == 3
+    assert conn.execute(select(token_usage_ledger_table)).all() == []
 
 
 def test_provider_attempt_start_carries_sub_second_precision_on_sqlite(fenced_session_with_policy: FencedSessionWithPolicy) -> None:
@@ -667,12 +671,10 @@ def test_settled_attempt_removes_pending_and_preserves_unknown_usage(
     settle_provider_attempt_on_connection(conn, session_id=fenced.session_id, attempt_id=attempt.attempt_id, entry=entry)
     settle_provider_attempt_on_connection(conn, session_id=fenced.session_id, attempt_id=attempt.attempt_id, entry=entry)
     decision = _assess(fenced)
-    assert decision.allowed is not unknown
-    if unknown:
-        assert decision.refusal_reason is AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE
-    else:
-        assert decision.evidence.usage == 15
-    assert len(conn.execute(select(token_usage_ledger_table)).all()) == 1
+    assert decision.allowed
+    assert decision.evidence.usage == (0 if unknown else 15)
+    row = conn.execute(select(token_usage_ledger_table)).one()
+    assert (row.prompt_tokens, row.completion_tokens) == (entry.prompt_tokens, entry.completion_tokens)
 
 
 def test_local_header_refusal_preserves_daily_quota_and_exact_replay(fenced_session_with_policy: FencedSessionWithPolicy) -> None:
@@ -767,20 +769,14 @@ def test_attempt_terminal_replay_rejects_corrupt_provenance(fenced_session: Fenc
         mutation.rollback()
 
 
-def test_abandoned_attempt_day_rolls_over_at_utc_midnight(fenced_session_with_policy: FencedSessionWithPolicy) -> None:
+def test_abandoned_attempt_adds_nothing_to_the_day(fenced_session_with_policy: FencedSessionWithPolicy) -> None:
     fenced = fenced_session_with_policy
     conn = _resolve_mutation_connection(fenced.connection_token)
     attempt = begin_provider_attempt_on_connection(
         conn, session_operation_context=_operation(fenced), source="composer", policy=NO_REQUIRED_POLICY
     )
     day = utc_day_start(attempt.started_at)
-    assert RepositoryQuotaAuthority.daily_token_total(fenced.connection_token, identity_id=fenced.identity_id, day_start_utc=day) is None
-    assert (
-        RepositoryQuotaAuthority.daily_token_total(
-            fenced.connection_token, identity_id=fenced.identity_id, day_start_utc=day + timedelta(days=1)
-        )
-        == 0
-    )
+    assert RepositoryQuotaAuthority.daily_token_total(fenced.connection_token, identity_id=fenced.identity_id, day_start_utc=day) == 0
 
 
 @pytest.mark.parametrize("changed", ["session", "owner", "call"])
