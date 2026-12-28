@@ -1036,6 +1036,10 @@ for the move.
   preconditions" to "Accepted"; §B's framing changed from
   conditional to historical. No invariant in this ADR
   changes.
+- **2026-12-29** — Landscape epoch 58 records the order in which a
+  step emits siblings. Claims now use `ingest_sequence`, `step_index`
+  and `creation_seq`. A retry retains the original position even when
+  the work item ID changes.
 
 ## Related Decisions
 

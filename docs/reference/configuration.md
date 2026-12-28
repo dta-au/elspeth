@@ -4153,7 +4153,7 @@ because unread source rows may exist. In that case, start a fresh run. See
 
 ## Payload Store Settings
 
-Configure storage for large binary payloads. When upgrading to 0.8.21,
+Configure storage for large binary payloads. When upgrading to 0.8.22,
 provision a new payload directory with the [new Landscape
 database](#landscape-schema-epoch-58). Preserve the old pair together.
 

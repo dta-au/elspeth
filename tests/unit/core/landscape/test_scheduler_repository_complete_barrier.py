@@ -542,6 +542,27 @@ def test_complete_barrier_passthrough_handoff_counts_toward_blocked_coverage() -
     assert json.loads(emission_events[0]["context_json"]) == {"barrier_key": BARRIER_KEY, "consumed_count": 2}
 
 
+def test_passthrough_events_follow_blocked_siblings_in_emission_order() -> None:
+    engine, repo = _make_repo()
+    siblings = ["held-c", "held-a"]
+    payload = _seed_run_grouped(engine, run_id=RUN_ID, rows=[("r1", 0)], tokens=[("r1", token) for token in siblings], now=NOW)
+    for token in siblings:
+        _enqueue_and_block(repo, token_id=token, row_id="r1", ingest_sequence=0, payload=payload)
+    assert _row_for_token(engine, siblings[0])["work_item_id"] > _row_for_token(engine, siblings[1])["work_item_id"]
+
+    repo.complete_barrier(
+        barrier_key=BARRIER_KEY,
+        consumed_token_ids=[],
+        emitted_pending_sink=[
+            BarrierEmission(token_id=token, row_payload_json=payload, sink_name="out", outcome="success", path="default_flow")
+            for token in reversed(siblings)
+        ],
+        emitted_ready=[],
+        coordination_token=COORD_TOKEN,
+    )
+    assert [e["token_id"] for e in _events(engine) if e["event_type"] == SchedulerEventType.MARK_PENDING_SINK] == siblings
+
+
 def test_complete_barrier_snapshot_equal_to_durable_is_n1_parity() -> None:
     """§E.3 N=1 algebra: snapshot == durable behaves exactly like no snapshot."""
     engine, repo = _make_repo()
@@ -797,7 +818,7 @@ def test_complete_barrier_ready_emissions_claim_in_declared_tuple_order() -> Non
         run_id=RUN_ID,
         rows=[("r1", 0)],
         tokens=[
-            ("r1", "held-b"),
+            ("r1", "held-c"),
             ("r1", "held-a"),
             ("r1", "token-a"),
             ("r1", "token-b"),
@@ -806,7 +827,7 @@ def test_complete_barrier_ready_emissions_claim_in_declared_tuple_order() -> Non
     )
     _enqueue_and_block(
         repo,
-        token_id="held-b",
+        token_id="held-c",
         row_id="r1",
         ingest_sequence=0,
         payload=payload,
@@ -823,7 +844,7 @@ def test_complete_barrier_ready_emissions_claim_in_declared_tuple_order() -> Non
 
     repo.complete_barrier(
         barrier_key="variant_union",
-        consumed_token_ids=["held-a", "held-b"],
+        consumed_token_ids=["held-a", "held-c"],
         emitted_pending_sink=[],
         emitted_ready=[
             BarrierEmission(
@@ -854,8 +875,9 @@ def test_complete_barrier_ready_emissions_claim_in_declared_tuple_order() -> Non
     assert first_row["created_at"] == first_row["available_at"]
     assert second_row["created_at"] == second_row["available_at"]
     assert first_row["creation_seq"] < second_row["creation_seq"]
+    assert _row_for_token(engine, "held-c")["work_item_id"] > _row_for_token(engine, "held-a")["work_item_id"]
     assert [event["token_id"] for event in _events(engine) if event["event_type"] == SchedulerEventType.MARK_BLOCKED_BARRIER_TERMINAL] == [
-        "held-b",
+        "held-c",
         "held-a",
     ]
     assert first_row["work_item_id"] > second_row["work_item_id"], (

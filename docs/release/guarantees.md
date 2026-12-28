@@ -600,8 +600,10 @@ This is the audit-primacy rule from §7 applied to the session subsystem: a muta
 
 **Promise:** The token scheduler claims ready work in a fully deterministic order.
 
-- Claim order is `ingest_sequence`, then `step_index`, then `created_at`, then `work_item_id` — the final key is a stable tiebreaker, so no two work items ever tie
+- Claim order is `ingest_sequence`, then `step_index`, then `creation_seq`. The last key records insertion order, so no two work items ever tie. A retry keeps its place.
 - The same run state always yields the same claim order, regardless of how work was enqueued
+
+**Not yet met in 0.8.22** with several workers: At the same ingest position and step, work from different parents takes its place in the order workers finish those parents.
 
 ### 15.5 Durable Token Work Queue and Crash Recovery
 

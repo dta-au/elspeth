@@ -1630,7 +1630,7 @@ cookie, header, page HTML, or artifact path.
 ### Bound release/schema compatibility record
 
 For 0.8.22, provision fresh stores and an empty payload directory. Use
-session epoch 86 and Landscape epoch 57 in the candidate record. The
+session epoch 86 and Landscape epoch 58 in the candidate record. The
 worked example below is for 0.8.21.
 
 Before either storage provisioner or schema initializer runs for a fresh
@@ -1657,7 +1657,7 @@ approvals, not invented evidence:
   "rollback_doctor_task_definition": "",
   "previous_package_version": "",
   "schema_facts": {
-    "candidate": {"session_epoch": 85, "landscape_epoch": 58, "run_web_plugin_policy_present": true},
+    "candidate": {"session_epoch": 85, "landscape_epoch": 57, "run_web_plugin_policy_present": true},
     "previous": null,
     "structural_changes": "initial_create",
     "semantics_only_changes": "none",

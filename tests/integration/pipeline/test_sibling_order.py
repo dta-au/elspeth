@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from contextlib import closing
+from itertools import count
 from pathlib import Path
 from random import Random
 
 import pytest
 from sqlalchemy import select
 
-from elspeth.contracts.scheduler import SchedulerEventType
+from elspeth import cli
+from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem
+from elspeth.core.landscape.data_flow import tokens
+from elspeth.core.landscape.scheduler.restore_read_model import BarrierRestoreReadModel
 from elspeth.core.landscape.schema import aggregation_result_members_table, scheduler_events_table, token_parents_table
+from elspeth.engine.executors.aggregation import AggregationExecutor
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.integration.pipeline.payload_reference_harness import OBSERVED, PayloadPipeline
 
@@ -50,6 +55,23 @@ def _batch_members(pipeline: PayloadPipeline) -> list[list[int]]:
     return sorted(batches.values())
 
 
+def _batch_split(root: Path, items: list[int], size: int) -> PayloadPipeline:
+    pipeline = _split(root, items)
+    pipeline.config["aggregations"] = [
+        {
+            "name": "statistics",
+            "plugin": "batch_stats",
+            "input": "children",
+            "on_success": "out",
+            "on_error": "discard",
+            "trigger": {"count": size},
+            "output_mode": "transform",
+            "options": {**OBSERVED, "value_field": "item"},
+        }
+    ]
+    return pipeline
+
+
 def test_generated_splits_keep_count_batches_across_runs(tmp_path: Path) -> None:
     rng = Random(325)
     for width in range(3, 11):
@@ -60,23 +82,39 @@ def test_generated_splits_keep_count_batches_across_runs(tmp_path: Path) -> None
         expected = [sum(items[index] for index in window) for window in windows]
         results = []
         for run in range(2):
-            pipeline = _split(tmp_path / str(width) / str(run), items)
-            pipeline.config["aggregations"] = [
-                {
-                    "name": "statistics",
-                    "plugin": "batch_stats",
-                    "input": "children",
-                    "on_success": "out",
-                    "on_error": "discard",
-                    "trigger": {"count": count},
-                    "output_mode": "transform",
-                    "options": {**OBSERVED, "value_field": "item"},
-                }
-            ]
+            pipeline = _batch_split(tmp_path / str(width) / str(run), items, count)
             result = pipeline.run()
             assert result.exit_code == 0, (result.output, result.exception)
             results.append((_claims(pipeline), _batch_members(pipeline), [row["sum"] for row in pipeline.rows()]))
         assert results == [(positions, windows, expected)] * 2
+
+
+def test_resume_restores_held_siblings_in_emission_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pipeline = _batch_split(tmp_path, [13, 7], 2)
+    # Fix the identities so sorting work IDs would reverse the two holds.
+    ids = count()
+    monkeypatch.setattr(cli, "generate_id", lambda: "1" * 32)
+    monkeypatch.setattr(tokens, "generate_id", lambda: f"{next(ids):032x}")
+    run_id = pipeline.crash_in(monkeypatch, AggregationExecutor, method="execute_flush")
+    with closing(pipeline.database()) as db, db.read_only_connection() as conn:
+        children = list(conn.scalars(select(token_parents_table.c.token_id).order_by(token_parents_table.c.ordinal)))
+    assert len(children) == 2
+
+    # Observe the actual restore input before aggregation rebuilds its own batch from member ordinals.
+    restored: list[TokenWorkItem] = []
+    verify = BarrierRestoreReadModel.verify_lineage_journal_consistency
+
+    def observe(self: BarrierRestoreReadModel, run_id: str, items: list[TokenWorkItem]) -> None:
+        restored.extend(items)
+        verify(self, run_id, items)
+
+    monkeypatch.setattr(BarrierRestoreReadModel, "verify_lineage_journal_consistency", observe)
+    result = pipeline.resume(run_id)
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert [item.token_id for item in restored] == children
+    assert restored[0].work_item_id > restored[1].work_item_id
+    assert _batch_members(pipeline) == [[0, 1]]
+    assert [row["sum"] for row in pipeline.rows()] == [20]
 
 
 def exercise_sibling_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, database_url: str | None = None) -> None:

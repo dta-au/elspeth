@@ -143,12 +143,6 @@ is 0.8.21; the package version alone does not establish qualification or image
 publication. Automatic image publication from main is held; verify the release
 tag and image digest before installing a published image.
 
-**For the 0.8.22 candidate**, finish any interrupted runs before upgrading.
-Preserve the 0.8.21 installation and its stores together.
-Provision a fresh Landscape database (epoch 58), an empty payload folder
-and a fresh Sessions store (epoch 85) together. The scheduler now records
-the order in which a step emits siblings. There is no migration.
-
 ## Upgrading from earlier releases
 
 Apply each release's upgrade actions in order, oldest first. This section
@@ -161,10 +155,11 @@ reset or downgrade.
 
 ### 0.8.22
 
-Sessions epoch 86 records which pipeline version is current. Finish work
-and export pipelines with the old application. Preserve that installation
-with its databases and files. Provision a fresh Sessions store (epoch 86),
-a fresh Landscape database (epoch 57) and an empty payload folder together.
+Sessions epoch 86 records which pipeline version is current. Landscape
+epoch 58 records the order in which a step emits siblings. Finish interrupted
+runs and export pipelines with the old application before upgrading. Preserve
+that installation with its databases and files. Provision a fresh Sessions store (epoch 86),
+a fresh Landscape database (epoch 58) and an empty payload folder together.
 The new application refuses earlier Sessions stores. There is no migration.
 
 ### 0.8.20
