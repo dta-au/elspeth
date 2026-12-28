@@ -385,7 +385,7 @@ class TestSuspendedWinnerFences:
         _assert_refusal_contract(crashed, verb="complete_barrier", stale_epoch=token_old.leader_epoch, seat_before=seat_before)
 
         # Positive control: the current leader completes the same barrier.
-        crashed.repo.complete_barrier(
+        crashed.scheduler_for(current.worker_id, barrier_key="barrier-1").complete_barrier(
             barrier_key="barrier-1",
             consumed_token_ids=(token_id,),
             emitted_pending_sink=(),
@@ -736,7 +736,7 @@ class TestSuspendedWinnerFences:
         )
 
         # Positive control: same batch, same owner, current epoch.
-        terminalized = crashed.repo.mark_pending_sink_terminal_many(
+        terminalized = crashed.scheduler_for(current.worker_id).mark_pending_sink_terminal_many(
             token_ids=(token_id,),
             expected_lease_owner=WORKER_OLD,
             coordination_token=current,
@@ -784,7 +784,7 @@ class TestSuspendedWinnerFences:
         )
 
         # Positive control: the current leader's sweep repairs it.
-        repaired = crashed.repo.terminalize_pending_sinks_with_terminal_outcomes(
+        repaired = crashed.scheduler_for(current.worker_id).terminalize_pending_sinks_with_terminal_outcomes(
             caller_owner=USURPER,
             coordination_token=current,
         )
