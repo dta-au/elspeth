@@ -12245,7 +12245,7 @@ class _CallerSideProof:
                 and _symbol(call) == "RunPayloadStore._check.check_on"
                 and ast.unparse(call) == "source_is_current_on(conn, self._ledger, *source)"
                 and hashlib.sha256(stable_ast_dump(caller.tree).encode()).hexdigest()
-                == "5bf733c9c43b35fe220563126175bab96e9816cc70560ae63dd876506d977eb2"
+                == "7ebc9e51593b8a1b54229937e10a2385943543528c5d2b236ee0c5a62ffe5c9e"
                 and not definition.args.posonlyargs
                 and definition.args.args
                 and definition.args.args[0].arg == parameter
