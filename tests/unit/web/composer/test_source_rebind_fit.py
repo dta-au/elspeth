@@ -9,6 +9,7 @@ fit, the options stay in place and the result says they were not checked.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import replace
@@ -22,6 +23,7 @@ from elspeth.plugins.sources.csv_source import CSVSourceConfig
 from elspeth.web.composer.source_rebind_fit import FileSample, RebindFit, csv_rebind_fit
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate, sources
+from elspeth.web.composer.tools.blobs import _locked_read_ready_blob
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.tools.sessions import SetPipelineCandidate
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
@@ -92,7 +94,9 @@ _MISFITS = [
 def _first_file(options: Mapping[str, Any]) -> str:
     delimiter = options.get("delimiter", ",")
     header = "" if "columns" in options else f"order_id{delimiter}total\n"
-    return "# exported\n" * options.get("skip_rows", 0) + header + f"1{delimiter}10\n"
+    skip_rows = options.get("skip_rows", 0)
+    assert type(skip_rows) is int
+    return "# exported\n" * skip_rows + header + f"1{delimiter}10\n"
 
 
 @pytest.mark.parametrize(("options", "filename", "content", "misfits"), _MISFITS)
@@ -140,6 +144,30 @@ def test_a_new_file_with_the_same_layout_keeps_the_options(blob_env: dict[str, A
     rebound = deep_thaw(kept.updated_state.sources["source"].options)
     assert {key: rebound[key] for key in options} == options
     assert _hints(kept) == [f"Source 'source' kept its stored options ({', '.join(sorted(options))}); send options to replace them all."]
+
+
+@pytest.mark.parametrize("keep", [True, False], ids=["kept", "supplied"])
+def test_file_delimiter_is_refused_but_a_replacement_character_works(blob_env: dict[str, Any], keep: bool) -> None:
+    state = _bound(blob_env, "a.csv", "x;y\n1;2\n", _OBSERVED)
+    marker = {
+        "blob_ref": _upload_csv(blob_env, "separator.csv", ";"),
+        "mode": "inline_content",
+        "sha256": hashlib.sha256(b";").hexdigest(),
+    }
+    if keep:
+        source = state.sources["source"]
+        state = replace(state, sources={"source": replace(source, options={**source.options, "delimiter": marker})})
+    new_file = _upload_csv(blob_env, "b.csv", "x;y\n3;4\n")
+    refused = _call(blob_env, state, new_file, None if keep else {**_OBSERVED, "delimiter": marker})
+    assert refused.success is False
+    assert refused.updated_state is state
+    (error,) = [error for error in refused.validation.errors if error.error_code == "plugin_options_invalid"]
+    assert error.message == "A CSV delimiter cannot come from a file. Write the character into the source options."
+
+    repaired = _call(blob_env, state, new_file, {**_OBSERVED, "delimiter": ";"})
+    assert repaired.success is True
+    assert repaired.updated_state.sources["source"].options["delimiter"] == ";"
+    assert repaired.updated_state.sources["source"].options["blob_ref"] == new_file
 
 
 def test_one_declared_column_that_contains_the_usual_delimiter_still_fits(blob_env: dict[str, Any]) -> None:
@@ -373,10 +401,10 @@ def test_a_json_array_longer_than_the_sample_is_checked_by_its_first_records(
 def test_a_new_file_that_is_gone_or_changed_is_refused(blob_env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
     state = _bound(blob_env, "a.csv", "order_id,total\n1,10\n", {"schema": _ORDERS})
     second = _upload_csv(blob_env, "b.csv", "order_id,total\n2,20\n")
-    read = sources._locked_read_ready_blob
 
     def changed(*args: Any, **kwargs: Any) -> Any:
-        record, data = read(*args, **kwargs)
+        record, data = _locked_read_ready_blob(*args, **kwargs)
+        assert record is not None
         return {**record, "content_hash": "0" * 64}, data
 
     monkeypatch.setattr(sources, "_locked_read_ready_blob", changed)

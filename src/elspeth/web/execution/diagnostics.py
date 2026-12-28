@@ -12,12 +12,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal, get_args
 
+from pydantic import JsonValue
 from sqlalchemy import and_, func, select
 from sqlalchemy.engine import Connection
 
 from elspeth.contracts.database_url import database_url_location
-from elspeth.contracts.errors import TransformErrorCategory
+from elspeth.contracts.errors import TransformActionCategory, TransformErrorCategory
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.identifiers import is_valid_field_name
 from elspeth.contracts.results import require_recorded_database_location
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -157,12 +159,38 @@ def llm_safe_diagnostics_snapshot(diagnostics: RunDiagnosticsResponse) -> dict[s
     for token in snapshot["tokens"]:
         for state in token["states"]:
             state["error"] = _summarize_error_payload_for_llm(state["error"])
+            if (reason := state["success_reason"]) is not None:
+                state["success_reason"] = _summarize_success_for_llm(reason)
     for operation in snapshot["operations"]:
         operation["error_message"] = _redacted_error_message_for_llm(operation["error_message"])
+    for discard in snapshot["discards"]:
+        discard["error"] = _redacted_error_message_for_llm(discard["error"])
     failure_detail = snapshot["failure_detail"]
     if failure_detail is not None:
         failure_detail["error_message"] = _redacted_error_message_for_llm(failure_detail["error_message"])
     return snapshot
+
+
+def _summarize_success_for_llm(reason: JsonValue) -> dict[str, bool | int | str | list[str] | dict[str, int | str]]:
+    summary: dict[str, bool | int | str | list[str] | dict[str, int | str]] = {"redacted": True}
+    if type(reason) is not dict:
+        return summary
+    for key, value in reason.items():
+        if key == "action" and type(value) is str and value in get_args(TransformActionCategory):
+            summary[key] = value
+        elif key in ("fields_added", "fields_modified", "fields_removed") and type(value) is list:
+            summary[key] = [name for name in value if is_valid_field_name(name)]
+        elif key == "queries_completed" and type(value) is int and value >= 0:
+            summary[key] = value
+        elif key == "validation_warnings" and type(value) is list:
+            summary["validation_warning_count"] = len(value)
+        elif key == "metadata" and type(value) is dict:
+            counts = ("row_count", "page_count", "block_count", "warning_count", "chunk_count", "skipped_count", "quarantined_count")
+            codes = (("result_status", "succeeded"), ("finish_reason", "stop"))
+            summary["metadata_count"] = len(value)
+            counted: dict[str, int | str] = {k: v for k, v in value.items() if k in counts and type(v) is int and v >= 0}
+            summary[key] = counted | {k: code for k, code in codes if k in value and value[k] == code}
+    return summary
 
 
 def _redacted_error_message_for_llm(error_message: str | None) -> str | None:

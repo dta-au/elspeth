@@ -4,7 +4,6 @@ import { OPEN_GRAPH_MODAL_EVENT } from "@/lib/composer-events";
 import { Button } from "@/components/ui";
 import { useSessionStore } from "../../stores/sessionStore";
 import type { ReadinessRow, ValidationError } from "../../types/api";
-import { stepLabelForNodeId } from "../chat/interpretationStepLabel";
 import {
   humaniseExecutionError,
   makePhraseFor,
@@ -39,14 +38,12 @@ export function ReadinessRowDetail({
   // Memoised (elspeth-40d6efac2b): avoids rebuilding + re-tokenising the
   // phrase map on every render of this drawer.
   const phraseFor = useMemo(() => makePhraseFor(compositionState), [compositionState]);
-  const stepLabelFor = (componentId: string): string | null =>
-    stepLabelForNodeId(compositionState, componentId);
 
   // Humanise the validation row's findings; leave other rows' prose untouched.
   const humanisedFindings =
     validationErrors && validationErrors.length > 0
       ? validationErrors.map((err) =>
-          humaniseExecutionError(err, phraseFor, stepLabelFor),
+          humaniseExecutionError(err, phraseFor, compositionState),
         )
       : null;
   const technicalDetails =

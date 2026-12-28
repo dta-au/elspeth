@@ -216,6 +216,11 @@ preview stage's own facts:
 - `structural_preview` when a tolerant structural check ran
 - source, node, and output summary data (`sources`, `nodes`, `outputs`, `node_count`, `output_count`)
 
+With several sources, a CSV type mismatch that stops one source is a warning
+if another source may still deliver rows. The check blocks the run when it
+proves that no source can deliver. A source that cannot start still blocks
+the run even if another source can deliver rows.
+
 One entry per producer/consumer pair that was checked, and a pair is checked
 only where the consumer requires fields — through `required_fields`, through a
 fixed/flexible schema's declared fields, or, for a sink, through an option
@@ -682,6 +687,10 @@ Wire a blob as the pipeline source. For mixed documents with `set_source_from_bl
 | `source_name` | string | No | Name of the source to bind; default `"source"` |
 | `options` | object | No | Plugin options. When rebinding an existing source of the same plugin, omission reuses settings except file-specific ones. Check the result for retained options. Supplied options replace them all. The first 8 KiB of a changed CSV or JSON file can reveal mismatches. Detected mismatches refuse the call with `source_options_file_mismatch`, which names them and changes nothing. When that part of the file does not show whether they fit, the options stay and a note says they were not checked. When the change needs approval, the proposal's summary carries the note. For headerless files (`columns`), check the layout yourself. The result also says when a column promise given for the earlier file was dropped. The file binding, its reviews and values derived from the earlier file always follow the new file. `set_source_from_blobs` keeps and replaces options in the same way; it reads no file content, so it checks none. |
 
+For CSV, write the delimiter character directly in `options.delimiter`.
+If the stored delimiter refers to a file, send the complete replacement
+options with the character you want to use.
+
 **When to use:** When the user has uploaded a file through the web UI and wants to use it as the pipeline input. Prefer this over `set_source` for uploaded files — it handles path resolution and plugin inference.
 
 ---
@@ -851,6 +860,11 @@ Place a secret reference marker in the pipeline config. The secret is resolved a
 | `target` | string | **Yes** | `"source"`, `"node"`, or `"output"` |
 | `target_id` | string | No | Node ID, output name or source name. Optional only for a sole source. |
 | `option_key` | string | **Yes** | Top-level config option key to set (e.g. `"api_key"`). A key that contains a dot or is spelled like a list position such as `[0]` is refused (`secret_ref_unaddressable`). |
+
+For an Azure Blob source or sink, the tool checks an existing `account_url`
+against the operator's permitted origins when wiring `sas_token` or
+`client_secret`. You can wire the secret first and supply the permitted
+address before execution.
 
 **When to use:** When a plugin needs a credential. Always use `list_secret_refs` first to check availability, then `validate_secret_ref` to confirm access, then `wire_secret_ref` to connect it.
 

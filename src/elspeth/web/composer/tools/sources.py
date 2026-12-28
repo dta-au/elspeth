@@ -30,6 +30,7 @@ from elspeth.plugins.sources.field_normalization import declarable_field_name
 from elspeth.plugins.sources.json_source import JSONSourceConfig
 from elspeth.web.blobs.protocol import BlobContentMissingError
 from elspeth.web.blobs.service import open_blob_custody_content, read_verified_custody_content
+from elspeth.web.composer._validation_probe import is_inline_content_reference
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
 from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT
 from elspeth.web.composer.protocol import ToolArgumentError
@@ -910,6 +911,13 @@ def _resolve_source_blob(
         )
     else:
         plugin, _mime_options = _MIME_TO_SOURCE[blob["mime_type"]]
+
+    if plugin == "csv" and "delimiter" in caller_options and is_inline_content_reference(deep_thaw(caller_options["delimiter"])):
+        return _failure_result(
+            state,
+            "A CSV delimiter cannot come from a file. Write the character into the source options.",
+            error_code="plugin_options_invalid",
+        )
 
     creation_modality = CreationModality(blob["creation_modality"])
     guarantee_stamp_error = _planner_guarantee_stamp_error(

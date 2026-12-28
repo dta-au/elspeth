@@ -10,6 +10,8 @@ import pytest
 from mcp.types import CallToolRequest, CallToolRequestParams, CallToolResult, TextContent
 
 from elspeth.composer_mcp.server import _build_stdio_server
+from elspeth.composer_mcp.session import SessionManager
+from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.dependencies import create_catalog_service
 
 _SCHEMA = {"mode": "fixed", "fields": ["text: str"]}
@@ -27,6 +29,54 @@ async def _answer(server: Any, name: str, arguments: dict[str, Any]) -> str:
 
 async def _call(server: Any, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], json.loads(await _answer(server, name, arguments)))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "options",
+    [
+        pytest.param({"use_managed_identity": True}, id="managed-identity"),
+        pytest.param({"sas_token": "${BLOB_KEY}"}, id="sas-environment-text"),
+        pytest.param({"sas_token": "${BLOB_KEY}", "container": "${CONTAINER}"}, id="environment-text-in-container"),
+    ],
+)
+async def test_stdio_preview_keeps_command_line_blob_auth_behavior(tmp_path: Path, options: dict[str, object]) -> None:
+    scratch, data_dir = tmp_path / "scratch", tmp_path / "data"
+    scratch.mkdir()
+    data_dir.mkdir()
+    blob_options = {
+        "account_url": "https://teamstore.blob.core.windows.net",
+        "container": "data",
+        "blob_path": "rows.csv",
+        "format": "csv",
+        "schema": {"mode": "observed"},
+        **options,
+    }
+    state = CompositionState(
+        source=SourceSpec(plugin="azure_blob", on_success="main", options=blob_options, on_validation_failure="discard"),
+        nodes=(),
+        edges=(),
+        outputs=(
+            OutputSpec(
+                name="main",
+                plugin="csv",
+                options={"path": "out.csv", "schema": _SCHEMA, "mode": "write", "collision_policy": "auto_increment"},
+                on_write_failure="discard",
+            ),
+        ),
+        metadata=PipelineMetadata(),
+        version=1,
+    )
+    manager = SessionManager(scratch)
+    session_id, _ = manager.new_session(name="Blob command-line validation")
+    manager.save_if_current(session_id, state, expected_token=None)
+    server = _build_stdio_server(create_catalog_service(), scratch, data_dir)
+
+    assert (await _call(server, "load_session", {"session_id": session_id}))["success"] is True
+    preview = await _call(server, "preview_pipeline", {})
+
+    assert preview["runtime_preflight"]["is_valid"] is True, preview["runtime_preflight"]
+    assert preview["data"]["preview_is_valid"] is True
 
 
 @pytest.mark.asyncio

@@ -67,9 +67,7 @@ def _enforce_vault_url_allowlist(vault_url: str) -> None:
     Vault host suffix at construction time (the always-on floor). A deployment
     that wants to pin to specific vaults sets ``ELSPETH_KEYVAULT_ALLOWED_VAULT_URLS``
     (outside pipeline YAML); when set, ``vault_url`` must match one of the listed
-    URLs exactly. This closes the residual cross-tenant token-capture vector — a
-    settings file aiming a ``DefaultAzureCredential``-backed client at a real but
-    foreign ``*.vault.azure.net`` — that a suffix check cannot (elspeth-7572facbc6).
+    URLs exactly, so the server signs in only to vaults that its operator named.
 
     When the env var is unset or empty this is a no-op: the suffix floor governs.
 

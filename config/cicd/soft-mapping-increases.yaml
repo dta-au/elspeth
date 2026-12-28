@@ -867,6 +867,7 @@ owed:
     closes_with: The typing of the run document.
     sites:
       - {file: src/elspeth/web/execution/diagnostics.py, context: '_decode_json', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/execution/diagnostics.py, context: '_summarize_success_for_llm', position: 'param:reason', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/schemas.py, context: 'RunDiagnosticNodeState', position: 'annassign:error', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/schemas.py, context: 'RunDiagnosticNodeState', position: 'annassign:success_reason', form: 'erasure:nested Any', boundary: false, count: 1}
   - data: A table, column, index, clause or listener of the database library.
@@ -3041,6 +3042,9 @@ reasons:
       - {file: src/elspeth/web/execution/schemas.py, context: 'RunEvent._reject_epoch_timestamp', position: 'return', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/schemas.py, context: 'RunEvent._resolve_data_from_event_type', position: 'param:values', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/schemas.py, context: 'RunEvent._resolve_data_from_event_type', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
+  - reason: Each source, step or output plugin defines its own options. The guard reads only the address option and accepts only an exact string.
+    sites:
+      - {file: src/elspeth/web/execution/secret_guard.py, context: 'evaluate_execution_secret_guard.address', position: 'param:options', form: 'Mapping[str, object]', boundary: false, count: 1}
   - reason: Read-only scan of one non-options field value of the typed CompositionStatePayload, whose TypedDict items yield object; it passes the value to collect_option_secret_references and records each reference found as an owned SecretSiteRefusal.
     sites:
       - {file: src/elspeth/web/execution/secret_sites.py, context: '_outside_option_refusals.collect', position: 'param:tree', form: 'erasure:object', boundary: false, count: 1}

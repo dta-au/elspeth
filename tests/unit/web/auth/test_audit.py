@@ -138,12 +138,24 @@ def _request() -> Request:
             "type": "http",
             "method": "POST",
             "path": "/api/auth/login",
+            "route": SimpleNamespace(path="/api/auth/login"),
             "headers": [(b"user-agent", b"bounded-agent")],
             "client": ("127.0.0.1", 12345),
         }
     )
     request.state.request_id = "request-id"
     return request
+
+
+def test_request_metadata_uses_route_template_and_shortens_unmatched_paths() -> None:
+    request = _request()
+    request.scope["path"] = "/api/reviews/example/details"
+    request.scope["route"] = SimpleNamespace(path="/api/reviews/{review_id}/details")
+    assert audit_module._request_metadata(request)["path"] == "/api/reviews/{review_id}/details"
+    provenance = audit_module._admin_provenance(request, actor_identity_id=None, on_behalf_of=None, console_request_id=None)
+    assert provenance.metadata["path"] == "/api/reviews/{review_id}/details"
+    del request.scope["route"]
+    assert audit_module._request_metadata(request)["path"] == "/api/reviews/[unmatched]"
 
 
 def _writer_kwargs(method_name: str) -> dict[str, object]:

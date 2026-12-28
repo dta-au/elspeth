@@ -35,9 +35,10 @@ def _rule(
     plugin: str = "azure_blob",
     option_key: str = "sas_token",
 ) -> SecretWiringRuleSettings:
-    return SecretWiringRuleSettings.model_validate(
-        {"secret": secret, "component_type": component_type, "plugin": plugin, "option_key": option_key}
-    )
+    rule = {"secret": secret, "component_type": component_type, "plugin": plugin, "option_key": option_key}
+    if plugin == "azure_blob" and option_key in ("sas_token", "client_secret"):
+        rule["origin"] = "https://acceptfixture.blob.core.windows.net"
+    return SecretWiringRuleSettings.model_validate(rule)
 
 
 def _prepare_accept(

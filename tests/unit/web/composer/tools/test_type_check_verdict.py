@@ -377,6 +377,125 @@ def _csv(to: str) -> SourceSpec:
     )
 
 
+@pytest.mark.parametrize(
+    ("mode", "field", "code"),
+    [
+        ("flexible", "amount: int", "csv_source_blob_header_mismatch"),
+        ("fixed", "id: str", "csv_fixed_schema_omits_observed_columns"),
+    ],
+)
+@pytest.mark.parametrize("main_last", [False, True])
+def test_csv_schema_rejections_share_the_gate_verdict(mode: str, field: str, code: str, main_last: bool) -> None:
+    other = _csv("rest")
+    other = replace(other, options={**other.options, "schema": {"mode": mode, "fields": [field]}})
+    for destination, severity in (("discard", "blocking"), ("rest", "warning")):
+        result = _diagnostics(
+            _FILE,
+            _gate("row['id'] > 0", "out", "rest"),
+            other_sources={"other": replace(other, on_validation_failure=destination)},
+            main_last=main_last,
+        )
+        findings = {item["evidence_locator"]["source_name"]: item for item in result if item["severity"] != "info"}
+        assert findings["other"]["code"] == code
+        assert findings["other"]["severity"] == findings["main"]["severity"] == severity
+        if destination == "discard":
+            assert "discard" in findings["other"]["message"]
+        else:
+            assert "rejection output" in findings["other"]["message"] and "discard" not in findings["other"]["message"]
+
+
+def test_discard_warning_explains_why_another_source_can_run() -> None:
+    other = _csv("rest")
+    fixed = replace(other, options={**other.options, "schema": {"mode": "fixed", "fields": ["id: str"]}})
+    result = _diagnostics(_LONGER_THAN_THE_SAMPLE, on_success="out", other_sources={"fixed": fixed})
+    (warning,) = [item for item in result if item["code"] == "csv_fixed_schema_omits_observed_columns"]
+    assert warning["severity"] == "warning" and "Another source may still deliver rows" in warning["message"]
+
+
+def test_a_source_that_cannot_start_still_blocks_a_second_source() -> None:
+    other = _csv("rest")
+    schema = {"mode": "flexible", "fields": ["amount: int"]}
+    other = replace(other, options={**other.options, "schema": schema})
+    wide, _ = _numbers(1023)  # With id and the missing declaration the unlocked contract would need 1,025 fields.
+    for content, source in (
+        (_FILE, replace(other, on_validation_failure="unknown")),
+        (_FILE, replace(other, options={**other.options, "columns": ["id", "status"]})),
+        (b"amount\n1\n", replace(other, options={**other.options, "field_mapping": {"amount": "cost"}})),
+        (_FILE, replace(other, options={**other.options, "field_mapping": {"absent": "x"}})),
+        (wide, other),
+    ):
+        result = _diagnostics(content, on_success="out", other_sources={"other": source})
+        assert any(item["severity"] == "blocking" and item["evidence_locator"]["source_name"] == "other" for item in result)
+
+
+def test_writing_rejected_rows_does_not_count_as_a_success() -> None:
+    outputs = tuple(replace(_output(name, ["id"]), on_write_failure="rejected") for name in ("first", "second"))
+    result = _diagnostics(_FILE, on_success="first", other_sources={"other": _csv("second")}, outputs=(*outputs, _output("rejected", [])))
+    findings = [item for item in result if item["code"] in _CODES]
+    assert len(findings) == 2
+    for item in findings:
+        assert item["severity"] == "blocking" and "success path" in item["message"]
+
+
+@pytest.mark.parametrize(("records", "severity"), [(100, "blocking"), (101, "warning")])
+def test_three_gates_require_complete_checks_of_all_three_sources(records: int, severity: str) -> None:
+    # Two readers consume the first record as a header. Only the third reads it as data and can exceed 100 rows.
+    third = _csv("third_rows")
+    third = replace(third, options={**third.options, "columns": ["id", "status"]})
+    gates = tuple(
+        _gate("row['id'] > 0", "out", "rest", reads=connection, node_id=name)
+        for connection, name in (("rows", "first_gate"), ("second_rows", "second_gate"), ("third_rows", "third_gate"))
+    )
+    result = _diagnostics(b"id,status\n" + b"1,ok\n" * (records - 1), *gates, other_sources={"second": _csv("second_rows"), "third": third})
+    findings = [item for item in result if item["code"] == "gate_expression_type_mismatch_against_source_schema"]
+    assert [item["evidence_locator"]["source_name"] for item in findings] == ["main", "second", "third"]
+    assert [item["severity"] for item in findings] == [severity] * 3
+    for item in findings:
+        assert ("does not stop the run" in item["message"]) is (severity == "warning")
+        assert ("the run cannot succeed" in item["message"]) is (severity == "blocking")
+        if severity == "warning":
+            reason = "sample" if item["evidence_locator"]["source_name"] == "third" else "Another source may still deliver rows"
+            assert reason in item["message"] and "only one source" not in item["message"]
+
+
+@pytest.mark.parametrize("main_last", [False, True])
+@pytest.mark.parametrize("accept_one", [False, True])
+def test_a_gate_and_a_typed_step_must_stop_both_sources(main_last: bool, accept_one: bool) -> None:
+    split = _gate("row['status'] == 'ok'" if accept_one else "True", "checked", "rest")
+    result = _diagnostics(
+        _FILE,
+        split,
+        _typed("checked"),
+        _gate("row['id'] > 0", "out", "rest", reads="other_rows", node_id="numeric"),
+        other_sources={"other": _csv("other_rows")},
+        main_last=main_last,
+    )
+    findings = [item for item in result if item["severity"] != "info"]
+    assert {item["evidence_locator"]["node_id"] for item in findings} == {"numeric", "typed"}
+    for item in findings:
+        assert item["severity"] == ("warning" if accept_one else "blocking")
+        assert ("the run cannot succeed" in item["message"]) is not accept_one
+        assert ("does not stop the run" in item["message"]) is accept_one
+        if accept_one:
+            reason = "Another source" if item["evidence_locator"]["node_id"] == "numeric" else "Other rows may get through"
+            assert reason in item["message"]
+
+
+def test_a_later_work_limit_keeps_the_first_sources_type_finding_advisory(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(generation, "_DeclaredInputTypeProofBudget", partial(generation._DeclaredInputTypeProofBudget, 1))
+    fixed = _csv("rest")
+    fixed = replace(fixed, options={**fixed.options, "schema": {"mode": "fixed", "fields": ["id: str"]}})
+    sources = {"fixed": fixed, "other": _csv("other_rows")}
+    result = _diagnostics(_FILE, _typed(), _typed("other_rows", node_id="second"), other_sources=sources)
+    (discard,) = [item for item in result if item["code"] == "csv_fixed_schema_omits_observed_columns"]
+    assert "Another source may still deliver rows" in discard["message"] and "work limit" not in discard["message"]
+    (finding,) = [item for item in result if item["code"] in _CODES]
+    assert finding["evidence_locator"]["source_name"] == "main"
+    assert finding["severity"] == "warning" and "does not stop the run" in finding["message"]
+    assert "work limit" in finding["message"]
+    assert any(item["code"] == "source_inspection_warning" and "work limit" in item["message"] for item in result)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_unrelated_sources_spend_no_comparisons(monkeypatch: pytest.MonkeyPatch, reverse: bool) -> None:
     budget = generation._DeclaredInputTypeProofBudget(500)
@@ -510,6 +629,7 @@ def test_a_long_chain_of_ordinary_gates_is_checked_to_the_end(monkeypatch: pytes
 def test_partial_walk_never_gives_a_verdict(monkeypatch: pytest.MonkeyPatch, phase: str) -> None:
     # An interrupted gate sample, a long path to a typed input, or many rows through a short path.
     monkeypatch.setattr(generation, "_DeclaredInputTypeProofBudget", partial(generation._DeclaredInputTypeProofBudget, 4))
+    nodes: tuple[NodeSpec, ...]
     if phase == "sample":
         nodes = (_gate("row['id'] > 0", "out", "rest"),)
     else:
@@ -542,7 +662,9 @@ def test_last_comparison_and_first_omission_are_distinct() -> None:
         assert len(notices) == int(extra)
         if not extra:
             listed = [item for item in result if item["code"] in _CODES]
-            assert len(listed) == 16 and listed[-1]["message"].endswith("not listed: 24984.")
+            # No source gets a row through, so every output that refuses is named once.
+            assert len(listed) == 25 and listed[-1]["message"].endswith("not listed: 24975.")
+            assert {item["severity"] for item in listed} == {"blocking"}
 
 
 def test_repeated_field_walks_charge_each_step_once(monkeypatch: pytest.MonkeyPatch) -> None:

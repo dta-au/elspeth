@@ -811,6 +811,30 @@ class TestPaginateOdata:
         assert [dict(r) for r in pages[0].rows] == [{"id": 1}]
         assert [dict(r) for r in pages[1].rows] == [{"id": 2}]
 
+    def test_repeated_next_link_is_refused_after_it_was_followed(self, client: DataverseClient, transport: MockTransport) -> None:
+        next_url = f"{ENV_URL}/api/data/v9.2/accounts?$skiptoken=repeat"
+        transport.add_response(_make_json_response({"value": [{"id": 1}], "@odata.nextLink": next_url}))
+        transport.add_response(_make_json_response({"value": [{"id": 2}], "@odata.nextLink": next_url}))
+
+        with pytest.raises(DataverseClientError, match="already followed in this read") as exc_info:
+            list(client.paginate_odata(f"{ENV_URL}/api/data/v9.2/accounts"))
+
+        assert exc_info.value.error_category == "repeated_next_link"
+        assert len(transport.requests) == 2
+
+    def test_one_hundred_distinct_pages_are_followed(self, client: DataverseClient, transport: MockTransport) -> None:
+        base_url = f"{ENV_URL}/api/data/v9.2/accounts"
+        for page_number in range(1, 101):
+            body: dict[str, Any] = {"value": [{"id": page_number}]}
+            if page_number < 100:
+                body["@odata.nextLink"] = f"{base_url}?page={page_number + 1}"
+            transport.add_response(_make_json_response(body))
+
+        pages = list(client.paginate_odata(base_url))
+
+        assert [dict(page.rows[0])["id"] for page in pages] == list(range(1, 101))
+        assert len(transport.requests) == 100
+
     def test_ssrf_rejection_on_cross_host_next_link(self, client: DataverseClient, transport: MockTransport) -> None:
         """nextLink pointing to a different host is rejected before credentials are sent."""
         transport.add_response(

@@ -74,7 +74,7 @@ from elspeth.web.async_workers import (
 from elspeth.web.audit_readiness.routes import create_audit_readiness_router
 from elspeth.web.audit_readiness.service import ReadinessService, build_boot_plugin_policy_readiness
 from elspeth.web.auth.admin_routes import create_dev_admin_router
-from elspeth.web.auth.audit import AuthAuditRecorder
+from elspeth.web.auth.audit import AuthAuditRecorder, audit_request_path
 from elspeth.web.auth.identity_admin_routes import create_identity_admin_router
 from elspeth.web.auth.local import LocalAuthProvider
 from elspeth.web.auth.models import IdentityClaims
@@ -2016,10 +2016,7 @@ def _create_app(
         )
         _handler_slog.error(
             "http_audit_integrity_error",
-            path=request.url.path,
-            method=request.method,
-            request_id=request_id,
-            exc_class=type(exc).__name__,
+            **_error_fields(request, request_id, exc),
             message=str(exc),
             failed_turn_present=failed_turn is not None,
         )
@@ -2743,6 +2740,10 @@ def _create_app(
 
     _handler_slog = structlog.get_logger()
 
+    def _error_fields(request: Request, request_id: str, exc: Exception) -> dict[str, str]:
+        ids = {name: str(request.path_params[name]) for name in ("session_id", "run_id") if name in request.path_params}
+        return dict(ids, path=audit_request_path(request), method=request.method, request_id=request_id, exc_class=type(exc).__name__)
+
     def _log_correlation_warning(
         event: Literal["http_error_envelope", "http_validation_error_envelope"],
         *,
@@ -2818,10 +2819,7 @@ def _create_app(
         request_id = _request_id(request)
         _handler_slog.error(
             "http_fingerprint_key_missing",
-            path=request.url.path,
-            method=request.method,
-            request_id=request_id,
-            exc_class=type(exc).__name__,
+            **_error_fields(request, request_id, exc),
         )
         return JSONResponse(
             status_code=503,
@@ -2843,10 +2841,7 @@ def _create_app(
         request_id = _request_id(request)
         _handler_slog.error(
             "http_secret_decryption_failed",
-            path=request.url.path,
-            method=request.method,
-            request_id=request_id,
-            exc_class=type(exc).__name__,
+            **_error_fields(request, request_id, exc),
         )
         return JSONResponse(
             status_code=409,
@@ -2862,10 +2857,7 @@ def _create_app(
         request_id = _request_id(request)
         _handler_slog.error(
             "http_required_generation_unavailable",
-            path=request.url.path,
-            method=request.method,
-            request_id=request_id,
-            exc_class=type(exc).__name__,
+            **_error_fields(request, request_id, exc),
         )
         return JSONResponse(
             status_code=503,
@@ -2891,10 +2883,7 @@ def _create_app(
         request_id = _request_id(request)
         _handler_slog.error(
             "http_worker_admission_timeout",
-            path=request.url.path,
-            method=request.method,
-            request_id=request_id,
-            exc_class=type(exc).__name__,
+            **_error_fields(request, request_id, exc),
         )
         return JSONResponse(
             status_code=503,
@@ -2915,10 +2904,7 @@ def _create_app(
         driver_error_class = type(exc.orig).__name__
         _handler_slog.error(
             "http_database_unavailable",
-            path=request.url.path,
-            method=request.method,
-            request_id=request_id,
-            exc_class=type(exc).__name__,
+            **_error_fields(request, request_id, exc),
             db_sqlstate=database_sqlstate(exc),
             db_driver_error_class=(driver_error_class if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", driver_error_class) else None),
             db_connection_invalidated=exc.connection_invalidated,
@@ -2952,10 +2938,7 @@ def _create_app(
         request_id = _request_id(request)
         _handler_slog.error(
             "http_storage_unavailable",
-            path=request.url.path,
-            method=request.method,
-            request_id=request_id,
-            exc_class=type(exc).__name__,
+            **_error_fields(request, request_id, exc),
             errno=exc.errno,
         )
         return JSONResponse(

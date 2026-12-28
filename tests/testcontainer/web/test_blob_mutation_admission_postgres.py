@@ -198,10 +198,10 @@ def test_postgres_admission_releases_sessions_during_file_io_and_rechecks(pg_fen
     entered, resume = Event(), Event()
     original = BlobReplacementCoordinator._read_bytes
 
-    def pause(path, directory_fd):
+    def pause(path, directory_fd, max_bytes):
         entered.set()
         assert resume.wait(10)
-        return original(path, directory_fd)
+        return original(path, directory_fd, max_bytes)
 
     monkeypatch.setattr(BlobReplacementCoordinator, "_read_bytes", staticmethod(pause))
     from elspeth.web.sessions.models import blobs_table
@@ -332,10 +332,10 @@ def test_postgres_real_writer_waits_for_read_only_admission_custody(pg_fenced, t
     entered, resume, writer_started = Event(), Event(), Event()
     original_read = BlobReplacementCoordinator._read_bytes
 
-    def pause(path, directory_fd):
+    def pause(path, directory_fd, max_bytes):
         entered.set()
         assert resume.wait(10)
-        return original_read(path, directory_fd)
+        return original_read(path, directory_fd, max_bytes)
 
     monkeypatch.setattr(BlobReplacementCoordinator, "_read_bytes", staticmethod(pause))
     writer_engine = create_session_engine(pg_fenced.engine.url.render_as_string(hide_password=False))

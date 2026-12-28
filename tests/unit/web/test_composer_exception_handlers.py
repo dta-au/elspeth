@@ -61,7 +61,7 @@ def _audit_request(request_id: str = "req-audit-integrity-1") -> Request:
 
     ``RequestIdMiddleware`` guarantees ``request.state.request_id`` on
     every request that reaches an app-level exception handler; the
-    handler additionally reads ``request.url.path`` and
+    handler additionally reads the path and
     ``request.method`` for the structured log event.
     """
     request = Request(
@@ -112,7 +112,7 @@ async def test_audit_integrity_error_handler_returns_static_500(tmp_path: Path) 
     events = [log for log in logs if log["event"] == "http_audit_integrity_error"]
     assert len(events) == 1
     event = events[0]
-    assert event["path"] == "/api/sessions/abc/messages"
+    assert event["path"] == "/api/sessions/[unmatched]"
     assert event["method"] == "POST"
     assert event["request_id"] == "req-ft-1"
     assert event["exc_class"] == "AuditIntegrityError"
@@ -131,9 +131,11 @@ async def test_audit_integrity_error_handler_returns_degraded_body_without_faile
     app = create_app(_settings(tmp_path))
     handler = app.exception_handlers[AuditIntegrityError]
     canary = "sample hatch integrity detail 719"
+    request = _audit_request("req-no-ft-1")
+    request.scope["path_params"] = {"session_id": "abc", "run_id": "run-1", "other": "unrelated"}
 
     with capture_logs() as logs:
-        response = await handler(_audit_request("req-no-ft-1"), AuditIntegrityError(canary))
+        response = await handler(request, AuditIntegrityError(canary))
 
     assert isinstance(response, JSONResponse)
     assert response.status_code == 500
@@ -149,6 +151,8 @@ async def test_audit_integrity_error_handler_returns_degraded_body_without_faile
     assert len(events) == 1
     event = events[0]
     assert event["request_id"] == "req-no-ft-1"
+    assert event["session_id"] == "abc" and event["run_id"] == "run-1"
+    assert "other" not in event and "unrelated" not in str(event)
     assert event["exc_class"] == "AuditIntegrityError"
     assert event["message"] == canary
     assert event["failed_turn_present"] is False

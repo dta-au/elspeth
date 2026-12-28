@@ -618,10 +618,22 @@ def _optional_header(request: Request, name: str) -> str | None:
     return request.headers[name]
 
 
+def audit_request_path(request: Request) -> str:
+    """Record the matched template or at most two segments before routing."""
+    scope = request.scope
+    if "route" in scope and scope["route"] is not None:
+        return cast(str, scope["route"].path)
+    path: str = scope["path"]
+    parts = path.split("/", 3)
+    if len(parts) < 4:
+        return path
+    return "/".join(parts[:3]) + "/[unmatched]"
+
+
 def _request_metadata(request: Request) -> dict[str, object]:
     return {
         "method": request.method,
-        "path": request.url.path,
+        "path": audit_request_path(request),
     }
 
 
@@ -2115,7 +2127,7 @@ def _admin_provenance(
             AUTH_EVENT_ON_BEHALF_OF_KEY: _bounded_text(on_behalf_of),
             AUTH_EVENT_CONSOLE_REQUEST_ID_KEY: _bounded_text(console_request_id),
             "method": request.method,
-            "path": request.url.path,
+            "path": audit_request_path(request),
         },
         request_columns={
             "request_id": _request_id(request),

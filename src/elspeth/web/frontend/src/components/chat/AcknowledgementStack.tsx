@@ -22,7 +22,7 @@ import { Button } from "@/components/ui";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { AcknowledgementCard } from "./AcknowledgementCard";
 import { reviewAuthor } from "./promptTemplateDisplay";
-import { supportsAmendment } from "./acknowledgementLabels";
+import { isPendingAcknowledgement, supportsAmendment } from "./acknowledgementLabels";
 import {
   buildStepOrder,
   humaniseStepLabel,
@@ -41,12 +41,7 @@ import { captureSessionPublicationGuard, useSessionStore } from "@/stores/sessio
  * (which cards to render) and the announcer (the count it reads aloud) so an announced N that
  * disagreed with the rendered card count would be a fresh defect.
  */
-export function isPendingAcknowledgement(event: InterpretationEvent): boolean {
-  return (
-    event.choice === "pending" &&
-    event.interpretation_source === "user_approved"
-  );
-}
+export { isPendingAcknowledgement };
 
 export interface AcknowledgementStackProps {
   sessionId: string;

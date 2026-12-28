@@ -134,6 +134,9 @@ operator approval nor secret permission. Policy changes invalidate stale
 execution admission. CLI/batch execution uses the configured origin and
 SSRF guards; web operator policy is applied by the web runtime.
 
+With managed identity or a service principal, Web Composer needs the flow's
+current address. Operators permit only the host of their own environment.
+
 ## Build the read flow
 
 1. Create an instant cloud flow with **When an HTTP request is received**.

@@ -5344,14 +5344,14 @@ class TestFinalizeRunOutputBlobsPartialFailure:
 
     @staticmethod
     def _deny_read_bytes(monkeypatch: pytest.MonkeyPatch, denied_path: Path) -> None:
-        original_read_bytes = Path.read_bytes
+        original_read = blob_service_module._read_size_probe
 
-        def _read_bytes_or_permission_error(path: Path) -> bytes:
+        def _read_or_permission_error(path: Path, expected_size: int) -> bytes:
             if path == denied_path:
                 raise PermissionError(f"Permission denied: '{denied_path}'")
-            return original_read_bytes(path)
+            return original_read(path, expected_size)
 
-        monkeypatch.setattr(Path, "read_bytes", _read_bytes_or_permission_error)
+        monkeypatch.setattr(blob_service_module, "_read_size_probe", _read_or_permission_error)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("cleanup_fails", [False, True])
@@ -5851,6 +5851,13 @@ class TestReadBlobContentLifecycleGuard:
 # ---------------------------------------------------------------------------
 # read_blob_content_prefix_verified — bounded-memory streamed read + verify
 # ---------------------------------------------------------------------------
+
+
+def test_size_probe_reads_only_expected_size_plus_one(tmp_path: Path) -> None:
+    stored = tmp_path / "stored.bin"
+    stored.write_bytes(b"0123456789")
+
+    assert blob_service_module._read_size_probe(stored, 4) == b"01234"
 
 
 class _ReadSizeSpyFile:

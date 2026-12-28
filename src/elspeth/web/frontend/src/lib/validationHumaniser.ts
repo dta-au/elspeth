@@ -19,7 +19,9 @@ import {
 import {
   descriptionLabel,
   isPluginDerivedId,
+  stepLabelForNodeId,
 } from "@/components/chat/interpretationStepLabel";
+import { promptQueryCopyName, promptQueryEntries } from "./blobBindings";
 import { titleCaseLabel } from "@/components/catalog/pluginDisplayName";
 import type {
   CompositionState,
@@ -96,12 +98,33 @@ export function humaniseValidationMessage(
   }
 }
 
-/** Stage-2 errors carry component_id and an optional code, not session records. */
+/** The saved authoring finding identifies the step. Its prose is for the planner. */
+export function missingPromptMessage(error: CompositionValidationError, nodes: NodeSpec[]): string | null {
+  const system = error.error_code === "llm_system_prompt_missing";
+  if (!system && error.error_code !== "llm_user_prompt_missing") return null;
+  const node = nodes.find((item) => `node:${item.id}` === error.component);
+  const step = node ? `The ${titleCaseLabel(node.id)} step` : "A step";
+  const action = "Provide the missing prompt in chat.";
+  if (system) return `${step} has no system prompt. ${action}`;
+  const missing = promptQueryEntries(node?.options.queries)
+    .filter(({ entry }) => entry.template == null || (typeof entry.template === "string" && !entry.template.trim()))
+    .map((query) => `“${promptQueryCopyName(query)}”`);
+  if (!missing.length) return `${step} has no user prompt. ${action}`;
+  return `${step} has no prompt for ${missing.length === 1 ? "query" : "queries"} ${missing.join(", ")}. ${action}`;
+}
+
+/** Stage-2 review can precede the prompt check. Keep the draft's finding visible. */
 export function humaniseExecutionError(
   error: ValidationError,
   phraseFor: (componentId: string | null) => string,
-  stepLabelFor?: (componentId: string) => string | null,
+  state: CompositionState | null = null,
 ): HumanisedFinding {
+  if (state && error.error_code === "interpretation_review_pending" && error.component_type === "transform" && error.component_id !== null) {
+    const saved = state.validation_errors?.find((entry) =>
+      entry.error_code === "llm_user_prompt_missing" && entry.component === `node:${error.component_id}`);
+    const headline = saved && missingPromptMessage(saved, state.nodes);
+    if (headline) return { headline, raw: error.message, namedSteps: "self" };
+  }
   return humaniseValidationMessage(
     {
       message: error.message,
@@ -109,7 +132,7 @@ export function humaniseExecutionError(
       component: error.component_id,
     },
     phraseFor,
-    stepLabelFor,
+    (id) => stepLabelForNodeId(state, id),
   );
 }
 

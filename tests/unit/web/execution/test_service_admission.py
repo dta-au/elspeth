@@ -36,8 +36,11 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.errors import ExecutionApprovalRequired, PipelineValidationError
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.secret_guard import ExecutionSecretApprovalRequired
+from elspeth.web.execution.secret_sites import SecretSiteAdmissionDiverged
 from elspeth.web.execution.service import ExecutionServiceImpl
-from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
+from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
+from elspeth.web.sessions.converters import state_from_committed_record
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import make_blob_read_context
 from tests.unit.web.execution import test_service as _service_tests
@@ -540,10 +543,10 @@ class TestAuthoritativeProofDiagnostics:
             context = make_blob_read_context(session_id)
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
-        # Each finding covers one source, so each is a warning.
-        assert result.is_valid is True
-        assert result.errors == []
-        assert [warning.component_id for warning in result.warnings] == ["order_gate", "refund_gate"]
+        assert result.is_valid is False
+        assert [error.component_id for error in result.errors] == ["order_gate", "refund_gate"]
+        assert all(error.error_code == "gate_expression_type_mismatch_against_source_schema" for error in result.errors)
+        assert all("the run cannot succeed" in error.message and "does not stop" not in error.message for error in result.errors)
         blob_service.read_blob_content_prefix_verified.assert_awaited_once_with(
             blob_id,
             prefix_bytes=8 * 1024,
@@ -985,7 +988,276 @@ class TestFanoutGuardProducerIndexDerivesPublication:
             assert sorted(p.node.id for p in index.queue_predecessors.get("q", ()) if p.node) == ["a", "b"], label
 
 
+class TestPowerAutomateCurrentAddress:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("component_type", ["source", "sink"])
+    @pytest.mark.parametrize("method", ["managed_identity", "service_principal"])
+    async def test_launch_refuses_identity_flow_without_current_address(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: MagicMock,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+        component_type: str,
+        method: str,
+    ) -> None:
+        origin = "https://logic.azure.com"
+        auth = {"method": method, "client_id": "client"}
+        if method == "service_principal":
+            auth.update({"tenant_id": "tenant", "client_secret": {"secret_ref": "FLOW_SECRET"}})
+        options = {
+            "schema": {"mode": "observed"},
+            "auth": auth,
+            "trigger_url": f"{origin}/workflows/example/triggers/manual/paths/invoke",
+            "allowed_origin": origin,
+        }
+        session_id = uuid4()
+        record = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "blobs" / "unused.csv",
+            output_path=tmp_path / "outputs" / "out.jsonl",
+            nodes=[],
+        )
+        if component_type == "source":
+            record = replace(
+                record,
+                sources={
+                    "source": {
+                        "plugin": "power_automate",
+                        "on_success": "out",
+                        "on_validation_failure": "discard",
+                        "options": options,
+                    }
+                },
+            )
+        else:
+            record = replace(
+                record,
+                outputs=[
+                    {
+                        "name": "out",
+                        "plugin": "power_automate",
+                        "options": {**options, "fields": ["record_id"]},
+                        "on_write_failure": "discard",
+                    }
+                ],
+            )
+        mock_settings.data_dir = tmp_path
+        mock_session_service.get_current_state.return_value = record
+        service._plugin_snapshot_factory = lambda _user_id: PluginAvailabilitySnapshot.create(
+            policy_hash="a" * 64,
+            principal_scope="user:test",
+            available=frozenset(
+                {
+                    PluginId("source", "text"),
+                    PluginId("source", "power_automate"),
+                    PluginId("sink", "json"),
+                    PluginId("sink", "power_automate"),
+                }
+            ),
+            unavailable=(),
+            selected=(),
+            usable_profile_aliases=(),
+            selected_profile_aliases=(),
+            binding_generation_fingerprint="b" * 64,
+            power_automate_allowed_origins=("https://api.powerplatform.com",),
+        )
+
+        with (
+            patch("elspeth.web.execution.validation.validate_pipeline", side_effect=_service_tests._real_validate_pipeline),
+            patch.object(service, "_run_pipeline"),
+        ):
+            validation = await service.validate_state(
+                state_from_committed_record(record),
+                session_operation_context=make_blob_read_context(session_id),
+                user_id="alice",
+                session_id=session_id,
+                fresh=True,
+            )
+            with pytest.raises(PipelineValidationError) as raised:
+                await _execute(service, session_id=session_id, user_id="alice", execution_fixture=execution_fixture)
+
+        assert [error.message for error in validation.errors] == [
+            "This address is the old form; copy the current address of the flow from its trigger in Power Automate and have its host permitted."
+        ]
+        assert [error.message for error in raised.value.errors] == [
+            "This address is the old form; copy the current address of the flow from its trigger in Power Automate and have its host permitted."
+        ]
+        mock_session_service.create_run.assert_not_awaited()
+
+
 class TestExecutionFanoutGuard:
+    @pytest.mark.asyncio
+    async def test_launch_uses_the_managed_identity_address_admitted_without_a_secret_service(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: MagicMock,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+    ) -> None:
+        address = "https://TEAMSTORE.BLOB.CORE.WINDOWS.NET:8443/"
+        mock_settings.data_dir = tmp_path
+        session_id = uuid4()
+        mock_session_service.get_current_state.return_value = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "unused.csv",
+            output_path=tmp_path / "outputs" / "out.jsonl",
+            nodes=[],
+            sources={
+                "source": {
+                    "plugin": "azure_blob",
+                    "on_success": "out",
+                    "on_validation_failure": "discard",
+                    "options": {
+                        "use_managed_identity": "yes",
+                        "account_url": address,
+                        "container": "data",
+                        "blob_path": "rows.csv",
+                        "format": "csv",
+                        "schema": {"mode": "observed"},
+                    },
+                }
+            },
+        )
+        policy = SecretWiringPolicy(
+            rules=(SecretWiringRule(None, "source", "azure_blob", "use_managed_identity", "https://teamstore.blob.core.windows.net:8443"),)
+        )
+
+        with patch.object(service, "_secret_wiring_policy", policy), patch.object(service, "_run_pipeline") as run_pipeline:
+            run_id = await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+
+        assert isinstance(run_id, UUID)
+        run_pipeline.assert_called_once()
+        assert mock_session_service.get_current_state.return_value.sources["source"]["options"]["account_url"] == address
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("managed_identity_value", ["yes", 1])
+    async def test_launch_rechecks_blob_managed_identity_origin_without_a_secret_service(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: MagicMock,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+        managed_identity_value: object,
+    ) -> None:
+        mock_settings.data_dir = tmp_path
+        session_id = uuid4()
+        mock_session_service.get_current_state.return_value = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "unused.csv",
+            output_path=tmp_path / "outputs" / "out.jsonl",
+            nodes=[],
+            sources={
+                "source": {
+                    "plugin": "azure_blob",
+                    "on_success": "out",
+                    "on_validation_failure": "discard",
+                    "options": {
+                        "auth_mode": "managed_identity",
+                        "use_managed_identity": managed_identity_value,
+                        "account_url": "https://teamstore.blob.core.windows.net",
+                        "container": "data",
+                        "blob_path": "rows.csv",
+                        "format": "csv",
+                        "schema": {"mode": "observed"},
+                    },
+                }
+            },
+        )
+
+        with patch.object(service, "_run_pipeline"), pytest.raises(SecretSiteAdmissionDiverged) as raised:
+            await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+
+        message = str(raised.value)
+        assert "step 'source'" in message
+        assert "option 'use_managed_identity'" in message
+        assert "secret_wiring_allowlist" in message
+        mock_session_service.create_run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_launch_reads_false_managed_identity_flag_as_sas(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: MagicMock,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+    ) -> None:
+        class _AdmissionReached(Exception):
+            pass
+
+        class _Store(WebSecretResolver):
+            def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+                return [SecretInventoryItem("BLOB_KEY", "user", True)]
+
+            def has_ref(self, user_id: str, name: str) -> bool:
+                return name == "BLOB_KEY"
+
+            def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+                return ResolvedSecret(name, "sv=test&sig=test", "user", "a" * 64)
+
+        mock_settings.data_dir = tmp_path
+        session_id = uuid4()
+        mock_session_service.get_current_state.return_value = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "unused.csv",
+            output_path=tmp_path / "outputs" / "out.jsonl",
+            nodes=[],
+            sources={
+                "source": {
+                    "plugin": "azure_blob",
+                    "on_success": "out",
+                    "on_validation_failure": "discard",
+                    "options": {
+                        "use_managed_identity": "false",
+                        "sas_token": {"secret_ref": "BLOB_KEY"},
+                        "account_url": "https://teamstore.blob.core.windows.net",
+                        "container": "data",
+                        "blob_path": "rows.csv",
+                        "format": "csv",
+                        "schema": {"mode": "observed"},
+                    },
+                }
+            },
+        )
+        store = _Store()
+        policy = SecretWiringPolicy(
+            rules=(SecretWiringRule("BLOB_KEY", "source", "azure_blob", "sas_token", "https://teamstore.blob.core.windows.net"),)
+        )
+
+        def stop_after_admission(frozen: FrozenRunSettings, **_kwargs: object) -> None:
+            assert frozen.admitted_secret_sites is not None
+            assert [(site.secret_name, site.document_path) for site in frozen.admitted_secret_sites.sites] == [
+                ("BLOB_KEY", ("sources", "source", "options", "sas_token"))
+            ]
+            raise _AdmissionReached
+
+        with (
+            patch.object(service, "_secret_service", store),
+            patch.object(service, "_secret_wiring_policy", policy),
+            patch("elspeth.web.execution.service.capture_execution_envelope", side_effect=stop_after_admission),
+        ):
+            with pytest.raises(ExecutionSecretApprovalRequired) as raised:
+                await _execute(
+                    service,
+                    session_id=session_id,
+                    user_id="alice",
+                    auth_provider_type="local",
+                    execution_fixture=execution_fixture,
+                )
+            with pytest.raises(_AdmissionReached):
+                await _execute(
+                    service,
+                    session_id=session_id,
+                    user_id="alice",
+                    auth_provider_type="local",
+                    secret_ack_token=raised.value.guard.ack_token,
+                    execution_fixture=execution_fixture,
+                )
+
     def test_source_native_llm_bounds_downstream_llm_transform_to_one_row(self, tmp_path: Path) -> None:
         """A source:llm may emit zero or one row, never unknown fanout."""
         from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec

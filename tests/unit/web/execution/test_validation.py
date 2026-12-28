@@ -57,6 +57,7 @@ from elspeth.web.execution.validation import (
     validate_pipeline_for_trained_operator as _validate_pipeline_for_trained_operator,
 )
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY, SOURCE_AUTHORING_KEY
+from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import (
     PluginAvailability,
@@ -126,6 +127,38 @@ def validate_pipeline_for_web_principal(
         catalog=catalog,
         **kwargs,
     )
+
+
+class _NoSecrets:
+    def has_ref(self, principal: str, name: str) -> bool:
+        return False
+
+
+def _blob_identity_web_context(
+    tmp_path: Path, component_type: str
+) -> tuple[WebSettings, PluginAvailabilitySnapshot, OperatorProfileRegistry]:
+    settings = WebSettings(
+        data_dir=tmp_path,
+        composer_max_composition_turns=10,
+        composer_context_max_prompt_tokens=200_000,
+        composer_max_discovery_turns=5,
+        composer_timeout_seconds=30.0,
+        composer_rate_limit_per_minute=60,
+        shareable_link_signing_key=b"\x00" * 32,
+        plugin_allowlist=(f"{component_type}:azure_blob",),
+    )
+    runtime = RuntimeWebPluginConfig.from_settings(settings)
+    policy = compile_web_plugin_policy(registry=get_shared_plugin_manager(), settings=runtime)
+    profiles = OperatorProfileRegistry(policy=policy, settings=runtime)
+    snapshot = build_plugin_snapshot(
+        policy=policy,
+        catalog=create_catalog_service(),
+        profiles=profiles,
+        principal_scope="local:alice",
+        secret_inventory=_NoSecrets(),
+        generation_key=b"blob-origin-test",
+    )
+    return settings, snapshot, profiles
 
 
 def _make_source(options: dict[str, Any] | None = None, plugin: str = "csv") -> SourceSpec:
@@ -3252,6 +3285,163 @@ _AZURE_SEARCH_AUTHORED: dict[str, Any] = {
     "output_prefix": "policy",
     "schema": {"mode": "observed"},
 }
+
+
+@pytest.mark.parametrize("component_type", ["source", "sink"])
+@pytest.mark.parametrize("managed_identity_value", [True, "yes", 1])
+@pytest.mark.parametrize(
+    ("rule_origin", "component_origin", "admitted"),
+    [
+        pytest.param(None, "https://teamstore.blob.core.windows.net", False, id="no-rule"),
+        pytest.param(
+            "https://teamstore.blob.core.windows.net",
+            "https://other.blob.core.windows.net",
+            False,
+            id="other-address",
+        ),
+        pytest.param(
+            "https://teamstore.blob.core.windows.net",
+            "https://teamstore.blob.core.windows.net",
+            True,
+            id="admitted",
+        ),
+        pytest.param(
+            "https://teamstore.blob.core.windows.net:8443",
+            "https://TEAMSTORE.BLOB.CORE.WINDOWS.NET:8443/",
+            True,
+            id="normalized-origin",
+        ),
+    ],
+)
+def test_web_validation_applies_blob_managed_identity_origin_policy(
+    tmp_path: Path,
+    component_type: str,
+    managed_identity_value: object,
+    rule_origin: str | None,
+    component_origin: str,
+    admitted: bool,
+) -> None:
+    settings, snapshot, profiles = _blob_identity_web_context(tmp_path, component_type)
+    input_path = tmp_path / "blobs" / "managed-identity-origin" / "input.csv"
+    input_path.parent.mkdir(parents=True)
+    input_path.write_text("name\nAda\n", encoding="utf-8")
+    (tmp_path / "outputs").mkdir()
+    identity_options = {
+        "auth_mode": "managed_identity",
+        "use_managed_identity": managed_identity_value,
+        "account_url": component_origin,
+        "container": "data",
+        "blob_path": "rows.csv",
+        "format": "csv",
+        "schema": {"mode": "observed"},
+    }
+    if component_type == "source":
+        state = CompositionState(
+            source=SourceSpec(
+                plugin="azure_blob",
+                on_success="rows",
+                options=identity_options,
+                on_validation_failure="discard",
+            ),
+            nodes=(),
+            edges=(),
+            outputs=(
+                OutputSpec(
+                    name="rows",
+                    plugin="csv",
+                    options={"path": "outputs/out.csv", "schema": {"mode": "observed"}},
+                    on_write_failure="discard",
+                ),
+            ),
+            metadata=PipelineMetadata(),
+            version=1,
+        )
+    else:
+        state = CompositionState(
+            source=SourceSpec(
+                plugin="csv",
+                on_success="rows",
+                options={"path": "blobs/managed-identity-origin/input.csv", "schema": {"mode": "observed"}},
+                on_validation_failure="discard",
+            ),
+            nodes=(),
+            edges=(),
+            outputs=(OutputSpec(name="rows", plugin="azure_blob", options=identity_options, on_write_failure="discard"),),
+            metadata=PipelineMetadata(),
+            version=1,
+        )
+    policy = SecretWiringPolicy(
+        rules=() if rule_origin is None else (SecretWiringRule(None, component_type, "azure_blob", "use_managed_identity", rule_origin),)
+    )
+
+    result = validation_module.validate_pipeline(
+        state,
+        settings,
+        yaml_generator_module,
+        plugin_snapshot=snapshot,
+        profile_registry=profiles,
+        catalog=create_catalog_service(),
+        secret_wiring_policy=policy,
+        session_id="managed-identity-origin",
+    )
+
+    assert result.is_valid is admitted
+    if not admitted:
+        rendered = " ".join(error.message for error in result.errors)
+        assert "option 'use_managed_identity'" in rendered
+        assert "secret_wiring_allowlist" in rendered
+        if rule_origin is not None:
+            assert rule_origin not in rendered
+
+
+def test_web_validation_reads_false_managed_identity_flag_as_sas(tmp_path: Path) -> None:
+    settings, snapshot, profiles = _blob_identity_web_context(tmp_path, "source")
+    (tmp_path / "outputs").mkdir()
+    state = CompositionState(
+        source=SourceSpec(
+            plugin="azure_blob",
+            on_success="rows",
+            options={
+                "use_managed_identity": "false",
+                "sas_token": {"secret_ref": "BLOB_KEY"},
+                "account_url": "https://teamstore.blob.core.windows.net",
+                "container": "data",
+                "blob_path": "rows.csv",
+                "format": "csv",
+                "schema": {"mode": "observed"},
+            },
+            on_validation_failure="discard",
+        ),
+        nodes=(),
+        edges=(),
+        outputs=(
+            OutputSpec(
+                name="rows",
+                plugin="csv",
+                options={"path": "outputs/out.csv", "schema": {"mode": "observed"}},
+                on_write_failure="discard",
+            ),
+        ),
+        metadata=PipelineMetadata(),
+        version=1,
+    )
+
+    result = validation_module.validate_pipeline(
+        state,
+        settings,
+        yaml_generator_module,
+        plugin_snapshot=snapshot,
+        profile_registry=profiles,
+        catalog=create_catalog_service(),
+        secret_service=FakeSecretService({"BLOB_KEY"}),
+        secret_wiring_policy=SecretWiringPolicy(
+            rules=(SecretWiringRule("BLOB_KEY", "source", "azure_blob", "sas_token", "https://teamstore.blob.core.windows.net"),)
+        ),
+        user_id="alice",
+        session_id="managed-identity-origin",
+    )
+
+    assert result.is_valid is True
 
 
 class TestValidatePipelineAzureAISearchIsProfileOnly:

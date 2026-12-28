@@ -7,7 +7,7 @@ import hashlib
 import json
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -4360,7 +4360,17 @@ def _blob_service_for(*blobs: Any) -> SimpleNamespace:
             raise BlobNotFoundError(str(blob_id))
         return by_id[blob_id]
 
-    return SimpleNamespace(get_blob=AsyncMock(spec=BlobServiceProtocol.get_blob, side_effect=_get_blob))
+    def _get_blobs_sync(blob_ids: Iterable[uuid.UUID], context: SessionOperationContext) -> tuple[Any, ...]:
+        ordered = sorted(set(blob_ids))
+        for blob_id in ordered:
+            if blob_id not in by_id:
+                raise BlobNotFoundError(str(blob_id))
+        return tuple(by_id[blob_id] for blob_id in ordered)
+
+    return SimpleNamespace(
+        get_blob=AsyncMock(spec=BlobServiceProtocol.get_blob, side_effect=_get_blob),
+        get_blobs_sync=MagicMock(spec=BlobServiceProtocol.get_blobs_sync, side_effect=_get_blobs_sync),
+    )
 
 
 def _install_import_prompt_blob_read(service: Any, blob: Any, content: bytes) -> None:
@@ -4709,8 +4719,8 @@ class TestImportRebindsSharedFiles:
         app, service = _make_app(tmp_path)
         client = TestClient(app)
         session = await service.create_session("alice", "Rebind", "local")
-        first = _hashed_blob(blob_id=uuid.uuid4(), session_id=session.id, content_hash=_REBIND_DIGEST_A, filename="a.csv")
-        second = _hashed_blob(blob_id=uuid.uuid4(), session_id=session.id, content_hash=_REBIND_DIGEST_B, filename="b.csv")
+        first = _hashed_blob(blob_id=uuid.UUID(int=1), session_id=session.id, content_hash=_REBIND_DIGEST_A, filename="a.csv")
+        second = _hashed_blob(blob_id=uuid.UUID(int=2), session_id=session.id, content_hash=_REBIND_DIGEST_B, filename="b.csv")
         app.state.blob_service = _blob_service_for(first, second)
         # Tom's graph, projected exactly as the public export projects it: the
         # blobs list is removed whole and the export marker names the source.
@@ -4747,6 +4757,11 @@ class TestImportRebindsSharedFiles:
             )
 
         assert resp.status_code == 200, resp.text
+        app.state.blob_service.get_blob.assert_not_awaited()
+        app.state.blob_service.get_blobs_sync.assert_called_once()
+        ids, context = app.state.blob_service.get_blobs_sync.call_args.args
+        assert set(ids) == {first.id, second.id}
+        assert context.fence.session_id == str(session.id)
         record = await service.get_current_state(session.id)
         assert record is not None
         from elspeth.contracts.freeze import deep_thaw
@@ -4755,6 +4770,23 @@ class TestImportRebindsSharedFiles:
             {"blob_id": str(second.id), "payload_ref": _REBIND_DIGEST_B, "filename": "b.csv", "mime_type": "text/csv", "size_bytes": 17},
             {"blob_id": str(first.id), "payload_ref": _REBIND_DIGEST_A, "filename": "a.csv", "mime_type": "text/csv", "size_bytes": 17},
         ]
+
+    @pytest.mark.asyncio
+    async def test_import_blob_rows_checks_readiness_in_request_order(self, tmp_path: Path) -> None:
+        app, service = _make_app(tmp_path)
+        session = await service.create_session("alice", "Rebind", "local")
+        pending = _hashed_blob(blob_id=uuid.UUID(int=2), session_id=session.id, content_hash=_REBIND_DIGEST_A, status="pending")
+        app.state.blob_service = _blob_service_for(pending)
+        ids = [str(pending.id), str(uuid.UUID(int=1))]
+        resp = TestClient(app).post(
+            f"/api/sessions/{session.id}/state/yaml",
+            json={"yaml": _BLOB_ROWS_YAML, "source_blob_rows": {"source": {"blob_ids": ids}}},
+        )
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "Blob is not ready"
+        app.state.blob_service.get_blobs_sync.assert_called_once()
+        app.state.blob_service.get_blob.assert_awaited_once()
+        assert app.state.blob_service.get_blob.await_args.args == (pending.id,)
 
     @pytest.mark.asyncio
     async def test_import_blob_rows_binding_refuses_non_blob_rows_source(self, tmp_path: Path) -> None:

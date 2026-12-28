@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import logging
 import os
 import re
 import tempfile
@@ -348,13 +349,20 @@ class SessionManager:
         path = self._session_path(session_id)
         if not path.exists():
             raise SessionNotFoundError(session_id)
+        deleted = False
         try:
             with self._locked_session(session_id):
                 if not path.exists():
                     raise SessionNotFoundError(session_id)
                 path.unlink()
-        except FileNotFoundError as exc:
-            raise SessionNotFoundError(session_id) from exc
+                deleted = True
+        except OSError as exc:
+            if deleted:
+                logging.getLogger(__name__).warning("Session %s deleted but lock release failed", session_id, exc_info=True)
+            elif isinstance(exc, FileNotFoundError):
+                raise SessionNotFoundError(session_id) from exc
+            else:
+                raise
 
     def list_sessions(self) -> list[SessionListingRow]:
         """List readable saved sessions with ID, name, and version."""

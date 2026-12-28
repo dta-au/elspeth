@@ -1226,6 +1226,7 @@ export interface ExecutionSecretWiring {
   component_type: "source" | "transform" | "sink";
   plugin: string;
   option_key: string;
+  address: string | null;
 }
 
 export interface ExecutionSecretGuard {

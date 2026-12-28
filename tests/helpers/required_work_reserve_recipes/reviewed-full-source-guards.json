@@ -62,6 +62,6 @@
   },
   "src/elspeth/web/sessions/service.py": {
     "protected_exports": [],
-    "sha256": "feeac3f213c4794d496f11b99f55d16661ff57804c1656e8fdad8d83fa31ac9a"
+    "sha256": "555366e433936aa84cf83f39a0b525ca6e5ff73fa1477b5523af773713180031"
   }
 }

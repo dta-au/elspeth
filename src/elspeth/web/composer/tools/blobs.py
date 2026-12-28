@@ -2897,6 +2897,7 @@ def _execute_get_blob_content(
         data_dir=context.data_dir,
         session_operation_context=context.session_operation_context,
         session_operation_authority=context.session_operation_authority,
+        prefix_bytes=ATTACHMENT_CONTENT_MAX_BYTES + 1,
     )
     if blob is None:
         return _failure_result(state, f"Blob '{blob_id}' not found.")
@@ -2914,7 +2915,7 @@ def _execute_get_blob_content(
     if len(data) > ATTACHMENT_CONTENT_MAX_BYTES:
         return _failure_result(
             state,
-            f"The attachment is {len(data)} bytes, over the {ATTACHMENT_CONTENT_MAX_BYTES}-byte limit for returned "
+            f"The attachment is {blob['size_bytes']} bytes, over the {ATTACHMENT_CONTENT_MAX_BYTES}-byte limit for returned "
             "attachments; no content was returned. For tabular structure, use inspect_source.",
             error_code="blob_content_size_limit",
         )
@@ -3073,6 +3074,7 @@ def _execute_read_attachment(validated: ReadAttachmentArgumentsModel, state: Com
         data_dir=context.data_dir,
         session_operation_context=context.session_operation_context,
         session_operation_authority=context.session_operation_authority,
+        prefix_bytes=READ_ATTACHMENT_MAX_UTF8_BYTES + 1,
     )
     if blob is None:
         return _failure_result(state, f"Blob '{blob_id}' not found.")
@@ -3083,7 +3085,7 @@ def _execute_read_attachment(validated: ReadAttachmentArgumentsModel, state: Com
     if len(data) > READ_ATTACHMENT_MAX_UTF8_BYTES:
         return _failure_result(
             state,
-            f"The attachment is {len(data)} bytes, over the {READ_ATTACHMENT_MAX_UTF8_BYTES}-byte limit for returned "
+            f"The attachment is {blob['size_bytes']} bytes, over the {READ_ATTACHMENT_MAX_UTF8_BYTES}-byte limit for returned "
             "attachments, so neither read_attachment nor get_blob_content can return it. For tabular structure, "
             "use inspect_source.",
         )

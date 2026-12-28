@@ -20,7 +20,6 @@ import { useMemo, useState } from "react";
 import { Button, Icon } from "@/components/ui";
 import { titleCaseLabel } from "@/components/catalog/pluginDisplayName";
 import { UNKNOWN_COMPONENT_PHRASE } from "@/components/chat/pipelineGloss";
-import { stepLabelForNodeId } from "@/components/chat/interpretationStepLabel";
 import { humaniseExecutionError, humaniseValidationWarning, makePhraseFor } from "@/lib/validationHumaniser";
 import { useShowAdvanced } from "@/stores/preferencesStore";
 import { useSessionStore } from "@/stores/sessionStore";
@@ -153,8 +152,6 @@ export function ValidationResultBanner({
   const showAdvanced = useShowAdvanced();
   const compositionState = useSessionStore((s) => s.compositionState);
   const phraseFor = useMemo(() => makePhraseFor(compositionState), [compositionState]);
-  const stepLabelFor = (componentId: string): string | null =>
-    stepLabelForNodeId(compositionState, componentId);
 
   if (result.is_valid) {
     const warnings = result.warnings ?? [];
@@ -358,7 +355,7 @@ export function ValidationResultBanner({
           const isClickable =
             Boolean(onComponentClick) &&
             isNavigableComponent(err.component_id, nodes, componentNames);
-          const finding = humaniseExecutionError(err, phraseFor, stepLabelFor);
+          const finding = humaniseExecutionError(err, phraseFor, compositionState);
           // elspeth-7bcc3d5233. The suggestion is a SIBLING of the button,
           // never its child: a block-level <div> inside a <button> is invalid
           // (flow content in a button), and it dragged the button's underline

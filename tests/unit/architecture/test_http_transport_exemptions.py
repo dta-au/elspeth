@@ -490,7 +490,7 @@ _NON_HTTP_TEXT = {
     "elspeth/web/composer/hint_projection.py": {"hint": 2},
     "elspeth/web/composer/prompt_guard.py": {"part": 6},
     "elspeth/web/composer/prompt_guard_rendering.py": {"part": 1, "unit": 3},
-    "elspeth/web/composer/proposals.py": {"redacted_arguments": 8},
+    "elspeth/web/composer/proposals.py": {"redacted_arguments": 9},
     "elspeth/web/composer/tools/blobs.py": {"hint": 1},
     "elspeth/web/composer/tools/sources.py": {"caution": 1},
     "elspeth/web/coordination/identity_authority.py": {"self": 4, "query": 2},

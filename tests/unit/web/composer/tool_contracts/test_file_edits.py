@@ -76,7 +76,7 @@ RULES = tuple(SecretWiringRuleSettings(secret=name, component_type="transform", 
 COUNTS = {
     CREATE: (3, 12, 1, 2, 1),
     DELETE: (6, 28, 4, 5, 4),
-    ONE: (5, 23, 3, 4, 0),
+    ONE: (6, 28, 4, 5, 0),
     MANY: (6, 28, 4, 5, 0),
     PROMPT: (6, 28, 4, 5, 0),
     SECRET: (4, 17, 2, 3, 0),
@@ -114,6 +114,9 @@ def calls(n: str) -> Row:
             sends[key] = dict(args, blob_ids=[IMAGE, target]) if n == MANY else dict(args, blob_id=target)
     if n == DELETE:
         sends["bound"] = {"blob_id": COPY}
+    elif n == ONE:
+        marker = {"blob_ref": TABLE, "mode": "inline_content", "sha256": identity(TABLE)["content_hash"]}
+        sends["file_delimiter"] = dict(args, options=dict(CSV, delimiter=marker))
     elif n == MANY:
         sends["duplicate"] = dict(args, blob_ids=[ORIGINAL, COPY])
     elif n == PROMPT:
@@ -378,6 +381,9 @@ def refusal(n: str, k: str, staged: bool) -> Row:
     elif k == "bound":
         msg = f"Blob '{COPY}' is referenced by the current composition and cannot be deleted; unbind it first."
         code = "blob_bound_delete"
+    elif k == "file_delimiter":
+        msg = "A CSV delimiter cannot come from a file. Write the character into the source options."
+        code = "plugin_options_invalid"
     elif k == "duplicate":
         msg = f"Blob '{COPY}' has the same content as blob '{ORIGINAL}'; entries must be unique documents."
         code = "source_blob_duplicate"
@@ -397,6 +403,24 @@ def refusal(n: str, k: str, staged: bool) -> Row:
 
 
 GUIDANCE = {
+    "plugin_options_invalid": {
+        "explanation": (
+            "A component option failed its plugin schema. Read the validator's message in 'detail' or the validation "
+            "error's 'message' field to identify the option and requirement."
+        ),
+        "suggested_fix": (
+            "Preserve the user's explicit names, values, types and interface requirements when applying the validator's repair. "
+            "A schema-valid spelling does not authorize changing those requirements. If the plugin cannot express them, report "
+            "the concrete capability gap and supported alternatives instead of silently changing the request. "
+            "If 'detail' or validation.errors[].message requires a deployment value, use the value the user supplied for this deployment "
+            "or ask for it. If neither field identifies the option, call get_plugin_schema(<plugin_type>, <plugin_name>) "
+            "for exact option shapes and allowed values, fix only the offending options, and re-emit. Common traps: an llm node "
+            "must declare the row fields its template reads; [] is for intentional whole-row or computed-key reads and a "
+            "field-scoped shield cannot credit it. Observed source schemas report lexical types; created fields use output "
+            "declarations or derived types. Declarations use carried field names; template filters and tests must exist; "
+            "the llm profile must be one of the enum aliases from get_plugin_schema."
+        ),
+    },
     "source_blob_unavailable": {
         "explanation": "The source artifact is missing, not ready, or has unavailable stored bytes.",
         "suggested_fix": (

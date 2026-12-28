@@ -106,18 +106,18 @@ class BlobReplacementCoordinator:
         return True
 
     @classmethod
-    def _read_bytes(cls, path: Path, directory_fd: _CustodyDirectory) -> bytes | None:
+    def _read_bytes(cls, path: Path, directory_fd: _CustodyDirectory, max_bytes: int) -> bytes | None:
         if not cls._regular_or_absent(path, directory_fd):
             return None
         fd = os.open(path.name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd.session_fd)
         with os.fdopen(fd, "rb") as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise AuditIntegrityError("blob replacement artifact changed to a nonregular file")
-            return source.read()
+            return source.read(max_bytes + 1)
 
     @classmethod
     def _evidence(cls, path: Path, plan: BlobReplacementPlan, directory_fd: _CustodyDirectory) -> _Evidence:
-        data = cls._read_bytes(path, directory_fd)
+        data = cls._read_bytes(path, directory_fd, max(plan.old_blob.size_bytes, plan.replacement_blob.size_bytes))
         if data is None:
             return "absent"
         digest = content_hash(data)
@@ -140,7 +140,7 @@ class BlobReplacementCoordinator:
         storage = session_dir / f"{expected.id}_{expected.filename}"
         if storage.parent != session_dir or Path(expected.storage_path) != storage:
             raise AuditIntegrityError("blob replacement storage escaped exact custody")
-        old_data = self._read_bytes(storage, directory_fd)
+        old_data = self._read_bytes(storage, directory_fd, expected.size_bytes)
         if old_data is None or expected.content_hash is None:
             raise AuditIntegrityError("replacement requires existing canonical content with a hash")
         digest = content_hash(old_data)
@@ -329,7 +329,7 @@ class BlobReplacementCoordinator:
                     plan = self._authority.mutate(context, lambda transaction: transaction.blobs.mark_blob_replacement_staged(plan=plan))
                     self._rename(storage, backup, directory_fd, context)
                     self._rename(staging, storage, directory_fd, context)
-                    stored_bytes = self._read_bytes(storage, directory_fd)
+                    stored_bytes = self._read_bytes(storage, directory_fd, replacement.size_bytes)
                     if stored_bytes is None or content_hash(stored_bytes) != replacement.content_hash:
                         raise AuditIntegrityError("stored replacement bytes differ from proposed metadata")
                     self._authority.compare_and_swap(context)

@@ -753,15 +753,15 @@ async def test_final_admission_rechecks_metadata_and_live_fence_after_file_io(
 
     reads = []
 
-    def read_delete(path, *, directory_fd):
+    def read_delete(path, *, directory_fd, max_bytes):
         reads.append("delete_blob")
-        data = original_read(path, directory_fd=directory_fd)
+        data = original_read(path, directory_fd=directory_fd, max_bytes=max_bytes)
         inject()
         return data
 
-    def read_replace(path, directory_fd):
+    def read_replace(path, directory_fd, max_bytes):
         reads.append("update_blob")
-        data = original_replace_read(path, directory_fd)
+        data = original_replace_read(path, directory_fd, max_bytes)
         inject()
         return data
 

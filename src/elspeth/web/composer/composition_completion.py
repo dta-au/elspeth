@@ -920,13 +920,9 @@ def _compose_preflight_repair_message(runtime_result: ValidationResult, *, next_
     if any(error.error_code == "unauthorized_secret_ref" for error in runtime_result.errors):
         credential_note = (
             "\n\nSecret-wiring authorization notice:\n"
-            "- One or more wired secrets are not authorized for their destination by this "
-            "deployment's server-authored secret_wiring_allowlist. This is operator policy, "
-            "not a configuration mistake you can repair: no composer tool call can authorize "
-            "the wiring, and re-trying wire_secret_ref or re-validating will not change the outcome.\n"
-            "- If the active request authorizes removing the wired secret reference, use the named component's edit tool. "
-            "Otherwise preserve the draft and explain that the deployment operator must allowlist this exact "
-            "secret/plugin/option destination before this pipeline can run."
+            "- A wired secret or managed identity is not authorized for its destination. Only the operator can change secret_wiring_allowlist.\n"
+            "- Edit the named component only if the user authorized correcting the address, removing the secret reference "
+            "or disabling managed identity. Otherwise preserve the draft and explain the refusal."
         )
     elif any(error.error_code in {"fabricated_secret", "missing_secret_ref"} for error in runtime_result.errors):
         credential_note = (

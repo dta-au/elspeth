@@ -20,7 +20,7 @@ COMPLETE = "complete_composer_async_operation"
 FAIL = "fail_composer_async_operation"
 GRAMMARS = {
     TERMINAL: "4d6310fd50f9e4cd7604f330198ae271af46fa9ee003787ce5fd4b0261c9b57a",
-    COMPLETE: "deb4e5322cb0c8ca9370073946ea2fb9e19286676a745696773099fe32d42637",
+    COMPLETE: "044e992da7b71b63cb1b5dca6a9586a9b3bd0e239c1cb0da249c227c16a72f39",
     FAIL: "2e35cdd2fb84d6663d9a376cdb46849f9e4838c5692c7c13b0ebc7a90237e1fc",
 }
 # Binds every SessionServiceImpl declaration header, with function bodies inert.
@@ -31,7 +31,8 @@ GRAMMARS = {
 # readable metadata leaves the picked draft as it is.
 # _listed_session: the condition of list_sessions as a function; it executes nothing.
 # list_user_blob_content_hashes: one read on its own connection; it writes nothing.
-NAMESPACE_GRAMMAR = "b537cec1aef9ec1c58f50ecade68d27baba5e3e83e8e3ae49ded981233430b81"
+# Graph recovery returns the proposal notice with the state ID and passes it to the receipt writer.
+NAMESPACE_GRAMMAR = "643c2df713f1be38d354ed17b0b5c24f155d525be042966ae05654d04306814e"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

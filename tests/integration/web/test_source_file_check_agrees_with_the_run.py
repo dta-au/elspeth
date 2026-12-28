@@ -8,10 +8,50 @@ from typing import Any
 import pytest
 
 from elspeth.web.composer.tools import generation
-from tests.helpers.source_check_run import validate_and_run
+from tests.helpers.source_check_run import SourceRunOutcome, validate_and_run
 
 _RESOLUTION = "csv_source_field_resolution_error"
 _FILE = b"id,Order Status\n1,ok\n2,late\n"
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("content", "schema", "code"),
+    [
+        (b"id\n1\n", {"mode": "flexible", "fields": ["amount: int"]}, "csv_source_blob_header_mismatch"),
+        (_FILE, {"mode": "fixed", "fields": ["id: str"]}, "csv_fixed_schema_omits_observed_columns"),
+    ],
+)
+async def test_discarding_one_csv_still_allows_the_other_to_deliver(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, content: bytes, schema: dict[str, Any], code: str
+) -> None:
+    async def run(name: str) -> SourceRunOutcome:
+        folder = tmp_path / name
+        folder.mkdir()
+        return await validate_and_run(
+            folder,
+            content,
+            options={"schema": schema},
+            second_csv=(b"id\nkept\n", {}),
+            second_on_success="other",
+            output_names=("rows", "other"),
+        )
+
+    with monkeypatch.context() as control:
+        control.setattr(generation, "compute_proof_diagnostics", lambda state, *, context: generation.ProofEvaluated(()))
+        unchecked = await run("unchecked")
+    assert unchecked.run is not None and unchecked.run["status"] == "completed", unchecked.run
+    assert unchecked.run["accounting"]["source"]["rows_rejected"] == len(content.splitlines()) - 1
+    assert not unchecked.outputs.get("rows")
+    assert unchecked.values("other", "id") == ["kept"]
+
+    checked = await run("checked")
+    assert (checked.validation["is_valid"], checked.blocking_codes, checked.execute_status) == (True, [], 202), checked.validation
+    (warning,) = [item for item in checked.validation["warnings"] if item["warning_code"] == code]
+    assert "discard" in warning["message"] and "terminate empty" not in warning["message"]
+    assert checked.run is not None and checked.run["status"] == unchecked.run["status"]
+    assert checked.outputs == unchecked.outputs
 
 
 @pytest.mark.integration

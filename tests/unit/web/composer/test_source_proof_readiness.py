@@ -805,7 +805,8 @@ async def test_unavailable_source_keeps_an_independently_evaluated_source_object
         session_id=session_id,
         data_dir=tmp_path,
         filename="columns.csv",
-        content="amount,region\n10,north\n",
+        # Two columns of one name are refused whatever the other source delivers.
+        content="amount,region,region\n10,north,south\n",
     )
     with service._session_engine.connect() as connection:
         path = connection.execute(select(blobs_table.c.storage_path).where(blobs_table.c.id == blob_id)).scalar_one()
@@ -847,7 +848,7 @@ async def test_unavailable_source_keeps_an_independently_evaluated_source_object
     assert calls == 1
     errors = {error.error_code for error in result.runtime_preflight.errors}
     assert "source_blob_unavailable" in errors
-    assert "csv_fixed_schema_omits_observed_columns" in errors
+    assert "csv_duplicate_headers" in errors
     assert result.runtime_preflight.readiness.authoring_valid is False
     assert result.runtime_preflight.readiness.execution_ready is False
     assert result.runtime_preflight.readiness.completion_ready is False

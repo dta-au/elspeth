@@ -388,6 +388,9 @@ def _execute_wire_secret_ref(
             component_type="source",
             plugin=source.plugin,
             option_key=option_key,
+            component_id=source_component_id(source_name),
+            component_options=source.options,
+            allow_missing_address=True,
         )
         if authorization_error is not None:
             return _saved_graph_rejection_result(
@@ -451,6 +454,9 @@ def _execute_wire_secret_ref(
             component_type="transform",
             plugin=node.plugin,
             option_key=option_key,
+            component_id=node.id,
+            component_options=node.options,
+            allow_missing_address=True,
         )
         if authorization_error is not None:
             return _saved_graph_rejection_result(
@@ -498,6 +504,9 @@ def _execute_wire_secret_ref(
             component_type="sink",
             plugin=output.plugin,
             option_key=option_key,
+            component_id=output.name,
+            component_options=output.options,
+            allow_missing_address=True,
         )
         if authorization_error is not None:
             return _saved_graph_rejection_result(

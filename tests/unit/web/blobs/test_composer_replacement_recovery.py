@@ -33,6 +33,35 @@ db_engine = service_fixtures.db_engine
 session_id = service_fixtures.session_id
 
 
+def test_replacement_evidence_reads_only_expected_size_plus_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Reader:
+        def __init__(self) -> None:
+            self.requested: list[int] = []
+
+        def __enter__(self) -> Reader:
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def fileno(self) -> int:
+            return 7
+
+        def read(self, size: int) -> bytes:
+            self.requested.append(size)
+            return b"abcde"
+
+    reader = Reader()
+    directory = replacement_module._CustodyDirectory(1, 2, Path("."))
+    monkeypatch.setattr(BlobReplacementCoordinator, "_regular_or_absent", lambda *_args: True)
+    monkeypatch.setattr(replacement_module.os, "open", lambda *_args, **_kwargs: 7)
+    monkeypatch.setattr(replacement_module.os, "fdopen", lambda *_args, **_kwargs: reader)
+    monkeypatch.setattr(replacement_module.os, "fstat", lambda _fd: type("Stat", (), {"st_mode": 0o100000})())
+
+    assert BlobReplacementCoordinator._read_bytes(Path("stored.bin"), directory, 4) == b"abcde"
+    assert reader.requested == [5]
+
+
 def _proposed_record(old: BlobRecord, engine: Engine) -> BlobRecord:
     message_id = str(uuid4())
     with engine.begin() as connection:

@@ -505,6 +505,26 @@ def test_web_resource_phase_caps_web_scrape() -> None:
     assert all("web_scrape.http" in error.message for error in result.errors)
 
 
+@pytest.mark.parametrize("option", ["max_decoded_body_bytes", "max_encoded_body_bytes"])
+@pytest.mark.parametrize(
+    ("value", "code"),
+    [("10485761", "web_fetch_resource_limit_exceeded"), ("invalid", "web_fetch_resource_config_invalid")],
+)
+def test_web_scrape_response_byte_limits(option: str, value: str, code: str) -> None:
+    state = _state(nodes=(_node(plugin="web_scrape", options={"http": {option: value}}),))
+    result = validate_web_resource_policy(_policy(state), plugin_snapshot=_web_snapshot())
+
+    assert isinstance(result, PhaseFailure)
+    assert result.errors[0].error_code == code
+    assert f"web_scrape.http.{option}" in result.errors[0].message
+
+
+def test_web_scrape_decoded_limit_inherits_body_limit() -> None:
+    http = {"max_body_bytes": 10485760, "max_decoded_body_bytes": None, "max_encoded_body_bytes": 10485760, "max_decompression_ratio": 500}
+    state = _state(nodes=(_node(plugin="web_scrape", options={"http": http}),))
+    assert isinstance(validate_web_resource_policy(_policy(state), plugin_snapshot=_web_snapshot()), PhaseReport)
+
+
 @pytest.mark.parametrize(
     ("raw_limit", "error_code"),
     [

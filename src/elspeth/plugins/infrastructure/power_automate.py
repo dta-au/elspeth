@@ -113,7 +113,7 @@ def _bounded_identifier(value: object, limit: int) -> str:
     return value
 
 
-def _split_https_url(value: str) -> SplitResult:
+def _split_https_url(value: str, *, permit_nondefault_port: bool = False) -> SplitResult:
     try:
         if len(value.encode("utf-8")) > MAX_URL_BYTES or any(ord(c) <= 32 or ord(c) == 127 for c in value):
             raise PowerAutomateProtocolError("invalid_url")
@@ -121,7 +121,7 @@ def _split_https_url(value: str) -> SplitResult:
         if (
             parsed.scheme != "https"
             or not parsed.hostname
-            or parsed.port not in (None, 443)
+            or (not permit_nondefault_port and parsed.port not in (None, 443))
             or parsed.username is not None
             or parsed.password is not None
             or parsed.fragment
@@ -137,14 +137,17 @@ def _split_https_url(value: str) -> SplitResult:
     return parsed
 
 
-def normalize_allowed_origin(value: str) -> str:
-    """Normalize a literal HTTPS443 origin without network discovery."""
-    parsed = _split_https_url(value)
+def normalize_allowed_origin(value: str, *, permit_nondefault_port: bool = False) -> str:
+    """Normalize a literal HTTPS origin without network discovery."""
+    parsed = _split_https_url(value, permit_nondefault_port=permit_nondefault_port)
     if parsed.path or parsed.query or "?" in value:
         raise PowerAutomateProtocolError("invalid_origin")
     host = parsed.hostname
     assert host is not None
+    host = host.removesuffix(".") if permit_nondefault_port else host
     authority = f"[{host}]" if ":" in host else host
+    if parsed.port not in (None, 443):
+        authority = f"{authority}:{parsed.port}"
     return f"https://{authority}"
 
 

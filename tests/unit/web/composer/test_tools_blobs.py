@@ -2810,6 +2810,25 @@ class TestGetBlobContentGuards:
             assert f"{ATTACHMENT_CONTENT_MAX_BYTES}-byte limit for returned attachments" in message, tool
             assert "credential" not in message, tool
 
+    def test_attachment_readers_retain_only_limit_plus_one_bytes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.web.blobs.service import LockedBlobContent
+
+        read_verified = LockedBlobContent.read_verified
+        retained: list[int | None] = []
+
+        def bounded_read(content: LockedBlobContent, *, prefix_bytes: int | None) -> tuple[bytes, str, int]:
+            retained.append(prefix_bytes)
+            return read_verified(content, prefix_bytes=prefix_bytes)
+
+        monkeypatch.setattr(LockedBlobContent, "read_verified", bounded_read)
+        self._replace_content("x" * (ATTACHMENT_CONTENT_MAX_BYTES + 2))
+
+        for tool in ("get_blob_content", "read_attachment"):
+            refused = self._get_whole_content(tool)
+            assert not refused.success, tool
+            assert f"The attachment is {ATTACHMENT_CONTENT_MAX_BYTES + 2} bytes" in refused.validation.errors[0].message, tool
+        assert retained == [ATTACHMENT_CONTENT_MAX_BYTES + 1, READ_ATTACHMENT_MAX_UTF8_BYTES + 1]
+
     def test_attachment_size_limit_is_declared_as_a_number(self) -> None:
         """Neither limit is computed from the other: each is a literal in its own module."""
         import ast

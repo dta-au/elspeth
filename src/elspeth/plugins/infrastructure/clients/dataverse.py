@@ -1230,6 +1230,7 @@ class DataverseClient:
         url = initial_url
         consecutive_empty = 0
         current_page = 1
+        followed_next_links: set[str] = set()
 
         while True:
             page = self.get_page(url, annotations=annotations, page_number=current_page)
@@ -1272,6 +1273,18 @@ class DataverseClient:
                     request_url=page.next_link,
                 )
 
+            if page.next_link in followed_next_links:
+                raise DataverseClientError(
+                    f"Pagination terminated: @odata.nextLink {fingerprint_url(page.next_link)!r} was already followed in this read.",
+                    retryable=False,
+                    error_category="repeated_next_link",
+                    status_code=page.status_code,
+                    latency_ms=page.latency_ms,
+                    limiter_wait_ms=page.limiter_wait_ms,
+                    request_url=page.request_url,
+                    request_headers=page.request_headers,
+                )
+            followed_next_links.add(page.next_link)
             url = page.next_link
             current_page += 1
 

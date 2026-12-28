@@ -432,11 +432,8 @@ class SecretsConfig(BaseModel):
         if parsed.scheme.lower() != "https":
             raise ValueError(f"vault_url must use HTTPS protocol, got: {parsed.scheme}://")
 
-        # SSRF / credential-boundary hardening (elspeth-7572facbc6). A well-formed
-        # Key Vault endpoint is host-only: no userinfo, no non-standard port, no
-        # path/query/fragment, and its host is an approved Key Vault suffix.
-        # Rejecting these stops a settings file from aiming a
-        # DefaultAzureCredential-backed client at an arbitrary HTTPS host.
+        # A Key Vault address is a host only: no userinfo, no non-standard port, no
+        # path/query/fragment, and its host ends in an approved Key Vault suffix.
         if parsed.username or parsed.password:
             raise ValueError(f"vault_url must not contain userinfo (user:pass@), got: {v}")
         try:

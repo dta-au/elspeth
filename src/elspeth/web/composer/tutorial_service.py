@@ -636,7 +636,8 @@ def _read_audited_artifact_bytes(
             continue
         saw_allowed = True
         try:
-            content = resolved.read_bytes()
+            with resolved.open("rb") as source:
+                content = source.read(artifact.size_bytes + 1)
         except FileNotFoundError:
             continue
         saw_existing = True
