@@ -121,7 +121,7 @@ from elspeth.web.composer.tools.declarations import (
     ToolDeclaration,
     ToolKind,
 )
-from elspeth.web.credential_guard import CREDENTIAL_REFUSAL_DETAIL, CredentialMaterialRefused, require_no_credential_material
+from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.credential_scan import CredentialScanSurface
 from elspeth.web.execution._validation_materialization import (
     FILE_INJECT_PLUGIN,
@@ -168,10 +168,10 @@ def _credential_safe_blob_discovery_result(
     """Return a fixed tool refusal when legacy blob output is unsafe."""
     try:
         require_no_credential_material(payload, surface=surface)
-    except CredentialMaterialRefused:
+    except CredentialMaterialRefused as exc:
         return _failure_result(
             state,
-            CREDENTIAL_REFUSAL_DETAIL,
+            exc.detail,
             error_code="credential_material_rejected",
         )
     return None

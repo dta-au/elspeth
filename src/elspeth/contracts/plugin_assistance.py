@@ -88,9 +88,6 @@ def normalize_composer_hints(value: object) -> tuple[ComposerHint, ...]:
 _UNSAFE_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bhttps?://[A-Za-z0-9][^\s`'\"]*", re.IGNORECASE), "raw URL"),
     (re.compile(r"\bwww\.\S+", re.IGNORECASE), "raw URL"),
-    (re.compile(r"(?i)\b(?:authorization|proxy-authorization)\s*:\s*\S+"), "credential"),
-    (re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{8,}"), "credential"),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "credential"),
     (re.compile(r"(?m)(?:^|\n)Traceback \(most recent call last\):"), "exception string"),
     (re.compile(r'(?m)File "[^"]+", line \d+'), "exception string"),
     (re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception):\s+"), "exception string"),

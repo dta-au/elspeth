@@ -344,7 +344,7 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
         mock_httpx: Mock,
     ) -> None:
         """URL validation failures must not copy raw attacker URLs into row errors."""
-        token = "sk-" + ("W" * 24)
+        token = "sk-" + "w" * 20 + "T3Bl" + "bkFJ" + "W" * 20
         raw_url = f"ftp://operator:{token}@example.com/private?token={token}#fragment"
 
         result = transform.process(make_pipeline_row({"url": raw_url}), ctx)
@@ -377,7 +377,7 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
         mock_httpx: Mock,
     ) -> None:
         """Parser-level URL validation failures must not leak raw attacker URLs."""
-        token = "sk-" + ("P" * 24)
+        token = "sk-" + "p" * 20 + "T3Bl" + "bkFJ" + "P" * 20
         raw_url = f"http://operator:{token}@\uff0fevil.com/private?token={token}#fragment"
 
         result = transform.process(make_pipeline_row({"url": raw_url}), ctx)

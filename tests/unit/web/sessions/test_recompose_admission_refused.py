@@ -24,13 +24,7 @@ from sqlalchemy import select
 from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.credential_material import find_credential_material
 from elspeth.web.composer.protocol import ComposerAdmissionRefused, ComposerService, ComposerServiceError
-from elspeth.web.credential_guard import (
-    CREDENTIAL_REFUSAL_HEADLINE,
-    CREDENTIAL_REFUSAL_NEXT_STEP,
-    MODEL_OUTPUT_CREDENTIAL_REFUSAL_HEADLINE,
-    MODEL_OUTPUT_CREDENTIAL_REFUSAL_NEXT_STEP,
-    CredentialMaterialRefused,
-)
+from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.sessions.models import chat_messages_table
 from tests.helpers.composer_operations import settle_sync, strip_request_id
 from tests.unit.web.sessions.test_routes import TestClient, _llm_call, _make_app
@@ -128,24 +122,24 @@ def test_recompose_generic_composer_service_error_still_502_without_failure_code
 
 
 def _credential_refusal(surface: str) -> CredentialMaterialRefused:
-    finding = find_credential_material({"value": "sk-" + "c" * 24})
+    finding = find_credential_material({"value": "sk-" + "c" * 20 + "T3Bl" + "bkFJ" + "C" * 20})
     assert finding is not None
     return CredentialMaterialRefused(surface=surface, finding=finding)
 
 
 @pytest.mark.parametrize(
-    ("surface", "headline", "next_step"),
+    "surface",
     [
-        ("composer_provider_request", CREDENTIAL_REFUSAL_HEADLINE, CREDENTIAL_REFUSAL_NEXT_STEP),
-        ("composer_provider_response", MODEL_OUTPUT_CREDENTIAL_REFUSAL_HEADLINE, MODEL_OUTPUT_CREDENTIAL_REFUSAL_NEXT_STEP),
-        ("composer_tool_arguments", MODEL_OUTPUT_CREDENTIAL_REFUSAL_HEADLINE, MODEL_OUTPUT_CREDENTIAL_REFUSAL_NEXT_STEP),
+        "composer_provider_request",
+        "composer_provider_response",
+        "composer_tool_arguments",
     ],
     ids=["user-or-pipeline-content", "model-response", "model-tool-arguments"],
 )
-def test_a_credential_refusal_shows_the_headline_and_next_step_for_its_cause(
-    tmp_path: Path, surface: str, headline: str, next_step: str
-) -> None:
+def test_a_credential_refusal_shows_the_headline_and_next_step_for_its_cause(tmp_path: Path, surface: str) -> None:
     refusal = _credential_refusal(surface)
+    headline = refusal.copy.headline
+    next_step = refusal.copy.next_step
     status_code, detail, progress = _post_after_compose_failure(tmp_path, refusal, route="messages")
 
     assert status_code == 422

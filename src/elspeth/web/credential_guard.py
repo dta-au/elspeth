@@ -12,12 +12,10 @@ from pydantic import JsonValue, ValidationError
 
 from elspeth.contracts.composer_llm_audit import AdmittedThinkingArtifact, ReasoningWithhold
 from elspeth.contracts.credential_material import (
-    CREDENTIAL_REFUSAL_DETAIL as CREDENTIAL_REFUSAL_DETAIL,
-)
-from elspeth.contracts.credential_material import (
     DEFAULT_CREDENTIAL_TRAVERSAL_POLICY,
     CredentialMaterialFinding,
     CredentialTraversalPolicy,
+    credential_refusal_copy,
     find_credential_material,
     is_secret_field,
 )
@@ -52,20 +50,13 @@ _MODEL_OUTPUT_SURFACES: Final[frozenset[str]] = frozenset(
         "composer_recovery_reply",
     }
 )
-_MODEL_OUTPUT_CREDENTIAL_REFUSAL_DETAIL: Final[str] = (
-    "The model's output appears to contain a credential, so it was blocked. "
-    "If you gave the Composer a credential, store it through the secret service and use a secret reference instead. "
-    "Otherwise, retry your request."
-)
-
-
-# What a failed turn's progress view shows for a credential refusal, by who
-# wrote the refused content (``CredentialMaterialRefused.from_model_output``).
-CREDENTIAL_REFUSAL_HEADLINE: Final[str] = "Something in this session appears to be a credential, so the composer stopped."
-CREDENTIAL_REFUSAL_NEXT_STEP: Final[str] = "Remove the credential and retry. If you can't find or remove it, start a new session."
-MODEL_OUTPUT_CREDENTIAL_REFUSAL_HEADLINE: Final[str] = "The composer blocked the model's output."
-MODEL_OUTPUT_CREDENTIAL_REFUSAL_NEXT_STEP: Final[str] = (
-    "Retry the request without any credential you gave. If it is blocked again, rephrase it or start a new session."
+_STOPPED_BEFORE_MODEL_SURFACES: Final[frozenset[str]] = frozenset(
+    {
+        "composer_prompt_guard_request",
+        "composer_provider_request",
+        "web_fork_message_ingress",
+        "web_message_ingress",
+    }
 )
 
 
@@ -90,16 +81,21 @@ class CredentialMaterialRefused(ComposerAdmissionRefused):
         # Who wrote the refused content: the model, or the user and their
         # pipeline. The detail and every per-cause message follow this one flag.
         self.from_model_output = surface in _MODEL_OUTPUT_SURFACES
-        self.detail = _MODEL_OUTPUT_CREDENTIAL_REFUSAL_DETAIL if self.from_model_output else CREDENTIAL_REFUSAL_DETAIL
+        self.copy = credential_refusal_copy(
+            finding,
+            author="model" if self.from_model_output else "user",
+            stopped_before_model=surface in _STOPPED_BEFORE_MODEL_SURFACES,
+        )
+        self.detail = self.copy.detail
         super().__init__(self.detail)
 
     @property
     def progress_headline(self) -> str:
-        return MODEL_OUTPUT_CREDENTIAL_REFUSAL_HEADLINE if self.from_model_output else CREDENTIAL_REFUSAL_HEADLINE
+        return self.copy.headline
 
     @property
     def progress_next_step(self) -> str:
-        return MODEL_OUTPUT_CREDENTIAL_REFUSAL_NEXT_STEP if self.from_model_output else CREDENTIAL_REFUSAL_NEXT_STEP
+        return self.copy.next_step
 
     def to_payload(self) -> CredentialMaterialRefusalPayload:
         return {

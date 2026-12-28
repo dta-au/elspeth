@@ -527,7 +527,7 @@ def test_graph_redacts_nested_credentials_preserving_ordinary_values_and_blob_id
     options = {
         "profile": {"label": "ORDINARY_PROFILE_CANARY", "authorization": "PRIVATE_HEADER_CANARY"},
         "lookup": {"ordinary": "ORDINARY_LOOKUP_CANARY", "api_key": "PRIVATE_LOOKUP_CANARY"},
-        "prompt_template": "Review {{ row.field_01 }}. " + "x " * 600 + f" sk-{'p' * 30} END_PROMPT_CANARY",
+        "prompt_template": ("Review {{ row.field_01 }}. " + "x " * 600 + f" sk-{'p' * 20}T3BlbkFJ{'P' * 20} END_PROMPT_CANARY"),
     }
     state = replace(
         state,
@@ -610,7 +610,12 @@ def test_invalid_configured_source_reference_is_explicitly_redacted(reference: o
 
 
 def test_real_cross_unit_credential_redaction_preserves_exact_opaque_fallback() -> None:
-    summary = AdvisorSummaryParts((PromptGuardContentPart("VISIBLE_BEFORE sk-"), PromptGuardContentPart("j" * 30 + " VISIBLE_AFTER")))
+    summary = AdvisorSummaryParts(
+        (
+            PromptGuardContentPart("VISIBLE_BEFORE sk-"),
+            PromptGuardContentPart("j" * 20 + "T3Bl" + "bkFJ" + "J" * 20 + " VISIBLE_AFTER"),
+        )
+    )
     arguments = advisor_request(
         trigger="deterministic_end_checkpoint",
         problem_summary="Inspect supplied evidence.",
@@ -649,7 +654,14 @@ def test_existing_guard_limit_preserves_or_refuses_complete_configured_prompt(ex
 @pytest.mark.parametrize("surface", ["lookup", "mapping", "field_mapping", "headers"])
 @pytest.mark.parametrize("ambiguous", [False, True], ids=["ordinary-keys", "redacted-key-collision"])
 def test_redaction_never_silently_merges_authored_mapping_values(surface: str, ambiguous: bool) -> None:
-    keys = ("sk-" + "f" * 30, "sk-" + "s" * 30) if ambiguous else ("first", "second")
+    keys = (
+        (
+            "sk-" + "f" * 20 + "T3Bl" + "bkFJ" + "F" * 20,
+            "sk-" + "s" * 20 + "T3Bl" + "bkFJ" + "S" * 20,
+        )
+        if ambiguous
+        else ("first", "second")
+    )
     values = {keys[0]: "FIRST_MAPPING_VALUE", keys[1]: "SECOND_MAPPING_VALUE"}
     state = _graph()
     if surface == "field_mapping":

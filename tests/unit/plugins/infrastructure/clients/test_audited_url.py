@@ -39,10 +39,8 @@ _NAMES = sorted(SENSITIVE_QUERY_PARAM_WORDS | SENSITIVE_HEADERS_EXACT)
 _VALUE = "raw-value-7"
 
 
-def _function_key(*, separator: str = "-") -> str:
-    value = (f"aB3{separator}" * 13) + "xy"
-    assert len(value) == 54
-    return value + "=="
+def _function_key() -> str:
+    return "a" * 44 + "Az" + "Fu" + "b" * 5 + "A" + "=="
 
 
 def _cleaned_forms(url: str) -> tuple[AuditedURL, AuditedURL]:
@@ -158,13 +156,10 @@ def test_an_ordinary_code_is_readable_on_another_host() -> None:
 
 def test_function_key_forms_are_hidden_on_another_host() -> None:
     key = _function_key()
-    plus_key = _function_key(separator="+")
     encoded = "".join(f"%{ord(char):02X}" for char in key)
     values = [
         key,
         encoded,
-        plus_key,
-        plus_key.replace("+", "%2B"),
         f"{key[:-2]}%3D%3D",
     ]
     for value in values:
@@ -172,11 +167,14 @@ def test_function_key_forms_are_hidden_on_another_host() -> None:
 
 
 def test_other_code_forms_are_readable_on_another_host() -> None:
-    core = _function_key()[:-2]
+    key = _function_key()
+    core = key[:-2]
     values = [
         "US",
         "O" * 60,
         "L" * 64,
+        "a" * 54 + "==",
+        key.replace("AzFu", "abcd"),
         f"{core[:-1]}==",
         f"{core}z==",
         f"{core}=",

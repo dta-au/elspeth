@@ -353,10 +353,12 @@ Controls:
   never values
   ([07 § 2.3](07-secrets-and-key-management.md#23-secrets-used-by-web-authored-pipelines))
   [EV-211] [EV-214] [EV-215].
-- A finite, versioned detector refuses credential-named control fields,
-  recognised token shapes, private keys and credentials in HTTP URLs at the
-  documented Web request, Composer state, tool, provider and publication
-  boundaries. Findings and refusal envelopes retain no candidate value. A
+- A finite, versioned detector refuses credential-named control fields;
+  maker-marked OpenAI, Anthropic, OpenRouter, GitHub, Google, AWS, Slack,
+  OAuth and Azure credential formats; private-key headers; Authorization
+  bearer values; and credentials or sensitive parameters in parsed HTTP URLs
+  at the documented Web request, Composer state, tool, provider and
+  publication boundaries. Findings and refusal envelopes retain no candidate value. A
   rejection cannot apply the candidate's business mutation or retain the
   rejected content; provider attempts may still retain a fixed, value-free
   failure audit record. Plain reasoning-only hits instead withhold the affected

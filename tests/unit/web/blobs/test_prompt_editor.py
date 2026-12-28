@@ -329,7 +329,7 @@ def test_save_with_a_credential_is_refused_and_writes_nothing(tmp_path) -> None:
     session_id = _create_session(client)
     blob = _upload_blob(client, session_id, b"before", "prompt.txt", "text/plain")
     _bound(client, session_id, blob["id"], blob["content_hash"], service)
-    candidate = "sk-" + "e" * 24
+    candidate = "sk-" + "e" * 20 + "T3Bl" + "bkFJ" + "E" * 20
     _save_refused_for_credential(
         client, session_id, blob["id"], f"Summarise {{{{ row.text }}}} using {candidate}.", blob["content_hash"], candidate
     )
@@ -353,7 +353,7 @@ def test_a_largest_allowed_prompt_file_is_scanned_to_its_last_byte(tmp_path) -> 
         is_valid=True,
     )
     asyncio.run(service.save_composition_state(UUID(session_id), data, provenance="session_seed"))
-    candidate = "sk-" + "l" * 24
+    candidate = "sk-" + "l" * 20 + "T3Bl" + "bkFJ" + "L" * 20
     content = "x " * ((256 * 1024 - len(candidate)) // 2) + candidate
     assert len(content.encode("utf-8")) <= 256 * 1024
     _save_refused_for_credential(client, session_id, blob["id"], content, blob["content_hash"], candidate, field_path="system_prompt")

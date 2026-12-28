@@ -729,7 +729,7 @@ def test_capture_redacts_a_key_under_any_name_and_keeps_an_ordinary_identity():
 
     identity = "12345678-1234-1234-1234-123456789012"
     for key in ("api_key", "blob_id", "ordinary_key"):
-        captured = capture(json.dumps({key: "sk-" + "d" * 30}))
+        captured = capture(json.dumps({key: "sk-" + "d" * 20 + "T3Bl" + "bkFJ" + "D" * 20}))
         payload = json.loads(captured.payload_json)
         # The scan marks the key in place. A text that it misses is withheld whole, with a gap.
         assert payload["availability_gaps"] == []

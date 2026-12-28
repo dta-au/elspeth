@@ -166,7 +166,7 @@ def test_transcript_redacts_secrets_and_losslessly_guards_long_tail_and_nested_j
     owner.begin_messages([])
     body = "Read these supplied rules. " * 1700 + "TAIL_REQUIREMENT_CANARY"
     owner.observe_messages([_tool_result("read-1", json.dumps({"content": body}), _READ_ORIGIN)])
-    secret = "sk-" + "z" * 48
+    secret = "sk-" + "z" * 20 + "T3Bl" + "bkFJ" + "Z" * 20
     owner.observe_messages([AssistantMessage("Visible " + secret)])
     snapshot = owner.snapshot()
     assert secret not in snapshot.provider_json
@@ -185,12 +185,13 @@ def test_transcript_redacts_secrets_and_losslessly_guards_long_tail_and_nested_j
 def test_text_redaction_hides_a_key_under_any_name_and_keeps_an_ordinary_identity():
     from elspeth.web.composer.advisor_transcript import _redact_text
 
-    assert "t" * 30 not in _redact_text(json.dumps({"api_key": "sk-" + "t" * 30}))
+    secret = "sk-" + "t" * 20 + "T3Bl" + "bkFJ" + "T" * 20
+    assert "t" * 20 not in _redact_text(json.dumps({"api_key": secret}))
     digit_identity = "12345678-1234-1234-1234-123456789012"
     for key in ("blob_id", "ordinary_key"):
         value = json.dumps({key: digit_identity})
         assert _redact_text(value) == _redact_sensitive_content(value) == value
-        assert "t" * 30 not in _redact_text(json.dumps({key: "sk-" + "t" * 30}))
+        assert "t" * 20 not in _redact_text(json.dumps({key: secret}))
     ordinary = '{ "safe": "ordinary visible value" }'
     assert _redact_text(ordinary) == ordinary
 
@@ -347,7 +348,7 @@ def test_rehydrate_only_actual_recorded_read_under_current_custody(case):
     if case == "partial":
         history, metadata, raw, text = _read_history(offset=17, end=73)
     elif case == "credential":
-        history, metadata, raw, text = _read_history(body_suffix="sk-" + "x" * 48)
+        history, metadata, raw, text = _read_history(body_suffix="sk-" + "x" * 20 + "T3Bl" + "bkFJ" + "X" * 20)
     else:
         history, metadata, raw, text = _read_history()
     calls = []

@@ -150,7 +150,7 @@ def test_exact_matching_bounds_overlap_scans() -> None:
 
 def test_old_credential_removed_from_candidate_is_refused_before_handler() -> None:
     state = _approved_state()
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     stored_text = f"Classify {candidate}"
     state = state.with_node(replace(state.nodes[0], options={**state.nodes[0].options, "prompt_template": stored_text}))
     args = _edit(stored_text, candidate, "removed")
@@ -162,7 +162,7 @@ def test_old_credential_removed_from_candidate_is_refused_before_handler() -> No
 def test_intermediate_replacement_credential_is_refused_before_handler() -> None:
     state = _approved_state()
     text = state.nodes[0].options["prompt_template"]
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     args = _edit(text, "Classify", candidate)
     args["edits"].append({"old": candidate, "replacement": "Assess", "replace_all": False})
     with pytest.raises(CredentialMaterialRefused):

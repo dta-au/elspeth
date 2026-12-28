@@ -634,7 +634,7 @@ async def test_patch_output_options_missing_patch_records_arg_error_after_existi
 @pytest.mark.asyncio
 @pytest.mark.parametrize("credential", [False, True], ids=["ordinary", "credential"])
 async def test_flat_mcp_refuses_malformed_plugin_with_value_free_audit_and_no_state_change(tmp_path: Path, credential: bool) -> None:
-    synthetic = "sk-" + "a" * 24
+    synthetic = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     options = {"api_key": synthetic} if credential else {"note": "ordinary"}
     malformed = {
         "source": {"plugin": [], "on_success": "main", "on_validation_failure": "discard", "options": options},
@@ -661,7 +661,10 @@ async def test_flat_mcp_refuses_malformed_plugin_with_value_free_audit_and_no_st
         "field_count": len(malformed),
     }
     assert synthetic not in response.root.content[0].text
-    assert "api_key" not in response.root.content[0].text
+    if credential:
+        assert 'field "api_key"' in response.root.content[0].text
+    else:
+        assert "api_key" not in response.root.content[0].text
     assert synthetic not in repr(invocation)
 
     inspection = await _call_handler(server.request_handlers, "get_pipeline_state", {})

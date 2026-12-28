@@ -1232,7 +1232,7 @@ class TestTransformExecutor:
             stop_cause=None,
         )
         transform = _make_transform()
-        secret = "sk-" + ("a" * 32)
+        secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
         transform.process.side_effect = RuntimeError(f"Authorization: Bearer {secret}")
         token = _make_token()
         ctx = make_context()

@@ -78,7 +78,7 @@ class TestURLSchemeErrorRedaction:
     """Scheme-validation diagnostics must not echo attacker-controlled URLs."""
 
     def test_missing_scheme_error_omits_raw_url_query_fragment_and_secret(self) -> None:
-        token = "sk-" + ("M" * 24)
+        token = "sk-" + "m" * 20 + "T3Bl" + "bkFJ" + "M" * 20
         raw_url = f"example.com/path?api_key={token}#fragment"
 
         with pytest.raises(SSRFBlockedError) as exc_info:
@@ -93,7 +93,7 @@ class TestURLSchemeErrorRedaction:
         assert "fragment" not in message
 
     def test_forbidden_scheme_error_omits_userinfo_query_fragment_and_secret(self) -> None:
-        token = "sk-" + ("F" * 24)
+        token = "sk-" + "f" * 20 + "T3Bl" + "bkFJ" + "F" * 20
         raw_url = f"ftp://operator:{token}@example.com/download?token={token}#fragment"
 
         with pytest.raises(SSRFBlockedError) as exc_info:
@@ -110,7 +110,7 @@ class TestURLSchemeErrorRedaction:
         assert "fragment" not in message
 
     def test_embedded_credentials_are_rejected_without_echoing_secret(self) -> None:
-        token = "sk-" + ("C" * 24)
+        token = "sk-" + "c" * 20 + "T3Bl" + "bkFJ" + "C" * 20
         raw_url = f"https://operator:{token}@example.com/private?token={token}"
 
         with pytest.raises(SSRFBlockedError) as exc_info:
@@ -126,7 +126,7 @@ class TestURLSchemeErrorRedaction:
         assert "private" not in message
 
     def test_parser_error_omits_raw_netloc_userinfo_and_secret(self) -> None:
-        token = "sk-" + ("P" * 24)
+        token = "sk-" + "p" * 20 + "T3Bl" + "bkFJ" + "P" * 20
         raw_url = f"http://operator:{token}@\uff0fevil.com/private?token={token}#fragment"
 
         with pytest.raises(SSRFBlockedError) as exc_info:
@@ -144,7 +144,7 @@ class TestURLSchemeErrorRedaction:
         assert exc_info.value.__context__ is None
 
     def test_ssrf_validator_parser_error_omits_raw_netloc_userinfo_and_secret(self) -> None:
-        token = "sk-" + ("V" * 24)
+        token = "sk-" + "v" * 20 + "T3Bl" + "bkFJ" + "V" * 20
         raw_url = f"http://operator:{token}@\uff0fevil.com/private?token={token}#fragment"
 
         with pytest.raises(SSRFBlockedError) as exc_info:
@@ -419,7 +419,7 @@ class TestPortParsing:
             validate_url_for_ssrf("https://example.com:0/path")
 
     def test_invalid_port_error_omits_secret_from_exception_chain(self) -> None:
-        token = "sk-" + ("I" * 24)
+        token = "sk-" + "i" * 20 + "T3Bl" + "bkFJ" + "I" * 20
         raw_url = f"https://example.com:{token}/private?token={token}#fragment"
 
         with pytest.raises(SSRFBlockedError) as exc_info:

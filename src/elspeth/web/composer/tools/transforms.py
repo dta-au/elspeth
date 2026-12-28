@@ -2675,8 +2675,8 @@ def _execute_change_substring(validated: ChangeSubstringArgumentsModel, state: C
             surface="composer_tool_arguments",
             credential_state=state,
         )
-    except CredentialMaterialRefused:
-        return _substring_refusal(state, "Edited prompt contains disallowed credential material.", "credential_material_rejected")
+    except CredentialMaterialRefused as exc:
+        return _substring_refusal(state, exc.detail, "credential_material_rejected")
     result = _apply_guarded_node_option_patch(target.node_id, patch, state, context)
     if not result.success:
         code = result.validation.errors[0].error_code if result.validation.errors else "node_options_invalid"

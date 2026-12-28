@@ -115,7 +115,7 @@ from elspeth.web.composer.tools.declarations import (
     ToolKind,
 )
 from elspeth.web.composer.tools.graph_mutation_responses import CLEAR_SOURCE_RESPONSE, PATCH_SOURCE_OPTIONS_RESPONSE, SET_SOURCE_RESPONSE
-from elspeth.web.credential_guard import CREDENTIAL_REFUSAL_DETAIL, CredentialMaterialRefused, require_no_credential_material
+from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     SOURCE_AUTHORING_KEY,
@@ -2300,10 +2300,10 @@ def _execute_inspect_source(
     facts_payload = facts_to_dict(facts)
     try:
         require_no_credential_material(facts_payload, surface="composer_source_inspection")
-    except CredentialMaterialRefused:
+    except CredentialMaterialRefused as exc:
         return _failure_result(
             state,
-            CREDENTIAL_REFUSAL_DETAIL,
+            exc.detail,
             error_code="credential_material_rejected",
         )
     return _discovery_result(state, facts_payload)
