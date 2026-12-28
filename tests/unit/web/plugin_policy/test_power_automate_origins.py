@@ -126,12 +126,15 @@ def _state(origin: object, *, method: str = "sas_url") -> CompositionState:
     [
         "https://LOGIC.AZURE.COM.",
         "https://Region.LOGIC.AZURE.COM.",
+        "https://logic.azure.com",
+        "https://region.logic.azure.com",
     ],
 )
-def test_web_identity_flows_require_current_address(method: str, origin: str) -> None:
+@pytest.mark.parametrize("permitted", ["https://api.powerplatform.com", "https://logic.azure.com", "https://region.logic.azure.com"])
+def test_web_identity_flows_require_current_address(method: str, origin: str, permitted: str) -> None:
     result = validate_plugin_policy(
         _state(origin, method=method),
-        snapshot=_snapshot(("https://api.powerplatform.com",)),
+        snapshot=_snapshot((permitted,)),
         profile_registry=None,
         catalog=_NoCatalogRead(),
     )
