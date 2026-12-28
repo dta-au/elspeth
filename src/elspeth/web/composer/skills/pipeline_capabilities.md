@@ -66,7 +66,7 @@ instead of the echo for the routes it names.
 
 For an existing transform's routing edit, use `upsert_node` where offered.
 Send `routing_only=true`, `id`, `node_type`, `input` (even unchanged) and only
-changed routes. Never send null routes. Omitted routes, plugin, options and
+changed routes. A null route is refused. Omitted routes, plugin, options and
 description stay. A prompt shield review re-opens if what feeds the step
 changes. After the edit, `reopened_reviews` lists up to 32 and
 `reopened_review_count` counts all. Each needs approval again before a run.

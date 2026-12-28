@@ -1369,7 +1369,9 @@ Options common to all providers:
 | `max_dispatch_delay_ms` | int | No | `5000` | Ceiling for the delay between dispatches |
 | `backoff_multiplier` | float | No | `2.0` | Delay multiplier applied on a capacity error; must be > 1 |
 | `recovery_step_ms` | int | No | `50` | Delay reduction applied after a success |
-| `max_capacity_retry_seconds` | int | No | `3600` | How long each attempt on a row may wait for a busy or unavailable model service (1 to 3600 seconds) |
+| `max_capacity_retry_seconds` | int | No | `3600` | Per-row ceiling on retrying capacity errors (1 to 3600 seconds) |
+
+**Not yet met in 0.8.22:** each engine retry gives the row a fresh wait for a busy or unavailable model service.
 
 **When the model service gives no answer**, the row waits in this step and asks
 again. Other rows stay where they are, and the run goes on afterwards.
