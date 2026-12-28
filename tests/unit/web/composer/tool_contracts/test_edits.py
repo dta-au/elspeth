@@ -286,8 +286,10 @@ def test_remove_source_edge_keeps_required_route(live: Any) -> None:
     assert "source_on_success_dangling" not in {error.error_code for error in result.validation.errors}
 
 
-def seed(s: Any) -> None:
+def seed(s: Any, *, assistant: bool = False) -> None:
     with s.sessions._engine.begin() as c:
+        if assistant:
+            c.execute(models.blobs_table.update().values(created_by="assistant"))
         row = c.execute(select(models.blobs_table)).one()._asdict()
         path = Path(row["storage_path"].replace(BLOB, BOUND))
         path.write_bytes(Path(row["storage_path"]).read_bytes())
@@ -1085,7 +1087,7 @@ async def test_edit(n: str, path: str, tmp_path: Path, monkeypatch: pytest.Monke
     catalog = request.getfixturevalue("web_catalog") if path == "web" else live[1]._full
     monkeypatch.setattr(routes, "create_catalog_service", lambda: catalog)
     async with approval.approval_session(tmp_path, web._STRICT if path.endswith("strict") else ToolContractDialect.NONE, draft(n)) as s:
-        seed(s)
+        seed(s, assistant=n == FILE)
         same_draft(s.draft, draft(n))
         if path in DIRECT:
             out = await python(s, n, path, live, monkeypatch)
@@ -1237,7 +1239,7 @@ async def decide(s: Any, n: str, case: str, patch: pytest.MonkeyPatch) -> None:
 async def test_decision(n: str, case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: Any) -> None:
     monkeypatch.setattr(routes, "create_catalog_service", lambda: live[1]._full)
     async with approval.approval_session(tmp_path, ToolContractDialect.NONE, draft(n)) as s:
-        seed(s)
+        seed(s, assistant=n == FILE)
         if case == "endpoint":
             # A standalone proposal cannot rely on a later tool call to
             # supply an endpoint. In-progress edits can refer forward.

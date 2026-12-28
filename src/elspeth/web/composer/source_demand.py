@@ -48,7 +48,7 @@ from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sources.csv_source import CSVSourceConfig
 from elspeth.plugins.sources.field_normalization import resolve_field_names
 from elspeth.web.composer.source_inspection import inspect_csv_source_content
-from elspeth.web.composer.state import SOURCE_AUTHORING_KEY, CompositionState, SourceSpec
+from elspeth.web.composer.state import SOURCE_AUTHORING_KEY, CompositionState, SourceSpec, ValidationSummary
 
 # Stable user-facing label for the data-contract review row. The card's
 # user-visible title ("Data contract") lives in the frontend renderer.
@@ -263,6 +263,28 @@ def _check_hypothesis_work_bound(*, existing_field_counts: Iterable[int], missin
     projected_field_references = sum(existing_count + missing_field_count for existing_count in existing_field_counts)
     if projected_field_references > MAX_SOURCE_DEMAND_HYPOTHESIS_FIELD_REFERENCES:
         raise SourceDemandAnalysisLimitError("source data-contract demand analysis exceeds the bounded hypothesis-work limit")
+
+
+SOURCE_DEMAND_LIMIT_MESSAGE: Final = (
+    f"Source review exceeds {MAX_SOURCE_DEMAND_HYPOTHESIS_FIELD_REFERENCES} field references across observed sources. "
+    "Declare explicit source schemas with fixed or flexible fields, then retry this edit."
+)
+
+
+def source_demand_refusal(state: CompositionState, validation: ValidationSummary) -> str | None:
+    """Check the candidate's existing ledger before publishing a graph or storing its files."""
+    if not state.sources:
+        return None
+    try:
+        eligible = _eligible_sources(state)
+        if not eligible:
+            return None
+        missing = {field for edge in validation.edge_contracts if not edge.satisfied for field in edge.missing_fields}
+        if missing:
+            _check_hypothesis_work_bound(existing_field_counts=(size for _, size in eligible.values()), missing_field_count=len(missing))
+    except SourceDemandAnalysisLimitError:
+        return SOURCE_DEMAND_LIMIT_MESSAGE
+    return None
 
 
 def backtraced_source_demand(

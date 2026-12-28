@@ -21,6 +21,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.open_mappings import PluginOptions
+from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.web.blobs.service import _inline_custody_directory_fds
 from elspeth.web.interpretation_state import multi_query_prompt_surface_from_options, prompt_request_items_from_options
 from elspeth.web.sessions.models import (
@@ -105,7 +106,7 @@ def _read_custody_bytes(record: BlobRecord) -> bytes:
             raise PromptFileApprovalStale() from exc
         try:
             before = os.fstat(fd)
-            if not stat.S_ISREG(before.st_mode) or before.st_size != record.size_bytes or before.st_size > 256 * 1024:
+            if not stat.S_ISREG(before.st_mode) or before.st_size != record.size_bytes or before.st_size > BLOB_INLINE_PER_REF_BYTE_CAP:
                 raise PromptFileApprovalStale()
             content = os.read(fd, before.st_size + 1)
             after = os.fstat(fd)

@@ -51,6 +51,7 @@ from elspeth.web.composer.tools.blobs import (
     _file_inject_blob_binding_error,
     _llm_authored_prompt_surface_error,
     _structured_prompt_template_refusal,
+    prompt_file_size_error,
 )
 from elspeth.web.composer.tools.sources import SourceBlobRowsEntry
 from elspeth.web.composer.yaml_generator import (
@@ -1158,6 +1159,13 @@ async def _state_with_imported_inline_blobs(
             ) from None
         node_id = ref.field_path.partition(".options.")[0].removeprefix("node:")
         node = next((item for item in state.nodes if item.id == node_id), None)
+        if node is not None and node.plugin == "llm":
+            size_error = prompt_file_size_error(ref.field_path, blob.size_bytes)
+            if size_error is not None:
+                raise HTTPException(
+                    status_code=413,
+                    detail={"error_code": PromptFileTooLargeError.error_code, "message": f"{size_error} Nothing was imported."},
+                )
         if node is not None and node.plugin == "llm" and llm_prompt_file_scalar_field(ref.field_path) is not None and encoding != "utf-8":
             raise HTTPException(
                 status_code=400,

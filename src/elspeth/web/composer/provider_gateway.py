@@ -235,6 +235,12 @@ def _admit_captured_composer_llm_completion(
 
     from elspeth.web.composer.tool_batch import _admit_tool_batch
 
+    if message.content is not None:
+        try:
+            message.content.encode("utf-8")
+        except UnicodeEncodeError:
+            reason = "Your answer contains an incomplete Unicode character. Send the answer again as valid UTF-8 text"
+            raise _MalformedLLMResponseError(reason, provider_metadata=provider_metadata, rerequest_reason=reason) from None
     try:
         admitted_batch = _admit_tool_batch(tool_calls)
     except UnusableModelResponse as exc:

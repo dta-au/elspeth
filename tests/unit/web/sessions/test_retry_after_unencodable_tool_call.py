@@ -33,7 +33,8 @@ class _ScriptedTurns:
 
     def __init__(self, app: FastAPI) -> None:
         self.app = app
-        self.script: list[str | dict[str, str] | Exception] = []
+        self.script: list[str | dict[str, str] | tuple[str, dict[str, object]] | Exception] = []
+        self.requests: list[str] = []
         self.advisor_requests: list[str] = []
         self.advisor_documents: list[str] = []
 
@@ -56,11 +57,16 @@ class _ScriptedTurns:
         content: str | None
         tool_calls = None
         if kwargs["model"] == self.app.state.settings.composer_model:
+            self.requests.append(json.dumps(kwargs["messages"]))
             step = self.script.pop(0)
             if isinstance(step, Exception):
                 raise step
             content = step if isinstance(step, str) else None
-            if isinstance(step, dict):
+            if isinstance(step, tuple):
+                name, args = step
+                function = {"name": name, "arguments": json.dumps(args)}
+                tool_calls = [{"id": f"call-{name}", "type": "function", "function": function}]
+            elif isinstance(step, dict):
                 function = {"name": "get_plugin_schema", "arguments": json.dumps(step)}
                 tool_calls = [{"id": "call-refused", "type": "function", "function": function}]
         else:
@@ -170,3 +176,21 @@ async def test_a_refused_tool_call_does_not_cost_the_turn_or_its_retry(
         assert any(shown in document for document in turns.advisor_documents)
         replies = [row.content for row in await service.get_messages(UUID(session_id), limit=None) if row.role == "assistant"]
         assert replies[-1].startswith(_REPLY)
+
+
+@pytest.mark.asyncio
+async def test_unencodable_answer_is_retried_before_saving(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    app, turns = _scripted_app(tmp_path, monkeypatch)
+    service = app.state.session_service
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        created = await client.post("/api/sessions", json={"title": "Answer"})
+        session_id = UUID(created.json()["id"])
+        head = await _seed_output_only_draft(app, service, session_id)
+        turns.script = ["An incomplete character \ud800", _REPLY]
+        settled = await submit_and_settle(
+            client, app, path=f"/api/sessions/{session_id}/messages", body=message_body("What can you do?", state_id=head.id)
+        )
+        assert settled.final.json()["status"] == "completed", settled.final.text
+        replies = [row.content for row in await service.get_messages(session_id, limit=None) if row.role == "assistant"]
+        assert replies[-1].startswith(_REPLY) and not turns.script
+        assert all("incomplete character" not in reply for reply in replies)

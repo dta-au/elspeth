@@ -139,6 +139,25 @@ class _Env:
 
 # ── The import request shapes ────────────────────────────────────────────────
 #
+@pytest.mark.asyncio
+async def test_import_refuses_large_system_prompt_at_binding(tmp_path: Path) -> None:
+    env = _Env(tmp_path)
+    session_id = await env.session()
+    csv = await env.upload(session_id, "reviews.csv", CSV, "text/csv")
+    system = await env.upload(session_id, "system.txt", b"x" * 262145, "text/plain")
+    response = env.import_yaml(
+        session_id,
+        {
+            "yaml": _yaml(node_extra=INLINE_USER),
+            "inline_blob_bindings": {SYSTEM_SLOT: {"blob_id": str(system.id)}},
+            "source_blob_ids": {"source": str(csv.id)},
+        },
+    )
+    assert response.status_code == 413, response.text
+    assert "262145" in response.text and "262144" in response.text, response.text
+    assert not await env.pending(session_id)
+
+
 # A: one prompt file + source_blob_ids, no sink binding.   V2: A plus a sink binding.
 # D: one prompt file + a sink binding, no source binding.
 # B: V2 with ``mode: bind_source`` written in the YAML.     C: B with two files.

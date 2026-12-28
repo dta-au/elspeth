@@ -719,7 +719,7 @@ class TestBlobTools:
                     content_hash=content_hash(original_content),
                     storage_path=str(storage_path),
                     created_at=now,
-                    created_by="user",
+                    created_by="assistant",
                     source_description=None,
                     status="ready",
                 )
@@ -838,7 +838,7 @@ class TestDeleteBlobActiveRunGuard:
                     content_hash=content_hash(b"a,b\n1,2"),
                     storage_path=str(self.storage_path),
                     created_at=now,
-                    created_by="user",
+                    created_by="assistant",
                     source_description=None,
                     status="ready",
                 )
@@ -1323,7 +1323,7 @@ class TestUpdateBlobQuota:
                     content_hash=content_hash(self.original_content),
                     storage_path=str(self.storage_path),
                     created_at=now,
-                    created_by="user",
+                    created_by="assistant",
                     source_description=None,
                     status="ready",
                 )
@@ -1690,7 +1690,7 @@ class TestUpdateBlobRollbackPreservesPrimaryException:
                     content_hash=content_hash(self.original_content),
                     storage_path=str(self.storage_path),
                     created_at=now,
-                    created_by="user",
+                    created_by="assistant",
                     source_description=None,
                     status="ready",
                 )
@@ -1920,7 +1920,7 @@ class TestUpdateBlobSessionLockSerialisation:
                     content_hash=content_hash(self.original_content),
                     storage_path=str(self.storage_path),
                     created_at=now,
-                    created_by="user",
+                    created_by="assistant",
                     source_description=None,
                     status="ready",
                 )
@@ -2127,7 +2127,7 @@ class TestUpdateBlobQuotaRollbackDivergence:
                     content_hash=content_hash(self.original_content),
                     storage_path=str(self.storage_path),
                     created_at=now,
-                    created_by="user",
+                    created_by="assistant",
                     source_description=None,
                     status="ready",
                 )
@@ -3541,7 +3541,7 @@ class TestUpdateBlobActiveRunGuard:
                     content_hash=self.original_hash,
                     storage_path=str(self.storage_path),
                     created_at=now,
-                    created_by="user",
+                    created_by="assistant",
                     source_description=None,
                     status="ready",
                 )
@@ -3849,16 +3849,8 @@ class TestUpdateBlobActiveRunGuard:
             ("verbatim", CreationModality.VERBATIM),
         ],
     )
-    def test_update_records_the_rewritten_user_upload_as_the_assistants_file(
-        self, authored: str, expected_modality: CreationModality
-    ) -> None:
-        """An agent write is an agent write: rewriting an upload makes it the assistant's file.
-
-        ``file_inject`` accepts only a user upload, judged by creator and
-        modality together. A verbatim-substring rewrite keeps modality
-        ``VERBATIM`` and a fork copy resets modality to ``VERBATIM``, so only
-        the creator can carry "the agent rewrote this" across both routes.
-        """
+    def test_update_records_authorship_of_an_assistant_file(self, authored: str, expected_modality: CreationModality) -> None:
+        """An assistant file stays one even when the replacement is verbatim."""
         new_content = "name,score\nada,42\n"
         if authored == "verbatim":
             provenance = _verbatim_blob_context(self.engine, self.session_id, new_content)
@@ -3875,7 +3867,7 @@ class TestUpdateBlobActiveRunGuard:
             }
         with self.engine.begin() as conn:
             before = conn.execute(select(blobs_table.c.created_by).where(blobs_table.c.id == self.blob_id)).scalar_one()
-        assert before == "user"
+        assert before == "assistant"
 
         with _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context):
             result = execute_tool(
@@ -4106,7 +4098,7 @@ class TestUpdateBlobAtomicWrite:
                     content_hash=self.original_hash,
                     storage_path=str(self.storage_path),
                     created_at=now,
-                    created_by="user",
+                    created_by="assistant",
                     source_description=None,
                     status="ready",
                 )
@@ -4294,7 +4286,7 @@ class TestGetBlobContentReaderMixedVersion:
                     content_hash=hashlib.sha256(old_content).hexdigest(),
                     storage_path=str(storage_path),
                     created_at=now,
-                    created_by="user",
+                    created_by="assistant",
                     source_description=None,
                     status="ready",
                 )
@@ -4681,7 +4673,7 @@ class TestDeleteBlobDurableJournal:
                     content_hash=hashlib.sha256(self.content).hexdigest(),
                     storage_path=str(self.storage_path),
                     created_at=now,
-                    created_by="user",
+                    created_by="assistant",
                     source_description=None,
                     status="ready",
                 )
@@ -4812,7 +4804,7 @@ class TestUpdateBlobSidecarCommitFailure:
                     content_hash=hashlib.sha256(original).hexdigest(),
                     storage_path=str(storage_path),
                     created_at=now,
-                    created_by="user",
+                    created_by="assistant",
                     source_description=None,
                     status="ready",
                 )
@@ -4931,7 +4923,7 @@ class TestBlobCompositionReferenceGuards:
                     content_hash=self.content_sha,
                     storage_path=str(self.storage_path),
                     created_at=now,
-                    created_by="user",
+                    created_by="assistant",
                     source_description=None,
                     status="ready",
                 )

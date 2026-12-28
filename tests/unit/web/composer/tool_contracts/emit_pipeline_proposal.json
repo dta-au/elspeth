@@ -436,6 +436,11 @@
       "Recorded, not proved"
     ],
     [
+      "A storage quota refusal saves no new files.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
       "Two non-null bindings are ambiguous and rejected.",
       "open",
       "Recorded, not proved"

@@ -499,22 +499,23 @@ def test_mixed_exact_resend_three_times_reuses_prompt_bytes(tmp_path: Path) -> N
     assert {str(row.id) for row in rows if row.filename == "prompt_template.txt"} == set(prompt_ids)
 
 
-def test_mixed_partial_quota_retry_reuses_first_prompt(tmp_path: Path) -> None:
+def test_mixed_quota_retry_reuses_existing_prompt_only(tmp_path: Path) -> None:
     engine, session_id, args, context = _mixed_prompt_call(tmp_path, two_prompts=True)
     first = _run_mixed_prompt(engine, session_id, args, context, quota=900)
     assert not first.success
     assert first.updated_state == _empty_state()
     with engine.begin() as connection:
         initial = connection.execute(select(blobs_table.c.id, blobs_table.c.filename, blobs_table.c.size_bytes)).all()
-    assert {(row.filename, row.size_bytes) for row in initial} == {("data.csv", 10), ("prompt_template.txt", 600)}
-    first_prompt_id = str(next(row.id for row in initial if row.filename == "prompt_template.txt"))
-    # The retry adds a second 10-byte source and the missing 600-byte prompt:
-    # 10 + 600 + 10 + 600 = 1,220 bytes, so quota 1,220 must suffice.
-    second = _run_mixed_prompt(engine, session_id, args, context, quota=1_220)
+    assert initial == []
+    second = _run_mixed_prompt(engine, session_id, args, context, quota=1_210)
     assert second.success, second.validation.errors
     markers = second.updated_state.nodes[0].options
-    assert markers["prompt_template"]["blob_ref"] == first_prompt_id
-    assert markers["system_prompt"]["blob_ref"] != first_prompt_id
+    assert markers["system_prompt"]["blob_ref"] != markers["prompt_template"]["blob_ref"]
+    # The two settled prompt files cost nothing on a repeat, only the fresh source costs ten bytes.
+    third = _run_mixed_prompt(engine, session_id, args, context, quota=1_220)
+    assert third.success, third.validation.errors
+    for field in ("system_prompt", "prompt_template"):
+        assert third.updated_state.nodes[0].options[field] == markers[field]
     with engine.begin() as connection:
         rows = connection.execute(select(blobs_table.c.id, blobs_table.c.filename, blobs_table.c.size_bytes)).all()
     assert len(rows) == 4

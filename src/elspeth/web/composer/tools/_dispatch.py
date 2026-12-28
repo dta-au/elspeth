@@ -39,6 +39,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.protocol import REQUEST_INTERPRETATION_REVIEW_KIND_VALUES, ToolArgumentError
 from elspeth.web.composer.received_arguments import DispatchableArguments, ReceivedToolArguments, ReviewedPipelineArguments
+from elspeth.web.composer.source_demand import source_demand_refusal
 from elspeth.web.composer.state import (
     CompositionState,
     ValidationSummary,
@@ -810,6 +811,12 @@ def _enforce_composition_interpretation_gate(
     if not result.success:
         return result
     if EffectDomain.GRAPH in effects.domains:
+        if tool_name != "set_pipeline":
+            refusal = source_demand_refusal(result.updated_state, result.validation)
+            if refusal is not None:
+                return _saved_graph_rejection_result(
+                    prior_state, refusal, error_code="source_data_contract_analysis_limit_exceeded", rejected_component=None
+                )
         canonical_error = _composition_canonical_interpretation_requirement_error(
             result.updated_state,
             tool_name=tool_name,

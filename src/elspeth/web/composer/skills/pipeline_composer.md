@@ -800,6 +800,16 @@ rejoins:
 
 ### Blob Source
 
+Leave uploads and bound files intact. Save changed content as a new file and
+connect that file. The user can delete an upload on the page. Each prompt file
+must fit 262144 UTF-8 bytes. A storage quota refusal saves no new files.
+
+Set on_validation_failure outside source options. When rebinding, a drawn
+output edge follows on_success and is removed for a processing connection.
+Create the producer before drawing an edge. Preview checks observed CSV gates
+with schema or schema_config. If the required fields across observed sources
+exceed the review limit, declare explicit schemas for the sources.
+
 Treat `create_blob` plus source binding as one operation. If you call
 `create_blob` for source data, your immediate next build/edit action in the same turn is
 `set_source_from_blob` or `set_pipeline` with `source.blob_id`. `create_blob` alone is not progress on pipeline state.

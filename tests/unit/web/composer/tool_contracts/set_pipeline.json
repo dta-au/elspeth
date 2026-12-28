@@ -6,6 +6,16 @@
       "Recorded, not proved"
     ],
     [
+      "Use explicit source schemas for wide field requirements.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Each prompt file must fit 262144 bytes.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
       "For narrow edits, use the tool that matches the edit: `patch_node_options` for an option-only change, `splice_transform` to insert one transform on a direct linear path, `upsert_node` / `upsert_edge` to add or rewire a node.",
       "open",
       "Recorded, not proved"
@@ -247,6 +257,11 @@
     ],
     [
       "Files can survive rejection.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A storage quota refusal saves no new files.",
       "open",
       "Recorded, not proved"
     ],
