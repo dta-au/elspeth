@@ -74,14 +74,27 @@ _INTERPOLATED = {
         ),
         "Page counts and offsets are integers. The kind is the local literal 'files' or 'ready files'.",
     ),
+    ("src/elspeth/web/composer/tools/sources.py", "_execute_set_source"): (
+        ("edge.id", "edge.to_node", "source.on_success", "edge.id", "edge.to_node"),
+        "The id of an edge and the names of the outputs it led to and now leads to: data identifiers.",
+    ),
+    ("src/elspeth/web/composer/tools/sources.py", "_changed_setting_hint"): (
+        ("source_name", "key", "earlier", "now"),
+        "source_name, as in _rebind_hints. The key is the literal 'delimiter' or 'format', and the two values are its stored and new "
+        "setting, which the source's plugin admitted.",
+    ),
     ("src/elspeth/web/composer/tools/sources.py", "_rebind_cautions"): (
         ("source_name", "source_name"),
         "source_name, as in _rebind_hints.",
     ),
     ("src/elspeth/web/composer/tools/sources.py", "_rebind_hints"): (
-        ("source_name", "', '.join(sorted(kept.options))", "source_name"),
+        ("source_name", "', '.join(names)", "source_name"),
         "source_name, the name of a source in the session. A source name can spell a tool name while serving solely as a data identifier. "
-        "The other expression lists the source's own option names, which its plugin admitted; no value is shown.",
+        "The other expression lists the source's own option names, sorted, which its plugin admitted; no value is shown.",
+    ),
+    ("src/elspeth/web/composer/tools/transforms.py", "_source_route_hint"): (
+        ("source_name", "output_name"),
+        "source_name, as in _rebind_hints, and the name of an output of the same pipeline: data identifiers.",
     ),
     ("src/elspeth/web/composer/tools/state_inspection.py", "_summarized_validation"): (
         ("_plural(len(validation.errors), 'error')", "_plural(len(validation.warnings), 'warning')", "len(shown)"),
@@ -798,7 +811,7 @@ def test_composer_hint_allowances_are_each_load_bearing() -> None:
     """Removing any reviewed site or expression turns the whole-tree check red."""
     pattern = _live_tool_pattern()
     scans = [_HintScan(source.path.relative_to(_ROOT).as_posix(), source.tree, pattern) for source in iter_gate_sources(_ROOT / "src")]
-    assert len(_INTERPOLATED) == 10
+    assert len(_INTERPOLATED) == 13
     for site, (expressions, reason) in _INTERPOLATED.items():
         reduced = {other: entry for other, entry in _INTERPOLATED.items() if other != site}
         with pytest.raises(AssertionError, match=_UNRESOLVED):

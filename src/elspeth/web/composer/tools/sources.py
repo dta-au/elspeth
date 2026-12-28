@@ -1472,6 +1472,10 @@ def _dropped_guarantee(stored: SourceSpec | None, source: SourceSpec) -> bool:
     )
 
 
+def _changed_setting_hint(source_name: str, key: str, earlier: str, now: str) -> ComposerHint:
+    return ComposerHint(f"Source '{source_name}' changed {key} from {earlier} to {now}.")
+
+
 def _rebind_cautions(
     source_name: str, source: SourceSpec, *, kept: SourceSpec | None, stored: SourceSpec | None, checked: bool
 ) -> tuple[ComposerHint, ...]:
@@ -1484,7 +1488,7 @@ def _rebind_cautions(
             default = "," if key == "delimiter" else "jsonl" if source.options["path"].endswith(".jsonl") else "json"
             value = source.options[key] if key in source.options else default
             if kept.options[key] != value:
-                cautions.append(ComposerHint(f"Source '{source_name}' changed {key} from {kept.options[key]!r} to {value!r}."))
+                cautions.append(_changed_setting_hint(source_name, key, repr(kept.options[key]), repr(value)))
     if not checked:
         cautions.append(
             ComposerHint(

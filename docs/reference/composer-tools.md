@@ -216,8 +216,9 @@ preview stage's own facts:
 - `structural_preview` when a tolerant structural check ran
 - source, node, and output summary data (`sources`, `nodes`, `outputs`, `node_count`, `output_count`)
 
-With several sources, a CSV type mismatch that stops one source is a warning
-if another source may still deliver rows. The check blocks the run when it
+With several sources, a file that does not fit its schema (a wrong type, or
+missing or extra columns, in CSV or JSON) is a warning if it stops one source
+and another source may still deliver rows. The check blocks the run when it
 proves that no source can deliver. A source that cannot start still blocks
 the run even if another source can deliver rows.
 
