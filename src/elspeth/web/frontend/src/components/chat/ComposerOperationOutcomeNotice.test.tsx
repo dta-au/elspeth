@@ -37,6 +37,9 @@ describe("operation outcome notice", () => {
     useSessionStore.setState({ activeSessionId: outcome.session_id, compositionStateLoaded: true, revertToVersion });
     render(<ComposerOperationOutcomeNotice outcome={{ ...outcome, failure_code: "request_cancelled",
       saved_revisions: { attribution: "fenced", count: 1, latest_state_id: outcome.operation_id, latest_version: 1 } }} />);
+    expect(screen.getByRole("note")).toHaveTextContent("Composition stopped");
+    expect(screen.getByRole("note")).toHaveTextContent("Your pipeline is unchanged.");
+    expect(screen.getByRole("note")).not.toHaveTextContent(/failed/i);
     await userEvent.click(screen.getByRole("button", { name: "Restore version 1" }));
     expect(revertToVersion).toHaveBeenCalledExactlyOnceWith(outcome.operation_id, null);
   });

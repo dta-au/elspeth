@@ -1424,7 +1424,7 @@ describe("App composer recovery panel", () => {
     await userEvent.click(screen.getByRole("button", { name: "Send compose" }));
 
     expect(
-      await screen.findByRole("dialog", { name: "Recover partial composer draft" }),
+      await screen.findByRole("dialog", { name: "Restore version 2" }),
     ).toBeInTheDocument();
   });
 
@@ -1456,7 +1456,7 @@ describe("App composer recovery panel", () => {
 
     render(<App />);
     await user.click(screen.getByRole("button", { name: "Send compose" }));
-    await screen.findByRole("dialog", { name: "Recover partial composer draft" });
+    await screen.findByRole("dialog", { name: "Restore version 3" });
     expect(useSessionStore.getState().compositionState).toEqual(original);
     await user.click(screen.getByRole("button", { name: "Restore version 3" }));
 
@@ -1480,7 +1480,7 @@ describe("App composer recovery panel", () => {
       },
     });
     await user.click(screen.getByRole("button", { name: "Send compose" }));
-    await screen.findByRole("dialog", { name: "Recover partial composer draft" });
+    await screen.findByRole("dialog", { name: "Restore version 5" });
     await user.click(screen.getByRole("button", { name: "Discard recovery" }));
 
     expect(useSessionStore.getState().compositionState).toEqual(restored);

@@ -1,6 +1,7 @@
 """An unfinished edit belongs in history. Reading the pipeline still returns the user's draft."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import AsyncMock, create_autospec
 from uuid import uuid4
@@ -11,21 +12,32 @@ from sqlalchemy import insert, select
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers import execution_custody
 from tests.helpers.composer_operations import message_body, submit_and_settle
+from tests.helpers.proposal_admission import staged_admission
 from tests.unit.web.coordination.test_approval_authority import BINDING, NOW
-from tests.unit.web.sessions.routes.composer.test_automatic_decisions_in_a_turn import RENAME, _client, _message, _session
-from tests.unit.web.sessions.routes.composer.test_block_outlasts_a_failed_change import WAYS_TO_END, _origins
+from tests.unit.web.sessions.routes.composer.test_automatic_decisions_in_a_turn import (
+    RENAME,
+    _client,
+    _message,
+    _session,
+    _session_with_a_decision,
+    _stop_asking,
+)
+from tests.unit.web.sessions.routes.composer.test_block_outlasts_a_failed_change import WAYS_TO_END, _origins, _user_stops
 from tests.unit.web.sessions.routes.composer.test_block_outlasts_an_automatic_decision import DESCRIBE
 from tests.unit.web.sessions.routes.composer.test_import_stored_form import _yaml
 from tests.unit.web.sessions.test_composer_worker_historical_controls import _wait_for_real_expiry
+from tests.unit.web.sessions.test_revert_checkpoint_recovery import _damage
 from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
-from tests.unit.web.sessions.test_routes import _make_authoring_valid_partial, _session_app
+from tests.unit.web.sessions.test_routes import _make_authoring_valid_partial, _make_composer_mock, _session_app
 
 from elspeth.web.composer.protocol import ComposerConvergenceError
 from elspeth.web.coordination.approval_authority import ApprovalSupersession, ApprovalTransactionAuthority, RepositoryApprovalAuthority
 from elspeth.web.execution.protocol import ExecutionService
 from elspeth.web.execution.routes import create_execution_router
+from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.models import approvals_table, identity_roles_table
+from elspeth.web.sessions.models import approvals_table, identity_roles_table, proposal_events_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.schema import initialize_session_schema
 
@@ -112,10 +124,15 @@ async def test_approval_survives_failure_until_a_saved_reply_replaces_the_pipeli
 
 
 @pytest.mark.asyncio
-async def test_next_edit_after_provider_failure_uses_original_pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_next_edit_after_unfinished_turn_uses_original_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped: bool
+) -> None:
     harness = await _session(tmp_path, monkeypatch)
     before = await harness.service.get_current_state(harness.session_id)
-    failed = await _message(harness, RENAME, RuntimeError("provider unavailable"))
+    failed = await _user_stops(harness, monkeypatch) if stopped else await _message(harness, RENAME, RuntimeError("provider unavailable"))
+    if stopped:
+        assert failed.status_code == 499
     assert failed.status_code != 200
     [seed, unfinished] = await harness.service.get_state_versions(harness.session_id)
     assert seed.id == before.id
@@ -130,7 +147,7 @@ async def test_next_edit_after_provider_failure_uses_original_pipeline(tmp_path:
     assert after.metadata_["description"] == "Rates every row."
     assert after.metadata_["name"] == before.metadata_["name"]
     guidance = (
-        "The previous turn failed and left the pipeline unchanged, so continue from the current pipeline "
+        "The previous turn did not finish and left the pipeline unchanged, so continue from the current pipeline "
         "unless the user restores the unfinished version from history."
     )
     assert guidance in json.dumps(provider.await_args_list[0].kwargs["messages"])
@@ -175,6 +192,20 @@ async def test_running_edit_and_worker_restart_leave_the_other_tab_on_its_pipeli
             provenance="tool_call",
             session_operation_context=context,
         )
+        await service.create_composition_proposal(
+            session_id=sid,
+            tool_call_id="lost-edit",
+            tool_name=RENAME[0],
+            summary="Rename",
+            rationale="Requested",
+            affects=("metadata",),
+            arguments_json=RENAME[1],
+            arguments_redacted_json=RENAME[1],
+            base_state_id=unfinished.id,
+            actor="composer-web:user-alice",
+            session_operation_context=context,
+            admission=staged_admission(*RENAME, session_id=sid, state=state_from_record(unfinished)),
+        )
         during = (await other.get(f"{url}/state")).raise_for_status().json()
         # The executing tab still sees its original version. Admission is exclusive
         # while the first tab's turn holds the session.
@@ -195,8 +226,101 @@ async def test_running_edit_and_worker_restart_leave_the_other_tab_on_its_pipeli
             assert (await recovered.get_current_state(sid)).id == seed.id == harness.seed_state_id
             assert during == before
             assert (await other.get(f"{url}/state")).raise_for_status().json() == before
+            [proposal] = await recovered.list_composition_proposals(sid)
+            assert proposal.base_state_id == draft.id
+            assert proposal.status == "rejected"
+            with engine.connect() as conn:
+                assert (
+                    conn.scalar(
+                        select(proposal_events_table.c.event_type).where(proposal_events_table.c.id == str(proposal.audit_event_id))
+                    )
+                    == "proposal.rejected"
+                )
         finally:
             engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stopped", [False, True])
+async def test_proposal_on_private_decision_ends_with_its_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stopped: bool) -> None:
+    h, gate = await _session_with_a_decision(tmp_path, monkeypatch, GATE_CONDITION_AUTHORED_USER_TERM)
+    assert (await _message(h, gate)).status_code == 200
+    head = await h.service.get_current_state(h.session_id)
+    await _stop_asking(h)
+    await h.service.update_composer_preferences(h.session_id, trust_mode="explicit_approve", density_default="high", actor="user:alice")
+    with monkeypatch.context() as turn:
+        failed = await _user_stops(h, turn) if stopped else await _message(h, RENAME, TimeoutError())
+    assert failed.status_code == (499 if stopped else 422), failed.text
+    assert (await h.service.get_current_state(h.session_id)).id == head.id
+    [proposal] = await h.service.list_composition_proposals(h.session_id)
+    assert proposal.base_state_id in {s.id for s in await h.service.get_state_versions(h.session_id) if s.version > head.version}
+    assert proposal.status == "rejected"
+    with h.service._engine.connect() as conn:
+        [event] = conn.execute(
+            select(proposal_events_table).where(
+                proposal_events_table.c.proposal_id == str(proposal.id), proposal_events_table.c.event_type == "proposal.rejected"
+            )
+        ).all()
+    assert event.id == str(proposal.audit_event_id)
+    assert (await _message(h, DESCRIBE)).status_code == 200
+    [next_proposal] = await h.service.list_composition_proposals(h.session_id, status="pending")
+    assert next_proposal.id != proposal.id
+
+
+@pytest.mark.asyncio
+async def test_publish_same_settled_reply_twice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    h = await _session(tmp_path, monkeypatch)
+    publish = h.service._publish_settled_turn
+    calls = []
+
+    def repeat(*args):
+        publish(*args)
+        publish(*args)
+        calls.append(args[2].status)
+
+    monkeypatch.setattr(h.service, "_publish_settled_turn", repeat)
+    response = await _message(h, RENAME)
+    assert response.status_code == 200, response.text
+    assert calls == ["completed"]
+    assert (await h.service.get_current_state(h.session_id)).metadata_["name"] == "Rated rows"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("restore_first", [False, True])
+async def test_recovery_offers_latest_published_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, restore_first: bool) -> None:
+    h = await _session(tmp_path, monkeypatch)
+    assert (await _message(h, RENAME, RuntimeError("provider unavailable"))).status_code != 200
+    seed, unfinished = await h.service.get_state_versions(h.session_id)
+    assert (seed.version, unfinished.version) == (1, 2)
+    path = f"/api/sessions/{h.session_id}/state"
+    async with _client(h) as client:
+        target = seed
+        if restore_first:
+            result = await client.post(
+                f"{path}/revert",
+                json={"state_id": str(unfinished.id), "operation_id": str(uuid4()), "expected_current_state_id": str(seed.id)},
+            )
+            assert result.status_code == 200, result.text
+            target = await h.service.get_current_state(h.session_id)
+            assert target.version == 3 and target.id != unfinished.id
+        state = state_from_record(target)
+        h.app.state.composer_service = _make_composer_mock(
+            state=replace(state, version=state.version + 1, metadata=replace(state.metadata, name="New"))
+        )
+        assert (await _message(h)).status_code == 200
+        head = await h.service.get_current_state(h.session_id)
+        assert head.version == (4 if restore_first else 3)
+        _damage(h.service, head.id, "invalid-json")
+        broken = await client.get(path)
+        assert broken.status_code == 409
+        offered = broken.json()["detail"]["revert_target"]
+        assert offered == {"state_id": str(target.id), "version": target.version}
+        restored = await client.post(
+            f"{path}/revert",
+            json={"state_id": offered["state_id"], "operation_id": str(uuid4()), "expected_current_state_id": str(head.id)},
+        )
+        assert restored.status_code == 200, restored.text
+        assert (await client.get(path)).json()["metadata"]["name"] == target.metadata_["name"]
 
 
 @pytest.mark.asyncio

@@ -41,6 +41,12 @@ FACTS_LINK = (
 CURRENT_VERSION = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 RECEIPT_PATH = f"docs/operator/evidence/azure-container-apps/{CURRENT_VERSION}.json"
 HISTORICAL_REDEPLOY_SCHEMA_STATEMENT = "**Historical 0.8.6:** The 0.8.6 candidate expects session epoch 76 and Landscape epoch 49."
+HISTORICAL_0821_SCHEMA_STATEMENTS = (
+    "> **LIVE:** for 0.8.21 acceptance, run the Jobs with the candidate digest and\n"
+    "> require both schema checks to pass after initial creation at session epoch 85\n"
+    "> and Landscape epoch 57.",
+    '    "candidate": {"session_epoch": 85, "landscape_epoch": 57, "run_web_plugin_policy_present": true},',
+)
 INGRESS_REQUEST_TIMEOUT_SECONDS = 240
 MECHANISMS = (
     "session_operation_fence",
@@ -220,8 +226,14 @@ def test_compatibility_record_is_byte_bound_to_the_live_derivation() -> None:
 
     assert record["schema"] == "elspeth.azure-container-apps-compatibility-receipt.v2"
     assert record["scenario_id"] == "A"
-    assert record["schema_facts"] == receipt_contracts._expected_schema_facts("A")
-    assert record["candidate_package_version"] == receipt_contracts._CANDIDATE_PACKAGE_VERSION
+    live = receipt_contracts._expected_schema_facts("A")
+    assert record["candidate_package_version"] == "0.8.21"
+    assert receipt_contracts._CANDIDATE_PACKAGE_VERSION == CURRENT_VERSION
+    assert record["schema_facts"] == {
+        **live,
+        "candidate": {"session_epoch": 85, "landscape_epoch": 57, "run_web_plugin_policy_present": True},
+    }
+    assert f'`"candidate": {json.dumps(live["candidate"])}`' in _text(ACCEPTANCE_RUNBOOK)
     for empty_field in (
         "previous_source_sha",
         "previous_image_digest",
@@ -241,6 +253,10 @@ def test_compatibility_record_is_byte_bound_to_the_live_derivation() -> None:
 
 
 def _assert_epoch_literals(text: str, *, historical_statement: str | None = None) -> tuple[int, int]:
+    if "## Bound release/schema compatibility record" in text:
+        for statement in HISTORICAL_0821_SCHEMA_STATEMENTS:
+            assert text.count(statement) == 1, "0.8.21 schema statement must retain its exact contract"
+            text = text.replace(statement, "")
     if historical_statement is not None:
         assert text.count(historical_statement) == 1, "historical schema statement must retain its exact contract"
         text = text.replace(historical_statement, "")
@@ -257,6 +273,15 @@ def _assert_epoch_literals(text: str, *, historical_statement: str | None = None
     for match in re.finditer(r'"landscape_epoch":\s*(\d+)', text):
         assert int(match.group(1)) == SQLITE_SCHEMA_EPOCH, match.group(0)
     return session_hits, landscape_hits
+
+
+@pytest.mark.parametrize("statement", HISTORICAL_0821_SCHEMA_STATEMENTS)
+def test_0821_acceptance_does_not_use_the_live_session_epoch(statement: str) -> None:
+    text = _text(ACCEPTANCE_RUNBOOK)
+    changed = text.replace(statement, statement.replace("85", str(SESSION_SCHEMA_EPOCH)))
+    assert changed != text
+    with pytest.raises(AssertionError, match=re.escape("0.8.21 schema statement")):
+        _assert_epoch_literals(changed)
 
 
 def test_every_current_epoch_literal_matches_live_constants_and_history_is_pinned() -> None:

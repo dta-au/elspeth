@@ -110,7 +110,9 @@ export function RecoveryPanel({
       >
         <header className="recovery-panel-header">
           <div>
-            <h2 id="recovery-panel-title">Recover partial composer draft</h2>
+            <h2 id="recovery-panel-title">
+              {draftWasSaved ? `Restore version ${recoveryError.partial_state.version}` : "No version to restore"}
+            </h2>
             {draftWasSaved && <p>{unfinishedVersionMessage(recoveryError.partial_state.version)}</p>}
             <p>{recoveryError.detail}</p>
           </div>
@@ -143,16 +145,15 @@ export function RecoveryPanel({
 
         {!draftWasSaved && (
           <p role="alert">
-            The partial draft was not saved on the server. Discard recovery and
-            retry the composer step.
+            No version was saved. Close this dialog and retry the Composer step.
           </p>
         )}
 
         {needsConfirmation && draftWasSaved ? (
           <div className="recovery-panel-confirm" role="alert">
             <p>
-              The current pipeline changed after this failed turn started.
-              Applying the partial draft will replace the current draft.
+              The current pipeline changed after this turn started.
+              Restoring version {recoveryError.partial_state.version} will replace the current pipeline.
             </p>
             <div className="recovery-panel-confirm-actions">
               <Button
@@ -167,7 +168,7 @@ export function RecoveryPanel({
                 disabled={restoring}
                 onClick={() => void restore(true)}
               >
-                Apply anyway
+                Restore version {recoveryError.partial_state.version} anyway
               </Button>
             </div>
           </div>

@@ -298,6 +298,7 @@ _SHARED_IMPORT_PATH = "src/elspeth/web/sessions/shared_imports.py"
 
 _NAMED_AUTHORITY_SYMBOLS: tuple[AuthoritySymbol, ...] = (
     AuthoritySymbol("src/elspeth/web/sessions/current_state.py", "publish_state", "SessionMutationAuthority"),
+    AuthoritySymbol("src/elspeth/web/sessions/proposal_authority.py", "reject_unpublished_proposals", "SessionComposerMutationAuthority"),
     AuthoritySymbol(_SHARED_IMPORT_PATH, "attach_import_on", "SessionOperationAuthority"),
     AuthoritySymbol(_SHARED_IMPORT_PATH, "publish_import_on", "SessionMutationAuthority"),
     AuthoritySymbol(_SHARED_IMPORT_PATH, "_delete_files_on", "SharedImportAuthority"),
@@ -1563,6 +1564,25 @@ _CONTAINED_CONNECTION_AUTHORITIES: tuple[AuthoritySymbol, ...] = (
 # This manifest grows only after routing a site through its table-specific
 # typed authority.
 _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
+    # The failed fence closes its own proposals and records each rejection in the same transaction.
+    WriterIdentity(
+        "src/elspeth/web/sessions/proposal_authority.py",
+        "reject_unpublished_proposals",
+        "proposal_events",
+        "insert",
+        "1b84ea599875c687",
+        1,
+        "SessionComposerMutationAuthority",
+    ),
+    WriterIdentity(
+        "src/elspeth/web/sessions/proposal_authority.py",
+        "reject_unpublished_proposals",
+        "composition_proposals",
+        "update",
+        "1b84ea599875c687",
+        1,
+        "SessionComposerMutationAuthority",
+    ),
     # A locked write or reply settlement publishes the session's own version.
     WriterIdentity(
         "src/elspeth/web/sessions/current_state.py",
@@ -2172,7 +2192,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority._settle_recovery",
         table="composer_async_operations",
         operation="update",
-        fingerprint="bfdadffd1bc6b40c",
+        fingerprint="68116d78a21c0513",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
         connection_escape=False,
@@ -2182,7 +2202,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="ComposerAsyncOperationAuthority._settle_recovery",
         table="session_operation_fences",
         operation="update",
-        fingerprint="bfdadffd1bc6b40c",
+        fingerprint="68116d78a21c0513",
         ordinal=1,
         authority="ComposerAsyncOperationAuthority",
         connection_escape=False,

@@ -6,6 +6,9 @@ ELSPETH `0.8.21` @ `bf594c407f7bdb56cd67239b82f4af16639062e8`
 (2026-12-28) ·
 **Owner:** DTA Cloud Engineering
 
+For 0.8.22, Sessions epoch 86 records the current pipeline version. The
+EV-306 entry below describes the assessed 0.8.21 build.
+
 One row per piece of evidence. Other documents in this pack refer to
 evidence as `[EV-nnn]` instead of repeating links, so each item is described
 and dated once.

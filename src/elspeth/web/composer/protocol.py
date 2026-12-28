@@ -189,7 +189,7 @@ class RetainedOperationContext:
                         "Unknown attribution is not zero progress. No retained failure does not establish prior success. "
                         "These outcomes do not describe the current session head or this request's effects."
                         + (
-                            " The previous turn failed and left the pipeline unchanged, so continue from the current pipeline "
+                            " The previous turn did not finish and left the pipeline unchanged, so continue from the current pipeline "
                             "unless the user restores the unfinished version from history."
                             if self.previous_turn_unfinished
                             else ""

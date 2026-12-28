@@ -1206,9 +1206,7 @@ class ComposerAsyncOperationAuthority:
                 .where(*_key(session_id, operation_id), jobs.c.status == "running")
                 .values(**_terminal_values(failure, now=now, settled_by=settled_by))
             )
-            supersede_dead_site_pending_interpretation_events(
-                conn, session_id=str(session_id), build_state_record=None, failed_fence=row.session_operation_id, now=now
-            )
+            _retire_unpublished_work(conn, session_id=str(session_id), failed_fence=row.session_operation_id, now=now)
             if release_lapsed_fence:
                 # The arm above proved this exact lapsed, unreleased fence belongs
                 # to the job just settled; release it in the same transaction.
@@ -1546,6 +1544,15 @@ def bind_composer_operation_user_message_on_connection(
         raise AuditIntegrityError("composer user message binding was not fresh")
 
 
+def _retire_unpublished_work(conn: Connection, *, session_id: str, failed_fence: str, now: datetime) -> None:
+    from elspeth.web.sessions.proposal_authority import reject_unpublished_proposals
+
+    supersede_dead_site_pending_interpretation_events(
+        conn, session_id=session_id, build_state_record=None, failed_fence=failed_fence, now=now
+    )
+    reject_unpublished_proposals(conn, session_id=session_id, failed_fence=failed_fence, now=now)
+
+
 def settle_composer_operation_on_connection(
     conn: Connection,
     running: ComposerOperationRunning,
@@ -1582,10 +1589,9 @@ def settle_composer_operation_on_connection(
             session_id=running.claim.session_id, operation_id=running.claim.operation_id, attempt=running.claim.attempt
         )
     if isinstance(outcome, ComposerOperationError) and outcome.failure_code not in PUBLISHING_ENDS:
-        supersede_dead_site_pending_interpretation_events(
+        _retire_unpublished_work(
             conn,
             session_id=str(running.claim.session_id),
-            build_state_record=None,
             failed_fence=running.session_operation_context.fence.operation_id,
             now=now,
         )

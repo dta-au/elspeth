@@ -127,7 +127,7 @@ export function ToolCallCard({
           {appliedVersion !== null && (
             <code
               className="tool-call-ribbon-version"
-              title={`Pipeline advanced to version ${appliedVersion}`}
+              title={`Saved as version ${appliedVersion}`}
             >
               v{appliedVersion}
             </code>

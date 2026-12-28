@@ -9047,7 +9047,7 @@ class SessionServiceImpl:
         # Read candidates separately so a damaged JSON column cannot hide
         # an older, still copyable checkpoint.
         table = composition_states_table
-        candidates = select(table.c.id).where(table.c.session_id == str(session_id)).order_by(table.c.version.desc())
+        candidates = select(table.c.id).where(table.c.session_id == str(session_id), ~unfinished_state()).order_by(table.c.version.desc())
         if before_version is not None:
             candidates = candidates.where(table.c.version < before_version)
         for candidate in conn.execute(candidates).scalars():
@@ -10488,10 +10488,10 @@ class SessionServiceImpl:
         sid = str(result.session_id)
         base = str(result.base_state_id) if result.base_state_id is not None else None
         marked, working = conn.execute(select(selected_state_id(sid), selected_state_id(sid, context))).one()
-        if marked != base:
-            raise StaleComposeStateError("The published pipeline changed during composition")
         if working is None or working == marked:
             return
+        if marked != base:
+            raise StaleComposeStateError("The published pipeline changed during composition")
         publish_state(conn, sid, working)
         self._supersede_dead_site_pending_interpretation_events(
             conn, session_id=sid, state_id=working, publishing_fence=context.fence.operation_id

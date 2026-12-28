@@ -114,10 +114,10 @@ describe("RecoveryPanel", () => {
     const dialog = within(screen.getByRole("dialog"));
 
     expect(dialog.getByRole("alert")).toHaveTextContent(
-      "The partial draft was not saved on the server. Discard recovery and retry the composer step.",
+      "No version was saved. Close this dialog and retry the Composer step.",
     );
     expect(dialog.queryByRole("button", { name: /Restore version/ })).not.toBeInTheDocument();
-    expect(dialog.queryByRole("button", { name: "Apply anyway" })).not.toBeInTheDocument();
+    expect(dialog.queryByRole("button", { name: "Restore version 3 anyway" })).not.toBeInTheDocument();
     await waitFor(() => expect(dialog.getByRole("button", { name: "Discard recovery" })).toHaveFocus());
     await user.keyboard("{Enter}");
     expect(props.onDiscard).toHaveBeenCalledTimes(1);
@@ -129,7 +129,7 @@ describe("RecoveryPanel", () => {
     renderPanel();
 
     expect(
-      screen.getByRole("dialog", { name: "Recover partial composer draft" }),
+      screen.getByRole("dialog", { name: "Restore version 3" }),
     ).toHaveAttribute("aria-modal", "true");
     expect(screen.getByText("Composer failed after a tool call")).toBeInTheDocument();
     // The reason badge carries a visually-hidden "Recovery reason:" prefix
@@ -159,7 +159,7 @@ describe("RecoveryPanel", () => {
     expectNoIdentifiersInDefaultDom(container);
   });
 
-  it("does not auto-apply when Enter is pressed on the dialog", async () => {
+  it("does not restore automatically when Enter is pressed on the dialog", async () => {
     const user = userEvent.setup();
     const onApply = vi.fn(() => ({ applied: true, needsConfirmation: false }));
     renderPanel({ onApply });
@@ -186,7 +186,7 @@ describe("RecoveryPanel", () => {
     expect(onApply).not.toHaveBeenCalled();
   });
 
-  it("opens inline confirmation when apply reports a concurrent edit", async () => {
+  it("opens inline confirmation when restore reports a concurrent edit", async () => {
     const user = userEvent.setup();
     const onApply = vi
       .fn()
@@ -196,14 +196,14 @@ describe("RecoveryPanel", () => {
 
     await user.click(screen.getByRole("button", { name: "Restore version 3" }));
     expect(screen.getByRole("alert")).toHaveTextContent(
-      "The current pipeline changed after this failed turn started.",
+      "The current pipeline changed after this turn started. Restoring version 3 will replace the current pipeline.",
     );
 
-    await user.click(screen.getByRole("button", { name: "Apply anyway" }));
+    await user.click(screen.getByRole("button", { name: "Restore version 3 anyway" }));
     expect(onApply).toHaveBeenNthCalledWith(2, { confirmed: true });
   });
 
-  it("discard closes without invoking apply", async () => {
+  it("discard closes without restoring", async () => {
     const user = userEvent.setup();
     const onApply = vi.fn(() => ({ applied: true, needsConfirmation: false }));
     const onDiscard = vi.fn();
@@ -227,7 +227,7 @@ describe("RecoveryPanel", () => {
     expect(onDiscard).not.toHaveBeenCalled();
   });
 
-  it("initial focus lands on the safe apply action", async () => {
+  it("initial focus lands on the restore action", async () => {
     renderPanel();
 
     await waitFor(() =>
@@ -235,7 +235,7 @@ describe("RecoveryPanel", () => {
     );
   });
 
-  it("restores focus after discard apply confirm and cancel confirmation", async () => {
+  it("restores focus after discard restore confirm and cancel confirmation", async () => {
     const user = userEvent.setup();
 
     const discardApply = vi.fn(() => ({ applied: true, needsConfirmation: false }));
@@ -268,7 +268,7 @@ describe("RecoveryPanel", () => {
     confirmReturn.focus();
     await user.click(confirmReturn);
     await user.click(screen.getByRole("button", { name: "Restore version 3" }));
-    await user.click(screen.getByRole("button", { name: "Apply anyway" }));
+    await user.click(screen.getByRole("button", { name: "Restore version 3 anyway" }));
     await waitFor(() => expect(confirmReturn).toHaveFocus());
     confirmRender.unmount();
 
