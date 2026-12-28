@@ -343,7 +343,7 @@ class TestShippedExamples:
         options = source["options"]
         assert options["provider"] == "openrouter"
         assert options["api_key"] == "${OPENROUTER_API_KEY}"
-        assert options["model"] == "openai/gpt-4.1-mini"
+        assert options["model"] == "openai/gpt-4o-mini"
         assert "base_url" not in options
         assert isinstance(options["prompt_template"], str) and options["prompt_template"].strip()
         assert "{{" not in options["prompt_template"]
