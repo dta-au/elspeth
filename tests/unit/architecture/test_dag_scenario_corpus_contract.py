@@ -1168,7 +1168,7 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # Previous registry pin 30e631c0...
 # The JSON source of both halves of round 2 is one file again: its digest moves in
 # one node record. Previous registry pins e0f57df2... and ead3205d...
-EXPECTED_CASE_REGISTRY_SHA256 = "557ee6b30c25a2edc1e36d2cb793db10b5835781d5786dbf7c576e70a331b20f"
+EXPECTED_CASE_REGISTRY_SHA256 = "58d4d81e541a7ae52df037d73be735bd67e9fd2f963a98df09709ad130cf76c2"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

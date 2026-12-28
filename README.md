@@ -97,7 +97,8 @@ a control the deployment requires is refused and changes nothing. In an
 admitted Sessions store, Composer conversations with tool calls recorded by an
 earlier release cannot show their transcript or continue; the pipeline, its
 YAML export and its runs stay readable. Composer reads saved graphs only in the
-current snapshot format. Review [payload storage and capacity](docs/runbooks/database-maintenance.md#payload-retention)
+current snapshot format. ELSPETH removes no stored payload files in this release.
+Review [payload storage and capacity](docs/runbooks/database-maintenance.md#payload-retention)
 before deployment.
 See the [release notes](CHANGELOG.md) for the specific behaviour and upgrade
 actions.
@@ -113,6 +114,11 @@ Epoch 82 records shared pipeline imports,
 their files and publication attempts. The current schema retains the Composer
 tool effect receipt table introduced in epoch 80 and the two indexed keys
 for replaying private Composer evidence introduced in epoch 81.
+
+ELSPETH refuses Sessions stores from earlier releases on open. It also
+refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds.
+ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
+It also refuses Landscape epochs 52 through 56 from earlier 0.8.21 builds.
 Preserve the old installation with its databases and payload folder.
 Provision a fresh Landscape database (epoch 57), an empty payload folder
 and a fresh Sessions store (epoch 85) together. This includes upgrades

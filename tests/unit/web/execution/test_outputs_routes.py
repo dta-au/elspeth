@@ -219,7 +219,7 @@ def _execution_service_for_status(run_id: UUID) -> _FakeExecutionService:
 
 
 def _request_for_app(app: FastAPI, *, headers: dict[str, str] | None = None) -> SimpleNamespace:
-    return SimpleNamespace(app=app, headers=headers or {}, is_disconnected=AsyncMock(return_value=False))
+    return SimpleNamespace(app=app, headers=headers or {}, is_disconnected=AsyncMock(spec=Request.is_disconnected, return_value=False))
 
 
 def _route_endpoint(app: FastAPI, name: str) -> Callable[..., Awaitable[Any]]:
