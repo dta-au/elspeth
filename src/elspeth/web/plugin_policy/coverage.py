@@ -11,6 +11,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.dynaconf_normalization import output_name_in_a_run
+from elspeth.core.expression_parser import ExpressionParser, ExpressionSecurityError, ExpressionSyntaxError
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError, get_shared_plugin_manager
 from elspeth.web.composer._producer_resolver import published_success_connection, source_producer_id
 from elspeth.web.composer.state import CompositionState, NodeSpec, SourceSpec, _coalesce_branch_connections
@@ -410,6 +411,7 @@ def control_coverage_findings(
             if not source_has_capability(source, PluginCapability.LLM):
                 continue
             protected_fields = _llm_source_output_fields(source)
+            uncovered_fields: set[str] = set()
             success_stream = _valid_source_stream(source.on_success)
             success_covered = (
                 protected_fields is not None
@@ -419,7 +421,8 @@ def control_coverage_findings(
                     graph,
                     sink_streams=sink_streams,
                     visited=frozenset(),
-                    protected_fields=protected_fields,
+                    field_state=(protected_fields, protected_fields, False),
+                    uncovered_fields=uncovered_fields,
                 )
             )
             validation_failure_destination = source.on_validation_failure if type(source.on_validation_failure) is str else None
@@ -437,6 +440,7 @@ def control_coverage_findings(
                         "output_validation_failure_route_not_post_dominated" if validation_failure_only else "output_not_post_dominated"
                     ),
                     uncovered_stream=validation_failure_destination if validation_failure_only else None,
+                    protected_fields=tuple(sorted(uncovered_fields)),
                 )
             )
     for node in state.nodes:
@@ -471,6 +475,7 @@ def control_coverage_findings(
                 )
         else:
             protected_fields = _llm_output_fields(node)
+            uncovered_fields = set()
             outputs = _node_output_streams(node, graph.joins - sink_streams)
             # Same predicate as before, evaluated per stream instead of through
             # a short-circuiting all(): ``covered`` is still "every authored
@@ -486,7 +491,8 @@ def control_coverage_findings(
                     graph,
                     sink_streams=sink_streams,
                     visited=frozenset({node.id}),
-                    protected_fields=protected_fields,
+                    field_state=(protected_fields, protected_fields, False),
+                    uncovered_fields=uncovered_fields,
                 )
             )
             if not outputs or uncovered:
@@ -508,6 +514,7 @@ def control_coverage_findings(
                         role=ControlRole.OUTPUT,
                         reason=("output_error_route_not_post_dominated" if names_error_route else "output_not_post_dominated"),
                         uncovered_stream=error_route if names_error_route else None,
+                        protected_fields=tuple(sorted(uncovered_fields)),
                     )
                 )
     return tuple(findings)
@@ -751,6 +758,7 @@ def _translate_protected_fields_through_mapper(
     protected_fields: frozenset[str],
     *,
     direction: Literal["upstream", "downstream"],
+    allow_dropped: bool = False,
 ) -> frozenset[str] | None:
     """Translate protected field names across an exact field-mapper node.
 
@@ -814,6 +822,8 @@ def _translate_protected_fields_through_mapper(
                 else:
                     translated.add(target)
             elif field in target_fields or select_only:
+                if allow_dropped:
+                    continue
                 return None
             else:
                 translated.add(field)
@@ -855,6 +865,35 @@ def _deterministic_written_fields(node: NodeSpec) -> frozenset[str] | None:
             return None
         targets.add(target)
     return frozenset(targets)
+
+
+def _output_field_state_after(
+    node: NodeSpec, state: tuple[frozenset[str], frozenset[str], bool]
+) -> tuple[frozenset[str], frozenset[str], bool] | None:
+    protected, current, rewritten = state
+    carriers = set(current)
+    if node.plugin == "value_transform":
+        operations = node.options.get("operations")
+        if not isinstance(operations, Sequence) or isinstance(operations, (str, bytes)):
+            return None
+        for operation in operations:
+            match operation:
+                case {"target": str(target), "expression": str(expression)} if target.strip():
+                    pass
+                case _:
+                    return None
+            try:
+                carries = ExpressionParser(expression).value_may_carry_field(frozenset(carriers))
+            except (ExpressionSyntaxError, ExpressionSecurityError):
+                return None
+            carriers.add(target) if carries else carriers.discard(target)
+            rewritten = rewritten or target in protected
+    elif node.plugin == "truncate":
+        fields = node.options.get("fields")
+        if not isinstance(fields, Mapping) or not all(isinstance(field, str) and field.strip() for field in fields):
+            return None
+        rewritten = rewritten or not protected.isdisjoint(fields)
+    return protected, frozenset(carriers), rewritten
 
 
 @dataclass(frozen=True, slots=True)
@@ -972,7 +1011,8 @@ def _stream_proves_output_control(
     *,
     sink_streams: frozenset[str],
     visited: frozenset[str],
-    protected_fields: frozenset[str],
+    field_state: tuple[frozenset[str], frozenset[str], bool],
+    uncovered_fields: set[str],
 ) -> bool:
     if stream in sink_streams:
         return False
@@ -985,7 +1025,8 @@ def _stream_proves_output_control(
             graph,
             sink_streams=sink_streams,
             visited=visited,
-            protected_fields=protected_fields,
+            field_state=field_state,
+            uncovered_fields=uncovered_fields,
         )
         for consumer in consumers
     )
@@ -997,24 +1038,28 @@ def _consumer_proves_output_control(
     *,
     sink_streams: frozenset[str],
     visited: frozenset[str],
-    protected_fields: frozenset[str],
+    field_state: tuple[frozenset[str], frozenset[str], bool],
+    uncovered_fields: set[str],
 ) -> bool:
     if consumer.id in visited:
         return False
     visited = visited | {consumer.id}
+    required_fields = field_state[0] | field_state[1] if field_state[2] else field_state[0]
     if node_has_blocking_control(
         consumer,
         PluginCapability.CONTENT_SAFETY,
         ControlRole.OUTPUT,
-        protected_fields=protected_fields,
+        protected_fields=required_fields,
     ):
         return True
-    translated_fields = _translate_protected_fields_through_mapper(
-        consumer,
-        protected_fields,
-        direction="downstream",
-    )
-    if translated_fields is None:
+    if node_has_blocking_control(consumer, PluginCapability.CONTENT_SAFETY, ControlRole.OUTPUT):
+        uncovered_fields.update(required_fields - _declared_scan_scopes(consumer.options))
+    protected = _translate_protected_fields_through_mapper(consumer, field_state[0], direction="downstream")
+    carriers = _translate_protected_fields_through_mapper(consumer, field_state[1], direction="downstream", allow_dropped=True)
+    if protected is None or carriers is None:
+        return False
+    next_state = _output_field_state_after(consumer, (protected, carriers, field_state[2]))
+    if next_state is None:
         return False
     outputs = _node_output_streams(consumer, graph.joins - sink_streams)
     return bool(outputs) and all(
@@ -1024,7 +1069,8 @@ def _consumer_proves_output_control(
             graph,
             sink_streams=sink_streams,
             visited=visited,
-            protected_fields=translated_fields,
+            field_state=next_state,
+            uncovered_fields=uncovered_fields,
         )
         for stream in outputs
     )

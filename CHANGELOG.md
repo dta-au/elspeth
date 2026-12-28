@@ -477,6 +477,10 @@ before rerunning affected pipelines.
 
 Ask the planner to include every required prompt shield and content safety
 step. Check each queue input and every output that receives model answers.
+- Drafts are refused when a step changes a protected model-answer field but a
+  required output control omits an earlier copy that still carries the answer.
+  Cover the named copy too (or use `fields: all`), or write the changed value
+  into a new field so the protected answer reaches the control unchanged.
 Complete open reviews before execution or library publication. Check the
 fields, queries, lookup data, images and answer format on prompt cards.
 Changes to these, term definitions or upstream paths can reopen decisions.

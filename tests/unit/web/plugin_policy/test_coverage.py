@@ -1157,6 +1157,201 @@ def test_content_safety_output_coverage_preserves_unmapped_fields() -> None:
 
 
 @pytest.mark.parametrize(
+    ("operations", "fields", "covered"),
+    [
+        ([{"target": "full_answer", "expression": "row['answer']"}], ("answer",), True),
+        ([{"target": "length", "expression": "len(row['answer'])"}], ("answer",), True),
+        (
+            [
+                {"target": "full_answer", "expression": "row['answer']"},
+                {"target": "answer", "expression": "'long' if 'REST' in row['answer'] else 'short'"},
+            ],
+            ("answer",),
+            False,
+        ),
+        (
+            [
+                {"target": "full_answer", "expression": "row['answer']"},
+                {"target": "answer", "expression": "'long' if 'REST' in row['answer'] else 'short'"},
+            ],
+            ("answer", "full_answer"),
+            True,
+        ),
+        ([{"target": "answer", "expression": "strip(row['answer'])"}], ("answer",), True),
+    ],
+    ids=("copy", "scalar", "uncovered-copy", "covered-copy", "rewrite-in-place"),
+)
+def test_content_safety_requires_copies_only_after_a_protected_field_write(
+    operations: list[dict[str, str]], fields: tuple[str, ...], covered: bool
+) -> None:
+    state = _state(
+        _llm(on_success="rewrite_in", response_field="answer"),
+        _value_transform("rewrite", "rewrite_in", "safe_in", operations),
+        _safety("safety", "safe_in", "main", fields=fields),
+    )
+
+    assert (control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()) is covered
+
+
+@pytest.mark.parametrize(
+    ("expression", "carries_text"),
+    [
+        ("row['answer'] == 'x'", False),
+        ("'x' in row['answer']", False),
+        ("not row['answer']", False),
+        ("len(row['answer'])", False),
+        ("1 if row['answer'] else 2", False),
+        ("row['answer'] if row['flag'] else 'fallback'", True),
+        ("row['answer'] and 'fallback'", True),
+        ("lower(row['answer'])", True),
+        ("row.get('answer')", True),
+        ("[row['answer']]", True),
+        ("{'value': row['answer']}", True),
+        ("row[row['key']]", True),
+    ],
+)
+def test_content_safety_follows_expression_values(expression: str, carries_text: bool) -> None:
+    state = _state(
+        _llm(on_success="rewrite_in", response_field="answer"),
+        _value_transform(
+            "rewrite",
+            "rewrite_in",
+            "safe_in",
+            [
+                {"target": "derived", "expression": expression},
+                {"target": "answer", "expression": "'short'"},
+            ],
+        ),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    assert bool(control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)) is carries_text
+
+
+def test_content_safety_applies_value_transform_operations_in_order() -> None:
+    operations = [
+        {"target": "full_answer", "expression": "row['answer']"},
+        {"target": "archive", "expression": "row['full_answer']"},
+        {"target": "answer", "expression": "'short'"},
+    ]
+    partial = _state(
+        _llm(on_success="rewrite_in", response_field="answer"),
+        _value_transform("rewrite", "rewrite_in", "safe_in", operations),
+        _safety("safety", "safe_in", "main", fields=("answer", "full_answer")),
+    )
+    covered = replace(
+        partial,
+        nodes=(*partial.nodes[:-1], replace(partial.nodes[-1], options={**partial.nodes[-1].options, "fields": "all"})),
+    )
+
+    assert control_coverage_findings(partial, PluginCapability.CONTENT_SAFETY)
+    assert control_coverage_findings(covered, PluginCapability.CONTENT_SAFETY) == ()
+
+
+def test_content_safety_forgets_a_copy_that_is_overwritten() -> None:
+    state = _state(
+        _llm(on_success="rewrite_in", response_field="answer"),
+        _value_transform(
+            "rewrite",
+            "rewrite_in",
+            "safe_in",
+            [
+                {"target": "full_answer", "expression": "row['answer']"},
+                {"target": "full_answer", "expression": "len(row['full_answer'])"},
+                {"target": "answer", "expression": "'short'"},
+            ],
+        ),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+@pytest.mark.parametrize(
+    ("mapping", "fields", "covered"),
+    [
+        ({"answer": "answer", "full_answer": "archive"}, ("answer",), False),
+        ({"answer": "answer", "full_answer": "archive"}, ("answer", "archive"), True),
+        ({"answer": "answer"}, ("answer",), True),
+    ],
+    ids=("renamed-copy-uncovered", "renamed-copy-covered", "copy-dropped"),
+)
+def test_content_safety_translates_copies_through_field_mapper(mapping: dict[str, str], fields: tuple[str, ...], covered: bool) -> None:
+    state = _state(
+        _llm(on_success="copy_in", response_field="answer"),
+        _value_transform("copy", "copy_in", "map_in", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _mapper("shape", "map_in", "rewrite_in", mapping, select_only=True),
+        _value_transform("rewrite", "rewrite_in", "safe_in", [{"target": "answer", "expression": "'short'"}]),
+        _safety("safety", "safe_in", "main", fields=fields),
+    )
+
+    assert (control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()) is covered
+
+
+def test_content_safety_tracks_a_copy_from_an_earlier_step() -> None:
+    state = _state(
+        _llm(on_success="copy_in", response_field="answer"),
+        _value_transform("copy", "copy_in", "rewrite_in", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _value_transform("rewrite", "rewrite_in", "safe_in", [{"target": "answer", "expression": "'short'"}]),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+
+    assert findings[0].protected_fields == ("full_answer",)
+
+
+def test_content_safety_counts_truncate_as_a_protected_field_write() -> None:
+    state = _state(
+        _llm(on_success="copy_in", response_field="answer"),
+        _value_transform("copy", "copy_in", "write_in", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _node("write", "truncate", "write_in", "safe_in", options={"schema": {"mode": "observed"}, "fields": {"answer": 5}}),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+
+
+@pytest.mark.parametrize(
+    "operations",
+    [
+        [{"expression": "row['answer']"}],
+        [{"target": 7, "expression": "row['answer']"}],
+        [{"target": "copy"}],
+        [{"target": "copy", "expression": 7}],
+        [{"target": "copy", "expression": "str(row['answer'])"}],
+    ],
+)
+def test_content_safety_does_not_credit_unreadable_value_transform_operations(operations: object) -> None:
+    state = _state(
+        _llm(on_success="rewrite_in", response_field="answer"),
+        _value_transform("rewrite", "rewrite_in", "safe_in", operations),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+
+
+def test_content_safety_tracks_copies_from_an_llm_source(llm_source_policy_manager: PluginManager) -> None:
+    state = _llm_source_state(
+        _value_transform(
+            "rewrite",
+            "rewrite_in",
+            "safe_in",
+            [
+                {"target": "full_answer", "expression": "row['answer']"},
+                {"target": "answer", "expression": "'short'"},
+            ],
+        ),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+        on_success="rewrite_in",
+        response_field="answer",
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+
+
+@pytest.mark.parametrize(
     ("mapping", "select_only"),
     [
         ({"metadata": "label"}, True),

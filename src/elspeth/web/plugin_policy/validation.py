@@ -14,7 +14,7 @@ from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities, S3ProfiledAuditI
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities, TextractProfiledAuditIdentity
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.contracts.plugin_capabilities import ControlMode, WebConfigAuthority
+from elspeth.contracts.plugin_capabilities import ControlMode, ControlRole, WebConfigAuthority
 from elspeth.contracts.secrets import OptionSecretReference
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.secrets import collect_option_secret_references
@@ -464,6 +464,11 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
             message += (
                 f" It reads row fields {_field_set(coverage.protected_fields)}, while the nearest "
                 f"upstream control scans {_field_set(coverage.scanned_fields)}."
+            )
+        elif coverage.role is ControlRole.OUTPUT and coverage.protected_fields:
+            message += (
+                f" The control must also cover {_field_set(coverage.protected_fields)} because copies of a protected field count too. "
+                "Cover those fields (or use fields: 'all'), or write the changed value into a new field."
             )
     message += direct_queue_sources_text(coverage.direct_queue_sources)
     # A way past the control is a matter of wiring, whatever the fields say.
