@@ -411,15 +411,14 @@ create missing identity policy rows when both issuance defaults are
 configured. Do not widen registration to admit the cohort or bypass these
 paths with the historical SQL workaround.
 
-**Token admission is fail-closed.** A configured
-`quota_default_tokens_per_day` requires an active identity policy; a configured
+**Daily token limits.** A configured
+`quota_default_tokens_per_day` requires an active identity policy. A configured
 `quota_container_tokens_per_day` requires an active container policy. A
 missing required slot refuses chargeable work with `quota_policy_missing`.
-For an applicable active identity or container policy, admission compares
-the measured UTC-day total with each limit. A known empty day is zero; a
-pending attempt, unknown reported usage, or an accounting-query failure
-refuses with `token_accounting_unavailable`. Exhaustion refuses with
-`quota_exceeded`. Explicit policy rows apply even without boot defaults.
+Admission sums reported prompt and completion counts for the UTC day.
+Open calls and missing figures add nothing. Once the personal or container
+total reaches its limit, new calls are refused with `quota_exceeded`.
+Explicit policy rows apply even without boot defaults.
 Only an active identity with no configured token-policy requirements and no
 applicable active policies receives the explicit no-quota allowance. Keep
 the deployment's intended policy posture; do not remove policies as a
@@ -427,7 +426,7 @@ recovery shortcut.
 
 Verify that an admitted account can log in again, and separately verify the
 expected chargeable-admission result before reopening ordinary traffic.
-Successful login does not prove token-accounting availability.
+Successful login does not prove that model calls are admitted.
 
 ### What the derived keys change across this boundary
 

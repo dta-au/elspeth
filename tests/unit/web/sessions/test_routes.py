@@ -7576,7 +7576,7 @@ class TestLiteLLMErrorRedaction:
             assert canary not in caplog.text
 
     @pytest.mark.parametrize("route", ("messages", "recompose"))
-    def test_accounting_refusal_after_failed_attempt_is_not_reported_as_provider_failure(self, tmp_path, route: str) -> None:
+    def test_quota_exhaustion_after_failed_attempt_is_reported_as_admission_refusal(self, tmp_path, route: str) -> None:
         from elspeth.contracts.chargeable_admission import (
             AdmissionPolicyEvidence,
             AdmissionRefusalReason,
@@ -7588,10 +7588,13 @@ class TestLiteLLMErrorRedaction:
         decision = ChargeableAdmissionDecision(
             evidence=AdmissionPolicyEvidence(
                 identity_policy_id="test-token-policy",
-                quota_disposition=QuotaDisposition.ACCOUNTING_UNAVAILABLE,
+                quota_disposition=QuotaDisposition.EXCEEDED,
+                dimension="tokens",
+                cap=1000,
+                usage=1000,
                 secret_wiring_hash="0" * 64,
             ),
-            refusal_reason=AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE,
+            refusal_reason=AdmissionRefusalReason.QUOTA_EXCEEDED,
         )
         exc = ChargeableAdmissionRefused(decision)
         cast(Any, exc).llm_calls = (
@@ -7625,21 +7628,20 @@ class TestLiteLLMErrorRedaction:
                 body=message_body("Hello", state_id=current_head_state_id_sync(client, session_id)),
             )
 
-        assert response.status_code == 503
+        assert response.status_code == 403
         detail = response.json()["detail"]
-        assert detail["failure_code"] == "token_accounting_unavailable"
-        assert "administrator" in detail["guidance"]
+        assert detail["failure_code"] == "admission_refused"
+        assert "quota_exceeded" in detail["detail"]
         assert "provider failed" not in detail["detail"].lower()
         progress = asyncio.run(app.state.composer_progress_registry.get_latest(str(session_id)))
         assert progress.phase == "failed"
-        assert progress.reason == "accounting_unavailable"
-        assert "accounting" in progress.headline.lower()
+        assert progress.reason == "admission_refused"
         records = asyncio.run(service.get_messages(session_id, limit=None))
         assert len(_llm_call_audit_rows(records)) == 1
         assert not any(record.role == "assistant" for record in records)
 
-    def test_ordinary_retry_respects_real_quota_after_503(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A settled unknown-use call blocks a physical retry at the public route."""
+    def test_ordinary_retry_runs_under_real_quota_after_503(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Unreported usage allows retries until the provider retry budget runs out."""
         from litellm.exceptions import ServiceUnavailableError
         from sqlalchemy import select
 
@@ -7686,44 +7688,40 @@ class TestLiteLLMErrorRedaction:
             body=message_body("Hello", state_id=current_head_state_id_sync(client, session_id)),
         )
 
-        assert response.status_code == 503
-        assert response.json()["detail"]["failure_code"] == "token_accounting_unavailable"
+        assert response.status_code == 502
+        assert response.json()["detail"]["error_type"] == "llm_unavailable"
         assert secret not in response.text
-        assert physical_calls == 1
+        assert physical_calls == 3
         progress = asyncio.run(app.state.composer_progress_registry.get_latest(str(session_id)))
         assert progress.phase == "failed"
-        assert progress.reason == "accounting_unavailable"
+        assert progress.reason == "provider_unavailable"
         assert secret not in str(progress)
         records = asyncio.run(service.get_messages(session_id, limit=None))
         audit_rows = _llm_call_audit_rows(records)
-        assert len(audit_rows) == 1
-        assert audit_rows[0][1]["call"]["error_class"] == "ServiceUnavailableError"
+        assert len(audit_rows) == physical_calls
+        assert all(row[1]["call"]["error_class"] == "ServiceUnavailableError" for row in audit_rows)
         assert secret not in str(audit_rows)
         assert not any(record.role == "assistant" for record in records)
         audit = [record.tool_calls[0] for record in records if record.role == "audit"]
-        assert [envelope["_kind"] for envelope in audit] == [
-            "prompt_guard_audit",
-            "llm_call_audit",
-            DIAGNOSTIC_EVIDENCE_KIND,
-            DIAGNOSTIC_EVIDENCE_KIND,
-            "prompt_guard_audit",
-            DIAGNOSTIC_EVIDENCE_KIND,
-        ]
-        _assert_required_route_guard_checks(audit, guard_mount, roles=["composer", "composer"])
+        cohort = ["prompt_guard_audit", "llm_call_audit", DIAGNOSTIC_EVIDENCE_KIND, DIAGNOSTIC_EVIDENCE_KIND]
+        assert [envelope["_kind"] for envelope in audit] == cohort * physical_calls + [DIAGNOSTIC_EVIDENCE_KIND]
+        _assert_required_route_guard_checks(audit, guard_mount, roles=["composer"] * physical_calls)
         private = [
             ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id=str(session_id))
             for envelope in audit
             if envelope["_kind"] == DIAGNOSTIC_EVIDENCE_KIND
         ]
-        assert [evidence.status for evidence in private] == ["provider_request", "provider_failure", "operation_failure"]
+        assert [evidence.status for evidence in private] == ["provider_request", "provider_failure"] * physical_calls + [
+            "operation_failure"
+        ]
         assert guard_requests
         assert_prompt_guard_wire_payloads(guard_requests, user_prompt="Hello")
         with service._engine.connect() as connection:
             attempts = connection.execute(select(quota_provider_attempts_table)).all()
             usage = connection.execute(select(token_usage_ledger_table)).all()
-        assert len(attempts) == len(usage) == 1
-        assert attempts[0].settled_at is not None
-        assert usage[0].prompt_tokens is None and usage[0].completion_tokens is None
+        assert len(attempts) == len(usage) == physical_calls
+        assert all(attempt.settled_at is not None for attempt in attempts)
+        assert all(row.prompt_tokens is None and row.completion_tokens is None for row in usage)
 
     def _make_bad_request_error(self) -> Exception:
         from elspeth.web.composer.provider_gateway import _BadRequestLLMError

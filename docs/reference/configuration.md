@@ -621,8 +621,10 @@ even after their issuance defaults are removed.
 If Composer refuses a request header before calling the provider SDK, the
 audit records the refusal without a provider measurement. The attempt uses
 zero tokens against the quota. Correct the header and retry. Once the SDK
-starts, an error without usage data leaves the daily total unknown. With an
-applicable token ceiling, that blocks further chargeable work for the UTC day.
+starts, an error without usage data is recorded as unknown usage. It adds
+nothing to the daily total and does not block further work. The daily total
+counts only usage the provider reported, so calls still open can take it over
+the limit, and a provider that never reports usage is not limited.
 
 Storage usage includes retained run outputs and admitted output/stage reservations,
 as well as uploaded blobs, across the identity's sessions. The container ceiling

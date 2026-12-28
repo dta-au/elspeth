@@ -34,7 +34,7 @@ from starlette.applications import Starlette
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.blobs import BlobRecord
-from elspeth.contracts.chargeable_admission import AdmissionRefusalReason, ChargeableAdmissionRefused
+from elspeth.contracts.chargeable_admission import ChargeableAdmissionRefused
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
@@ -949,7 +949,7 @@ async def _handle_composer_chargeable_refusal(
     required_audit: bool = False,
     required_work: RequiredWorkCoordinator | None = None,
 ) -> HTTPException:
-    """Keep unknown token usage distinct from a failed provider dispatch."""
+    """Persist prior calls and report the admission policy refusal."""
     llm_calls = _llm_calls_from_exception(exc)
     if llm_calls:
         await _persist_llm_calls(
@@ -961,28 +961,6 @@ async def _handle_composer_chargeable_refusal(
             required_audit=required_audit,
             required_work=required_work,
             session_operation_context=session_operation_context,
-        )
-    if exc.decision.refusal_reason is AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE:
-        guidance = "Ask an administrator to reconcile token accounting before retrying."
-        if progress_sink is not None:
-            await _publish_progress(
-                progress_sink,
-                event=ComposerProgressEvent(
-                    phase="failed",
-                    headline="Token accounting is unavailable for this request.",
-                    evidence=("A new provider attempt could not be admitted.",),
-                    likely_next=guidance,
-                    reason="accounting_unavailable",
-                ),
-            )
-        return HTTPException(
-            status_code=503,
-            detail={
-                "error_type": "composer_admission_refused",
-                "failure_code": "token_accounting_unavailable",
-                "detail": "Token accounting is unavailable, so a new model call cannot start. Ask an administrator to reconcile usage before retrying.",
-                "guidance": guidance,
-            },
         )
     if progress_sink is not None:
         await _publish_progress(
