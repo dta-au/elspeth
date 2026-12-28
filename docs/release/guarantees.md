@@ -13,6 +13,8 @@
 
 This document defines the promises ELSPETH makes to its users and to anyone evaluating the audit trail. These are not aspirational features — they are assurance guarantees that the system must uphold. A violation of any clause here is a release-blocking bug.
 
+**Known exceptions in 0.8.21:** This document is the standard ELSPETH is held to. Release 0.8.21 does not yet meet every promise in full. The known exceptions are tracked as bugs, and the promises stay in force until the code meets them.
+
 This document is **not** a roadmap, a feature list, or a marketing surface. For
 the inventory of what has shipped, see the root [`CHANGELOG.md`](../../CHANGELOG.md).
 For the high-level capability and assurance posture, see
@@ -43,10 +45,10 @@ This is not optional. This is not best-effort. This is the reason ELSPETH exists
 
 | Component | Guarantee |
 |-----------|-----------|
-| Source row | Source data hash and the recorded data when available |
+| Source row | Original data as received, with hash |
 | Transform chain | Every transform that touched this data |
 | Input/output hashes | Cryptographic proof of data at each boundary |
-| External calls | Call records for this token’s node states, with hashes and available payload references |
+| External calls | Full request/response for LLM/HTTP calls |
 | Routing decisions | Why data went where it went |
 | Terminal state | Final disposition (completed, routed, failed, etc.) |
 
@@ -104,9 +106,16 @@ This is not optional. This is not best-effort. This is the reason ELSPETH exists
 
 ### 1.4 Payload Retention
 
-**Promise:** A missing file leaves its recorded hash available.
+**Promise:** Hashes survive payload deletion.
+
+When a stored payload is no longer there:
+- Metadata remains (who, what, when)
+- Hashes remain (integrity verification)
+- `explain()` reports "payload no longer available"
+- Audit trail integrity preserved
 
 Row and call readers report `missing` when a referenced file is absent.
+**Not yet met in 0.8.21:** `explain()` says that the content is not available, but not why.
 Replay requires the original content. See [payload storage and capacity](../runbooks/database-maintenance.md#payload-retention).
 
 ---
@@ -166,9 +175,10 @@ When a row forks to parallel paths:
 
 **Promise:** Invalid source data doesn't crash the pipeline.
 
-- Invalid rows routed to quarantine or discarded as configured
-- Validation failure recorded in either case
-- Valid rows continue processing while the source remains readable
+- Malformed rows quarantined, or left out where the pipeline is set to `discard`; the validation failure is recorded in either case
+- Original data preserved in quarantine
+- Valid rows continue processing
+- Quarantine reason recorded
 - If parsing stops early, the run reports the source and reason
 
 ### 3.2 Schema Contracts
@@ -195,16 +205,17 @@ When a row forks to parallel paths:
 
 ### 4.1 Call Recording
 
-**Promise:** Landscape records call evidence. A missing file, a hash-only
+**Promise:** External calls are fully recorded. A missing file, a hash-only
 record and a call with no recorded response have distinct states.
 
 | Recorded | Details |
 |----------|---------|
-| Request | Request hash and a reference when the body is stored |
-| Response | Response hash when recorded and a reference when the body is stored |
+| Request | Full payload, hash, timestamp |
+| Response | Full payload, hash, timestamp |
 | Latency | Provider time in milliseconds, null when unmeasured |
 | Limiter wait | Time acquiring capacity in milliseconds, null when unmeasured |
-| Status | `success` or `error` |
+| Status | `success` or `error`, with the HTTP status code or error type |
+| Provider | Service identifier |
 | Call type | Kind of external call |
 
 ### 4.2 Rate Limiting
@@ -223,10 +234,12 @@ LLM plugins include built-in rate limiting:
 
 ### 5.1 Checkpoint Recovery
 
-**Promise:** Interrupted runs can resume when the source, checkpoint and output evidence permit it.
+**Promise:** Interrupted runs can resume.
+
+**Not yet met in 0.8.21:** some sources and outputs cannot continue an interrupted run, and it has to be started again.
 
 - Checkpoints created at processing boundaries
-- `elspeth resume <run_id> --execute` processes the rows that are not finished
+- `elspeth resume <run_id> --execute` continues from the last checkpoint and processes the rows that are not finished
 - A web server continues the running runs that a web server started;
   `elspeth resume` takes such a run only after it has ended
 - Already-processed rows not reprocessed
@@ -234,7 +247,14 @@ LLM plugins include built-in rate limiting:
 
 ### 5.2 Idempotent Sinks
 
-**Promise:** Recovery checks the recorded output operation against the target before repeating an uncertain write. If the result remains unknown, publication stops.
+**Promise:** Sinks can be safely re-run.
+
+- Idempotency keys provided to sinks
+- Same key = same operation (for idempotent sinks)
+- Non-idempotent sinks explicitly flagged
+- Recovery checks the recorded output operation against the target before repeating an uncertain write. If the result remains unknown, publication stops.
+
+**Not yet met in 0.8.21:** a new run of the same pipeline is a new operation and writes its output again, and some outputs do not support recovery.
 
 ---
 
@@ -412,8 +432,11 @@ If this test fails for any output that ELSPETH produced, the contract is broken.
 > (`src/elspeth/web/auth/claims.py:65-107`).
 >
 > **§11.4 — role checks in 0.8.21.** Token issuance requires an active
-> identity (`src/elspeth/web/auth/sso.py:1298`). Identity administration
-> requires a live deployment-wide `admin` grant, with one delegated action:
+> identity (`src/elspeth/web/auth/sso.py:1298`): `pending` and `disabled` are
+> refused, and an unrecognised state is a refusal rather than a pass. Identity
+> administration requires a live deployment-wide `admin` grant, checked against
+> the store per request and again inside every mutation's transaction, with one
+> delegated action:
 > an approver can appoint a curator for a direct report under workflow
 > governance (`src/elspeth/web/auth/identity_admin_routes.py:667-706`).
 > The `user`, `approver`, `reviewer` and `curator` roles govern pipeline
@@ -449,7 +472,7 @@ optional group-claim assertion no longer exist.
 
 **Promise:** Failed authentication attempts produce an audit record, not a silent rejection.
 
-- Local login records an unknown username or a wrong password as `invalid_credentials`
+- The audit trail distinguishes "principal not recognised" from "principal recognised but credentials rejected"
 - Repeated failures against the same principal are recorded in sequence
 
 ### 11.4 Authentication Is Not Authorisation
@@ -466,17 +489,17 @@ optional group-claim assertion no longer exist.
 
 - Configuration files contain `${VAULT_NAME}` references, not literal secret values
 - A pipeline configuration containing a literal credential is a contract violation (P0 bug)
-- By default the audit configuration records fingerprints for recognised secret fields. The development option to store raw values is outside this guarantee.
+- Audit trail records the *reference*, never the *value*
 
 ### 12.2 Resolution Is Audited
 
-**Promise:** At run start, ELSPETH records successful Key Vault mappings in `secret_resolutions`. Loading from the environment creates no resolution rows.
+**Promise:** Every secret resolution writes a record to the `secret_resolutions` audit table.
 
 | Recorded | Detail |
 |----------|--------|
-| Vault source | Azure Key Vault URL and target environment variable |
+| Vault source | Azure Key Vault URL or environment-variable namespace |
 | Secret name | The reference key used to look up the secret |
-| Resolution timestamp | When the lookup began |
+| Resolution timestamp | When the secret was retrieved |
 | HMAC fingerprint | Keyed hash of the resolved value (NOT the value itself) |
 | Latency | Resolution time in milliseconds |
 
@@ -487,7 +510,7 @@ The HMAC fingerprint allows an auditor to verify that the same value was used ac
 **Promise:** A secret that cannot be resolved is a fatal error, not a silent default.
 
 - Missing secret → run fails with clear error pointing at the unresolved reference
-- Vault-access failure → settings loading stops before the run starts
+- Vault-access failure → run fails; audit record captures the vault-source and failure mode
 - The run does not proceed with a fallback or empty value
 
 ---
@@ -562,7 +585,8 @@ This is the audit-primacy rule from §7 applied to the session subsystem: a muta
 **Promise:** Sources are iterated one at a time, in configuration declaration order.
 
 - With the same source emissions in the same order, declaration order fixes the global ingest order
-- A later source's rows are not admitted until the previous source has finished or been cut short
+- A later source's rows are not admitted until the previous source is exhausted
+  **Not yet met in 0.8.21:** when a source is cut short, the next source still starts.
 - This is a deliberate design property, not a limitation pending removal; concurrent source iteration would require a new architecture decision (ADR-025, ADR-026)
 
 ### 15.3 Per-Source Schema Contracts
