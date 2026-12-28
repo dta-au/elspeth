@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from itertools import batched, groupby
@@ -172,15 +172,21 @@ class SinkPayloads:
         token: CoordinationToken,
         request: SinkEffectReservationRequest,
         *,
-        existing: frozenset[str],
+        existing: Collection[SinkMemberPayload],
     ) -> SinkPayloads | None:
         writer = _writer(db, store, token)
         if writer is None:
             return None
         rows = {member.payload_hash: member.row for member in request.members}
+        if existing:
+            # A retry must first prove its own sites, even if another RUN
+            # registered the same bytes. The reservation rechecks under lock.
+            with db.read_only_connection() as conn:
+                cls(writer, frozenset(rows), ()).publish_on(conn, tuple(existing), prior=True)
+        published = {member.digest for member in existing}
         supplied: list[PayloadUse] = []
         for page in batched(rows, 100, strict=False):
-            content = {digest: canonical_json(deep_thaw(rows[digest])).encode("utf-8") for digest in page if digest not in existing}
+            content = {digest: canonical_json(deep_thaw(rows[digest])).encode("utf-8") for digest in page if digest not in published}
             supplied.extend(writer.verify(page, content=content))
         return cls(writer, frozenset(rows), tuple(supplied))
 

@@ -17,16 +17,16 @@ def _source_on(conn: Connection, binding: PayloadBinding, run_id: str) -> None:
     from elspeth.core.payload_ledger.admission import load_admission_on
 
     r = runs.c
-    source = load_admission_on(conn, binding, run_id)
-    if (
-        source.mode != PayloadRunMode.RUNNABLE
-        or conn.scalar(select(r.run_id).where(r.run_id == run_id, r.completed_at.is_not(None), r.status.in_(_SOURCE_STATUSES))) is None
-    ):
-        raise PayloadAdmissionError("Expected a completed source RUN")
+    mode = select(r.payload_mode).where(r.run_id == run_id, r.completed_at.is_not(None), r.status.in_(_SOURCE_STATUSES))
+    if conn.scalar(mode) != PayloadRunMode.RUNNABLE:
+        raise PayloadAdmissionError("Replay and verification require a completed source RUN with stored payloads")
+    load_admission_on(conn, binding, run_id)
 
 
 def inherit_on(conn: Connection, binding: PayloadBinding, run_id: str, parent: str, *, existing: bool) -> None:
-    _source_on(conn, binding, parent)
+    # New admissions check the parent before inserting the child header.
+    if existing:
+        _source_on(conn, binding, parent)
     u = uses.c
     content = select(u.digest).distinct().where(u.namespace == binding.namespace, u.owner_kind == "RUN", u.purpose == "CONTENT")
     source = content.where(u.owner_id == parent)

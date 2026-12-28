@@ -45,7 +45,7 @@ def recorded_on(conn: Connection, wanted: Collection[PayloadUse]) -> set[Payload
     }
 
 
-def write_uses_on(conn: Connection, facts: Iterable[PayloadUse]) -> None:
+def write_uses_on(conn: Connection, facts: Iterable[PayloadUse], *, new_run: bool = False) -> None:
     """Write under the caller's fence. Only exact duplicates may be skipped."""
     options = conn.get_execution_options()
     if not conn.in_transaction() or conn.invalidated or WRITE_INTENT_OPTION not in options or options[WRITE_INTENT_OPTION] is not True:
@@ -53,7 +53,13 @@ def write_uses_on(conn: Connection, facts: Iterable[PayloadUse]) -> None:
     wanted = set(facts)
     if not wanted:
         return
-    if conn.dialect.name == "postgresql":
+    if new_run:
+        # A fresh header has no prior uses. Check the actual inserted rows
+        # before inheritance can supply any of the same digests.
+        written = conn.execute(uses.insert().returning(uses), [fact._asdict() for fact in sorted(wanted)])
+        if {PayloadUse(*row) for row in written} != wanted:
+            raise AuditIntegrityError("RUN admission did not record its exact input evidence")
+    elif conn.dialect.name == "postgresql":
         stmt = pg_insert(uses).on_conflict_do_nothing(index_elements=list(uses.primary_key.columns))
         conn.execute(stmt, [fact._asdict() for fact in sorted(wanted)])
     else:

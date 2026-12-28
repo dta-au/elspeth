@@ -552,5 +552,5 @@ class SchedulerPayloads:
             self.existing_on(conn, (work_item,), prepared=facts)
         else:
             settled_on(conn, self.store, row_id=image.row_id, prefix=prefix, manifest=image.manifest(self.store), recorded=facts)
-            settle_on(conn, self.store, {prefix: facts}, prior=False)
+            settle_on(conn, self.store, {prefix: facts}, prior=False, abort_owner=True)
         return image.evidence([(use.site, use.digest) for use in facts if use.site])

@@ -128,13 +128,26 @@ class LedgerStore:
         locked = conn.dialect.name == "postgresql"
         if locked:
             r = runs.c
-            conn.execute(select(r.run_id).where(r.run_id == self.authority.run_id).with_for_update()).one()
+            owner = self._locked_worker_run().scalar_subquery() if token is not None else self.authority.run_id
+            if conn.scalar(select(r.run_id).where(r.run_id == owner).with_for_update()) is None:
+                raise PayloadAuthorityError("Worker no longer owns this RUN")
             recheck_payload_binding(conn, self.binding)
         if not self._current_on(conn, binding_locked=locked):
             epoch = conn.scalar(select(seats.c.leader_epoch).where(seats.c.run_id == self.authority.run_id))
             if member is not None and self.authority.seat_epoch is not None and epoch is not None and epoch > self.authority.seat_epoch:
                 raise RunTakenOverError
             raise PayloadAuthorityError("Worker no longer owns this RUN")
+
+    def _locked_worker_run(self) -> Select[tuple[str]]:
+        # The run lock depends on this result, so PostgreSQL takes the
+        # worker lock first even when both locks share one statement.
+        w = workers.c
+        return (
+            select(w.run_id)
+            .where(w.run_id == self.authority.run_id, w.worker_id == self.authority.worker_id, w.role == "leader", w.status == "active")
+            .correlate(None)
+            .with_for_update()
+        )
 
     def _current_on(self, conn: Connection, *, binding_locked: bool = False) -> bool:
         return conn.scalar(self._current_query(conn, binding_locked=binding_locked)) == self.authority.run_id
@@ -209,8 +222,10 @@ class LedgerStore:
                 ).exists()
             )
         if not binding_locked and auth.token is not None and proofs_on(conn) is not None:
-            # The seat is already fenced. Hold the header and registration
-            # while the owner composes multiple payload writes.
+            # The owner already fenced the seat. Lock membership before
+            # sharing the header and registration across composed writes.
+            if conn.dialect.name == "postgresql":
+                live = live.where(r.run_id == self._locked_worker_run().scalar_subquery())
             live = live.with_for_update(read=True, of=(runs, payload_namespaces_table))
         return live
 

@@ -10,6 +10,7 @@ A row that no reader ever reaches is delivered.
 from __future__ import annotations
 
 from collections.abc import Callable, Collection, Iterable, Mapping
+from contextlib import nullcontext
 
 from sqlalchemy import Connection, select
 
@@ -56,7 +57,7 @@ def require_sites_on(conn: Connection, *, namespace: str, run_id: str, prefixes:
         raise AuditIntegrityError("Missing, changed or unexpected payload sites")
 
 
-def settle_on(conn: Connection, store: RunPayloadStore, page: Mapping[str, Uses], *, prior: bool) -> None:
+def settle_on(conn: Connection, store: RunPayloadStore, page: Mapping[str, Uses], *, prior: bool, abort_owner: bool = False) -> None:
     """Compare the complete set, including empty owners. Never repair a prior image."""
     facts = {fact for uses in page.values() for fact in uses}
     content = {use.digest for use in facts if use.site}
@@ -77,11 +78,22 @@ def settle_on(conn: Connection, store: RunPayloadStore, page: Mapping[str, Uses]
             store.require_read_authority_on(conn)
             if proofs is not None and store.authority.token is not None:
                 proofs[store] = (PROVEN_TABLES - {token_work_items_table}) | {run_attributions_table, operations_table}
-        write_uses_on(conn, facts)
-        supplied = {fact for fact in facts if not fact.site}
-        if supplied and recorded_on(conn, supplied) != supplied:
-            raise AuditIntegrityError("Missing Web supply evidence")
-    require_sites_on(conn, namespace=store.binding.namespace, run_id=store.run_id, prefixes=page.keys(), facts=facts)
+    # SQLite can retain earlier executemany rows after a failed insert.
+    # New source and queue owners must roll back with their evidence anyway.
+    sqlite_write = not prior and bool(facts) and conn.dialect.name == "sqlite"
+    rollback_owner = sqlite_write and abort_owner and not conn.in_nested_transaction()
+    try:
+        with conn.begin_nested() if sqlite_write and not rollback_owner else nullcontext():
+            if not prior:
+                write_uses_on(conn, facts)
+                supplied = {fact for fact in facts if not fact.site}
+                if supplied and recorded_on(conn, supplied) != supplied:
+                    raise AuditIntegrityError("Missing Web supply evidence")
+            require_sites_on(conn, namespace=store.binding.namespace, run_id=store.run_id, prefixes=page.keys(), facts=facts)
+    except BaseException:
+        if rollback_owner:
+            conn.rollback()
+        raise
 
 
 def require_direct_on(

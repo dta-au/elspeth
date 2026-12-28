@@ -31,7 +31,7 @@ from elspeth.core.landscape.schema import run_start_admissions_table as permits
 from elspeth.core.landscape.schema import run_workers_table as workers
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.binding import recheck_payload_binding
-from elspeth.core.payload_ledger.inheritance import inherit_on
+from elspeth.core.payload_ledger.inheritance import _source_on, inherit_on
 from elspeth.core.payload_ledger.provisioning import PARENT_NAMESPACE, require_ready_registration_on
 from elspeth.core.payload_ledger.uses import membership_uses, recorded_on, write_uses_on
 
@@ -175,7 +175,7 @@ def _check_header(
             web_run=web,
         )
         if not result.existing:
-            write_uses_on(conn, facts)
+            write_uses_on(conn, facts, new_run=True)
         elif recorded_on(conn, facts) != set(facts):
             raise PayloadAdmissionError("RUN admission lost its input evidence")
 
@@ -214,6 +214,8 @@ def admit_run_on(
     try:
         if existing:
             _check_header(conn, run_id, result, permit, admission)
+        elif isinstance(admission, RunPayloadAdmission) and admission.source_run_id is not None:
+            _source_on(conn, admission.binding, admission.source_run_id)
         yield result
         if _writer(conn) is not tx or conn.in_nested_transaction():
             raise PayloadAdmissionError("RUN admission lost its creating transaction")

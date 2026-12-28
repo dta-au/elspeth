@@ -197,7 +197,8 @@ def _canonical(
     collect: bool = False,
     max_bytes: int | None = None,
     durable: bool = False,
-    preinstall_shard: int | None = None,
+    initial_shard: int | None = None,
+    allow_absent: bool = False,
 ) -> bytes | None:
     """Bound shard and file reopens together, and return only one complete read.
 
@@ -210,17 +211,18 @@ def _canonical(
     while True:
         with ExitStack() as stack:
             try:
-                if preinstall_shard is None:
+                if initial_shard is None:
                     shard_fd = _open_entry(root_fd, key[:2], directory=True)
                     stack.enter_context(_owned_fd(shard_fd))
                     _check_directory(shard_fd)
                 else:
-                    shard_fd = preinstall_shard
+                    shard_fd = initial_shard
+                    initial_shard = None
                 try:
                     fd = _open_entry(shard_fd, key)
                 except FileNotFoundError:
                     # Only the initial name lookup can establish no orphan.
-                    if preinstall_shard is not None and budget.reopens == 0:
+                    if allow_absent:
                         return None
                     raise
                 stack.enter_context(_owned_fd(fd))
@@ -253,6 +255,7 @@ def _canonical(
                 # Discard the old bytes before collecting the replacement.
                 del result
                 budget.visibility = True
+        allow_absent = False
         budget.retry(failure)
 
 
@@ -294,17 +297,27 @@ def _write_temp(shard_fd: int, name: str, content: bytes) -> os.stat_result:
 def _install(root_fd: int, binding: PayloadBinding, key: str, content: bytes, policy: ReopenPolicy) -> None:
     with suppress(FileExistsError):
         os.mkdir(key[:2], 0o700, dir_fd=root_fd)
-    shard_fd = _open_entry(root_fd, key[:2], directory=True)
+    budget = _ReopenBudget(policy)
+    while True:
+        try:
+            shard_fd = _open_entry(root_fd, key[:2], directory=True)
+            break
+        except OSError as exc:
+            if exc.errno not in (errno.ENOENT, errno.ESTALE):
+                raise
+            try:
+                budget.retry(exc)
+            except _LookupMiss as miss:
+                raise PayloadUnavailableError("Cannot open the payload shard") from miss
     with _owned_fd(shard_fd):
         _check_directory(shard_fd)
-        budget = _ReopenBudget(policy)
         try:
             os.stat(key, dir_fd=shard_fd, follow_symlinks=False)
         except FileNotFoundError:
             pass
         else:
             try:
-                _canonical(root_fd, key, budget, durable=True)
+                _canonical(root_fd, key, budget, durable=True, initial_shard=shard_fd)
             except _LookupMiss as exc:
                 raise PayloadUnavailableError("Cannot verify the existing payload") from exc
             return
@@ -316,7 +329,7 @@ def _install(root_fd: int, binding: PayloadBinding, key: str, content: bytes, po
                 raise IntegrityError("Payload temp changed after writing")
             _verify_bytes(temp_fd, key)
             try:
-                _canonical(root_fd, key, budget, preinstall_shard=shard_fd)
+                _canonical(root_fd, key, budget, initial_shard=shard_fd, allow_absent=True)
             except _LookupMiss as exc:
                 raise PayloadUnavailableError("Cannot verify the existing payload") from exc
             _check_root(root_fd, binding)

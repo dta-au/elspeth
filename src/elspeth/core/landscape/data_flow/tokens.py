@@ -755,7 +755,7 @@ class RowTokenRepository:
                 is None
             ):
                 raise AuditIntegrityError("Stored source differs from its prepared identity")
-            settle_on(conn, store, {prefix: prepared.uses}, prior=False)
+            settle_on(conn, store, {prefix: prepared.uses}, prior=False, abort_owner=True)
         # Root tokens have an empty lineage_path — no frames rows needed
         # (_insert_lineage_frames no-ops on an empty frame sequence).
 
