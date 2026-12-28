@@ -470,7 +470,7 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
             copies = coverage.copied_fields
             plain_text = f" The control does not scan {_field_set(plain)}." if plain else ""
             copy_text = f" Copies of a protected field count too; scan {_field_set(copies)} as well." if copies else ""
-            alternative = "" if plain else ", or write the changed value into a new field"
+            alternative = "" if plain else ", or write a changed value into a new field"
             message += (
                 plain_text
                 + copy_text

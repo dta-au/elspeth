@@ -1503,7 +1503,7 @@ def test_content_safety_post_dominates_valid_coalesce_chain() -> None:
         _node("join", None, "branches", None, node_type="coalesce"),
         branches={"left": "left_done", "right": "right_done"},
         policy="require_all",
-        merge="nested",
+        merge="union",
     )
     state = _state(
         _llm(on_success="fanout_in"),
@@ -1658,33 +1658,54 @@ def test_content_safety_union_sees_protected_write_on_branch_before_model() -> N
     assert [finding.protected_fields for finding in findings] == [("full_answer",)]
 
 
-@pytest.mark.parametrize(
-    ("plugin", "options", "required"),
-    [
-        ("reference_join", {"output": {"answer": "ref['label']"}}, [("full_answer",)]),
-        ("field_mapper", {"mapping": {"draft": ["answer"]}}, [("full_answer",)]),
-        ("field_mapper", {"mapping": {"draft": "title"}}, []),
-        ("azure_prompt_shield", {"fields": ["question"]}, []),
-    ],
-)
-def test_content_safety_union_counts_a_peer_step_with_unknown_writes_as_a_writer(
-    plugin: str, options: dict[str, object], required: list[tuple[str, ...]]
-) -> None:
+def test_content_safety_union_requires_copy_when_peer_carries_the_field_from_the_source() -> None:
     state = _state(
         _node("fork", None, "llm_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("model_in", "peer_in")),
         _llm(input_stream="model_in", on_success="copy_in", response_field="answer"),
         _value_transform("copy", "copy_in", "copy_done", [{"target": "full_answer", "expression": "row['answer']"}]),
-        replace(_node("peer", plugin, "peer_in", "tidy_in"), options=options),
-        _node("tidy", "passthrough", "tidy_in", "peer_done"),
-        _coalesce("join", {"copy": "copy_done", "peer": "peer_done"}),
+        _coalesce("join", {"copy": "copy_done", "peer": "peer_in"}),
         _safety("safety", "join", "main", fields=("answer",)),
+    )
+
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+    assert [finding.protected_fields for finding in findings] == [("full_answer",)]
+
+
+@pytest.mark.parametrize(
+    ("after_join", "fields", "required"),
+    [
+        ([], ("answer",), [("left", "right")]),
+        ([], ("answer", "left", "right"), []),
+        (
+            [("tidy", "field_mapper", {"mapping": {"answer": "answer", "left.answer": "full"}, "select_only": True})],
+            ("answer",),
+            [("full",)],
+        ),
+    ],
+)
+def test_content_safety_nested_join_requires_the_branch_objects(
+    after_join: list[tuple[str, str, dict[str, object]]], fields: tuple[str, ...], required: list[tuple[str, ...]]
+) -> None:
+    steps = [
+        replace(_node(name, plugin, "read_done", "tidy_done"), options={"schema": {"mode": "observed"}, **options})
+        for name, plugin, options in after_join
+    ]
+    state = _state(
+        _llm(on_success="fork_in", response_field="answer"),
+        _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("left_in", "right_in")),
+        _node("left_step", "passthrough", "left_in", "left_done"),
+        _value_transform("right_step", "right_in", "right_done", [{"target": "answer", "expression": "'short'"}]),
+        _coalesce("join", {"left": "left_done", "right": "right_done"}, merge="nested"),
+        _value_transform("read", "join", "read_done", [{"target": "answer", "expression": "row['right']['answer']"}]),
+        *steps,
+        _safety("safety", "tidy_done" if steps else "read_done", "main", fields=fields),
     )
 
     findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
     assert [finding.protected_fields for finding in findings] == required
 
 
-def test_content_safety_union_with_copy_and_no_protected_write_stays_covered() -> None:
+def test_content_safety_union_requires_copy_when_no_step_writes_the_protected_field() -> None:
     state = _state(
         _llm(on_success="fork_in", response_field="answer"),
         _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("copy_in", "peer_in")),
@@ -1694,7 +1715,8 @@ def test_content_safety_union_with_copy_and_no_protected_write_stays_covered() -
         _safety("safety", "join", "main", fields=("answer",)),
     )
 
-    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+    assert [finding.protected_fields for finding in findings] == [("full_answer",)]
 
 
 def test_content_safety_union_with_protected_write_and_no_copy_stays_covered() -> None:

@@ -483,6 +483,10 @@ step. Check each queue input and every output that receives model answers.
   required output control omits an earlier copy that still carries the answer.
   Cover the named copy too (or use `fields: all`), or write the changed value
   into a new field so the protected answer reaches the control unchanged.
+  When branches are joined into one row, cover every copy made before the join,
+  changed or not. After a join with `merge: nested`, use `fields: all`; for a
+  control without it, lift the texts into fields and drop the branch objects
+  with a `field_mapper` that has `select_only: true`.
 Complete open reviews before execution or library publication. Check the
 fields, queries, lookup data, images and answer format on prompt cards.
 Changes to these, term definitions or upstream paths can reopen decisions.
