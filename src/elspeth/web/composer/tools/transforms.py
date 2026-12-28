@@ -1720,11 +1720,12 @@ def _execute_splice_transform(
         updated = state
         if "description" in node_args.model_fields_set and replay_node.description != existing.description:
             updated = state.with_node(replace(existing, description=replay_node.description))
+        already_applied = updated is state
         return _mutation_result(
             updated,
             (predecessor_id, node_args.id, successor_id),
             data={
-                "already_applied": updated is state,
+                "already_applied": already_applied,
                 "predecessor_id": predecessor_id,
                 "successor_id": successor_id,
                 "inserted_node_id": node_args.id,

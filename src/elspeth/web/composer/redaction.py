@@ -3669,8 +3669,8 @@ _INSPECT_SOURCE_REASON = HandlesNoSensitiveDataReason(
         "structural facts; the schema and redaction allowlist reject or strip any other keys."
     ),
     why_responses_safe=(
-        "SourceInspectionFacts reports observed headers, inferred types, URL candidates and warnings. "
-        "CSV headers can include first-record values on headerless files."
+        "SourceInspectionFacts reports structural facts: the column names that the file states, "
+        "inferred types, URL candidates and warnings."
     ),
 )
 

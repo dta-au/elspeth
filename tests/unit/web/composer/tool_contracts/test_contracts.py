@@ -21,6 +21,39 @@ from filelock import FileLock
 from mcp.types import JSONRPCResponse
 from pydantic import ValidationError
 from scripts.cicd.composer_teaching import teaching_blocks
+
+from elspeth.composer_mcp import server
+from elspeth.composer_mcp.audit import events_sidecar_path
+from elspeth.composer_mcp.session import SessionManager
+from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.core.canonical import stable_hash
+from elspeth.core.config import LandscapeSettings
+from elspeth.web.catalog.knob_schema import lower_model_to_knob_schema
+from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.catalog.schemas import PluginKind
+from elspeth.web.catalog.service import CatalogServiceImpl
+from elspeth.web.composer import audit, pipeline_planner, planner_authoring_aids, tool_batch
+from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
+from elspeth.web.composer.pipeline_planner import PlannerOriginatingMessage
+from elspeth.web.composer.planner_authoring_aids import discovery_digest
+from elspeth.web.composer.planning_application import PlanningApplication
+from elspeth.web.composer.prompts import build_system_prompt
+from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.received_arguments import ReceivedToolArguments
+from elspeth.web.composer.service import ComposerServiceImpl
+from elspeth.web.composer.state import CompositionState, EdgeSpec
+from elspeth.web.composer.tools import _dispatch, generation
+from elspeth.web.composer.tools._common import ToolContext, ToolResult
+from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
+from elspeth.web.composer.tools.discovery import is_cacheable_discovery_tool, is_discovery_tool
+from elspeth.web.composer.tools.wire_projection import wire_tool_definitions
+from elspeth.web.execution.schemas import ValidationResult
+from elspeth.web.plugin_policy.availability import build_plugin_snapshot
+from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
+from elspeth.web.plugin_policy.models import PluginAvailability, PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
+from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.helpers.proposal_admission import staged_admission
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
@@ -55,39 +88,6 @@ from tests.unit.web.composer.tool_dictionary.surfaces import (
 )
 from tests.unit.web.conftest import _make_session
 from tests.unit.web.plugin_policy import test_availability as policy
-
-from elspeth.composer_mcp import server
-from elspeth.composer_mcp.audit import events_sidecar_path
-from elspeth.composer_mcp.session import SessionManager
-from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
-from elspeth.contracts.freeze import deep_thaw
-from elspeth.core.canonical import stable_hash
-from elspeth.core.config import LandscapeSettings
-from elspeth.web.catalog.knob_schema import lower_model_to_knob_schema
-from elspeth.web.catalog.policy_view import PolicyCatalogView
-from elspeth.web.catalog.schemas import PluginKind
-from elspeth.web.catalog.service import CatalogServiceImpl
-from elspeth.web.composer import audit, pipeline_planner, planner_authoring_aids, tool_batch
-from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
-from elspeth.web.composer.pipeline_planner import PlannerOriginatingMessage
-from elspeth.web.composer.planner_authoring_aids import discovery_digest
-from elspeth.web.composer.planning_application import PlanningApplication
-from elspeth.web.composer.prompts import build_system_prompt
-from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.received_arguments import ReceivedToolArguments
-from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.state import CompositionState, EdgeSpec
-from elspeth.web.composer.tools import _dispatch, generation
-from elspeth.web.composer.tools._common import ToolContext, ToolResult
-from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
-from elspeth.web.composer.tools.discovery import is_cacheable_discovery_tool, is_discovery_tool
-from elspeth.web.composer.tools.wire_projection import wire_tool_definitions
-from elspeth.web.execution.schemas import ValidationResult
-from elspeth.web.plugin_policy.availability import build_plugin_snapshot
-from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
-from elspeth.web.plugin_policy.models import PluginAvailability, PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
-from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 
 HERE = Path(__file__).parent
 GRAMMAR = "get_expression_grammar"

@@ -322,7 +322,7 @@ def test_unfinished_entries_write_only_the_required_fields() -> None:
         nodes=(
             _node("inbound", "queue", input="inbound"),
             _node("clean", "transform", on_error="discard"),
-            _node("split", "gate", condition="True", routes={"true": "a", "false": "b"}),
+            _node("split", "gate", condition="True", routes={"true": "a", "false": "b"}, on_error="discard"),
             _node("ordered", "row_union", branches={"left": "a", "right": "b"}),
             _node("batch", "aggregation", on_error="discard"),
             _node("joined", "coalesce", branches=("a", "b")),
@@ -359,7 +359,7 @@ def test_document_text_is_exact() -> None:
 
 
 def test_an_empty_fork_list_is_written_for_the_engine_to_refuse() -> None:
-    gate = _node("split", "gate", condition="True", routes={"true": "a", "false": "b"}, fork_to=())
+    gate = _node("split", "gate", condition="True", routes={"true": "a", "false": "b"}, on_error="discard", fork_to=())
     state = replace(_largest_state(), nodes=(gate,))
     assert generate_pipeline_dict(state)["gates"][0]["fork_to"] == []
 

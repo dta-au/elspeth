@@ -31,13 +31,13 @@ const READ_ONLY_TOOL_CALL_DESCRIPTIONS: Record<string, string> = {
   get_pipeline_state:
     "Reads the current pipeline state being composed in this session.",
   inspect_prompt_targets:
-    "Lists editable prompt targets, their lengths and hashes.",
+    "Lists the prompts that can be edited, with their length but not their text.",
   get_audit_info:
     "Explains how pipeline runs are audited and who configures audit exports.",
   get_expression_grammar:
     "Looks up the expression-language grammar used by routing and templating.",
   diff_pipeline:
-    "Compares pipeline components and metadata with a baseline. Order can differ.",
+    "Shows what changed in the pipeline since an earlier state.",
   preview_pipeline:
     "Builds the pipeline in memory to check for errors before applying.",
   explain_validation_error:
@@ -47,12 +47,12 @@ const READ_ONLY_TOOL_CALL_DESCRIPTIONS: Record<string, string> = {
   read_attachment: "Reads a session attachment's complete text for inspection.",
   get_blob_metadata: "Looks up a session file's name, size, and status.",
   inspect_source:
-    "Reports the sample size and any field names and type hints found in a file.",
-  list_blobs: "Lists a page of uploaded or created session files.",
+    "Reads the start of a file to find its columns and their likely types.",
+  list_blobs: "Lists files that were uploaded or created in this session.",
   list_composer_blobs:
-    "Lists a page of ready files, including binary files.",
+    "Lists files of this session that are ready to use.",
   list_secret_refs:
-    "Lists credential reference details and inventory availability, never values.",
+    "Lists credentials by name and whether they are available, never their values.",
   validate_secret_ref:
     "Checks that a credential reference exists and is accessible.",
 };
@@ -100,7 +100,7 @@ const MUTATING_TOOL_CALL_DESCRIPTIONS: Record<string, string> = {
   wire_secret_ref:
     "Places a credential reference in the pipeline configuration, resolved at run time.",
   request_interpretation_review:
-    "Submits a planner assumption for review using your session preferences.",
+    "Records an assumption the planner made, so that it can be reviewed.",
 };
 
 export const TOOL_CALL_DESCRIPTIONS: Record<string, string> = {

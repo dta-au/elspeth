@@ -196,7 +196,7 @@
        5,
        null
       ],
-      "answer": "Refusing stale save for aaaaaaaaaaaa. Reload the session before saving.",
+      "answer": "Refusing stale save for aaaaaaaaaaaa: both copies are version 5 but their contents differ. Reload the session before saving.",
       "receipt": {
        "owner": "aaaaaaaaaaaa",
        "args": {

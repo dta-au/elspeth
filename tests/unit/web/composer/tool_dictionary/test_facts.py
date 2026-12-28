@@ -189,9 +189,9 @@ def test_session_facts_follow_the_live_arguments_and_typed_answers(live: Registr
     answers = {
         "new_session": "success data data/name data/session_id state",
         "save_session": "success data? data/session_id state? error? code? requested_session_id? active_session_id?",
-        "load_session": "success data? data/session_id error? state",
-        "delete_session": "success data? data/session_id error? state",
-        "list_sessions": "success data data/sessions data/sessions/*/session_id data/sessions/*/name data/sessions/*/version state",
+        "load_session": "success data? data/session_id error? state?",
+        "delete_session": "success data? data/session_id error?",
+        "list_sessions": "success data data/sessions data/sessions/*/session_id data/sessions/*/name data/sessions/*/version",
         "generate_yaml": "success data? error? validation? state",
     }
     assert {d["name"] for d in SESSION_TOOL_DEFS} == answers.keys()
@@ -204,8 +204,8 @@ def test_session_facts_follow_the_live_arguments_and_typed_answers(live: Registr
             for path, value in answer.items()
             if len(path) == 1 or path[0] == "data"
         }
-        assert keys == set(answers[name].split())
-        assert ("state", "nodes") in answer
+        assert keys == set(answers[name].split()), name
+        assert (("state", "nodes") in answer) is (name not in {"delete_session", "list_sessions"})
         assert (("validation", "errors", "*", "message") in answer) is (name == "generate_yaml")
 
 

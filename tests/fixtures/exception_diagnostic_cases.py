@@ -116,6 +116,13 @@ def _exercise_stage_of_a_stopped_start() -> None:
             assert (text in message) == (other == stage), f"diagnostic fragment of {other} in the message of {stage}"
 
 
+def _exercise_stopped_model_check() -> None:
+    stopped = errors.ModelCheckStopped(0, "fixed-run")
+    assert isinstance(stopped, errors.GracefulShutdownError)
+    assert (stopped.run_id, stopped.rows_processed) == ("fixed-run", 0)
+    assert str(stopped) == "The model service did not answer the start-up check before the run was stopped."
+
+
 def _exercise_join_not_ready_inherited() -> None:
     try:
         raise errors.JoinNotReadyError("fixed-run", "graph registration is pending")
@@ -486,6 +493,13 @@ DIAGNOSTIC_CASES = (
         "message",
         "The message names the stage, and with it what the stopped start or takeover left behind.",
         _exercise_stage_of_a_stopped_start,
+    ),
+    DiagnosticCase(
+        errors.ModelCheckStopped,
+        frozenset(),
+        "inherited",
+        "The shutdown carries the run ID and zero processed rows. Its message identifies the stopped model check.",
+        _exercise_stopped_model_check,
     ),
     *_text_cases(errors.GracefulShutdownError, {"rows_processed": 7, "run_id": "fixed-run"}, "run_id"),
     DiagnosticCase(

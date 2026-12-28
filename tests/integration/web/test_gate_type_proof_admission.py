@@ -224,11 +224,13 @@ async def test_validate_and_execute_block_observed_numeric_gate_before_run_creat
         runs = await app.state.session_service.list_runs_for_session(session_id)
 
     validation = validation_response.json()
+    *prior_checks, proof = validation["checks"]
+    assert len(prior_checks) == 22 and all(check["passed"] for check in prior_checks), validation
     observed = (
         validation_response.status_code,
         validation["is_valid"],
-        validation["checks"][23]["name"],
-        validation["checks"][23]["passed"],
+        proof["name"],
+        proof["passed"],
         execution_response.status_code,
         len(runs),
     )

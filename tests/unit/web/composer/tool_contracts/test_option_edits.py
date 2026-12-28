@@ -10,6 +10,24 @@ from uuid import UUID, uuid5
 
 import pytest
 from sqlalchemy import select
+
+from elspeth.composer_mcp import server
+from elspeth.composer_mcp.session import SessionManager
+from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.composer._compose_loop_carriers import _DispatchOutcome
+from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
+from elspeth.web.composer.prompts import build_system_prompt
+from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.recovery_controls import recovery_tool_definitions
+from elspeth.web.composer.service import ComposerServiceImpl
+from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec
+from elspeth.web.composer.tools import _dispatch
+from elspeth.web.composer.tools._common import ToolContext
+from elspeth.web.composer.tools.wire_projection import wire_tool_definitions
+from elspeth.web.sessions import models
+from elspeth.web.sessions.converters import state_from_record
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.tool_calls import execute_tool, open_call
@@ -32,24 +50,6 @@ from tests.unit.web.sessions.routes.composer import test_decision_cards_follow_t
 from tests.unit.web.sessions.routes.composer import test_model_recovery_decisions as recovery
 from tests.unit.web.sessions.routes.composer.test_automatic_decisions_in_a_turn import _message
 from tests.unit.web.sessions.routes.composer.test_decisions_stay_known_to_the_session import _gate_session, _waits_for
-
-from elspeth.composer_mcp import server
-from elspeth.composer_mcp.session import SessionManager
-from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
-from elspeth.contracts.freeze import deep_thaw
-from elspeth.web.composer._compose_loop_carriers import _DispatchOutcome
-from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
-from elspeth.web.composer.prompts import build_system_prompt
-from elspeth.web.composer.protocol import ToolArgumentError
-from elspeth.web.composer.recovery_controls import recovery_tool_definitions
-from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec
-from elspeth.web.composer.tools import _dispatch
-from elspeth.web.composer.tools._common import ToolContext
-from elspeth.web.composer.tools.wire_projection import wire_tool_definitions
-from elspeth.web.sessions import models
-from elspeth.web.sessions.converters import state_from_record
 
 live = edit.live
 SOURCE, NODE, OUTPUT = "patch_source_options", "patch_node_options", "patch_output_options"

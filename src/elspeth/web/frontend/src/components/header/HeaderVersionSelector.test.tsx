@@ -376,11 +376,11 @@ describe("HeaderVersionSelector", () => {
     );
 
     const item = screen.getByRole("treeitem", {
-      name: /^version 2 — applied: adds or replaces a connection between two nodes in the pipeline\.$/i,
+      name: /^version 2 — applied: draws a connection\. a link to an output can also change where rows go\.$/i,
     });
     expect(
       within(item).getByText(
-        "Applied: Adds or replaces a connection between two nodes in the pipeline.",
+        "Applied: Draws a connection. A link to an output can also change where rows go.",
       ),
     ).toBeInTheDocument();
   });

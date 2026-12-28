@@ -551,8 +551,8 @@ still pending: the call is refused because the saved pipeline does not hold
 them yet. On acceptance, some cards may be delayed or unavailable. Opt-out can resolve reviews automatically.
 While a proposal is pending, do not stage another: tell the user to accept or
 reject it, and stop. If the saved pipeline changed after the proposal was made
-(a resolved review counts), a conflict at acceptance rejects the proposal.
-Reload and propose again.
+(a resolved review counts), accepting is refused: ask the user to reject it, then
+propose again.
 When describing a proposal, name the source whose options change, any changed
 edge label and any removed edge. Describe a coalesce by its branches. Its
 `input` and `on_error` fields do not appear in the generated pipeline.

@@ -15,6 +15,22 @@ from uuid import UUID, uuid4, uuid5
 import pytest
 from scripts.cicd.composer_teaching import teaching_blocks
 from sqlalchemy import select
+
+from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.core.canonical import stable_hash
+from elspeth.web.blobs.service import BlobServiceImpl
+from elspeth.web.composer import advisor_abandonment, turn_effects
+from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
+from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
+from elspeth.web.composer.redaction import redact_tool_call_arguments
+from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
+from elspeth.web.composer.service import ComposerServiceImpl
+from elspeth.web.composer.tools import reports
+from elspeth.web.interpretation_state import pending_execution_interpretation_sites
+from elspeth.web.sessions import composer_turn, models
+from elspeth.web.sessions.composer_operations import ComposerOperationAssistantWrite, ComposerOperationRunning
+from elspeth.web.sessions.graph_recovery import GraphRecoveryAdmission, checkpoint_data
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.helpers.proposal_admission import staged_admission
 from tests.helpers.session_fences import acquire_compose_context
@@ -35,22 +51,6 @@ from tests.unit.web.composer.tool_dictionary import session_store as store
 from tests.unit.web.composer.tool_dictionary import web_cases as web
 from tests.unit.web.coordination import test_graph_recovery_persistence as recovery
 from tests.unit.web.sessions import test_composer_proposals as proposals
-
-from elspeth.contracts.composer_interpretation import InterpretationKind
-from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.core.canonical import stable_hash
-from elspeth.web.blobs.service import BlobServiceImpl
-from elspeth.web.composer import advisor_abandonment, turn_effects
-from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
-from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
-from elspeth.web.composer.redaction import redact_tool_call_arguments
-from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.tools import reports
-from elspeth.web.interpretation_state import pending_execution_interpretation_sites
-from elspeth.web.sessions import composer_turn, models
-from elspeth.web.sessions.composer_operations import ComposerOperationAssistantWrite, ComposerOperationRunning
-from elspeth.web.sessions.graph_recovery import GraphRecoveryAdmission, checkpoint_data
 
 REPORT = "report_composer_bug"
 REVIEW = "request_interpretation_review"

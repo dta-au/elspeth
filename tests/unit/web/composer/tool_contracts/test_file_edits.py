@@ -17,29 +17,11 @@ from uuid import UUID
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
-from tests.fixtures.factories import make_source_context
-from tests.helpers.composer_effect_origins import composer_origin, effect_binder
-from tests.helpers.session_fences import acquire_compose_context
-from tests.helpers.tool_calls import SESSION_SCOPE, begin_dispatch, execute_tool
-from tests.unit.web.composer import test_blob_inline_tools as inline
-from tests.unit.web.composer import test_taught_tool_facts as facts
-from tests.unit.web.composer import test_wire_ref_review_reconciliation as reviews
-from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _make_llm_response
-from tests.unit.web.composer.conftest import _make_settings
-from tests.unit.web.composer.test_compose_loop_wire_decode import _settings_for
-from tests.unit.web.composer.test_source_rebind_keeps_description import _execute
-from tests.unit.web.composer.tool_contracts import test_contracts as read
-from tests.unit.web.composer.tool_contracts import test_edits as edits
-from tests.unit.web.composer.tool_contracts.test_contracts import Row
-from tests.unit.web.composer.tool_dictionary import blocks, reference_sentences, snapshot
-from tests.unit.web.composer.tool_dictionary import session_store as store
-from tests.unit.web.composer.tool_dictionary import web_cases as web
-from tests.unit.web.sessions import test_routes as routes
 
 from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem
+from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem, WebSecretResolver
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.plugins.sources.blob_rows import BlobRowsSource
@@ -61,6 +43,24 @@ from elspeth.web.execution import protocol, retained_inputs
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.secrets.wiring_policy import SecretWiringRuleSettings
 from elspeth.web.sessions import graph_recovery, models, prompt_file_review
+from tests.fixtures.factories import make_source_context
+from tests.helpers.composer_effect_origins import composer_origin, effect_binder
+from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.tool_calls import SESSION_SCOPE, begin_dispatch, execute_tool
+from tests.unit.web.composer import test_blob_inline_tools as inline
+from tests.unit.web.composer import test_taught_tool_facts as facts
+from tests.unit.web.composer import test_wire_ref_review_reconciliation as reviews
+from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _make_llm_response
+from tests.unit.web.composer.conftest import _make_settings
+from tests.unit.web.composer.test_compose_loop_wire_decode import _settings_for
+from tests.unit.web.composer.test_source_rebind_keeps_description import _execute
+from tests.unit.web.composer.tool_contracts import test_contracts as read
+from tests.unit.web.composer.tool_contracts import test_edits as edits
+from tests.unit.web.composer.tool_contracts.test_contracts import Row
+from tests.unit.web.composer.tool_dictionary import blocks, reference_sentences, snapshot
+from tests.unit.web.composer.tool_dictionary import session_store as store
+from tests.unit.web.composer.tool_dictionary import web_cases as web
+from tests.unit.web.sessions import test_routes as routes
 
 CREATE, DELETE = "create_blob", "delete_blob"
 ONE, MANY = "set_source_from_blob", "set_source_from_blobs"
@@ -259,7 +259,7 @@ async def session(root: Path, n: str, path: str) -> AsyncIterator[Any]:
         stack.callback(ss._engine.dispose)
         dialect = web._STRICT if path.endswith("strict") else ToolContractDialect.NONE
         settings = _make_settings(root, composer_model=_settings_for(dialect).composer_model, secret_wiring_allowlist=RULES)
-        resolver = Mock()
+        resolver = Mock(spec=WebSecretResolver)
         resolver.list_refs.return_value = [SecretInventoryItem(key, "server", True, "env") for key in (OLD, NAME)]
         resolver.has_ref.side_effect = lambda user, name: user == "alice" and name in (OLD, NAME)
         resolver.resolve.side_effect = lambda user, name: ResolvedSecret(name, VALUE, "server", "a" * 64)

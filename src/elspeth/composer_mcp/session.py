@@ -114,7 +114,16 @@ class StaleSessionVersionError(ValueError):
     """Raised when a save is not based on the current durable session."""
 
     def __init__(self, session_id: str, *, incoming_version: int, on_disk_version: int) -> None:
-        super().__init__(f"Refusing stale save for {session_id}. Reload the session before saving.")
+        if on_disk_version == 0:
+            # The checkout outlived its file. There is nothing to reload.
+            detail = f"incoming version {incoming_version}, no saved session (on-disk version 0)"
+        else:
+            if incoming_version == on_disk_version:
+                detail = f"both copies are version {incoming_version} but their contents differ"
+            else:
+                detail = f"incoming version {incoming_version}, on-disk version {on_disk_version}"
+            detail += ". Reload the session before saving"
+        super().__init__(f"Refusing stale save for {session_id}: {detail}.")
         self.session_id = session_id
         self.incoming_version = incoming_version
         self.on_disk_version = on_disk_version

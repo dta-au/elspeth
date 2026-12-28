@@ -20,16 +20,6 @@ from uuid import UUID
 import pytest
 from fastapi import HTTPException
 from sqlalchemy import select
-from tests.helpers.composer_operations import recompose_body
-from tests.helpers.session_fences import acquire_compose_context
-from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _empty_state, _make_llm_response
-from tests.unit.web.composer.conftest import _make_settings
-from tests.unit.web.composer.tool_contracts import test_contracts as read
-from tests.unit.web.composer.tool_contracts.test_contracts import Row
-from tests.unit.web.composer.tool_dictionary import blocks, snapshot
-from tests.unit.web.composer.tool_dictionary.reference_sentences import sentences
-from tests.unit.web.composer.tool_dictionary.surfaces import _unique_json_object
-from tests.unit.web.composer.tool_dictionary.web_cases import _feedback
 
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -42,6 +32,16 @@ from elspeth.web.sessions.graph_recovery import checkpoint_data
 from elspeth.web.sessions.manual_proposal_failure import ComposerManualProposalFailure, consume_manual_proposal_failure
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.state_envelope import unwrap_state_column
+from tests.helpers.composer_operations import recompose_body
+from tests.helpers.session_fences import acquire_compose_context
+from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _empty_state, _make_llm_response
+from tests.unit.web.composer.conftest import _make_settings
+from tests.unit.web.composer.tool_contracts import test_contracts as read
+from tests.unit.web.composer.tool_contracts.test_contracts import Row
+from tests.unit.web.composer.tool_dictionary import blocks, snapshot
+from tests.unit.web.composer.tool_dictionary.reference_sentences import sentences
+from tests.unit.web.composer.tool_dictionary.surfaces import _unique_json_object
+from tests.unit.web.composer.tool_dictionary.web_cases import _feedback
 
 EDIT = "set_pipeline"
 PLAN = "emit_pipeline_proposal"
