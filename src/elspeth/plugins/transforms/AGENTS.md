@@ -69,13 +69,13 @@ Persisted in `node_states.success_reason_json`. Retrievable via `elspeth explain
 ## Blob Storage
 
 Transforms that produce processed content (not from an external call) store blobs
-via `recorder.store_payload(content, purpose="descriptive_label")`.
+via `self._payload_store.store(content_bytes)`, which returns the content hash.
 
 Request/response blobs from external calls are already stored by `AuditedHTTPClient`
 via `recorder.record_call()`. Access hashes from the returned `Call` object:
 `call.request_ref`, `call.response_ref`.
 
-**Scope constraint:** If `recorder.store_payload()` appears in more than 2-3
+**Scope constraint:** If `_payload_store.store()` appears in more than 2-3
 transforms, the Shifting the Burden archetype is reforming and the design needs
 revisiting.
 

@@ -29,6 +29,8 @@ Use the user’s existing intent and authorization. Ask only for missing informa
 
 Read only the relevant sections. These are optional technical references, not a required reading sequence or a checklist of artifacts to manufacture. Verify version-specific recipes against the installed toolchain.
 
+The sheets describe possible designs. ELSPETH 0.8.21 keeps stored payload files and rejects `payload_store.retention_days`.
+
 | Concern | Reference |
 |---|---|
 | Audit-Aware Logging vs Observability | [audit-aware-logging-vs-observability.md](audit-aware-logging-vs-observability.md) |

@@ -2,7 +2,7 @@ self-hosted-runner:
   labels:
     - nyx-ci
     - trusted
-    # state-engine-live-provider.yml runs its five jobs on a dedicated
+    # state-engine-live-provider.yml runs its four matrix jobs on a dedicated
     # ephemeral runner class; these labels select it.
     - ephemeral
     - aws-ecs

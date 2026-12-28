@@ -679,7 +679,7 @@ See [payload storage and capacity](../runbooks/database-maintenance.md#payload-r
 
 A pipeline can export its run's audit record to a sink at the end of the run
 (`landscape.export`; [configuration reference § Export Settings](../reference/configuration.md#export-settings)).
-At the reviewed commit the export carries 30 record types — run, node, edge, row,
+At the baseline commit the export carries 30 record types — run, node, edge, row,
 token, token parent, token outcome, node state, routing event, operation,
 call, call verification, artifact, batch and batch member, sink effect and
 its streams, members and attempts, validation and transform errors, scheduler

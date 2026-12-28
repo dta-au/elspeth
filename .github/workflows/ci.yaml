@@ -497,8 +497,8 @@ jobs:
     # Run tests even if static analysis fails, so both results are visible.
     strategy:
       fail-fast: false
-      # At most four ordinary jobs (sixteen pytest workers) run at once; the
-      # proof jobs keep the remaining trusted runners.
+      # At most four ordinary jobs (sixteen pytest workers) run at once.
+      # Proof jobs share the same trusted runners.
       max-parallel: 4
       matrix:
         python-version: ["3.14"]
@@ -932,7 +932,7 @@ jobs:
   # ===========================================================================
   integration:
     name: Integration Tests
-    # The limit only ends a run that stands still. Run 49926606301 took 28
+    # The limit covers the whole job. Run 49926606301 took 28
     # minutes for 303 test files; 426 files are estimated at 90 minutes.
     timeout-minutes: 180
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
@@ -1040,8 +1040,8 @@ jobs:
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     # Run PostgreSQL proofs even if static analysis fails. CI Success requires both.
-    # The limit only ends a run that stands still: the full required serial
-    # suite must finish and report its result. Run 51581246158 took 235 minutes
+    # The full required serial suite must finish and report its result
+    # within the job limit. Run 51581246158 took 235 minutes
     # for 3,295 ids while the machine was busy with other tests.
     timeout-minutes: 360
     env:
@@ -1090,8 +1090,8 @@ jobs:
         run: python3 scripts/ci_prepare_test_files.py "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/test-files"
 
       - name: Run testcontainer suite
-        # The whole tree, not tests/testcontainer/: four files under
-        # tests/integration/web/ carry per-test testcontainer marks, and the
+        # The whole tree, not tests/testcontainer/: modules under
+        # tests/integration/web/ carry testcontainer marks, and the
         # default selection (pyproject addopts) deselects the marker, so this
         # job is the only place those ids ever run. -n 0 is mandatory:
         # tests/testcontainer/web/conftest.py shares one TLS PostgreSQL
@@ -1188,7 +1188,7 @@ jobs:
             -n 0
 
   # ===========================================================================
-  # Stage 3c: Dependency and License Audit
+  # Stage 3c: State-engine catalog and selector validation
   # ===========================================================================
   state-engine-validation:
     name: State-engine catalog and selector validation

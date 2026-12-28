@@ -258,7 +258,7 @@ The sheet's deliverable answers, in order:
 9. **Chain-breaking-event list** — explicit enumeration; the catch-all "anything else not on this list is chain-breaking by default" clause.
 10. **Cryptographic agility plan** — when to migrate the hash function; how the migration produces a transition entry; how legacy entries continue to verify.
 
-Without these ten items the spec is incomplete and Check 4 of the consistency gate will fail.
+Without these ten items the spec is incomplete.
 
 ## Common Mistakes
 

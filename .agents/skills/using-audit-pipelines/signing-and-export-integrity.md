@@ -213,7 +213,7 @@ The sheet's deliverable answers, in order:
 9. **Cryptographic agility plan** — migration timeline, transition-entry shape, re-signing policy.
 10. **Cross-pack handoff** — where in `ordis-security-architect`'s control set the signing infrastructure lives (KMS, HSM, key-publication endpoint).
 
-Without these ten items the spec is incomplete and Check 4 of the consistency gate may fail (chain-and-signing consistency).
+Without these ten items the spec is incomplete.
 
 ## Common Mistakes
 

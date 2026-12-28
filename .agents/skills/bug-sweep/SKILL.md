@@ -44,7 +44,7 @@ name. Pass the explicit inventory as `files`:
 Workflow({ scriptPath: '/abs/path/to/.claude/workflows/dir-bug-sweep.js', args: {
   path: 'src/elspeth/web/composer',
   tag: '20260925-composer-review',
-  files: [{ path: 'src/elspeth/web/composer/service.py', lines: 5320 }],
+  files: [{ path: 'src/elspeth/web/composer/service.py', lines: 4343 }],
   maxParallel: 6,
   extraGuidance: 'Verify every suspected failure against the real callers.'
 }})

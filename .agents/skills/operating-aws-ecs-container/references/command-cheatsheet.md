@@ -135,13 +135,13 @@ AWS ECS and startup contracts:
   tests/unit/web/test_aws_ecs_acceptance.py \
   tests/unit/web/test_aws_ecs_startup.py \
   tests/unit/web/test_deployment_contract.py \
-  tests/unit/deployment/test_elspeth_web_service.py
+  tests/unit/test_build_push_release_checks.py
 ```
 
 Focused real-PostgreSQL lane:
 
 ```bash
-.venv/bin/pytest -n auto -q -m testcontainer \
+.venv/bin/pytest -n 0 -q -m testcontainer \
   tests/testcontainer/web/test_schema_probe_postgres.py \
   tests/testcontainer/web/test_doctor_aws_ecs_postgres.py \
   tests/testcontainer/web/test_aws_ecs_validate_only_startup.py \
@@ -354,7 +354,7 @@ jq -S --arg container "$WEB_CONTAINER_NAME" '
         "ELSPETH_WEB__PLUGIN_PREFERENCES",
         "ELSPETH_WEB__PLUGIN_CONTROL_MODES",
         "ELSPETH_WEB__LLM_PROFILES",
-        "ELSPETH_WEB__TUTORIAL_LLM_PROFILE",
+        "ELSPETH_WEB__DEFAULT_LLM_PROFILE",
         "ELSPETH_WEB__BEDROCK_GUARDRAIL_PROFILES",
         "ELSPETH_WEB__BEDROCK_GUARDRAIL_DEFAULT_PROFILES"
       ))]
@@ -368,7 +368,7 @@ jq -S --arg container "$WEB_CONTAINER_NAME" '
         "ELSPETH_WEB__PLUGIN_PREFERENCES",
         "ELSPETH_WEB__PLUGIN_CONTROL_MODES",
         "ELSPETH_WEB__LLM_PROFILES",
-        "ELSPETH_WEB__TUTORIAL_LLM_PROFILE",
+        "ELSPETH_WEB__DEFAULT_LLM_PROFILE",
         "ELSPETH_WEB__BEDROCK_GUARDRAIL_PROFILES",
         "ELSPETH_WEB__BEDROCK_GUARDRAIL_DEFAULT_PROFILES"
       ))]
@@ -451,10 +451,10 @@ DOCTOR_EXIT=$(jq -er --arg name "$WEB_CONTAINER_NAME" '
 test "$DOCTOR_EXIT" = 0
 ```
 
-If this is an explicitly approved fresh-database initialization and doctor
-reported `MISSING`, rerun the same one-shot task with command
-`["doctor","aws-ecs","--init-schema","--json"]`, then rerun the read-only
-doctor. Never translate `STALE` into `--init-schema`.
+For explicitly approved fresh-database initialisation after `MISSING`, follow
+[the cold-install runbook](../../../../docs/runbooks/aws-ecs-cold-install.md#8-initialize-schemas-then-prove-runtime-credentials)
+to run the schema-owner doctor, then the read-only runtime doctor.
+Never translate `STALE` into `--init-schema`.
 
 ## 7. Update the service
 
@@ -541,6 +541,9 @@ jq -e '.ready == true' "$WORK/ready.json" >/dev/null
 ```
 
 Run checks relevant to the change through the deployed task role:
+
+In 0.8.21 the required `verify-bedrock` check exits 1 before invoking the
+model. Stop before provisioning for full acceptance.
 
 ```bash
 test "$(jq -r '.services[0].enableExecuteCommand' "$WORK/deployed-service.json")" = true

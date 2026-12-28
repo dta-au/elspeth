@@ -23,9 +23,8 @@ a fork branch may feed an ordinary downstream gate), each feeding its own inner 
 with its own sink (`left`/`right`). By spec decision 6 (an unbound fork opens no region), this is two
 disjoint depth-1 regions, NOT depth-2 nesting — RC-3's own "nested" phrasing in the protocols plan is
 corrected in the rotation ledger note beside `EXPECTED_EVIDENCE_REGISTRY_SHA256`
-(`tests/unit/architecture/test_dag_scenario_corpus_contract.py`). True depth-2 corpus coverage
-(a fork nested INSIDE another fork's branch) remains WS1a Task 8a's job, blocked on the separate
-E1a/E1b engine defects (branch-endpoint walker + outcome router), not this migration.
+(`tests/unit/architecture/test_dag_scenario_corpus_contract.py`). A fork nested inside another
+fork's branch is exercised separately in `tests/integration/core/dag/test_nested_fork_coalesce.py`.
 
 The recovery case's own fault-injection semantics (first sink finalizes, second sink held, resume
 reuses the finalized effect/artifact idempotently) are UNCHANGED — the two-sink topology this case

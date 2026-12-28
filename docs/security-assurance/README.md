@@ -1,6 +1,6 @@
 # Security assurance pack
 
-**Product baseline:** compared with the source · **Product source compared with:**
+**Product baseline:** not yet reviewed by a person · **Product source compared with:**
 ELSPETH `0.8.21` @ `bf594c407f7bdb56cd67239b82f4af16639062e8`
 (2026-12-28) · **Deployment template:** ready · **Deployment
 record:** unpopulated by design · **Owner:** DTA Cloud Engineering

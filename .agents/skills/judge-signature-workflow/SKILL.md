@@ -91,8 +91,9 @@ bundles must be re-staged.
    what drifted without the key. (Authoritative HMAC recompute is the operator
    `diagnose`, not this.)
 2. **`stage_scan`** — survey source tree + allowlist into a worklist bundle across
-   four lanes: `drift_repair` (re-judge needed), `rotation` (mechanical, non-judge-
-   gated keys only), `stale_delete` (orphan), `new_judgment` (uncovered finding).
+   two lanes. `resign` holds `drift_repair` (re-judge needed), `rotation`
+   (mechanical, non-judge-gated keys only) and `stale_delete` (orphan).
+   `new_judgment` holds `justify` (uncovered finding).
    Optional `bundle_id`, `staged_by`.
 3. **`stage_annotate`** — attach your site-specific written rationale to each
    staged `justify` or `drift_repair` action (`rationales`: map of action key →
@@ -133,12 +134,13 @@ bundles must be re-staged.
    and which justify actions still lack a rationale) and emit the
    **paste-ready operator `sign-bundle` command** plus `sign_bundle_plan`,
    which prices it. Arg: `bundle_id`.
-6. **`stage_rekey`** — for a key roll: enumerate currently-valid judge-gated
+6. **`stage_rekey`** — for a key roll: enumerate shape- and binding-valid judge-gated
    entries and flag broken ones into a rekey bundle, recording env-var **names**
    only, never key bytes. Args: `old_key_env`, `new_key_env`.
 
-Every one of those tools emits `sign_bundle_command` (the whole-bundle form) and
-`sign_bundle_plan`, both derived from the bundle's own contents.
+`stage_scan`, `stage_annotate`, `stage_preview` and `stage_status` emit
+`sign_bundle_command` (the whole-bundle form) and `sign_bundle_plan`, both
+derived from the bundle's own contents. `stage_rekey` emits `rekey_command`.
 `sign_bundle_plan.per_lane` lists each staged lane cheapest-first with its action
 count, its **judge-call** count, and a `--lanes`-scoped command that fires only
 that lane. Judge calls come from `justify` and `drift_repair` alone — `rotation`
@@ -147,16 +149,17 @@ over ten judge calls also renders `--continue-on-block`, because one judged BLOC
 would otherwise end an unattended run. Read `sign_bundle_plan.notes` before
 handing anything over: it flags a bundle whose justify actions carry no
 `draft_rationale`, which spends a judge call per action on a generic placeholder
-and is near-certain to BLOCK. Annotate first. Every rendered command carries
+and is near-certain to BLOCK. Annotate first. Every rendered `sign-bundle` command carries
 `--dry-run`, so the counts are what the scope costs once that is dropped.
 
 Then hand the operator the `bundle_id` (or the command `stage_status` printed).
-`stage_rekey.keys`/`broken_keys` are an advisory *preview of scope*, not the set
+The bundle's `rekey.keys`/`rekey.broken_keys` are an advisory *preview of scope*, not the set
 that will be acted on — the CLI re-derives the real set from the tree at fire time.
 
 ## Operator side — fire with the key (`elspeth-lints` CLI, key-bearing shell)
 
-Run only where `ELSPETH_JUDGE_METADATA_HMAC_KEY` is held — never in CI. The
+Run only in an operator shell, never in CI. `sign-bundle` requires
+`ELSPETH_JUDGE_METADATA_HMAC_KEY`. `rekey` uses the two named variables below. The
 Codex transport uses the installed CLI account and does not require a provider
 API key in the signing shell. Both commands re-verify the whole bundle against
 the tree and abort before the first write on any mismatch.
@@ -185,13 +188,13 @@ elspeth-lints rekey --in <bundle.json> --old-key-env <OLD_VAR> --new-key-env <NE
   never judged, and stay exactly as they are in the allowlist. The selection is
   journalled and a resume must match it (omitting the flag inherits it).
   `--continue-on-block` journals a judged BLOCK and keeps firing, leaving the
-  blocked entries fail-closed and exiting 3 so a partial run never reads as
-  clean. Paste the forms from `sign_bundle_plan` rather than hand-writing
+  blocked entries fail-closed and exiting 3 if other actions are published.
+  Paste the forms from `sign_bundle_plan` rather than hand-writing
   either flag — those carry each scope's judge-call price.
 - Non-dry-run `sign-bundle` works in a private same-filesystem transaction.
   Accepted decisions are HMAC-authenticated and journalled there; the active
-  allowlist remains byte-identical on BLOCK, failure, or interruption. Only a
-  fully successful, re-verified candidate is published, using one coherent
+  allowlist remains byte-identical until publication. The re-verified
+  candidate is published using one coherent
   Linux `renameat2(RENAME_EXCHANGE)` directory swap.
 - On BLOCK, failure, or interruption, use the paste-ready command printed with
   `--resume <transaction-dir>`. Resume authenticates the journal, exact bundle,
