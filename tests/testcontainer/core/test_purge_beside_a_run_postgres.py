@@ -16,4 +16,4 @@ def landscape_url() -> Iterator[str]:
 
 
 class TestPurgeBesideARunPostgres(PurgeBesideARunCases):
-    """Both processes need the row of the payload namespace."""
+    """Refusal must leave the uncommitted sink write alone."""

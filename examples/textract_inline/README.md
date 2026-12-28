@@ -20,7 +20,7 @@ node).
 - AWS credentials resolvable through boto3's **default chain** (environment,
   profile, or role) with `textract:AnalyzeDocument` allowed in the chosen
   region.
-- **Every run makes billable Textract calls** — one `AnalyzeDocument` per
+- **Every analysis run makes billable Textract calls** — one `AnalyzeDocument` per
   document, and SDK/engine retries can each bill again (the synchronous API
   has no idempotency token). The per-row audit records the SDK attempt count.
 
@@ -40,6 +40,9 @@ elspeth run --settings examples/textract_inline/settings.generated.yaml --execut
 cat examples/textract_inline/output/textract_results.jsonl
 elspeth explain --run latest --database examples/textract_inline/runs/audit.db
 ```
+
+Preparation registers the files locally in a separate run. Its status is
+`empty` because it processes no rows. Only step 3 calls AWS.
 
 The prepare script verifies each document's byte signature, enforces the
 5 MiB synchronous bound, and refuses mixed formats: one transform instance

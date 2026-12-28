@@ -12,6 +12,7 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import select
 from tests.fixtures.landscape import expire_leader_seat
+from tests.fixtures.run_payload_admission import WEB_POLICY
 from tests.helpers.postgres_target import postgres_test_target
 
 from elspeth.contracts import RunStatus
@@ -48,6 +49,9 @@ def _create_then_die(url: str, binding: RunStartPermitBinding, payload: RunPaylo
             run_id=binding.run_id,
             run_start_permit=binding,
             payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -58,7 +62,7 @@ def _create_then_die(url: str, binding: RunStartPermitBinding, payload: RunPaylo
 def test_killed_after_baseline_exact_retry_then_cancel_uses_new_authority(postgres_url: str, payload_root: Path) -> None:
     binding = RunStartPermitBinding(str(uuid4()), str(uuid4()), 1, "a" * 64)
     with LandscapeDB.from_url(postgres_url) as db:
-        payload = stage_for_permit(db, root=payload_root, permit=binding).admission
+        payload = stage_for_permit(db, root=payload_root, permit=binding, policy=WEB_POLICY).admission
         context = multiprocessing.get_context("spawn")
         receive, send = context.Pipe(duplex=False)
         child = context.Process(target=_create_then_die, args=(postgres_url, binding, payload, send))
@@ -85,6 +89,9 @@ def test_killed_after_baseline_exact_retry_then_cancel_uses_new_authority(postgr
             run_id=binding.run_id,
             run_start_permit=binding,
             payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -100,6 +107,8 @@ def test_killed_after_baseline_exact_retry_then_cancel_uses_new_authority(postgr
             {},
             "v1",
             payload_admission=payload,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -133,6 +142,9 @@ def _race_create(url: str, binding: RunStartPermitBinding, payload: RunPayloadAd
             run_id=binding.run_id,
             run_start_permit=binding,
             payload_admission=payload,
+            payload_policy=WEB_POLICY,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
             openrouter_catalog_sha256="a" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -144,7 +156,7 @@ def test_two_processes_materialize_one_exact_permit(postgres_url: str, payload_r
 
     binding = RunStartPermitBinding(str(uuid4()), str(uuid4()), 1, "b" * 64)
     with LandscapeDB.from_url(postgres_url) as db:
-        payload = stage_for_permit(db, root=payload_root, permit=binding).admission
+        payload = stage_for_permit(db, root=payload_root, permit=binding, policy=WEB_POLICY).admission
         context = multiprocessing.get_context("spawn")
         controls = [context.Pipe(), context.Pipe()]
         children = [context.Process(target=_race_create, args=(postgres_url, binding, payload, pair[1])) for pair in controls]

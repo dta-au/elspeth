@@ -358,31 +358,26 @@ def test_library_note_limit_is_utf8_bytes(engine: Engine, tmp_path: Path) -> Non
         authority.accept(entry_id=second.entry_id, curator="carol", note="é" * 2049, record=lambda event: None)
 
 
-def test_missing_or_corrupt_projection_is_integrity_failure(engine: Engine, tmp_path: Path) -> None:
+@pytest.mark.parametrize("damage", ["missing", "parent_only", "corrupt"])
+def test_projection_unavailable_or_corrupt(engine: Engine, tmp_path: Path, damage: str) -> None:
     authority = _authority(engine, tmp_path)
     _grant(engine, "carol")
     entry = _publish(authority)
     authority.accept(entry_id=entry.entry_id, curator="carol", note=None, record=lambda event: None)
-    assert isinstance(authority._payload_store, FilesystemPayloadStore)
-    authority._payload_store._path_for_hash(entry.payload_digest).unlink()
-    with pytest.raises((AuditIntegrityError, library_module.LibraryAuthorityRefusal)) as refused:
-        authority.authorize_fork_source(entry_id=entry.entry_id, forker_identity_id="bob", provider="local")
-    assert type(refused.value).__name__ == "LibraryPayloadUnavailable"
-    assert "republish" in str(refused.value)
-
-
-def test_parent_only_library_payload_is_unavailable(engine: Engine, tmp_path: Path) -> None:
-    authority = _authority(engine, tmp_path)
-    _grant(engine, "carol")
-    entry = _publish(authority)
-    authority.accept(entry_id=entry.entry_id, curator="carol", note=None, record=lambda event: None)
-    parent = FilesystemPayloadStore(tmp_path / "payloads")
-    parent.store(authority._payload_store.retrieve(entry.payload_digest))
-    assert isinstance(authority._payload_store, FilesystemPayloadStore)
-    authority._payload_store._path_for_hash(entry.payload_digest).unlink()
-    with pytest.raises((AuditIntegrityError, library_module.LibraryAuthorityRefusal)) as refused:
-        authority.authorize_fork_source(entry_id=entry.entry_id, forker_identity_id="bob", provider="local")
-    assert type(refused.value).__name__ == "LibraryPayloadUnavailable"
+    store = authority._payload_store
+    assert isinstance(store, FilesystemPayloadStore)
+    path = store._path_for_hash(entry.payload_digest)
+    if damage == "parent_only":
+        parent = FilesystemPayloadStore(tmp_path / "payloads")
+        assert parent.store(store.retrieve(entry.payload_digest)) == entry.payload_digest
+    if damage == "corrupt":
+        path.write_bytes(b"damaged")
+        with pytest.raises(AuditIntegrityError, match=entry.payload_digest):
+            authority.authorize_fork_source(entry_id=entry.entry_id, forker_identity_id="bob", provider="local")
+    else:
+        path.unlink()
+        with pytest.raises(library_module.LibraryPayloadUnavailable, match="republish"):
+            authority.authorize_fork_source(entry_id=entry.entry_id, forker_identity_id="bob", provider="local")
 
 
 def test_fork_authorization_returns_frozen_source_and_recall_refuses_new_authorization(engine: Engine, tmp_path: Path) -> None:

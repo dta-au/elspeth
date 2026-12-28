@@ -11,7 +11,9 @@ class TestPayloadStoreProtocol:
 
     def test_protocol_has_required_methods(self) -> None:
         from elspeth.contracts import payload_store
+        from elspeth.core.payload_store import FilesystemPayloadStore
 
+        assert "delete" not in dir(FilesystemPayloadStore)
         ordinary = {name for name in vars(payload_store.PayloadStore) if not name.startswith("_")}
         assert ordinary == {"store", "retrieve", "retrieve_bounded", "exists"}
         assert "DestructivePayloadStore" not in vars(payload_store)
@@ -75,6 +77,7 @@ class TestFilesystemPayloadStore:
         assert all(c in "0123456789abcdef" for c in content_hash)
 
     def test_retrieve_by_hash(self, tmp_path: Path) -> None:
+        from elspeth.contracts.payload_store import PayloadNotFoundError
         from elspeth.core.payload_store import FilesystemPayloadStore
 
         store = FilesystemPayloadStore(base_path=tmp_path)
@@ -83,6 +86,11 @@ class TestFilesystemPayloadStore:
 
         retrieved = store.retrieve(content_hash)
         assert retrieved == content
+        (tmp_path / content_hash[:2] / content_hash).unlink()
+        with pytest.raises(PayloadNotFoundError):
+            store.retrieve_bounded(content_hash, max_bytes=len(content))
+        assert store.store(content) == content_hash
+        assert store.retrieve_bounded(content_hash, max_bytes=len(content)) == content
 
     def test_relative_base_path_is_pinned_at_construction(
         self,

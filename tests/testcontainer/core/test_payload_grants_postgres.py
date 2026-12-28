@@ -1,10 +1,10 @@
 """Run the grant cases on a real, isolated PostgreSQL Landscape."""
 
 import pytest
-from tests.testcontainer.core.test_payload_arbitration_postgres import ledger_db as ledger_db
-from tests.testcontainer.core.test_payload_arbitration_postgres import postgres_url as postgres_url
+from tests.fixtures import payload_postgres as postgres
 from tests.unit.core.payload_ledger.test_grants import GrantCases
 
+ledger_db, postgres_url = postgres.ledger_db, postgres.postgres_url
 pytestmark = pytest.mark.testcontainer
 
 

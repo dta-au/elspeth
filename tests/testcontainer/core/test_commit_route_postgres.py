@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 from time import monotonic, sleep
 from uuid import uuid4
@@ -16,9 +17,9 @@ from uuid import uuid4
 import psycopg
 import pytest
 from sqlalchemy import Connection, create_engine, event, literal, make_url, select
+from tests.helpers.payload_writes import _leader, owner_uses
 from tests.helpers.postgres_target import postgres_test_target, provisioned_postgres_url
 from tests.unit.core.payload_ledger.test_durability import _INSERT, create_cases, exact_readback
-from tests.unit.core.payload_ledger.test_inline import _attempts, _leader, _publish
 
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -56,7 +57,7 @@ def _pages(url: str, expected: str) -> None:
 def cluster() -> Iterator[str]:
     """A server started for this file alone, with full_page_writes off for its lifetime."""
     if provisioned_postgres_url() is not None:
-        pytest.skip("Changing server settings requires its own disposable test container")
+        pytest.fail("Changing server settings requires its own disposable test container")
     name = f"elspeth-route-{uuid4().hex}"
     with postgres_test_target(driver="psycopg", command=f"postgres -c cluster_name={name}") as url:
         try:
@@ -103,12 +104,15 @@ def _landscape(url: str, journal: Path) -> Iterator[LandscapeDB]:
 def test_recognised_service_starts_a_run_and_delivers_its_journal(marked: str, tmp_path: Path) -> None:
     journal = tmp_path / "journal.jsonl"
     with _landscape(marked, journal) as db:
-        run = RecorderFactory(db).run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="recognised")
+        run, _ = _leader(db, tmp_path, run_id="recognised")
+        digest = sha256(b"registered").hexdigest()
+        assert run.store(b"registered") == digest
+        assert owner_uses(db, "RUN", run.run_id) == {(run.binding.namespace, "RUN", run.run_id, "CONTENT", "", digest)}
         with db.read_only_connection() as conn:
             assert conn.exec_driver_sql("SHOW full_page_writes").scalar_one() == "off"
             assert conn.exec_driver_sql("SELECT run_id FROM runs").scalar_one() == run.run_id
             assert conn.exec_driver_sql("SELECT count(*) FROM sidecar_journal_receipts").scalar_one() > 0
-        assert "recognised" in journal.read_text()
+        assert "recognised" in journal.read_text() and digest in journal.read_text()
 
 
 def test_ordinary_server_with_the_same_settings_is_refused(plain: str, tmp_path: Path) -> None:
@@ -142,19 +146,22 @@ def test_recognised_service_refuses_a_relaxed_last_statement(marked: str, tmp_pa
 def test_a_payload_registers_beside_its_record_by_the_same_rule(marked: str, tmp_path: Path, level: str) -> None:
     """The registering transaction reads the route in a statement of its own, not in the fixed one."""
     with LandscapeDB.from_url(marked) as db:
-        store, token = _leader(db, tmp_path)
-        before = _attempts(db)
-        reference = store.store(b"content")
+        store, _ = _leader(db, tmp_path)
+        before = owner_uses(db, "RUN", store.run_id)
+        reference = sha256(b"content").hexdigest()
         with _admin(marked) as admin:
             admin.execute(f'ALTER DATABASE "{make_url(marked).database}" SET synchronous_commit = {level}')
         db.engine.dispose()
         if level == "on":
-            _publish(store, token, reference)
-            assert len(_attempts(db) - before) == 1 and store.retrieve(reference) == b"content"
+            assert store.store(b"content") == reference
+            assert (
+                owner_uses(db, "RUN", store.run_id) == before | {(store.binding.namespace, "RUN", store.run_id, "CONTENT", "", reference)}
+                and store.retrieve(reference) == b"content"
+            )
             return
         with pytest.raises(PayloadDurabilityError, match=r"synchronous_commit=local \(required: on\)"):
-            _publish(store, token, reference)
-        assert _attempts(db) == before
+            assert store.store(b"content") == reference
+        assert owner_uses(db, "RUN", store.run_id) == before
 
 
 def test_ordinary_role_cannot_imitate_the_service(plain: str) -> None:

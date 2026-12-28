@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import time
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
@@ -12,19 +13,23 @@ from sqlalchemy import select
 
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.enums import Determinism
+from elspeth.contracts.payload_identity import PayloadAuthorityError
+from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.config import CheckpointSettings, ElspethSettings, GateSettings, RetrySettings, SinkSettings, SourceSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.schema import payload_claims_table, payload_digests_table
+from elspeth.core.landscape.schema import payload_uses_table, runs_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.plugins.infrastructure.results import TransformResult
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
 from tests.fixtures.factories import wire_transforms
+from tests.fixtures.payload_source import _SharedContractListSource
 from tests.fixtures.plugins import CollectSink, PassTransform
-from tests.unit.engine.test_hot_path_row_cost import _SharedContractListSource
+from tests.fixtures.run_payload_admission import WEB_POLICY, finish_run, promoted, staged
+from tests.helpers.payload_writes import owner_uses
 
 # More than one bind page of payloads that nothing names.
 ROWS = 130
@@ -96,14 +101,44 @@ def _assert_no_file_without_a_row(db: LandscapeDB, root: Path, kind: str) -> Non
     fail_at = ROWS - 10 if kind == "failed" else None
     outcome, stored = _run(db, root, fail_at=fail_at, retried=kind == "retried")
     with db.read_only_connection() as conn:
-        rows = set(conn.scalars(select(payload_digests_table.c.sha256)))
-        claimed = set(conn.scalars(select(payload_claims_table.c.sha256)))
+        run = conn.execute(select(runs_table.c.run_id)).scalar_one()
+        u = payload_uses_table.c
+        rows = set(conn.scalars(select(u.digest).where(u.owner_kind == "RUN", u.owner_id == run, u.purpose == "CONTENT")))
     assert outcome == ("plugin code error" if kind == "failed" else "completed")
     # Every third row is attempted twice in the retried kind, and each attempt stores a payload of its own.
     assert stored == {"completed": ROWS, "failed": ROWS - 9, "retried": ROWS + len(range(0, ROWS, 3))}[kind]
     files = {path.name for path in (root / "payloads").rglob("*") if path.is_file() and re.fullmatch(r"[0-9a-f]{64}", path.name)}
     assert len(files) >= stored
-    assert files - rows == set() and files - claimed == set()
+    assert files == rows
+    expected = {
+        sha256(f"aside {i} attempt {n}".encode()).hexdigest()
+        for i in range(ROWS if fail_at is None else fail_at + 1)
+        for n in ([1, 2] if kind == "retried" and i % 3 == 0 else [1])
+    }
+    assert expected <= rows and len(expected) == stored
+
+
+def test_orderly_end_registers_local_supply_only_under_live_authority(tmp_path: Path) -> None:
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        stage = staged(db, tmp_path, policy=WEB_POLICY)
+        store = stage.activate(token=promoted(stage))
+        body = b"deferred"
+        key = sha256(body).hexdigest()
+        store.verify([key], content={key: body})
+        with pytest.raises(PayloadNotFoundError):
+            store.read_registered(key, declared=False)
+        assert not owner_uses(db, "RUN", store.run_id)
+        assert store.settle_staged() == (1, 0)
+        assert store.settle_staged() == (0, 0)
+        assert store.retrieve(key) == body
+        other = sha256(b"orphan").hexdigest()
+        store.verify([other], content={other: b"orphan"})
+        finish_run(store)
+        with pytest.raises(PayloadAuthorityError):
+            store.settle_staged()
+        assert owner_uses(db, "RUN", store.run_id) == {
+            (store.binding.namespace, "RUN", store.run_id, purpose, "", key) for purpose in ("CONTENT", "SUPPLIED")
+        }
 
 
 @pytest.mark.parametrize("kind", ["completed", "failed", "retried"])

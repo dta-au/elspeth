@@ -10,10 +10,9 @@ from sqlalchemy.engine import RowMapping
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
-from elspeth.core.landscape.scheduler.payloads import SchedulerPayloads
+from elspeth.core.landscape.scheduler.payloads import PreparedImage, SchedulerPayloads
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import scheduler_events_table, token_work_items_table
-from elspeth.core.payload_ledger.runtime import RunPayloadPublication
 from tests.unit.core.landscape.test_scheduler_payload_publication import _payload, _Run, scheduler_run
 
 
@@ -43,8 +42,8 @@ def _park(run: _Run, index: int) -> str:
     return parked.work_item_id
 
 
-@pytest.mark.parametrize("missing", [False, True], ids=["competing-claim", "missing-row"])
-def test_pending_sink_candidate_reread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: bool) -> None:
+@pytest.mark.parametrize("change", ["competing", "missing", "pending_sink_name", "ingest_sequence", "event"])
+def test_pending_sink_candidate_reread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     with scheduler_run(f"sqlite:///{tmp_path / 'scheduler.db'}", tmp_path) as run:
         first = _park(run, 0)
         second = _park(run, 1)
@@ -58,11 +57,27 @@ def test_pending_sink_candidate_reread(tmp_path: Path, monkeypatch: pytest.Monke
 
         def interleave(
             payloads: SchedulerPayloads, *, run_id: str, status: TokenWorkStatus
-        ) -> tuple[RowMapping | None, RunPayloadPublication | None]:
+        ) -> tuple[RowMapping | None, PreparedImage | None]:
             candidate, proof = prepare(payloads, run_id=run_id, status=status)
             assert status is TokenWorkStatus.PENDING_SINK
             assert candidate is not None and candidate["work_item_id"] == first and proof is not None
-            if missing:
+            if change == "event":
+                with run.store.db.write_connection() as conn:
+                    result = conn.execute(
+                        scheduler_events_table.update()
+                        .where(events.work_item_id == first, events.event_type == SchedulerEventType.MARK_PENDING_SINK)
+                        .values(event_id="a" * 64)
+                    )
+                    assert result.rowcount == 1
+            elif change in ("pending_sink_name", "ingest_sequence"):
+                with run.store.db.write_connection() as conn:
+                    result = conn.execute(
+                        token_work_items_table.update()
+                        .where(items.work_item_id == first)
+                        .values({change: "other" if change == "pending_sink_name" else 7})
+                    )
+                    assert result.rowcount == 1
+            elif change == "missing":
                 # A corruption injection. Neither claiming nor finishing a sink deletes its row.
                 with run.store.db.write_connection() as conn:
                     removed = conn.execute(delete(token_work_items_table).where(items.work_item_id == first))
@@ -74,19 +89,22 @@ def test_pending_sink_candidate_reread(tmp_path: Path, monkeypatch: pytest.Monke
 
         with monkeypatch.context() as patch:
             patch.setattr(cold.leases, "_prepare_candidate", interleave)
-            if missing:
+            if change == "missing":
                 with pytest.raises(AuditIntegrityError, match=r"claim_pending_sink.*disappeared") as caught:
                     claim(cold)
                 assert run.leader.run_id in str(caught.value) and first in str(caught.value)
-            else:
+            elif change == "competing":
                 assert claim(cold) is None
+            else:
+                with pytest.raises(AuditIntegrityError):
+                    claim(cold)
 
         with run.store.db.read_only_connection() as conn:
             assert conn.scalar(select(items.status).where(items.work_item_id == second)) == TokenWorkStatus.PENDING_SINK.value
             claims = select(events.work_item_id).where(events.event_type == SchedulerEventType.CLAIM_PENDING_SINK.value)
             claimed = conn.execute(claims).scalars().all()
-        assert claimed == ([] if missing else [first])
-        if not missing:
+        assert claimed == ([first] if change == "competing" else [])
+        if change == "competing":
             remaining = claim(cold)
             assert remaining is not None and remaining.work_item_id == second
             assert claim(cold) is None

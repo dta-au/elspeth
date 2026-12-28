@@ -48,7 +48,7 @@ These run immediately with no setup:
 | `multi_flow` | 4 | Two independent named source flows in one run |
 | `multi_source_queue` | 3 | Multiple named sources fan into a queue |
 | `large_scale_test` | 10,000 | Performance test — committed `input.csv` is 10k rows (observed ~4 min locally); regenerate larger via `generate_data.py` (default 50k) |
-| `retention_purge` | 5 | The pipeline completes with exit 0. The separate preview in step 3 exits 1 and points to `elspeth --managed purge`. The example is unenrolled and retains its payloads. |
+| `retention_purge` | 5 | The pipeline completes with exit 0. The separate `purge` command in step 3 exits 2 because cleanup is unavailable. All files remain in place. |
 | `blob_transforms` | 200 + 3 + 5 + 5 + 3 offline expansion rows | Run all five with `./examples/blob_transforms/run.sh`. Each should complete with exit 0. The blob arm stages fixtures in each configuration's own registered payload store. CSV expands 2 → 200. JSON expands 2 → 3 with format inferred from `blob_content_type`. Text expands 2 → 5 with `skip_blank_lines: true`, so indexes 0, 2, 3 reflect original positions. The inline arm reads `source: field` directly from the input row and uses its store for audit. CSV expands 2 → 5 and JSON expands 2 → 3 with explicit `format`. For individual staging commands see `blob_transforms/README.md`. Hosted HTML fetch is opt-in via `./examples/blob_transforms/run_hosted_fetch.sh`. |
 | `pdf_rasterize` | 2 (1 fails) | Run `./examples/pdf_rasterize/run.sh`; it stages two committed mock PDFs into the payload store before executing. Fixture ends PARTIAL/exit 1 with 1 malformed document quarantined by design (3 page rows still succeed) |
 | `schema_contracts_demo` | 5 | Schema validation contracts |

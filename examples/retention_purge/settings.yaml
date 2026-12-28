@@ -1,6 +1,6 @@
-# Retention/Purge Example — Payload Lifecycle Management
+# Payload retention
 #
-# Demonstrates the payload store and retention configuration:
+# Classify documents and keep the payloads for inspection.
 #
 #   source ─(validated)─> passthrough ─(processed)─> [classification_gate] ─┬─ public_docs.csv
 #                                                                        └─ restricted_docs.csv
@@ -69,9 +69,6 @@ sinks:
 landscape:
   url: sqlite:///examples/retention_purge/runs/audit.db
 
-# Payload store configuration.
-# Managed cleanup uses this cutoff. It never schedules deletion.
 payload_store:
   backend: filesystem
   base_path: examples/retention_purge/runs/payloads
-  retention_days: 7

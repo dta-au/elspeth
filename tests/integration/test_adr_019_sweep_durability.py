@@ -5,24 +5,27 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from pathlib import Path
 
 import pytest
+from sqlalchemy import select
 
 from elspeth.contracts import NodeType, RunStatus
 from elspeth.contracts.audit import DISCARD_SINK_NAME, TokenRef
 from elspeth.contracts.enums import BatchStatus, NodeStateStatus, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.hashing import CANONICAL_VERSION
-from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
-from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.runtime_val_manifest import build_runtime_val_manifest
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
-from elspeth.core.canonical import canonical_json
+from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
-from elspeth.engine.answered_beats import AnsweredBeats
+from elspeth.core.landscape.schema import checkpoints_table, rows_table, runs_table
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.runtime import RunPayloadContext
+from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, prepare_for_run
 from elspeth.engine.orchestrator.resume import ResumeCoordinator
 from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
@@ -32,14 +35,8 @@ from tests.fixtures.base_classes import as_sink, as_source, as_transform
 from tests.fixtures.landscape import expire_leader_seat, leader_coordination_token
 from tests.fixtures.pipeline import build_linear_pipeline
 from tests.fixtures.plugins import CollectSink
-from tests.fixtures.stores import MockPayloadStore
 from tests.helpers.checkpoint import create_checkpoint
-
-if TYPE_CHECKING:
-    from elspeth.contracts.payload_admission import AuditOnlyAdmission, RunPayloadAdmission
-    from elspeth.contracts.payload_identity import PayloadAssociation
-    from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
-    from elspeth.core.payload_ledger.runtime import RunPayloadContext
+from tests.helpers.payload_writes import _another_process, owner_uses
 
 _DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 _ERROR_HASH = "facefeed" * 8
@@ -66,18 +63,8 @@ def _plant_orphan_fork_parent(
     *,
     row_index: int = 900,
     complete_row_for_resume: bool = False,
-    source_node_id: str | None = None,
+    source_node_id: str,
 ) -> str:
-    if source_node_id is None:
-        source = factory.data_flow.register_node(
-            coordination_token=leader_coordination_token(factory, run_id),
-            plugin_name=f"durability_source_{row_index}",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            schema_config=_DYNAMIC_SCHEMA,
-        )
-        source_node_id = source.node_id
     row, token = factory.data_flow.create_row_with_token(
         coordination_token=leader_coordination_token(factory, run_id),
         source_node_id=source_node_id,
@@ -110,19 +97,9 @@ def _plant_orphan_batch_consumed(
     *,
     row_index: int = 901,
     complete_row_for_resume: bool = False,
-    source_node_id: str | None = None,
+    source_node_id: str,
 ) -> str:
     del complete_row_for_resume
-    if source_node_id is None:
-        source = factory.data_flow.register_node(
-            coordination_token=leader_coordination_token(factory, run_id),
-            plugin_name=f"durability_batch_source_{row_index}",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            schema_config=_DYNAMIC_SCHEMA,
-        )
-        source_node_id = source.node_id
     _row, token = factory.data_flow.create_row_with_token(
         coordination_token=leader_coordination_token(factory, run_id),
         source_node_id=source_node_id,
@@ -168,6 +145,26 @@ def _assert_failed_with_preserved_outcome(
         assert batch.status != BatchStatus.COMPLETED
 
 
+def _assert_row_uses(db: LandscapeDB, run_id: str, planted: TerminalPath, values: list[int]) -> None:
+    with _another_process(db) as fresh:
+        with fresh.read_only_connection() as conn:
+            namespace = conn.execute(select(runs_table.c.payload_namespace).where(runs_table.c.run_id == run_id)).scalar_one()
+            rows = conn.execute(select(rows_table).where(rows_table.c.run_id == run_id)).all()
+        expected = {}
+        for row in rows:
+            data = (
+                ({"planted": True} if planted is TerminalPath.FORK_PARENT else {"planted_i1b": True})
+                if row.row_index >= 900
+                else {"value": values[row.row_index]}
+            )
+            assert row.source_data_ref == row.source_data_hash == stable_hash(data)
+            expected[stable_hash((run_id, "rows", row.row_id))] = row.source_data_ref
+        assert len(expected) == len(values) + 1
+        assert {u for u in owner_uses(fresh, "RUN", run_id) if u[4][:64] in expected} == {
+            (namespace, "RUN", run_id, "CONTENT", prefix + stable_hash("source_data_ref"), ref) for prefix, ref in expected.items()
+        }
+
+
 PlantFn = Callable[..., str]
 
 
@@ -179,71 +176,31 @@ PlantFn = Callable[..., str]
     ],
 )
 def test_fresh_run_sweep_crash_finalizes_failed_and_preserves_evidence(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     label: str,
     plant: PlantFn,
     expected_path: TerminalPath,
 ) -> None:
-    from elspeth.core.landscape.database import LandscapeDB
 
-    db = LandscapeDB.in_memory()
-    payload_store = MockPayloadStore()
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'fresh.db'}")
+    payload_store = FilesystemPayloadStore(tmp_path / "payload")
     captured: dict[str, str] = {}
-    original_init = Orchestrator._initialize_database_phase
+    register = Orchestrator._register_graph_nodes_and_edges
 
-    def _init_and_plant(
-        self: Orchestrator,
-        config,
-        payload_store,
-        secret_resolutions,
-        *,
-        run_id=None,
-        initiated_by_user_id=None,
-        auth_provider_type=None,
-        openrouter_catalog_sha256: str = "0" * 64,
-        openrouter_catalog_source: str = "bundled",
-        answered_beats: AnsweredBeats,
-        web_plugin_policy_evidence=None,
-        run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
-        run_start_permit: RunStartPermitBinding | None = None,
-        payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
-        payload_associations: tuple[PayloadAssociation, ...] = (),
-        payload_context: RunPayloadContext | None = None,
-        payload_dependencies: PayloadDependencyPlan | None = None,
-        pre_effect_guard: Callable[[], None] | None = None,
-    ):
-        # Epoch 21: _initialize_database_phase returns the CoordinationToken
-        # minted with the run's leader seat alongside (factory, run).
-        factory, run, coordination_token = original_init(
-            self,
-            config,
-            payload_store,
-            secret_resolutions,
-            run_id=run_id,
-            initiated_by_user_id=initiated_by_user_id,
-            auth_provider_type=auth_provider_type,
-            openrouter_catalog_sha256=openrouter_catalog_sha256,
-            openrouter_catalog_source=openrouter_catalog_source,
-            answered_beats=answered_beats,
-            web_plugin_policy_evidence=web_plugin_policy_evidence,
-            run_prompt_inputs=run_prompt_inputs,
-            run_start_permit=run_start_permit,
-            payload_admission=payload_admission,
-            payload_associations=payload_associations,
-            payload_context=payload_context,
-            payload_dependencies=payload_dependencies,
-            pre_effect_guard=pre_effect_guard,
-        )
-        captured["run_id"] = run.run_id
-        captured["token_id"] = plant(factory, run.run_id)
-        return factory, run, coordination_token
+    def register_and_plant(self, factory, run_id, config, graph, coordination_token):
+        artifacts = register(self, factory, run_id, config, graph, coordination_token)
+        captured["run_id"] = run_id
+        captured["token_id"] = plant(factory, run_id, source_node_id=graph.get_sources()[0])
+        return artifacts
 
-    monkeypatch.setattr(Orchestrator, "_initialize_database_phase", _init_and_plant)
+    monkeypatch.setattr(Orchestrator, "_register_graph_nodes_and_edges", register_and_plant)
     config, graph = _build_minimal_run()
 
     with pytest.raises(AuditIntegrityError, match=label):
         Orchestrator(db).run(config, graph=graph, payload_store=payload_store)
 
+    _assert_row_uses(db, captured["run_id"], expected_path, [1])
     _assert_failed_with_preserved_outcome(
         RecorderFactory(db),
         captured["run_id"],
@@ -256,6 +213,7 @@ def _setup_adr019_failed_resume_run(
     db,
     payload_store,
     run_id: str,
+    plant: PlantFn,
     *,
     num_rows: int,
     processed_count: int,
@@ -266,7 +224,7 @@ def _setup_adr019_failed_resume_run(
     from elspeth.core.checkpoint import CheckpointManager
     from elspeth.core.config import SourceSettings
     from elspeth.core.dag import ExecutionGraph
-    from elspeth.core.landscape.schema import edges_table, nodes_table, rows_table, run_sources_table, runs_table, tokens_table
+    from elspeth.core.landscape.schema import edges_table, nodes_table, run_sources_table, runs_table
     from elspeth.plugins.sources.null_source import NullSource
     from elspeth.plugins.transforms.passthrough import PassThrough
     from tests.fixtures.factories import wire_transforms
@@ -315,8 +273,10 @@ def _setup_adr019_failed_resume_run(
     )
     audit_record = ContractAuditRecord.from_contract(contract)
 
+    context = RunPayloadContext.stage(db, root=payload_store.base_path, run_id=run_id)
     factory = RecorderFactory(db)
     factory.run_lifecycle.begin_run(
+        payload_admission=context.admission,
         config={},
         canonical_version=CANONICAL_VERSION,
         run_id=run_id,
@@ -325,6 +285,8 @@ def _setup_adr019_failed_resume_run(
         openrouter_catalog_source="bundled",
     )
     authority = leader_coordination_token(factory, run_id)
+    active = context.activate(token=authority, dependencies=PayloadDependencyPlan.from_graph(graph))
+    factory = RecorderFactory(db, payload_store=active)
     with db.engine.begin() as conn:
         conn.execute(
             update(runs_table)
@@ -391,30 +353,18 @@ def _setup_adr019_failed_resume_run(
                 recorded_at=now,
             )
         )
-        for i in range(num_rows):
-            row_data = {"value": i}
-            ref = payload_store.store(json.dumps(row_data).encode())
-            conn.execute(
-                insert(rows_table).values(
-                    row_id=f"r{i}",
-                    run_id=run_id,
-                    source_node_id=source_nid,
-                    row_index=i,
-                    source_row_index=i,
-                    ingest_sequence=i,
-                    source_data_hash=fake_sha256(f"h{i}"),
-                    source_data_ref=ref,
-                    created_at=now,
-                )
-            )
-            conn.execute(
-                insert(tokens_table).values(
-                    token_id=f"t{i}",
-                    row_id=f"r{i}",
-                    run_id=run_id,
-                    created_at=now,
-                )
-            )
+    row_ids = []
+    for i in range(num_rows):
+        row, _ = factory.data_flow.create_row_with_token(
+            source_nid,
+            i,
+            {"value": i},
+            token_id=f"t{i}",
+            source_row_index=i,
+            ingest_sequence=i,
+            coordination_token=authority,
+        )
+        row_ids.append(row.row_id)
 
     for i in range(processed_count):
         factory.data_flow.record_token_outcome_leader(
@@ -431,7 +381,7 @@ def _setup_adr019_failed_resume_run(
     for i in range(processed_count, num_rows):
         factory.scheduler.enqueue_ready(
             token_id=f"t{i}",
-            row_id=f"r{i}",
+            row_id=row_ids[i],
             node_id=xform_nid,
             step_index=graph.get_node_step_map()[xform_nid],
             ingest_sequence=i,
@@ -453,25 +403,26 @@ def _setup_adr019_failed_resume_run(
             coordination_token=authority,
         )
 
+    token_id = plant(factory, run_id, complete_row_for_resume=True, source_node_id=source_nid)
     factory.run_lifecycle.update_run_status(status=RunStatus.FAILED, coordination_token=authority)
     expire_leader_seat(db, run_id)
-    return graph, config
+    return graph, config, token_id
 
 
-def _build_resume_environment(run_id: str, *, num_rows: int, processed_count: int):
+def _build_resume_environment(tmp_path: Path, plant: PlantFn, run_id: str, *, num_rows: int, processed_count: int):
     from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
     from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
     from elspeth.core.config import CheckpointSettings
-    from elspeth.core.landscape.database import LandscapeDB
 
-    db = LandscapeDB.in_memory()
-    payload_store = MockPayloadStore()
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'resume.db'}")
+    payload_store = FilesystemPayloadStore(tmp_path / "payload")
     checkpoint_mgr = CheckpointManager(db)
     checkpoint_config = RuntimeCheckpointConfig.from_settings(CheckpointSettings(enabled=True, frequency="every_row"))
-    graph, config = _setup_adr019_failed_resume_run(
+    graph, config, token_id = _setup_adr019_failed_resume_run(
         db,
         payload_store,
         run_id,
+        plant,
         num_rows=num_rows,
         processed_count=processed_count,
     )
@@ -484,7 +435,7 @@ def _build_resume_environment(run_id: str, *, num_rows: int, processed_count: in
         checkpoint_manager=checkpoint_mgr,
         checkpoint_config=checkpoint_config,
     )
-    return db, payload_store, graph, resume_point, config, orchestrator
+    return db, payload_store, graph, resume_point, config, orchestrator, token_id
 
 
 @pytest.mark.parametrize(
@@ -495,19 +446,21 @@ def _build_resume_environment(run_id: str, *, num_rows: int, processed_count: in
     ],
 )
 def test_resume_sweep_crash_finalizes_failed_and_preserves_evidence(
+    tmp_path: Path,
     label: str,
     plant: PlantFn,
     expected_path: TerminalPath,
 ) -> None:
     run_id = f"adr019-resume-{label.lower()}"
-    db, payload_store, graph, resume_point, config, orchestrator = _build_resume_environment(
+    db, payload_store, graph, resume_point, config, orchestrator, token_id = _build_resume_environment(
+        tmp_path,
+        plant,
         run_id,
         num_rows=4,
         processed_count=2,
     )
     factory = RecorderFactory(db)
-    token_id = plant(factory, run_id, complete_row_for_resume=True, source_node_id=graph.get_sources()[0])
-    expire_leader_seat(db, run_id)
+    assert resume_point.sequence_number == 1
 
     with pytest.raises(AuditIntegrityError, match=label):
         orchestrator.resume(
@@ -517,6 +470,14 @@ def test_resume_sweep_crash_finalizes_failed_and_preserves_evidence(
             payload_store=payload_store,
         )
 
+    _assert_row_uses(db, run_id, expected_path, list(range(4)))
+    with db.read_only_connection() as conn:
+        assert (
+            conn.scalar(
+                select(checkpoints_table.c.checkpoint_id).where(checkpoints_table.c.checkpoint_id == resume_point.checkpoint.checkpoint_id)
+            )
+            == resume_point.checkpoint.checkpoint_id
+        )
     _assert_failed_with_preserved_outcome(factory, run_id, token_id, expected_path)
 
 
@@ -528,20 +489,22 @@ def test_resume_sweep_crash_finalizes_failed_and_preserves_evidence(
     ],
 )
 def test_resume_no_work_sweep_crash_finalizes_failed_and_preserves_evidence(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     label: str,
     plant: PlantFn,
     expected_path: TerminalPath,
 ) -> None:
     run_id = f"adr019-resume-no-work-{label.lower()}"
-    db, payload_store, graph, resume_point, config, orchestrator = _build_resume_environment(
+    db, payload_store, graph, resume_point, config, orchestrator, token_id = _build_resume_environment(
+        tmp_path,
+        plant,
         run_id,
         num_rows=2,
         processed_count=2,
     )
     factory = RecorderFactory(db)
-    token_id = plant(factory, run_id, complete_row_for_resume=True, source_node_id=graph.get_sources()[0])
-    expire_leader_seat(db, run_id)
+    assert resume_point.sequence_number == 1
 
     process_calls: list[str] = []
 
@@ -560,18 +523,26 @@ def test_resume_no_work_sweep_crash_finalizes_failed_and_preserves_evidence(
         )
 
     assert process_calls == []
+    _assert_row_uses(db, run_id, expected_path, list(range(2)))
+    with db.read_only_connection() as conn:
+        assert (
+            conn.scalar(
+                select(checkpoints_table.c.checkpoint_id).where(checkpoints_table.c.checkpoint_id == resume_point.checkpoint.checkpoint_id)
+            )
+            == resume_point.checkpoint.checkpoint_id
+        )
     _assert_failed_with_preserved_outcome(factory, run_id, token_id, expected_path)
 
 
 @pytest.mark.parametrize("kind", ["I1c", "I3"])
 def test_realtime_invariant_crash_finalizes_failed_and_preserves_witnesses(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     kind: str,
 ) -> None:
-    from elspeth.core.landscape.database import LandscapeDB
 
-    db = LandscapeDB.in_memory()
-    payload_store = MockPayloadStore()
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
+    payload_store = FilesystemPayloadStore(tmp_path / "payload")
     captured: dict[str, str] = {}
     original_loop = SourceIterationDriver.run_main_processing_loop
 
@@ -676,6 +647,7 @@ def test_realtime_invariant_crash_finalizes_failed_and_preserves_witnesses(
             shutdown_event=shutdown_event,
             flush_end_of_input=flush_end_of_input,
             check_coordination_latch=check_coordination_latch,
+            coordination_token=coordination_token,
         )
 
     monkeypatch.setattr(SourceIterationDriver, "run_main_processing_loop", _corrupting_loop)
@@ -702,9 +674,8 @@ def test_realtime_invariant_crash_finalizes_failed_and_preserves_witnesses(
         assert any(artifact.artifact_id == captured["artifact_id"] for artifact in artifacts)
 
 
-def test_sweep_skipped_on_graceful_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sweep_skipped_on_graceful_shutdown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from elspeth.core.landscape.data_flow_repository import DataFlowRepository
-    from elspeth.core.landscape.database import LandscapeDB
 
     sweep_calls: list[str] = []
 
@@ -726,10 +697,10 @@ def test_sweep_skipped_on_graceful_shutdown(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(DataFlowRepository, "sweep_deferred_invariants_or_crash", _fail_if_swept)
     monkeypatch.setattr(SinkFlushCoordinator, "flush_and_write_sinks", _raise_shutdown_from_flush)
 
-    db = LandscapeDB.in_memory()
+    db = LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}")
     config, graph = _build_minimal_run()
 
     with pytest.raises(GracefulShutdownError):
-        Orchestrator(db).run(config, graph=graph, payload_store=MockPayloadStore())
+        Orchestrator(db).run(config, graph=graph, payload_store=FilesystemPayloadStore(tmp_path / "payload"))
 
     assert sweep_calls == []

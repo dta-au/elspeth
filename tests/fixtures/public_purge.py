@@ -1,7 +1,8 @@
-"""A local, freshly enrolled Landscape for managed retention calls."""
+"""An enrolled Landscape and independent observations for public maintenance refusals."""
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -15,18 +16,17 @@ from sqlalchemy import Row, select
 
 from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts import RunStatus
-from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.schema import payload_obligations_table as obligations
+from elspeth.core.landscape.schema import metadata, payload_uses_table
 from elspeth.core.landscape.schema import run_coordination_table as seats
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
-from tests.fixtures.landscape import leader_token_for, make_factory
+from tests.fixtures.run_payload_admission import finish_run, promoted
 
 
 @dataclass(frozen=True)
@@ -60,19 +60,7 @@ class PublicPurgeDeployment:
         context = RunPayloadContext.stage(self.db, root=self.binding.root, run_id=run_id)
         for index, content in enumerate(contents):
             assert context.store.store_as(content, field_name=f"input-{index}", critical=critical) == sha256(content).hexdigest()
-        factory = make_factory(self.db, payload_store=context.store)
-        factory.run_lifecycle.begin_run(
-            {},
-            CANONICAL_VERSION,
-            run_id=run_id,
-            payload_admission=context.admission,
-            payload_associations=context.associations,
-            openrouter_catalog_sha256="0" * 64,
-            openrouter_catalog_source="bundled",
-        )
-        token = leader_token_for(self.db, run_id)
-        factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=token, reproducibility_grade=grade)
-        factory.run_coordination.release_seat(token=token)
+        finish_run(context.activate(token=promoted(context)), grade=grade)
         if age_days is not None:
             with self.db.write_connection() as conn:
                 completed = read_landscape_decision_time(conn) - timedelta(days=age_days)
@@ -80,12 +68,63 @@ class PublicPurgeDeployment:
                     runs.update().where(runs.c.run_id == run_id).values(started_at=completed - timedelta(seconds=1), completed_at=completed)
                 )
         header = self.header(run_id)
-        assert (header.status, header.payloads_purged_at, header.reproducibility_grade) == (RunStatus.COMPLETED, None, grade)
+        assert (header.status, header.reproducibility_grade) == (RunStatus.COMPLETED, grade)
+        assert json.loads(header.payload_inputs_json)[2] == sorted(
+            [f"input-{i}", sha256(data).hexdigest(), critical] for i, data in enumerate(contents)
+        )
+        u = payload_uses_table.c
         with self.db.read_only_connection() as conn:
-            evidence = conn.execute(
-                select(obligations.c.sha256, obligations.c.critical, obligations.c.retirement_id).where(obligations.c.holder_id == run_id)
-            )
-            assert set(evidence) == {(sha256(data).hexdigest(), critical, None) for data in contents}
+            evidence = conn.execute(select(payload_uses_table).where(u.owner_kind == "RUN", u.owner_id == run_id))
+            assert set(evidence.tuples()) == {
+                (self.binding.namespace, "RUN", run_id, "CONTENT", "", sha256(data).hexdigest()) for data in contents
+            }
+
+    def assert_unchanged(self, command: str, *args: str) -> None:
+        root = self.settings.parent
+        rows, tree = _database_rows(self.db), tree_listing(root)
+        assert_refused(["--managed", command, "--settings", str(self.settings), *args], self.env)
+        assert tree_listing(root) == tree
+        assert _database_rows(self.db) == rows
+
+
+REFUSAL = "Payload cleanup is unavailable in this build, so no files were removed.\n"
+
+
+def _database_rows(db: LandscapeDB) -> dict[str, list[tuple[object, ...]]]:
+    """Every row of every audit table, in primary-key order."""
+    with db.read_only_connection() as conn:
+        return {
+            table.name: [tuple(row) for row in conn.execute(select(table).order_by(*table.primary_key.columns))]
+            for table in metadata.tables.values()
+        }
+
+
+def tree_listing(root: Path) -> dict[str, tuple[str, str, int]]:
+    """Every entry below ``root``: kind, content digest (files) and modification time in nanoseconds.
+
+    A created directory or file, a deleted one, a rewritten one and a touched one
+    (an SQLite open that writes its header, a mkdir of the payload root) all change
+    this listing.
+    """
+    listing: dict[str, tuple[str, str, int]] = {}
+    for path in sorted(root.rglob("*")):
+        stat = path.stat()
+        if path.is_dir():
+            listing[str(path.relative_to(root))] = ("dir", "", stat.st_mtime_ns)
+        else:
+            listing[str(path.relative_to(root))] = ("file", sha256(path.read_bytes()).hexdigest(), stat.st_mtime_ns)
+    return listing
+
+
+def assert_refused(command: list[str], env: dict[str, str] | None = None) -> None:
+    from typer.testing import CliRunner
+
+    from elspeth.cli import app
+
+    result = CliRunner().invoke(app, command, env=env, catch_exceptions=False)
+    assert result.exit_code == 2, (command, result.output, result.exception)
+    assert result.stdout == ""
+    assert result.stderr == REFUSAL
 
 
 def _write_settings(tmp_path: Path, backend: str, root: Path) -> Path:

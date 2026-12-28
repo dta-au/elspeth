@@ -26,9 +26,10 @@ from sqlalchemy.pool import StaticPool
 import elspeth
 
 _PRODUCT = str(Path(elspeth.__file__).parent)
-# A whole run, holder, node or worker shares a value of these columns. A lookup by them alone grows with the run.
+# A whole run, owner, node or worker shares a value of these columns. A lookup by them alone grows with the run.
 _SHARED = frozenset(
-    {"run_id", "namespace", "kind", "holder_id", "generation", "node_id", "source_node_id", "sink_node_id", "from_node_id", "transform_id"}
+    {"run_id", "namespace", "kind", "owner_kind", "owner_id", "purpose", "generation"}
+    | {"node_id", "source_node_id", "sink_node_id", "from_node_id", "transform_id"}
     | {"status", "state", "role", "event_type", "outcome", "path", "completed", "closer_name", "lease_owner", "attempt", "step_index"}
 )
 _LISTS = re.compile(r"\bIN \((?P<values>(?:\?, )*\?)\)|\(VALUES (?P<rows>(?:\((?:\?, )*\?\), )*\((?:\?, )*\?\))\)")

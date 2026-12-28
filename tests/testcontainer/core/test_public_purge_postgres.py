@@ -1,4 +1,4 @@
-"""Run the public retention schedules against a fresh PostgreSQL database."""
+"""Verify refused maintenance and recovery against a fresh PostgreSQL database."""
 
 from collections.abc import Iterator
 

@@ -1,25 +1,25 @@
-"""A plugin's reads take a verified hold and report only documented payload errors."""
+"""Plugin reads check registration, scope and consuming run membership."""
 
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
-from sqlalchemy import insert
+from sqlalchemy import select
 
-from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadLedgerError
+from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.schema import run_attributions_table
+from elspeth.core.landscape.schema import payload_uses_table as uses
+from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
-from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
-from tests.unit.core.landscape.test_call_payload_publication import _Run, _run
-from tests.unit.core.payload_ledger.test_inspection import _admit
-from tests.unit.core.payload_ledger.test_runtime import promoted
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from tests.fixtures.payload_calls import _Run, _run
+from tests.fixtures.run_payload_admission import active_run_payload
 
 _CONTENT = b"registered bytes"
 _DIGEST = sha256(_CONTENT).hexdigest()
@@ -35,57 +35,47 @@ def _file(root: Path) -> Path:
 
 
 @pytest.mark.parametrize("method", ["retrieve", "retrieve_bounded", "exists"])
-def test_plugin_port_holds_a_registered_payload_that_its_run_store_has_not_read(tmp_path: Path, method: str) -> None:
+def test_plugin_registers_undeclared_reads_before_return(tmp_path: Path, method: str) -> None:
     with _run(f"sqlite:///{tmp_path / 'run.db'}", tmp_path, journal=False) as run:
-        assert run.store.store(_CONTENT) == _DIGEST
+        supplier = active_run_payload(run.db, run.store.binding.root, "supplier")
+        assert supplier.store(_CONTENT) == _DIGEST
         cold = _resumed(run)
-        # The engine's own reads must still name the publication that they rely on.
-        with pytest.raises(PayloadAuthorityError, match="No verified payload hold"):
+        with pytest.raises(PayloadNotFoundError):
             cold.retrieve(_DIGEST)
         port = PluginPayloadStore(cold)
+        assert port.retrieve_bounded(_DIGEST, max_bytes=3) is None
+        with pytest.raises(PayloadNotFoundError):
+            cold.retrieve(_DIGEST)
         if method == "exists":
             assert port.exists(_DIGEST) is True
         else:
             read = port.retrieve(_DIGEST) if method == "retrieve" else port.retrieve_bounded(_DIGEST, max_bytes=1024)
             assert read == _CONTENT
-        assert port.retrieve_bounded(_DIGEST, max_bytes=3) is None
-        assert cold.retrieve(_DIGEST) == _CONTENT
+        with run.db.read_only_connection() as conn:
+            assert conn.execute(select(uses).where(uses.c.owner_id == run.token.run_id, uses.c.digest == _DIGEST)).one() == (
+                "parent",
+                "RUN",
+                run.token.run_id,
+                "CONTENT",
+                "",
+                _DIGEST,
+            )
+        assert _resumed(run).retrieve(_DIGEST) == _CONTENT
 
 
 def _assert_web_user_scope(db: LandscapeDB, root: Path) -> None:
-    assert _admit(db, root, "owner-run", _CONTENT) == _DIGEST
-    with db.write_connection() as conn:
-        conn.execute(
-            insert(run_attributions_table).values(
-                run_id="owner-run",
-                recorded_at=datetime.now(UTC),
-                initiated_by_user_id="owner",
-                auth_provider_type="local",
-            )
-        )
-    reader_context = RunPayloadContext.stage(db, root=root, run_id="reader-run")
-    reader_token = promoted(reader_context)
-
-    base = RunPayloadPolicy.for_storage(shared=False)
+    base = RunPayloadPolicy()
     owner = replace(base, read_user_id="owner", read_auth_provider_type="local")
-    reader = replace(base, read_user_id="reader", read_auth_provider_type="local")
-    reader_file = replace(reader, read_content_hashes=frozenset({_DIGEST}))
-    owner_port = PluginPayloadStore(RunPayloadStore.resume(db, binding=reader_context.store.binding, token=reader_token, policy=owner))
-    reader_port = PluginPayloadStore(RunPayloadStore.resume(db, binding=reader_context.store.binding, token=reader_token, policy=reader))
-    reader_file_port = PluginPayloadStore(
-        RunPayloadStore.resume(db, binding=reader_context.store.binding, token=reader_token, policy=reader_file)
-    )
-    command_line_port = PluginPayloadStore(
-        RunPayloadStore.resume(db, binding=reader_context.store.binding, token=reader_token, policy=base)
-    )
-
-    assert owner_port.retrieve(_DIGEST) == _CONTENT
-    assert reader_file_port.retrieve(_DIGEST) == _CONTENT
-    assert command_line_port.retrieve(_DIGEST) == _CONTENT
-    with pytest.raises(PayloadNotFoundError):
-        reader_port.retrieve(_DIGEST)
-    with pytest.raises(PayloadNotFoundError):
-        reader_port.retrieve("a" * 64)
+    reader = replace(owner, read_user_id="reader")
+    assert active_run_payload(db, root, "supplier", policy=owner).store(_CONTENT) == _DIGEST
+    for name, policy in (("same", owner), ("visible", replace(reader, read_content_hashes=frozenset({_DIGEST}))), ("cli", base)):
+        assert PluginPayloadStore(active_run_payload(db, root, name, policy=policy)).retrieve(_DIGEST) == _CONTENT
+    for name, policy in (("foreign", reader), ("provider", replace(owner, read_auth_provider_type="oidc"))):
+        port = PluginPayloadStore(active_run_payload(db, root, name, policy=policy))
+        with patch.object(files, "read", side_effect=AssertionError("denied before I/O")):
+            for digest in (_DIGEST, "a" * 64):
+                with pytest.raises(PayloadNotFoundError):
+                    port.retrieve(digest)
 
 
 def test_plugin_port_applies_web_user_scope(tmp_path: Path) -> None:

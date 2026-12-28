@@ -34,7 +34,7 @@ from elspeth.core.landscape.data_flow.serialization import record_transform_reas
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.testing import make_pipeline_row
 from tests.fixtures.landscape import make_factory, make_landscape_db, make_recorder_with_run, register_test_node
-from tests.unit.core.payload_ledger.test_runtime import promoted, staged
+from tests.fixtures.run_payload_admission import promoted, staged
 
 
 class _Word(StrEnum):
@@ -793,7 +793,7 @@ def test_recorded_canonical_batch_reason_preserves_route_hash_and_bytes(tmp_path
             state.state_id, edge.edge_id, RoutingMode.DIVERT, reason, owner="test_batch_reason", coordination_token=leader
         ).event
         assert strict.reason_ref is not None
-        strict_bytes = store.retrieve(strict.reason_ref)
+        strict_bytes = (store.binding.root / strict.reason_ref[:2] / strict.reason_ref).read_bytes()
         verdict = record_transform_reason(reason)
         recorded = setup.execution.node_states.prepare_routing_event(
             state.state_id,
@@ -817,4 +817,11 @@ def test_recorded_canonical_batch_reason_preserves_route_hash_and_bytes(tmp_path
         assert recorded.reason_ref is not None
         assert strict.reason_hash == recorded.reason_hash == stable_hash(reason)
         assert strict.reason_ref == recorded.reason_ref == recorded.reason_hash
+        from tests.helpers.payload_writes import owner_uses
+
+        event = setup.execution.node_states.record_routing_event(
+            state.state_id, edge.edge_id, RoutingMode.DIVERT, verdict.reason, member_token=leader.membership, recorded_reason=verdict
+        )
+        site = stable_hash((store.run_id, "routing_events", event.event_id)) + stable_hash("reason_ref")
+        assert (store.binding.namespace, "RUN", store.run_id, "CONTENT", site, stable_hash(reason)) in owner_uses(db, "RUN", store.run_id)
         assert strict_bytes == store.retrieve(recorded.reason_ref) == canonical_json(reason).encode("utf-8")

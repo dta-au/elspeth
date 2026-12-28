@@ -11,6 +11,7 @@ import yaml
 from tests.unit.cli.test_reconcile_payloads_run import (
     REFUSAL,
     ROWS,
+    _assert_registered,
     _cli,
     _deploy,
     _files,
@@ -67,7 +68,11 @@ def assert_stopped_run_can_go_on(tmp_path: Path, url: str, donor_url: str, case:
 
     before = state()
     assert before[2:] == (0, "failed", ""), before
+    from tests.fixtures.public_purge import tree_listing
+
+    files = tree_listing(root)
     cleanup = _cli(base, env, "cleanup", *clean)
+    assert tree_listing(root) == files
     assert cleanup.returncode == 2 and _output(base, "cleanup") == REFUSAL
     assert state() == before
     resume = ("--managed", "resume", run_id, "--execute", "--settings", str(settings))
@@ -83,7 +88,9 @@ def assert_stopped_run_can_go_on(tmp_path: Path, url: str, donor_url: str, case:
             assert not output.exists()
         else:
             assert again.returncode == 0, _output(base, "again")
-            assert sorted(output.read_text().splitlines()) == sorted(expected)
+            assert output.read_text().splitlines() == expected
+            ((fresh,),) = _sql(url, f"SELECT DISTINCT run_id FROM rows WHERE source_data_ref = '{key}' AND run_id != '{run_id}'")
+            _assert_registered(url, str(fresh), key, ROWS)
         return
     if repeated:
         # Repeated interruption must preserve the same recovery point.
@@ -96,7 +103,7 @@ def assert_stopped_run_can_go_on(tmp_path: Path, url: str, donor_url: str, case:
     assert result.returncode == 0, said
     assert state() == (total, total, total, "completed", output.read_text())
     assert output.read_text().splitlines() == expected
-    assert [status for (status,) in _sql(url, f"SELECT state FROM payload_digests WHERE sha256 = '{key}'")] == ["ACTIVE"]
+    _assert_registered(url, run_id, key, ROWS)
     late = _cli(base, env, "resume-late", *resume)
     assert late.returncode != 0 and state()[:4] == (total, total, total, "completed"), _output(base, "resume-late")
 

@@ -1,113 +1,79 @@
-"""PostgreSQL holder lifecycle and concurrent first reservation."""
+"""PostgreSQL Authority checks on isolated schemas."""
 
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from datetime import timedelta
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
-from uuid import uuid4
 
 import pytest
-from sqlalchemy import Connection, create_engine, event, make_url, select
-from tests.helpers.postgres_target import postgres_test_target
-from tests.unit.core.payload_ledger.test_authority import AuthorityCases, _reserve
+from sqlalchemy import Connection, event, select
+from tests.fixtures import payload_postgres
+from tests.fixtures.run_payload_admission import _PERMIT, _RUN, staged
+from tests.helpers.payload_headers import admit_header_on
+from tests.unit.core.payload_ledger.test_authority import AuthorityCases
 
-from elspeth.contracts.payload_identity import PayloadAuthority, PayloadAuthorityError, PayloadHolderKind
+from elspeth.contracts.payload_admission import PayloadAdmissionError
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.schema import payload_holders_table
-from elspeth.core.payload_ledger.provisioning import provision_payload_root
+from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+from elspeth.core.landscape.schema import run_workers_table as workers
+from elspeth.core.landscape.schema import runs_table as runs
+from elspeth.core.payload_ledger.admission import admit_run_on
 
 pytestmark = pytest.mark.testcontainer
-
-
-@pytest.fixture(scope="module")
-def postgres_url() -> Iterator[str]:
-    with postgres_test_target(driver="psycopg") as url:
-        yield url
-
-
-@pytest.fixture
-def ledger_db(postgres_url: str) -> Iterator[LandscapeDB]:
-    schema = f"ledger_{uuid4().hex}"
-    admin = create_engine(postgres_url)
-    try:
-        with admin.begin() as conn:
-            conn.exec_driver_sql(f"CREATE SCHEMA {schema}")
-    finally:
-        admin.dispose()
-    url = make_url(postgres_url).update_query_dict({"options": f"-csearch_path={schema}"})
-    with LandscapeDB.from_url(url.render_as_string(hide_password=False)) as db:
-        yield db
-
-
-@pytest.fixture
-def skip_write(ledger_db: LandscapeDB) -> None:
-    with ledger_db.write_connection() as conn:
-        conn.exec_driver_sql("CREATE FUNCTION skip_write() RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql")
-        conn.exec_driver_sql(
-            "CREATE TRIGGER ignore_creation BEFORE INSERT ON payload_holders FOR EACH ROW "
-            "WHEN (NEW.request_id='skip') EXECUTE FUNCTION skip_write()"
-        )
-        conn.exec_driver_sql(
-            "CREATE TRIGGER ignore_retirement BEFORE UPDATE ON payload_holders FOR EACH ROW "
-            "WHEN (NEW.retirement_id='skip') EXECUTE FUNCTION skip_write()"
-        )
-        conn.exec_driver_sql(
-            "CREATE TRIGGER ignore_invalidation BEFORE UPDATE ON payload_attempts FOR EACH ROW "
-            "WHEN (NEW.disposition_id='partial') EXECUTE FUNCTION skip_write()"
-        )
+ledger_db = payload_postgres.ledger_db
+postgres_url = payload_postgres.postgres_url
 
 
 class TestPostgresAuthority(AuthorityCases):
-    """Run the same cases on PostgreSQL."""
+    """Use the same evidence checks as SQLite."""
 
 
-@pytest.mark.parametrize("request_id", ["create", "other"])
-@pytest.mark.parametrize("kind", [PayloadHolderKind.RUN, PayloadHolderKind.SHARE])
-def test_concurrent_creator_rechecks_first_generation(
-    ledger_db: LandscapeDB, tmp_path: Path, request_id: str, kind: PayloadHolderKind
-) -> None:
-    binding = provision_payload_root(ledger_db, tmp_path / "payload")
-    inspected = Event()
+@pytest.mark.parametrize("change", ["none", "request", "owner", "permit"])
+def test_first_admission_rechecks_committed_winner(ledger_db: LandscapeDB, tmp_path: Path, change: str) -> None:
+    original = staged(ledger_db, tmp_path, permit=_PERMIT).admission
+    permit = replace(_PERMIT, permit_epoch=4) if change == "permit" else _PERMIT
+    stage = replace(original.staging, worker_id="other" if change == "owner" else original.staging.worker_id, staging_permit=permit)
+    contender = replace(original, staging=stage, request_id="another" if change == "request" else original.request_id)
+    coord = RunCoordinationRepository(ledger_db.engine)
+    waiting = Event()
 
-    def concurrent_reservation() -> PayloadAuthority:
+    def retry() -> str | None:
         with ledger_db.write_connection() as second:
 
-            @event.listens_for(second, "before_cursor_execute" if kind is PayloadHolderKind.RUN else "after_cursor_execute")
+            @event.listens_for(second, "before_cursor_execute")
             def observe(connection: Connection, cursor: object, statement: str, params: object, context: object, many: bool) -> None:
-                if kind is PayloadHolderKind.RUN:
-                    if "pg_advisory_xact_lock" in statement:
-                        inspected.set()
-                elif "FROM payload_holders" in statement and "FOR UPDATE" in statement:
-                    inspected.set()
+                if "pg_advisory_xact_lock" in statement:
+                    waiting.set()
 
-            return _reserve(second, binding, kind=kind, request_id=request_id, expires_at=until)
+            with admit_run_on(second, run_id=_RUN, admission=contender, permit=permit) as result:
+                assert result.existing
+                return result.admission_hash
 
     with ThreadPoolExecutor(max_workers=1) as pool:
-        with ledger_db.write_connection() as first:
-            until = read_landscape_decision_time(first) + timedelta(minutes=10)
-            admitted = _reserve(first, binding, kind=kind, expires_at=until)
-            retry = pool.submit(concurrent_reservation)
-            # A RUN waits at the absent-key lock. A SHARE sees no committed
-            # first row, then waits on the namespace before retrying.
-            assert inspected.wait(30)
-        if request_id == "create":
-            assert retry.result() == admitted
+        with ledger_db.write_connection() as conn:
+            leader = admit_header_on(conn, coord, original)
+            assert leader is not None
+            future = pool.submit(retry)
+            assert waiting.wait(20)
+        if change == "none":
+            assert future.result() == original.fingerprint()
         else:
-            with pytest.raises(PayloadAuthorityError):
-                retry.result()
-        with ledger_db.engine.connect() as conn:
-            assert conn.execute(select(payload_holders_table.c.generation)).scalars().all() == [1]
+            with pytest.raises(PayloadAdmissionError):
+                future.result()
+    with ledger_db.read_only_connection() as reader:
+        assert reader.scalars(select(runs.c.payload_admission_hash)).all() == [original.fingerprint()]
+        assert reader.scalars(select(workers.c.worker_id)).all() == [leader.worker_id]
 
 
-def test_rewritten_reservation_does_not_commit_another_owner(ledger_db: LandscapeDB, tmp_path: Path) -> None:
-    binding = provision_payload_root(ledger_db, tmp_path / "payload")
+def test_rewritten_owner_aborts_header(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    request = staged(ledger_db, tmp_path).admission
+    coord = RunCoordinationRepository(ledger_db.engine)
     with ledger_db.write_connection() as conn:
-        conn.exec_driver_sql(
-            "CREATE FUNCTION change_owner() RETURNS trigger AS $$ BEGIN NEW.owner_id := 'other'; RETURN NEW; END; $$ LANGUAGE plpgsql"
-        )
-        conn.exec_driver_sql("CREATE TRIGGER change_owner BEFORE INSERT ON payload_holders FOR EACH ROW EXECUTE FUNCTION change_owner()")
-        with pytest.raises(PayloadAuthorityError):
-            _reserve(conn, binding)
-        assert conn.execute(select(payload_holders_table)).all() == []
+        conn.exec_driver_sql("""CREATE FUNCTION change_owner() RETURNS trigger AS $$
+        BEGIN NEW.payload_inputs_json := '["other","request",[]]'; RETURN NEW; END; $$ LANGUAGE plpgsql""")
+        conn.exec_driver_sql("CREATE TRIGGER change_owner BEFORE INSERT ON runs FOR EACH ROW EXECUTE FUNCTION change_owner()")
+    with pytest.raises(PayloadAdmissionError, match="mismatched"), ledger_db.write_connection() as conn:
+        admit_header_on(conn, coord, request)
+    with ledger_db.read_only_connection() as conn:
+        assert conn.execute(select(runs)).all() == []
+        assert conn.execute(select(workers)).all() == []

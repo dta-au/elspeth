@@ -59,6 +59,17 @@ def test_the_instrument_sees_the_emitted_postgres_trigger_ddl() -> None:
     functions = _emitted_functions()
     assert "fn_audit_export_chunk_immutable" in functions
     assert len(functions) >= 5
+    tables = {table.name for table in metadata.tables.values() if table.name.startswith("payload_")}
+    assert tables == {
+        "payload_store_identity",
+        "payload_namespaces",
+        "payload_grants",
+        "payload_imports",
+        "payload_uses",
+        "payload_refusals",
+    }
+    assert {name for name in functions if name.startswith("fn_payload_")} == {f"fn_{table}_guard" for table in tables}
+    assert "trg_payload_uses_insert:payload_uses:7" in _emitted_attachments()["fn_payload_uses_guard"]
 
 
 def test_every_emitted_trigger_function_is_admitted_and_every_admission_is_emitted() -> None:

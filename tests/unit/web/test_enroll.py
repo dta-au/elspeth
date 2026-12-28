@@ -105,6 +105,20 @@ def test_overlapping_destinations_are_rejected_before_initialization(
     assert not target.record_path.exists()
 
 
+def check_empty_pair(settings: WebSettings, target: ActivationTarget) -> None:
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+
+    with LandscapeDB.from_url(settings.get_landscape_url(), create_tables=False, read_only=True) as db:
+        binding = require_ready_payload_root(db, settings.get_payload_store_path())
+        target.require_active().require_binding(binding)
+        with db.read_only_connection() as conn:
+            roots = conn.exec_driver_sql("SELECT store_id, schema_epoch, root_id FROM payload_namespaces").all()
+            assert {(store, epoch) for store, epoch, _ in roots} == {(binding.store_id, 57)}
+            assert len({root for _, _, root in roots}) == len(roots) == 2
+            assert conn.exec_driver_sql("SELECT count(*) FROM payload_uses").scalar_one() == 0
+
+
 def test_enrollment_initializes_the_whole_profile(settings: WebSettings, target: ActivationTarget) -> None:
     from elspeth.web.enroll import enroll
     from elspeth.web.local_store_admission import admit_local_stores
@@ -115,13 +129,16 @@ def test_enrollment_initializes_the_whole_profile(settings: WebSettings, target:
         active.require_payload_root(settings.get_payload_store_path())
         active.verify_existing(landscape_url=settings.get_landscape_url())
         admit_local_stores(settings, require_current=True)
+        check_empty_pair(settings, target)
         for name in ("blobs", "payloads/shares", "payloads/library"):
             assert (settings.data_dir / name).is_dir()
     with pytest.raises(ActivationError):
         enroll(settings, target)
 
 
-@pytest.mark.parametrize("member", ["auth.db", "runs/audit.db", "sessions.db", "blobs/file", "payloads/library/file"])
+@pytest.mark.parametrize(
+    "member", ["auth.db", "runs/audit.db", "sessions.db", "blobs/file", "payloads/library/file", "payloads/shares/file"]
+)
 def test_enrollment_never_adopts_existing_material(settings: WebSettings, target: ActivationTarget, member: str) -> None:
     from elspeth.web.enroll import enroll
 

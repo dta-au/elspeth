@@ -34,9 +34,7 @@ from elspeth.contracts import RunStatus
 from elspeth.core.config import ElspethSettings
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import (
-    PayloadHolderState,
-    payload_holders_table,
-    payload_obligations_table,
+    payload_uses_table,
     rows_table,
     run_sources_table,
     runs_table,
@@ -890,34 +888,29 @@ class TestShippedExamples:
         assert "WORKER_FAILED" in run_sh
 
     def test_retention_purge_readme_uses_current_cli_contract(self, example_pipeline_dir: Path) -> None:
-        """The standalone example demonstrates refusal, separate from managed cleanup."""
+        """Old maintenance examples must agree with the uniform refusal."""
         from scripts.examples_gate import case_by_id, load_cases
+
+        from tests.fixtures.public_purge import REFUSAL
 
         example = example_pipeline_dir / "retention_purge"
         readme = (example / "README.md").read_text()
         case = case_by_id(load_cases(example_pipeline_dir.parent / "scripts" / "examples-gate-cases.yaml"), "retention_purge")
         preview = "purge --settings examples/retention_purge/settings.yaml --dry-run"
         result = CliRunner().invoke(app, ["--no-dotenv", *preview.split()])
-        assert result.exit_code == 1 and isinstance(result.exception, SystemExit)
-        assert "elspeth --managed purge" in result.output
+        assert result.exit_code == 2 and result.stdout == ""
+        assert result.stderr == REFUSAL
         assert case["expect_exit"] == [result.exit_code]
         assert case["log_markers"] and all(marker in result.output for marker in case["log_markers"])
         assert case["command"].endswith(f"&& elspeth {preview}")
         assert f"elspeth {preview}" in readme
-        assert "elspeth --managed purge" in readme
-        assert "database-maintenance.md#preview-and-confirm" in readme
+        assert REFUSAL.strip() in readme
+        assert "retention_days" not in yaml.safe_load((example / "settings.yaml").read_text())["payload_store"]
         assert "--yes" not in readme
         assert "--retention-days" not in readme
         assert '--row "$ROW_ID"' in readme
         assert "--no-tui" in readme
         assert "interactive TUI" in readme
-        for path in (
-            example / "README.md",
-            example / "settings.yaml",
-            example_pipeline_dir / "README.md",
-            example_pipeline_dir / "AGENTS.md",
-        ):
-            assert "purge is not available in this release" not in path.read_text().lower(), path
 
     def test_blob_transform_offline_launcher_runs_from_clean_copy(self, example_pipeline_dir: Path, tmp_path: Path) -> None:
         """blob_transforms ships a self-contained offline launcher."""
@@ -944,6 +937,7 @@ class TestShippedExamples:
             shutil.copy2(source_path, copied_path)
 
         copied_example_dir = tmp_path / "examples" / "blob_transforms"
+        shutil.copy2(example_pipeline_dir / "prepare_payloads.py", copied_example_dir.parent)
         (tmp_path / ".venv").symlink_to(repository_root / ".venv")
 
         hosted_state = {
@@ -989,7 +983,7 @@ class TestShippedExamples:
         assert [row["source_name"] for row in manifest] == ["feed_a", "feed_b"]
 
         # Every consumer owns a separate audit store. Input blobs must still
-        # belong to the completed run after the preparer's hold is retired.
+        # be registered as dependencies of that completed run.
         fixtures = {
             "offline": ("csv", ("feed_a.csv", "feed_b.csv")),
             "json_blob": ("json", ("catalog_a.json", "catalog_b.json")),
@@ -999,19 +993,33 @@ class TestShippedExamples:
             url = f"sqlite:///{copied_example_dir / 'runs' / (stem + '_audit.db')}"
             with LandscapeDB.from_url(url, create_tables=False, read_only=True) as db, db.engine.connect() as conn:
                 binding = require_ready_payload_root(db, copied_example_dir / "runs" / "payloads" / stem)
-                run_id, status = conn.execute(select(runs_table.c.run_id, runs_table.c.status)).one()
-                assert status == RunStatus.COMPLETED.value
-                states = Counter(conn.scalars(select(payload_holders_table.c.state)))
-                assert states[PayloadHolderState.STAGING] == 0
+                runs = conn.execute(select(runs_table.c.run_id, runs_table.c.status).order_by(runs_table.c.started_at)).all()
                 if stem not in fixtures:
+                    ((_, status),) = runs
+                    assert status == RunStatus.COMPLETED.value
                     continue
-                assert states[PayloadHolderState.RETIRED] == 1
+                (preparation, prepared), (run_id, status) = runs
+                assert (prepared, status) == (RunStatus.EMPTY.value, RunStatus.COMPLETED.value)
                 kind, names = fixtures[stem]
                 with (copied_example_dir / "input" / f"{kind}_blob_manifest.csv").open(newline="", encoding="utf-8") as f:
                     refs = [row["blob_ref"] for row in csv.DictReader(f)]
                 assert len(set(refs)) == 2
-                obligations = payload_obligations_table.c
-                owned = conn.scalars(select(obligations.sha256).where(obligations.holder_id == run_id, obligations.retirement_id.is_(None)))
+                u = payload_uses_table.c
+                inputs = conn.scalars(
+                    select(u.digest).where(
+                        u.namespace == binding.namespace,
+                        u.owner_kind == "RUN",
+                        u.owner_id == preparation,
+                        u.purpose == "CONTENT",
+                        u.site == "",
+                    )
+                )
+                assert set(inputs) == set(refs)
+                owned = conn.scalars(
+                    select(u.digest).where(
+                        u.namespace == binding.namespace, u.owner_kind == "RUN", u.owner_id == run_id, u.purpose == "CONTENT", u.site != ""
+                    )
+                )
                 assert set(refs) <= set(owned)
                 payload_store = FilesystemPayloadStore.open_existing(binding)
                 for name, ref in zip(names, refs, strict=True):
@@ -1041,6 +1049,7 @@ class TestShippedExamples:
     def test_blob_transform_refuses_unregistered_payloads(self, example_pipeline_dir: Path, tmp_path: Path) -> None:
         copied = tmp_path / "examples" / "blob_transforms"
         shutil.copytree(example_pipeline_dir / "blob_transforms", copied, ignore=shutil.ignore_patterns("runs", "output"))
+        shutil.copy2(example_pipeline_dir / "prepare_payloads.py", copied.parent)
         (tmp_path / ".venv").symlink_to(example_pipeline_dir.parent / ".venv")
         sentinel = copied / "runs" / "payloads" / "offline" / "existing"
         sentinel.parent.mkdir(parents=True, mode=0o700)

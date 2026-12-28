@@ -1406,3 +1406,26 @@ def test_stored_read_handlers_do_not_catch_value_error() -> None:
         "stale_test_value_errors": sorted(findings.stale_test_value_errors),
     }
     assert not any(groups.values()), "\n".join(f"{group}: {entry!r}" for group, entries in groups.items() for entry in entries)
+
+
+def test_diagnostics_require_an_admission_and_this_runs_registration(tmp_path: Path) -> None:
+    from elspeth.contracts.payload_identity import PayloadLedgerError
+    from elspeth.contracts.payload_store import IntegrityError
+    from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.payload_ledger.binding import PayloadBindingError
+    from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore, run_requires_payload_binding
+    from tests.helpers.payload_writes import _leader
+
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'diagnostic.db'}") as db:
+        with pytest.raises(PayloadBindingError):
+            run_requires_payload_binding(db, "absent")
+        owner, _ = _leader(db, tmp_path)
+        digest = owner.store(b"owner")
+        reader = DiagnosticPayloadStore(db, tmp_path / "payload", run_id=owner.run_id)
+        assert run_requires_payload_binding(db, owner.run_id)
+        assert reader.retrieve(digest) == b"owner"
+        other, _ = _leader(db, tmp_path, run_id="different")
+        with pytest.raises(IntegrityError, match="Missing payload registration"):
+            DiagnosticPayloadStore(db, tmp_path / "payload", run_id=other.run_id).exists(digest)
+        with pytest.raises(PayloadLedgerError, match="Invalid payload digest"):
+            reader.retrieve(digest.upper())

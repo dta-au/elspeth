@@ -33,8 +33,8 @@ from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import node_states_table, runs_table
 from elspeth.core.landscape.schema import token_work_items_table as work_items
-from elspeth.core.payload_ledger import inline, runtime
-from elspeth.core.payload_ledger.store import LedgerStore
+from elspeth.core.payload_ledger import files, runtime
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.admission import record_work_prevented
 from elspeth.engine.orchestrator import leader_drain, resume, run_lifecycle
 from elspeth.engine.orchestrator.processor_factory import build_row_processor
@@ -137,15 +137,14 @@ def _before_the_first(monkeypatch: pytest.MonkeyPatch, step: str, act: Callable[
             return replace(policy, operation_seconds=_WINDOW, limits=replace(policy.limits, lock_timeout_ms=_STANDING_MS))
 
         monkeypatch.setattr(runtime.RunPayloadPolicy, "for_storage", brief)
-        acquire = LedgerStore.acquire_many
+        acquire = RunPayloadStore.verify
 
-        def acquiring(self: LedgerStore, **request: Any) -> Any:
-            if self.authority.token is not None:
+        def acquiring(self: RunPayloadStore, *args: Any, **request: Any) -> Any:
+            if self.authority.token is not None and request.get("content"):
                 once()
-                # The caller took its deadline before the lock was held.
-            return acquire(self, **request)
+            return acquire(self, *args, **request)
 
-        monkeypatch.setattr(LedgerStore, "acquire_many", acquiring)
+        monkeypatch.setattr(RunPayloadStore, "verify", acquiring)
         return
     fenced = sink_effect_lifecycle.fenced_leader_transaction
 
@@ -266,9 +265,9 @@ def test_a_run_outlives_storage_that_is_slower_than_its_budgets(tmp_path: Path, 
 
     def brief(*, shared: bool) -> RunPayloadPolicy:
         policy = shipped(shared=shared)
-        return replace(policy, operation_seconds=1.0, limits=replace(policy.limits, completion_timeout_ms=200))
+        return replace(policy, operation_seconds=1.0)
 
-    install = inline._install
+    install = files.install
     took: list[float] = []
 
     def slow(*args: Any, **kwargs: Any) -> Any:
@@ -279,7 +278,7 @@ def test_a_run_outlives_storage_that_is_slower_than_its_budgets(tmp_path: Path, 
         return install(*args, **kwargs)
 
     monkeypatch.setattr(runtime.RunPayloadPolicy, "for_storage", brief)
-    monkeypatch.setattr(inline, "_install", slow)
+    monkeypatch.setattr(files, "install", slow)
     result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute"])
     assert result.exit_code == 0, (result.output, result.exception)
     assert took[0] >= _HOLD_SECONDS

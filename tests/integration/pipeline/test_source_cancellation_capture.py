@@ -20,6 +20,7 @@ from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.errors import FrameworkBugError, GracefulShutdownError, IncompleteSourceResumeError
 from elspeth.contracts.types import NodeID
+from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
@@ -28,7 +29,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import (
     RunSourceLifecycleState,
     operations_table,
-    payload_declarations_table,
+    payload_uses_table,
     rows_table,
     run_sources_table,
     runs_table,
@@ -147,8 +148,16 @@ def test_source_cancellation_does_not_advance_or_seal_an_incomplete_input(
         with db.connection() as connection:
             assert connection.execute(select(runs_table.c.status)).scalar_one() == RunStatus.INTERRUPTED.value
             assert connection.execute(select(run_sources_table.c.lifecycle_state)).scalar_one() == "interrupted"
-            retained_rows = connection.execute(select(rows_table.c.source_row_index)).scalars().all()
-            assert retained_rows == ([0] if returned_ordinary_row else [])
+            r, u = rows_table.c, payload_uses_table.c
+            rows = connection.execute(select(r.row_id, r.source_row_index, r.source_data_ref)).all()
+            assert [(row.source_row_index, row.source_data_ref) for row in rows] == (
+                [(0, stable_hash({"query": "a"}))] if returned_ordinary_row else []
+            )
+            candidates = {stable_hash({"query": key}) for key in ("a", "b", "c")}
+            uses = connection.execute(select(u.site, u.digest).where(u.owner_kind == "RUN", u.owner_id == run_id, u.digest.in_(candidates)))
+            assert set(uses) == {
+                (stable_hash((run_id, "rows", row.row_id)) + stable_hash("source_data_ref"), row.source_data_ref) for row in rows
+            }
             outcomes = connection.execute(
                 select(
                     token_outcomes_table.c.outcome,
@@ -256,15 +265,21 @@ def test_cancellation_during_snapshot_publication_preserves_cold_resume(
         assert connection.execute(select(run_sources_table.c.lifecycle_state)).scalar_one() == "exhausted"
         assert connection.execute(select(rows_table.c.row_id)).all() == []
         operation = operations_table.c
-        declaration = payload_declarations_table.c
-        status, metadata, child = connection.execute(
-            select(operation.status, operation.output_data_ref, declaration.snapshot_child_sha256)
-            .join_from(operations_table, payload_declarations_table, declaration.operation_id == operation.operation_id)
-            .where(operation.operation_type == "source_load", declaration.metadata_sha256 == operation.output_data_ref)
-        ).one()
-        assert status == "completed"
-        assert metadata is not None
-        assert child == published[0]
+        op = connection.execute(select(operations_table).where(operation.operation_type == "source_load")).one()
+        uses = payload_uses_table.c
+        prefix = stable_hash((op.run_id, "operations", op.operation_id))
+        sites = dict(
+            connection.execute(
+                select(uses.site, uses.digest).where(
+                    uses.owner_id == op.run_id, uses.owner_kind == "RUN", uses.purpose == "CONTENT", uses.site.startswith(prefix)
+                )
+            )
+            .tuples()
+            .all()
+        )
+        assert op.status == "completed" and op.output_data_ref is not None
+        assert sites[prefix + stable_hash("output_data_ref")] == op.output_data_ref == op.output_data_hash
+        assert sites[prefix + stable_hash("source_snapshot_ref")] == published[0]
 
     source_path.unlink()
     event.clear()

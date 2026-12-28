@@ -13,23 +13,26 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import respx
 from click.testing import Result
-from sqlalchemy import Connection
+from sqlalchemy import Connection, event
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import LifecycleContext
-from elspeth.contracts.payload_identity import PayloadAssociation, PayloadUnregisteredError
+from elspeth.contracts.payload_identity import PayloadUnregisteredError
 from elspeth.contracts.payload_store import PayloadNotFoundError, PayloadStore
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core import replay_payload_store
-from elspeth.core.payload_ledger import rejections
-from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
+from elspeth.core.payload_ledger import rejections, row_references
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.batch_replicate import BatchReplicate
 from elspeth.plugins.transforms.blob_text_expand import BlobTextExpand
+from elspeth.plugins.transforms.pdf_rasterize import PDFRasterize
+from tests.fixtures.pdf_documents import minimal_pdf
 from tests.fixtures.plugins import _TestSchema
-from tests.integration.pipeline.payload_reference_harness import OBSERVED, PayloadPipeline, install_transform
+from tests.integration.pipeline.payload_reference_harness import OBSERVED, PayloadPipeline, SimulatedCrash, install_transform
+from tests.integration.pipeline.test_replay_failed_rows import _IP, _dns
 
 _LATE = b"registered later\n"
 _ABSENT = sha256(_LATE).hexdigest()
@@ -71,11 +74,11 @@ def test_row_that_no_reader_reaches_is_delivered_unchanged(tmp_path: Path, refer
     assert pipeline.rows("plain") == rows
     refusals = pipeline.refusals()
     # The reader checks the type of its declared text field before any payload read.
-    assert [item["failure"] for item in refusals] == ([failure, failure] if failure is not None else [])
+    assert [item["evidence"]["failure"] for item in refusals] == ([failure, failure] if failure is not None else [])
     assert len({item["row_id"] for item in refusals}) == len(refusals)
-    assert all([(ref["kind"], ref["field"]) for ref in item["references"]] == [("scalar", "blob_ref")] for item in refusals)
-    assert reference in ("", 7) or all(str(reference) not in str(item) for item in refusals)
-    assert pipeline.associated(_ABSENT) == 0
+    assert all([(ref["kind"], ref["field"]) for ref in item["evidence"]["references"]] == [("scalar", "blob_ref")] for item in refusals)
+    assert reference in ("", 7) or all(str(reference) not in str(item["evidence"]) for item in refusals)
+    assert _ABSENT not in {use[-1] for use in pipeline.uses()}
 
 
 @pytest.mark.parametrize("reference", ["", "n/a", _ABSENT], ids=["empty", "text", "unregistered"])
@@ -90,12 +93,12 @@ def test_only_the_row_with_the_unusable_reference_fails_in_its_reader(tmp_path: 
     assert [(row["name"], row["line"]) for row in pipeline.rows()] == [("good", "usable text")]
     assert pipeline.rows("failed") == [{"name": "bad", "blob_ref": reference}]
     assert len(pipeline.errors()) == 1
-    assert pipeline.associated(present) > 0
+    assert present in {use[-1] for use in pipeline.uses()}
 
 
-@pytest.mark.parametrize("register_before_resume", [False, True])
+@pytest.mark.parametrize(("register_before_resume", "before_owner"), [(False, False), (True, False), (True, True)])
 def test_refusal_stays_fixed_for_the_row_across_a_crash(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, register_before_resume: bool
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, register_before_resume: bool, before_owner: bool
 ) -> None:
     def build(root: Path) -> PayloadPipeline:
         pipeline = PayloadPipeline.create(root, sinks=("out", "failed"))
@@ -109,7 +112,26 @@ def test_refusal_stays_fixed_for_the_row_across_a_crash(
     assert [error["reason"] for error in whole.errors()] == ["blob_not_found"]
 
     stopped = build(tmp_path / "stopped")
-    run_id = stopped.crash_in(monkeypatch, BlobTextExpand)
+    if before_owner:
+        from sqlalchemy import select
+
+        from elspeth.core.landscape.schema import rows_table
+
+        save = rejections._save_refusals
+
+        def crash_after_decision(*args: Any, **kwargs: Any) -> None:
+            save(*args, **kwargs)
+            raise SimulatedCrash
+
+        with monkeypatch.context() as fault:
+            fault.setattr(rejections, "_save_refusals", crash_after_decision)
+            run_id = stopped.crash_in(monkeypatch, BlobTextExpand, on_call=99)
+        (decision,) = stopped.refusals()
+        assert decision["digest"] == _ABSENT and decision["evidence"]["owner_table"] == "rows"
+        with stopped.database() as db, db.read_only_connection() as conn:
+            assert conn.scalar(select(rows_table.c.row_id).where(rows_table.c.row_id == decision["row_id"])) is None
+    else:
+        run_id = stopped.crash_in(monkeypatch, BlobTextExpand)
     if register_before_resume:
         assert stopped.register(_LATE) == _ABSENT
     _finished_with_row_errors(stopped, stopped.resume(run_id))
@@ -118,6 +140,8 @@ def test_refusal_stays_fixed_for_the_row_across_a_crash(
     assert stopped.outcomes() == whole.outcomes()
     assert [error["reason"] for error in stopped.errors()] == ["blob_not_found"]
     assert len(stopped.refusals()) == 1
+    if before_owner:
+        assert stopped.refusals() == [decision]
 
     if register_before_resume:
         for sink in ("out", "failed"):
@@ -172,8 +196,8 @@ def test_group_delivers_every_row_but_the_affected_one(tmp_path: Path, shape: st
     _finished_with_row_errors(pipeline, pipeline.run())
     assert sorted(row["line"] for row in pipeline.rows()) == ["text a", "text c"]
     assert [row["blob_ref"] for row in pipeline.rows("failed")] == [_ABSENT]
-    assert {item["failure"] for item in pipeline.refusals()} == {"unregistered_payload"}
-    assert pipeline.associated(_ABSENT) == 0
+    assert {item["evidence"]["failure"] for item in pipeline.refusals()} == {"unregistered_payload"}
+    assert _ABSENT not in {use[-1] for use in pipeline.uses()}
 
 
 @pytest.mark.parametrize(
@@ -340,12 +364,15 @@ def exercise_replayed_refusals(pipeline: PayloadPipeline, mode: str, *, register
     assert [error["reason"] for error in recorded[1]] == ["blob_not_found", "invalid_input"]
     if registered_later:
         assert pipeline.register(_LATE) == _ABSENT
-    original = pipeline.run_id()
-    pipeline.config.update(run_mode=mode, replay_from=original, concurrency={"max_workers": 1})
-    result = pipeline.run()
-    assert pipeline.run_id() != original, (result.output, result.exception)
-    _finished_with_row_errors(pipeline, result)
-    assert (pipeline.outcomes(), pipeline.errors()) == recorded
+    for _ in range(2 if registered_later else 1):
+        original = pipeline.run_id()
+        pipeline.config.update(run_mode=mode, replay_from=original, concurrency={"max_workers": 1})
+        result = pipeline.run()
+        assert pipeline.run_id() != original, (result.output, result.exception)
+        _finished_with_row_errors(pipeline, result)
+        assert (pipeline.outcomes(), pipeline.errors()) == recorded
+        assert [r["digest"] for r in pipeline.refusals() if r["digest"] is not None] == [_ABSENT]
+        assert _ABSENT not in {use[-1] for use in pipeline.uses() if use[-2]}
 
 
 @pytest.mark.parametrize("mode", ["replay", "verify"])
@@ -422,21 +449,21 @@ def _record_batch_refusal(pipeline: PayloadPipeline, monkeypatch: pytest.MonkeyP
 
 
 def _run_with_second_refusal(pipeline: PayloadPipeline, monkeypatch: pytest.MonkeyPatch, shared: str) -> None:
-    prepare = RunPayloadStore.prepare
+    prepare = row_references.prepare_uses
     seen = 0
 
-    def refuse_second(store: RunPayloadStore, associations: tuple[PayloadAssociation, ...], **kwargs: Any) -> RunPayloadPublication:
+    def refuse_second(*args: Any, **kwargs: Any):
         nonlocal seen
-        if kwargs["owner_table"] == "rows" and any(role.sha256 == shared for role in associations):
+        if any(field == "source_data_ref" for field, _ in kwargs.get("direct", ())) and shared in kwargs["manifest"].digests:
             seen += 1
             if seen == 2:
                 raise PayloadUnregisteredError((shared,))
-        return prepare(store, associations, **kwargs)
+        return prepare(*args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(RunPayloadStore, "prepare", refuse_second)
+        patch.setattr(row_references, "prepare_uses", refuse_second)
         _finished_with_row_errors(pipeline, pipeline.run())
-    assert sorted(item["owner_table"] for item in pipeline.refusals()) == ["aggregation_result_outputs", "rows"]
+    assert sorted(item["evidence"]["owner_table"] for item in pipeline.refusals()) == ["aggregation_result_outputs", "rows"]
 
 
 def test_batch_refusal_preserves_a_waiting_publication_on_the_other_branch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -494,17 +521,14 @@ def test_earlier_reader_still_gets_an_applicable_refusal(tmp_path: Path, monkeyp
     shared = _record_batch_refusal(pipeline, monkeypatch)
     original = pipeline.run_id()
     pipeline.config.update(run_mode=mode, replay_from=original)
-    read_fields = replay_payload_store._source_fields
+    read_fields = row_references.settled_page_on
     read_decisions = rejections.refused_references_on
 
-    def without_earlier_acceptance(*args: Any, **kwargs: Any) -> dict[str, frozenset[tuple[str, str]]]:
-        fields = read_fields(*args, **kwargs)
-        if kwargs.get("connection") is None:
-            return fields
-        # Keep the same digest's acceptance for the other reader, including on this row.
+    def without_earlier_acceptance(*args: Any, **kwargs: Any):
+        accepted = read_fields(*args, **kwargs)
         return {
-            owner: frozenset((role, ref) for role, ref in roles if ref != shared or '"early_ref"' not in role)
-            for owner, roles in fields.items()
+            prefix: replace(manifest, entries=tuple(e for e in manifest.entries if (e.sha256, e.field) != (shared, "early_ref")))
+            for prefix, manifest in accepted.items()
         }
 
     def applicable_decision(conn: Connection, **kwargs: Any) -> dict[tuple[str, ...], rejections.RefusedReference]:
@@ -519,7 +543,7 @@ def test_earlier_reader_still_gets_an_applicable_refusal(tmp_path: Path, monkeyp
         return decisions
 
     if control == "no_acceptance":
-        monkeypatch.setattr(replay_payload_store, "_source_fields", without_earlier_acceptance)
+        monkeypatch.setattr(replay_payload_store, "settled_page_on", without_earlier_acceptance)
     else:
         monkeypatch.setattr(rejections, "refused_references_on", applicable_decision)
     result = pipeline.run()
@@ -539,8 +563,109 @@ def test_replay_stops_when_the_source_run_lost_its_recorded_decision(tmp_path: P
     pipeline.source_rows({"name": "absent", "blob_ref": _ABSENT}, {"name": "good", "blob_ref": present})
     _expand(pipeline, "rows", on_error="failed")
     _finished_with_row_errors(pipeline, pipeline.run())
-    assert pipeline.lose_refusals() == 1
+    (refusal,) = pipeline.refusals()
+    pipeline.lose_refusal(refusal["decision_key"])
+    assert pipeline.register(_LATE) == _ABSENT
     pipeline.config.update(run_mode=mode, replay_from=pipeline.run_id(), concurrency={"max_workers": 1})
     result = pipeline.run()
     assert result.exit_code == 4, (result.output, result.exception)
-    assert "Source payload dependencies disagree with rows publication" in str(result.output) + str(result.exception)
+    assert "Payload dependency lacks an accepted site or applicable refusal" in str(result.output) + str(result.exception)
+
+
+@pytest.mark.parametrize("mode", ["replay", "verify"])
+def test_fetch_fork_and_pdf_expansion_cross_worker_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    exercise_fetch_handoff(PayloadPipeline.create(tmp_path, sinks=("out", "raw")), monkeypatch, mode)
+
+
+def exercise_fetch_handoff(pipeline: PayloadPipeline, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    pdf = minimal_pdf()
+    digest = sha256(pdf).hexdigest()
+    pipeline.source_rows(*({"url": f"https://found.example/{i}"} for i in range(3)))
+    pipeline.config.update(concurrency={"max_workers": 1}, rate_limit={"enabled": False})
+    pipeline.transform(
+        "fetch",
+        "blob_fetch",
+        source="rows",
+        on_success="fetched",
+        url_field="url",
+        allowed_content_types=["application/pdf"],
+        http={"abuse_contact": "audit@example.org", "fetch_reason": "PDF test"},
+    )
+    pipeline.config["gates"] = [
+        {
+            "name": "split",
+            "input": "fetched",
+            "condition": "True",
+            "on_error": "discard",
+            "routes": {"true": "fork", "false": "fork"},
+            "fork_to": ["documents", "originals"],
+        }
+    ]
+    pipeline.transform("render", "pdf_rasterize", source="documents", on_success="out")
+    pipeline.transform("keep", "passthrough", source="originals", on_success="raw")
+    with respx.mock(assert_all_mocked=True) as server, _dns({"found.example": _IP}):
+        server.get(url__regex=r".*").respond(200, content=pdf, headers={"content-type": "application/pdf"})
+        original = pipeline.crash_in(monkeypatch, PDFRasterize)
+        assert digest in {u[-1] for u in pipeline.uses() if u[-2]}
+        result = pipeline.resume(original)
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert [r["blob_ref"] for r in pipeline.rows("raw")] == [digest] * 3
+        pages = pipeline.rows()
+        assert len(pages) == 3 and all(r["page_number"] == 1 for r in pages)
+        expected = {digest, *(r["page_blob_ref"] for r in pages)}
+        assert expected <= {u[-1] for u in pipeline.uses() if u[-2]}
+        recorded = pipeline.outcomes()
+        pipeline.config.update(run_mode=mode, replay_from=original)
+        monkeypatch.setattr(replay_payload_store, "SOURCE_PAGE", 2)
+        from elspeth.contracts.hashing import stable_hash
+        from elspeth.core.landscape.factory import RecorderFactory
+        from elspeth.core.payload_ledger.uses import sites_on
+
+        with pipeline.database() as db:
+            factory = RecorderFactory.read_only(db)
+            pdf_nodes = {node.node_id for node in factory.data_flow.get_nodes(original) if node.plugin_name == "pdf_rasterize"}
+            pdf_states = {state.state_id for state in factory.query.get_all_node_states_for_run(original) if state.node_id in pdf_nodes}
+            pdf_calls = {
+                stable_hash((original, "calls", call.call_id))
+                for call in factory.query.get_all_calls_for_run(original)
+                if call.state_id in pdf_states
+            }
+        assert len(pdf_calls) == 3
+        lookups: list[set[str]] = []
+
+        def measured(conn, **kwargs):
+            queries = []
+
+            def observe(*args):
+                queries.append(args[2])
+
+            event.listen(conn, "before_cursor_execute", observe)
+            try:
+                result = sites_on(conn, **kwargs)
+            finally:
+                event.remove(conn, "before_cursor_execute", observe)
+            if kwargs["run_id"] == original and kwargs["prefixes"]:
+                lookups.append(set(kwargs["prefixes"]))
+                assert len(queries) == 1
+            return result
+
+        from elspeth.core.payload_ledger import runtime
+        from elspeth.engine.orchestrator import run_context_factory
+
+        def collect(*args: Any, **kwargs: Any) -> replay_payload_store.SourcePayloadRefs:
+            with monkeypatch.context() as probe:
+                probe.setattr(runtime, "sites_on", measured)
+                return replay_payload_store.collect_source_payload_refs(*args, **kwargs)
+
+        monkeypatch.setattr(run_context_factory, "collect_source_payload_refs", collect)
+        before = len(server.calls)
+        result = pipeline.run()
+        assert result.exit_code == 0, (result.output, result.exception)
+        assert pipeline.run_id() != original and pipeline.outcomes() == recorded
+        assert max(map(len, lookups)) == 2
+        # The three render receipts must be checked in pages, including the short last page.
+        render_pages = [page & pdf_calls for page in lookups if page & pdf_calls]
+        assert set().union(*render_pages) == pdf_calls
+        assert sorted(map(len, render_pages)) == [1, 2]
+        assert len(server.calls) - before == (0 if mode == "replay" else 3)
+        assert expected <= {u[-1] for u in pipeline.uses() if u[-2] == ""}

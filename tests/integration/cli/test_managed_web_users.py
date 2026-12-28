@@ -40,6 +40,9 @@ def closed_web(target: ActivationTarget, monkeypatch: pytest.MonkeyPatch, tmp_pa
 
 
 def test_managed_first_account_and_audited_bootstrap(closed_web: WebSettings, target: ActivationTarget, tmp_path: Path) -> None:
+    from tests.unit.web.test_enroll import check_empty_pair
+
+    check_empty_pair(closed_web, target)
     runner = CliRunner()
     create = LocalAuthProvider.create_user
 

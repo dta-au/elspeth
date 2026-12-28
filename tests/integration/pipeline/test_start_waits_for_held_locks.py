@@ -39,11 +39,9 @@ from tests.integration.pipeline.test_run_waits_for_held_locks import (
 # What the command calls first of each step.
 _STEPS: dict[str, tuple[object, str]] = {
     "stage": (RunLifecycleCoordinator, "_payload_context"),
-    "pin": (run_lifecycle, "prepare_source_pin"),
-    "check": (run_lifecycle, "check_admission"),
+    "check": (run_lifecycle, "check_source_payloads"),
     "header": (RunLifecycleRepository, "begin_run"),
     "activation": (RunPayloadContext, "activate"),
-    "release": (run_lifecycle, "release_source_pin"),
 }
 # An exit that waits for nothing. The lock stays held until the command has ended.
 _AT_ONCE = 5.0
@@ -154,7 +152,7 @@ def test_a_replay_starts_after_a_lock_that_is_held_longer_than_its_budgets(
 
 
 @pytest.mark.parametrize("way", ["event", "ctrl-c"])
-@pytest.mark.parametrize("step", ["stage", "pin", "check", "header"])
+@pytest.mark.parametrize("step", ["stage", "check", "header"])
 def test_a_stop_ends_the_wait_of_a_start_while_the_lock_is_still_held(
     settings: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str, way: str
 ) -> None:
@@ -166,8 +164,6 @@ def test_a_stop_ends_the_wait_of_a_start_while_the_lock_is_still_held(
     _shorten_requests(monkeypatch, holder)
     stop: list[Callable[[], None]] = []
     stopped: list[float] = []
-    # Each of these would wait for the same lock again, with a limit of its own.
-    cleared: list[str] = []
 
     def ask() -> None:
         stopped.append(time.monotonic())
@@ -179,8 +175,6 @@ def test_a_stop_ends_the_wait_of_a_start_while_the_lock_is_still_held(
 
     try:
         with monkeypatch.context() as patch, _at(monkeypatch, *_STEPS[step], take):
-            patch.setattr(RunLifecycleCoordinator, "_retire_failed_staging", lambda *_: cleared.append("reservation"))
-            patch.setattr(run_lifecycle, "release_source_pin", lambda *_, **__: cleared.append("pin"))
             stop.append(_stop_by(way, patch))
             result = _invoke("run", settings=replay)
         ended = time.monotonic()
@@ -189,12 +183,10 @@ def test_a_stop_ends_the_wait_of_a_start_while_the_lock_is_still_held(
         holder.end()
     assert result.exit_code == 3, (result.output, result.exception)
     assert ended - stopped[0] < _AT_ONCE
-    assert cleared == []
     event = json.loads(result.stdout.splitlines()[-1])
     assert event["event"] == "interrupted"
     assert event["message"].startswith("Stopped before the run started; nothing was written")
     assert _runs(tmp_path) == {source: "completed"}
-    # What the stopped start had reserved is in nobody's way.
     again = _invoke("run", settings=replay)
     assert again.exit_code == 0, again.output
 

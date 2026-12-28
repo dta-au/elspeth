@@ -73,7 +73,7 @@ from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     batch_members_table,
     node_states_table,
-    payload_acquisitions_table,
+    payload_uses_table,
     routing_events_table,
     rows_table,
     token_work_items_table,
@@ -1850,8 +1850,10 @@ class TestRecordRoutingEvent:
             state.state_id, "edge-1", RoutingMode.MOVE, reason=reason, member_token=_leader_token(repo).membership
         )
         assert event.reason_ref is not None
-        # Verify the publication through an independent leader hold.
-        store.adopt(event.reason_ref)
+        with store.db.read_only_connection() as conn:
+            u = payload_uses_table.c
+            site = stable_hash((store.run_id, "routing_events", event.event_id)) + stable_hash("reason_ref")
+            assert conn.execute(select(u.digest).where(u.site == site)).scalar_one() == event.reason_ref
         payload_bytes = store.retrieve(event.reason_ref)
         assert b"row['x'] > 0" in payload_bytes
 
@@ -2756,11 +2758,17 @@ class TestCallRecordingWithPayloadStore:
         )
         assert call.request_ref == request_ref
         assert call.response_ref == response_ref
-        # The original stores supplied bytes exactly once. The call adopted both.
-        acquired = payload_acquisitions_table.c
+        u = payload_uses_table.c
+        prefix = stable_hash((store.run_id, "calls", call.call_id))
         with store.db.read_only_connection() as conn:
-            members = conn.execute(select(acquired.sha256, acquired.supplied).where(acquired.sha256.in_((request_ref, response_ref)))).all()
-        assert sorted(members) == sorted((digest, supplied) for digest in (request_ref, response_ref) for supplied in (True, False))
+            members = conn.execute(
+                select(u.purpose, u.site, u.digest).where(u.owner_id == store.run_id, u.digest.in_((request_ref, response_ref)))
+            )
+            assert set(members) == {
+                ("CONTENT", site, digest)
+                for field, digest in (("request_ref", request_ref), ("response_ref", response_ref))
+                for site in ("", prefix + stable_hash(field))
+            }
 
     def test_record_call_error_without_response(self) -> None:
         """record_call with error status and no response data."""

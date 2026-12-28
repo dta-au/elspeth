@@ -9,10 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import Connection, Insert, Update, event, select
 from sqlalchemy.exc import IntegrityError
 from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token, register_test_node
 from tests.fixtures.run_payload_admission import active_run_payload
+from tests.helpers.payload_writes import owner_uses
 
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_data import RawCallPayload
@@ -23,11 +24,12 @@ from elspeth.contracts.row_data import CallDataState
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.canonical import stable_hash
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler.payload_codec import serialize_row_payload
-from elspeth.core.landscape.schema import payload_associations_table, payload_publications_table
+from elspeth.core.landscape.schema import calls_table
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
@@ -642,6 +644,13 @@ class TestCallPayloadPersistence:
         """If caller provides explicit ref, it should not be overwritten."""
         factory = managed_call.factory
         explicit_ref = managed_call.store.store(b'{"content":"Hello!"}')
+        phases = []
+
+        @event.listens_for(managed_call.store.db.engine, "after_execute")
+        def capture(conn: Connection, statement: object, *args: object) -> None:
+            if isinstance(statement, Insert | Update) and statement.table is calls_table:
+                phases.append(tuple(conn.execute(select(calls_table.c.request_ref, calls_table.c.response_ref)).one()))
+
         call = factory.execution.record_call(
             state_id=managed_call.state_id,
             member_token=managed_call.member,
@@ -654,20 +663,16 @@ class TestCallPayloadPersistence:
             response_ref=explicit_ref,  # Caller provides explicit ref
         )
 
+        before = owner_uses(managed_call.store.db, "RUN", managed_call.store.run_id)
+        assert phases == [(None, explicit_ref), (stable_hash({"prompt": "Hi"}), explicit_ref)]
         assert call.response_ref == explicit_ref
         assert factory.execution.get_call_response_data(call.call_id).data == {"content": "Hello!"}
-        # Regeneration produces the same digest. Only the supplied ref belongs to the INSERT.
-        publications = payload_publications_table.c
-        associations = payload_associations_table.c
-        with managed_call.store.db.connection() as conn:
-            phases = conn.execute(
-                select(publications.operation_id, associations.field_name)
-                .join_from(
-                    payload_publications_table, payload_associations_table, publications.publication_id == associations.publication_id
-                )
-                .where(publications.owner_table == "calls", publications.owner_key == call.call_id)
-            ).all()
-        assert sorted(phases) == [(f"call:attach:{call.call_id}", "request_ref"), (f"call:insert:{call.call_id}", "response_ref")]
+        prefix = stable_hash((managed_call.store.run_id, "calls", call.call_id))
+        assert before == owner_uses(managed_call.store.db, "RUN", managed_call.store.run_id)
+        assert {(site, digest) for _, _, _, _, site, digest in before if site.startswith(prefix)} == {
+            (prefix + stable_hash("request_ref"), stable_hash({"prompt": "Hi"})),
+            (prefix + stable_hash("response_ref"), explicit_ref),
+        }
 
     def test_error_call_without_response_no_ref(self, managed_call: _ManagedCall) -> None:
         """Error calls without response_data should not have response_ref."""

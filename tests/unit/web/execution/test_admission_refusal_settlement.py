@@ -64,17 +64,17 @@ def test_running_landscape_is_failed_before_cleanup_ack(request, cleanup_fails):
 
 
 @pytest.mark.parametrize("initial_status", [RunStatus.RUNNING, RunStatus.FAILED, RunStatus.INTERRUPTED])
-def test_refused_recovery_invalidates_displaced_payload_attempt(request, tmp_path, initial_status):
+def test_refused_recovery_fences_displaced_writer(request, tmp_path, initial_status):
     """A changed policy can refuse a previously permitted run after its source drained."""
     from unittest.mock import create_autospec
 
     from sqlalchemy import select
 
     from elspeth.contracts.run_start import RunStartPermitBinding
-    from elspeth.core.landscape.schema import PayloadAttemptState, RunSourceLifecycleState, payload_attempts_table, run_coordination_table
+    from elspeth.core.landscape.schema import RunSourceLifecycleState, payload_uses_table, run_coordination_table
     from elspeth.web.execution.recovery import observe_run
     from tests.fixtures.landscape import expire_leader_seat, expire_worker
-    from tests.fixtures.run_payload_admission import begin_run_with_pending_payload
+    from tests.fixtures.run_payload_admission import begin_run_with_verified_file
 
     settings = request.getfixturevalue("mock_settings")
     settings.data_dir = tmp_path
@@ -89,7 +89,7 @@ def test_refused_recovery_invalidates_displaced_payload_attempt(request, tmp_pat
     permit = RunStartPermitBinding(run_id, "permit-1", 1, "e" * 64)
     with LandscapeDB.from_url(settings.get_landscape_url()) as db:
         repositories = RecorderFactory(db)
-        owner, pending = begin_run_with_pending_payload(
+        owner, pending = begin_run_with_verified_file(
             db, repositories, root=settings.get_payload_store_path(), permit=permit, source_state=RunSourceLifecycleState.EXHAUSTED
         )
         expire_leader_seat(db, run_id)
@@ -103,10 +103,12 @@ def test_refused_recovery_invalidates_displaced_payload_attempt(request, tmp_pat
         if initial_status is not RunStatus.RUNNING:
             repositories.run_lifecycle.complete_run(initial_status, coordination_token=owner)
             repositories.run_coordination.release_seat(token=owner)
-        attempts = payload_attempts_table.c
-        attempt = select(attempts.state, attempts.disposition_id).where(attempts.attempt_id == pending.attempt_id)
+        assert pending.read_bytes() == f"interrupted:{run_id}".encode()
+        uncommitted = select(payload_uses_table.c.digest).where(
+            payload_uses_table.c.owner_id == run_id, payload_uses_table.c.digest == pending.name
+        )
         with db.read_only_connection() as conn:
-            assert conn.execute(attempt).one() == (PayloadAttemptState.PENDING, None)
+            assert conn.scalar(uncommitted) is None
 
         lease = _execute_lease()
         loop.run_until_complete(execution_service._settle_admission_refusal(UUID(run_id), lease))
@@ -114,11 +116,17 @@ def test_refused_recovery_invalidates_displaced_payload_attempt(request, tmp_pat
         expected_status = RunStatus.FAILED if initial_status is RunStatus.RUNNING else initial_status
         assert repositories.run_lifecycle.get_run(run_id).status is expected_status
         with db.read_only_connection() as conn:
-            state, disposition = conn.execute(attempt).one()
-            assert state == PayloadAttemptState.INVALIDATED and disposition is not None
+            assert conn.scalar(uncommitted) is None
             seats = run_coordination_table.c
             seat = conn.execute(select(seats.leader_epoch, seats.leader_worker_id).where(seats.run_id == run_id)).one()
             assert seat == (owner.leader_epoch + (2 if initial_status is RunStatus.RUNNING else 1), None)
+        from elspeth.contracts.errors import RunLeadershipLostError
+        from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+        from elspeth.core.payload_ledger.runtime import RunPayloadStore
+        from tests.fixtures.run_payload_admission import WEB_POLICY
+
+        with pytest.raises(RunLeadershipLostError):
+            RunPayloadStore.resume(db, binding=require_ready_payload_root(db, pending.parent.parent), token=owner, policy=WEB_POLICY)
         execution_service._blob_service.finalize_run_output_blobs.assert_awaited_once_with(
             UUID(run_id), success=False, session_operation_context=lease.context
         )

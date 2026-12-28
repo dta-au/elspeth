@@ -32,6 +32,9 @@ from elspeth.core.payload_ledger.provisioning import preflight_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.plugins.transforms.aws.textract_regions import TEXTRACT_REGIONS
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from examples.prepare_payloads import register_inputs
+
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE_DIR = ROOT / "examples" / "textract_inline"
 INPUT_DIR = EXAMPLE_DIR / "input"
@@ -60,7 +63,7 @@ def _stage_documents(store: RunPayloadStore, documents: list[Path]) -> tuple[str
             raise SystemExit(f"{path.name}: exceeds the 5 MiB synchronous Textract bound")
         document_format = _detect_format(content, name=path.name)
         formats.add(document_format)
-        payload_ref = store.store(content)
+        payload_ref = store.store_as(content, field_name=path.name, critical=True)
         assert payload_ref == hashlib.sha256(content).hexdigest()
         entries.append(
             {
@@ -98,13 +101,9 @@ def main() -> None:
     with LandscapeDB.checked_existing_or_empty(url) as existing:
         preflight_payload_root(existing, PAYLOAD_DIR)
     with LandscapeDB.from_url(url) as db:
-        # Keep the direct staging lease until the separately invoked CLI can adopt the documents.
         stage = RunPayloadContext.stage(db, root=PAYLOAD_DIR, run_id=uuid.uuid4().hex)
-        try:
-            document_format, entries = _stage_documents(stage.store, documents)
-        except SystemExit:
-            stage.retire_staging()
-            raise
+        document_format, entries = _stage_documents(stage.store, documents)
+        register_inputs(stage, example=EXAMPLE_DIR.name)
 
     settings: dict[str, Any] = {
         "sources": {

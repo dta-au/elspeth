@@ -3,12 +3,8 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic
 
 import pytest
 from sqlalchemy import Connection, Insert, Update, event, select
@@ -16,39 +12,27 @@ from sqlalchemy.engine.interfaces import ExecutionContext
 
 from elspeth.contracts import Call, CallStatus, CallType, Determinism, NodeType
 from elspeth.contracts.call_data import RawCallPayload
-from elspeth.contracts.coordination import CoordinationToken, mint_worker_id
+from elspeth.contracts.coordination import mint_worker_id
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, SchedulerLeaseLostError
-from elspeth.contracts.payload_admission import SealedAttempt
-from elspeth.contracts.payload_identity import PayloadAttemptError
-from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
-from elspeth.core.canonical import canonical_json
-from elspeth.core.dag import ExecutionGraph
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler.payload_codec import serialize_row_payload
 from elspeth.core.landscape.schema import calls_table, run_coordination_events_table, run_coordination_table, token_work_items_table
-from elspeth.core.landscape.schema import payload_acquisitions_table as acquisitions
-from elspeth.core.landscape.schema import payload_associations_table as associations
-from elspeth.core.landscape.schema import payload_attempts_table as attempts
-from elspeth.core.landscape.schema import payload_obligations_table as obligations
-from elspeth.core.landscape.schema import payload_publications_table as publications
+from elspeth.core.landscape.schema import payload_uses_table as uses
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
-from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.member import member_payload_store
-from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
-from elspeth.core.payload_ledger.store import LedgerStore
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from tests.fixtures.landscape import leader_coordination_token
+from tests.fixtures.payload_calls import _REQUEST, _RESPONSE, _RUN, _existing_request, _Run, _run
 from tests.fixtures.stores import MockPayloadStore
+from tests.helpers.payload_writes import owner_uses
 from tests.unit.core.payload_ledger.test_dependencies import _receipt
-from tests.unit.core.payload_ledger.test_inline import REMOVAL_STOPPED, being_removed
-
-_RUN = "run-calls"
-_REQUEST = b'{"prompt":1}'
-_RESPONSE = b'{"answer":2}'
 
 
 @pytest.fixture
@@ -56,92 +40,18 @@ def call_url(tmp_path: Path) -> str:
     return f"sqlite:///{tmp_path / 'calls.db'}"
 
 
-@dataclass(frozen=True)
-class _Run:
-    db: LandscapeDB
-    store: RunPayloadStore
-    factory: RecorderFactory
-    token: CoordinationToken
-    operation_id: str
-    journal: Path
-
-
-@contextmanager
-def _run(url: str, root: Path, *, alternate: bool = False, journal: bool = True, pdf: bool = False) -> Iterator[_Run]:
-    journal_path = root / "journal.jsonl"
-    with LandscapeDB.from_url(
-        url,
-        pool_size=1,
-        max_overflow=0,
-        pool_timeout=0.2,
-        dump_to_jsonl=journal,
-        dump_to_jsonl_path=str(journal_path),
-        dump_to_jsonl_include_payloads=journal,
-        dump_to_jsonl_payload_base_path=str(root / ("alternate" if alternate else "payloads")),
-        dump_to_jsonl_fail_on_error=True,
-    ) as db:
-        context = RunPayloadContext.stage(db, root=root / "payloads", run_id=_RUN)
-        setup = RecorderFactory(db)
-        setup.run_lifecycle.begin_run(
-            config={},
-            canonical_version="v1",
-            run_id=_RUN,
-            openrouter_catalog_sha256="0" * 64,
-            openrouter_catalog_source="bundled",
-            leader_worker_id=mint_worker_id(_RUN),
-            payload_admission=context.admission,
-            payload_associations=context.associations,
-        )
-        token = leader_coordination_token(setup, _RUN)
-        graph = ExecutionGraph()
-        graph.add_node("source", node_type=NodeType.SOURCE, plugin_name="loader")
-        if pdf:
-            graph.add_node(
-                "read",
-                node_type=NodeType.TRANSFORM,
-                plugin_name="pdf_rasterize",
-                config={"page_number_field": "n", "page_blob_ref_field": "output"},
-            )
-            graph.add_edge("source", "read", label="continue")
-        else:
-            graph.add_node("transform", node_type=NodeType.TRANSFORM, plugin_name="transform")
-            graph.add_edge("source", "transform", label="continue")
-        store = context.activate(token=token, dependencies=PayloadDependencyPlan.from_graph(graph))
-        setup.data_flow.register_node(
-            plugin_name="loader",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            node_id="source",
-            determinism=Determinism.IO_READ,
-            schema_config=SchemaConfig.from_dict({"mode": "observed"}),
-            coordination_token=token,
-        )
-        factory = RecorderFactory(db, payload_store=store)
-        operation = factory.execution.begin_operation("source", "source_load", coordination_token=token)
-        yield _Run(db, store, factory, token, operation.operation_id, journal_path)
-
-
-def _existing_request(run: _Run) -> str:
-    # A separate writer owns the original attempt. This call must adopt the digest.
-    producer = RunPayloadStore.resume(run.db, binding=run.store.binding, token=run.token)
-    return producer.store(_REQUEST)
-
-
-def _coverage(db: LandscapeDB) -> list[tuple[str, str, str, bool, bool, bool]]:
-    p, a, o, m = publications.c, associations.c, obligations.c, acquisitions.c
+def _coverage(db: LandscapeDB) -> set[tuple[str, str]]:
     with db.read_only_connection() as conn:
-        return list(
-            conn.execute(
-                select(p.owner_key, a.field_name, a.sha256, a.critical, o.critical, m.supplied)
-                .select_from(publications)
-                .join(associations, a.publication_id == p.publication_id)
-                .join(obligations, (o.publication_id == a.publication_id) & (o.sha256 == a.sha256))
-                .join(acquisitions, (m.attempt_id == o.attempt_id) & (m.sha256 == o.sha256))
-                .where(p.owner_table == "calls")
-                .order_by(p.owner_key, a.field_name)
-            ).tuples()
-        )
+        prefixes = {stable_hash((_RUN, "calls", key)) for key in conn.scalars(select(calls_table.c.call_id))}
+        return {
+            (site, digest)
+            for site, digest in conn.execute(select(uses.c.site, uses.c.digest).where(uses.c.owner_id == _RUN, uses.c.purpose == "CONTENT"))
+            if site[:64] in prefixes
+        }
+
+
+def _fields(key: str, **fields: str) -> set[tuple[str, str]]:
+    return {(stable_hash((_RUN, "calls", key)) + stable_hash(field), digest) for field, digest in fields.items()}
 
 
 def _only_refusal(run: _Run) -> dict[str, object]:
@@ -152,25 +62,10 @@ def _only_refusal(run: _Run) -> dict[str, object]:
             json.loads(row)
             for row in conn.scalars(select(events.context_json).where(events.run_id == _RUN, events.event_type == "fence_refusal"))
         ]
-    assert _coverage(run.db) == []
+    assert not _coverage(run.db)
     [refusal] = [context for context in contexts if "refused_call" in context]
     assert type(refusal) is dict
     return refusal
-
-
-def _observe_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    held = LedgerStore.read_held
-    reads: list[str] = []
-
-    def read(
-        store: LedgerStore, sealed: SealedAttempt, key: str, *, max_bytes: int | None = None, checked_later: bool = False
-    ) -> bytes | None:
-        require_no_active_transaction(store.db.engine)
-        reads.append(key)
-        return held(store, sealed, key, max_bytes=max_bytes, checked_later=checked_later)
-
-    monkeypatch.setattr(LedgerStore, "read_held", read)
-    return reads
 
 
 class CallPublicationCases:
@@ -209,8 +104,7 @@ class CallPublicationCases:
             )
             state = setup.execution.begin_node_state(token.token_id, "read", 1, row, member_token=member)
             receipt = _receipt()
-            # Five distinct pages exceed the default per-attempt bound. Preserve
-            # the sixth page's separate provenance even though its bytes repeat.
+            # Equal content still occupies two different page positions.
             pages = [producer.store(f"page-{index}".encode()) for index in range(5)]
             pages.append(pages[0])
             if scenario == "missing":
@@ -222,6 +116,7 @@ class CallPublicationCases:
                 receipt["rendered"][0]["page_ref"] = pages[1]
             response = canonical_json(receipt).encode()
             supplied = producer.store(response) if scenario == "supplied" else None
+            baseline = owner_uses(run.db, "RUN", _RUN)
 
             def record() -> Call:
                 return setup.execution.record_call(
@@ -242,11 +137,7 @@ class CallPublicationCases:
                 if context.compiled is None:
                     return
                 statement_obj = context.compiled.statement
-                if (
-                    isinstance(statement_obj, Insert)
-                    and statement_obj.table is publications
-                    and context.compiled_parameters[0]["operation_id"].startswith("call:pdf:")
-                ):
+                if isinstance(statement_obj, Insert) and statement_obj.table is uses:
                     raise AuditIntegrityError("refuse page declaration")
 
             if scenario == "inconsistent":
@@ -254,6 +145,7 @@ class CallPublicationCases:
                     record()
                 with run.db.read_only_connection() as conn:
                     assert conn.execute(select(calls_table)).all() == []
+                assert owner_uses(run.db, "RUN", _RUN) == baseline
                 return
             if scenario in ("missing", "rollback"):
                 if scenario == "rollback":
@@ -262,29 +154,19 @@ class CallPublicationCases:
                     record()
                 if scenario == "rollback":
                     assert str(caught.value.__cause__) == "refuse page declaration"
-                assert _coverage(run.db) == []
+                assert owner_uses(run.db, "RUN", _RUN) == baseline
                 with run.db.read_only_connection() as conn:
-                    assert conn.execute(select(calls_table.c.request_ref, calls_table.c.response_ref)).all() == [(None, None)]
+                    assert conn.execute(select(calls_table.c.request_ref, calls_table.c.response_ref)).one() == (None, None)
                 rows = [json.loads(line) for line in run.journal.read_bytes().splitlines()]
                 assert [row["response_ref"] for row in rows if "request_ref" in row] == [None]
                 return
 
             call = record()
             assert call.response_ref == sha256(response).hexdigest()
-            assert _coverage(run.db) == sorted(
-                [
-                    (call.call_id, "request_ref", sha256(_REQUEST).hexdigest(), False, False, True),
-                    (call.call_id, "response_ref", call.response_ref, True, True, supplied is None),
-                    *(
-                        (call.call_id, entry.location, entry.sha256, True, True, False)
-                        for entry in plan.pdf_dependencies("read", receipt).entries
-                    ),
-                ]
-            )
-            with run.db.read_only_connection() as conn:
-                assert conn.scalars(
-                    select(publications.c.member_count).where(publications.c.operation_id == f"call:pdf:{call.call_id}")
-                ).all() == [5]
+            expected = _fields(call.call_id, request_ref=sha256(_REQUEST).hexdigest(), response_ref=sha256(response).hexdigest())
+            for index, digest in enumerate(pages):
+                expected.update(_fields(call.call_id, **{canonical_json(["pdf", "read", "rendered.page_ref", index]): digest}))
+            assert _coverage(run.db) == expected
 
     @pytest.mark.parametrize("bound", [False, True])
     def test_runnable_refuses_storeless_and_ephemeral_call_writers(self, call_url: str, tmp_path: Path, bound: bool) -> None:
@@ -342,7 +224,15 @@ class CallPublicationCases:
             )
             req = _existing_request(run)
             resp = sha256(_RESPONSE).hexdigest()
-            reads = _observe_reads(monkeypatch)
+            read = files.read
+            verified = []
+
+            def observe(*args, **kwargs):
+                require_no_active_transaction(run.db.engine)
+                verified.append(args[1])
+                return read(*args, **kwargs)
+
+            monkeypatch.setattr(files, "read", observe)
             recorded = repo.record_operation_call(
                 run.operation_id,
                 CallType.LLM,
@@ -354,16 +244,12 @@ class CallPublicationCases:
                 call_id="governed" if explicit else None,
                 coordination_token=run.token,
             )
+            assert req in verified
             final = "governed" if explicit else f"call_{run.operation_id}_1"
             assert (recorded.call_id, recorded.call_index, recorded.request_ref, recorded.response_ref) == (final, 1, req, resp)
-            assert _coverage(run.db) == sorted(
-                [
-                    (original.call_id, "request_ref", sha256(b"{}").hexdigest(), False, False, True),
-                    (final, "request_ref", req, False, False, False),
-                    (final, "response_ref", resp, True, True, True),
-                ]
+            assert _coverage(run.db) == _fields(original.call_id, request_ref=sha256(b"{}").hexdigest()) | _fields(
+                final, request_ref=req, response_ref=resp
             )
-            assert reads == [req, req, resp]
             rows = [json.loads(line) for line in run.journal.read_bytes().splitlines()]
             inserted, updated = [row for row in rows if "request_ref" in row and row["request_ref"] == req]
             assert inserted["request_payload"] == updated["request_payload"] == _REQUEST.decode()
@@ -424,6 +310,7 @@ class CallPublicationCases:
                         .where(token_work_items_table.c.work_item_id == item.work_item_id)
                         .values(status="terminal", lease_owner=None)
                     )
+                before = owner_uses(run.db, "RUN", _RUN)
                 with pytest.raises(SchedulerLeaseLostError):
                     worker.execution.record_call(
                         state.state_id,
@@ -436,6 +323,7 @@ class CallPublicationCases:
                         member_token=member,
                         work_item=item,
                     )
+                assert owner_uses(run.db, "RUN", _RUN) == before
                 context = _only_refusal(run)
                 assert context["verb"] == "record_call"
                 assert context["fence"] == "item"
@@ -452,18 +340,7 @@ class CallPublicationCases:
                 state.state_id, 0, CallType.HTTP, CallStatus.SUCCESS, data, data, member_token=member, work_item=item
             )
             ref = sha256(_REQUEST).hexdigest()
-            assert _coverage(run.db) == [
-                (call.call_id, "request_ref", ref, False, False, True),
-                (call.call_id, "response_ref", ref, False, False, True),
-            ]
-            with run.db.read_only_connection() as conn:
-                assert conn.scalars(select(publications.c.member_count).where(publications.c.owner_table == "calls")).all() == [1]
-                assert conn.scalars(
-                    select(attempts.c.worker_id)
-                    .join(obligations, obligations.c.attempt_id == attempts.c.attempt_id)
-                    .join(publications, publications.c.publication_id == obligations.c.publication_id)
-                    .where(publications.c.owner_table == "calls")
-                ).all() == [member.worker_id]
+            assert _coverage(run.db) == _fields(call.call_id, request_ref=ref, response_ref=ref)
             assert worker.execution.get_call_response_data(call.call_id).data == {"prompt": 1}
 
     @pytest.mark.parametrize("index", [None, 3])
@@ -476,6 +353,7 @@ class CallPublicationCases:
                     .where(run_coordination_table.c.run_id == _RUN)
                     .values(leader_epoch=run.token.leader_epoch + 1)
                 )
+            before = owner_uses(run.db, "RUN", _RUN)
             with pytest.raises(RunLeadershipLostError):
                 run.factory.execution.record_operation_call(
                     run.operation_id,
@@ -486,6 +364,7 @@ class CallPublicationCases:
                     request_ref=ref,
                     coordination_token=run.token,
                 )
+            assert owner_uses(run.db, "RUN", _RUN) == before
             context = _only_refusal(run)
             assert context["verb"] == ("allocate_operation_call_index" if index is None else "record_operation_call")
             assert context["fence"] == "leader"
@@ -515,7 +394,7 @@ class CallPublicationCases:
                     .where(calls_table.c.call_id == call.call_id)
                     .values(response_ref=call.request_ref, response_hash=call.request_hash)
                 )
-            with pytest.raises(AuditIntegrityError, match="publication"):
+            with pytest.raises(AuditIntegrityError, match="site"):
                 reader.get_call_response_data(call.call_id)
 
     @pytest.mark.parametrize("has_response", [False, True])
@@ -523,42 +402,28 @@ class CallPublicationCases:
         with _run(call_url, tmp_path, journal=False) as run:
             ref = _existing_request(run)
             data = RawCallPayload({"prompt": 1})
-            call = run.factory.execution.record_operation_call(
-                run.operation_id,
-                CallType.HTTP,
-                CallStatus.SUCCESS,
-                data,
-                data if has_response else None,
-                request_ref=ref,
-                response_ref=ref,
-                coordination_token=run.token,
-            )
-            assert _coverage(run.db) == [
-                (call.call_id, "request_ref", ref, False, has_response, False),
-                (call.call_id, "response_ref", ref, has_response, has_response, False),
-            ]
 
-    def test_a_ref_that_is_being_removed_keeps_the_stores_advice_as_the_cause(
-        self, call_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        with _run(call_url, tmp_path, journal=False) as run:
-            ref = being_removed(run.db, run.store, _REQUEST)
-            # One operation's budget, and so the wait, is short here. The store's own tests cover the wait.
-            monkeypatch.setattr(RunPayloadPolicy, "deadline", lambda policy: monotonic() + 0.4)
-            with pytest.raises(LandscapeRecordError, match="adoption") as refused:
-                run.factory.execution.record_operation_call(
+            def record() -> Call:
+                return run.factory.execution.record_operation_call(
                     run.operation_id,
                     CallType.HTTP,
                     CallStatus.SUCCESS,
-                    RawCallPayload({"prompt": 1}),
+                    data,
+                    data if has_response else None,
                     request_ref=ref,
+                    response_ref=ref,
                     coordination_token=run.token,
                 )
-            cause = refused.value.__cause__
-            assert type(cause) is PayloadAttemptError
-            assert cause.args == (REMOVAL_STOPPED,)
-            with run.db.read_only_connection() as conn:
-                assert conn.execute(select(calls_table)).all() == []
+
+            if not has_response:
+                with pytest.raises(AuditIntegrityError, match="hash"):
+                    record()
+                with run.db.read_only_connection() as conn:
+                    assert not conn.execute(select(calls_table)).all()
+                return
+            call = record()
+            assert call.request_hash == call.response_hash == ref
+            assert _coverage(run.db) == _fields(call.call_id, request_ref=ref, response_ref=ref)
 
     def test_missing_ref_refused_before_insert_without_journal(self, call_url: str, tmp_path: Path) -> None:
         with _run(call_url, tmp_path, journal=False) as run:
@@ -571,7 +436,7 @@ class CallPublicationCases:
                     request_ref=sha256(_REQUEST).hexdigest(),
                     coordination_token=run.token,
                 )
-            assert _coverage(run.db) == []
+            assert not _coverage(run.db)
             with run.db.read_only_connection() as conn:
                 assert conn.execute(select(calls_table)).all() == []
 
@@ -586,7 +451,7 @@ class CallPublicationCases:
                 stmt = context.compiled.statement
                 if isinstance(stmt, Update) and stmt.table is calls_table:
                     owners.append(conn)
-                if owners and isinstance(stmt, Insert) and stmt.table is publications:
+                if owners and isinstance(stmt, Insert) and stmt.table is uses:
                     assert owners == [conn]
                     raise AuditIntegrityError("refuse second publication")
 
@@ -604,11 +469,13 @@ class CallPublicationCases:
             assert str(raised.value.__cause__) == "refuse second publication"
             event.remove(run.db.engine, "before_cursor_execute", refuse)
             first = f"call_{run.operation_id}_0"
-            assert _coverage(run.db) == [(first, "request_ref", req, False, False, False)]
+            assert _coverage(run.db) == _fields(first, request_ref=req)
             with run.db.read_only_connection() as conn:
-                assert conn.execute(select(calls_table.c.call_id, calls_table.c.request_ref, calls_table.c.response_ref)).all() == [
-                    (first, req, None)
-                ]
+                assert conn.execute(select(calls_table.c.call_id, calls_table.c.request_ref, calls_table.c.response_ref)).one() == (
+                    first,
+                    req,
+                    None,
+                )
             rows = [json.loads(line) for line in run.journal.read_bytes().splitlines()]
             assert [row["response_ref"] for row in rows if "request_ref" in row] == [None]
 
@@ -627,11 +494,13 @@ class CallPublicationCases:
                     coordination_token=run.token,
                 )
             first = f"call_{run.operation_id}_0"
-            assert _coverage(run.db) == [(first, "request_ref", req, False, False, False)]
+            assert _coverage(run.db) == _fields(first, request_ref=req)
             with run.db.read_only_connection() as conn:
-                assert conn.execute(select(calls_table.c.call_id, calls_table.c.request_ref, calls_table.c.response_ref)).all() == [
-                    (first, req, None)
-                ]
+                assert conn.execute(select(calls_table.c.call_id, calls_table.c.request_ref, calls_table.c.response_ref)).one() == (
+                    first,
+                    req,
+                    None,
+                )
             rows = [json.loads(line) for line in run.journal.read_bytes().splitlines()]
             assert [row["response_ref"] for row in rows if "request_ref" in row] == [None]
 
@@ -642,6 +511,7 @@ class TestSQLiteCallPublication(CallPublicationCases):
     def test_skipped_call_insert_rolls_back_publication(self, call_url: str, tmp_path: Path) -> None:
         with _run(call_url, tmp_path, journal=False) as run:
             ref = _existing_request(run)
+            before = owner_uses(run.db, "RUN", _RUN)
             with run.db.write_connection() as conn:
                 conn.exec_driver_sql("CREATE TRIGGER skip_call BEFORE INSERT ON calls BEGIN SELECT RAISE(IGNORE); END")
             with pytest.raises(AuditIntegrityError, match="insert"):
@@ -653,6 +523,6 @@ class TestSQLiteCallPublication(CallPublicationCases):
                     request_ref=ref,
                     coordination_token=run.token,
                 )
-            assert _coverage(run.db) == []
+            assert owner_uses(run.db, "RUN", _RUN) == before
             with run.db.read_only_connection() as conn:
                 assert conn.execute(select(calls_table)).all() == []

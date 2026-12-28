@@ -1,80 +1,36 @@
-"""Refusal preserves interrupted direct RUN publication."""
+"""No maintenance may touch interrupted preflight data, even after replacement."""
 
-from datetime import datetime, timedelta
+import os
 from hashlib import sha256
 from pathlib import Path
-from uuid import uuid4
+from time import time
+from unittest.mock import patch
 
-import pytest
-from sqlalchemy import Connection, select
-from typer.testing import CliRunner
-
-from elspeth.cli import app
-from elspeth.contracts.payload_admission import ClaimRequest
-from elspeth.contracts.payload_policy import RunPayloadPolicy
-from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.schema import PayloadAttemptState, PayloadHolderState
-from elspeth.core.landscape.schema import payload_attempts_table as attempts
-from elspeth.core.landscape.schema import payload_holders_table as holders
-from elspeth.core.payload_ledger import authority, runtime, store
-from elspeth.core.payload_ledger.attempts import claim_on
-from elspeth.core.payload_ledger.files import verify_member
+from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
-from tests.fixtures.public_purge import PublicPurgeDeployment, enrolled_deployment
+from tests.fixtures.public_purge import enrolled_deployment
+from tests.helpers.payload_writes import owner_uses
 
 
-def _install_without_seal(case: PublicPurgeDeployment, run_id: str, *contents: bytes) -> RunPayloadContext:
-    """Stop after canonical replacement with only the PENDING claim committed."""
-    stage = RunPayloadContext.stage(case.db, root=case.binding.root, run_id=run_id)
-    payloads = {sha256(data).hexdigest(): data for data in contents}
-    members = tuple(ClaimRequest(key, True) for key in sorted(payloads))
-    with case.db.write_connection() as conn:
-        pending = claim_on(conn, case.binding, stage.store.authority, attempt_id=uuid4().hex, members=members)
-    policy = RunPayloadPolicy.for_storage(shared=False)
-    for member in pending.members:
-        content = payloads[member.sha256]
-        verify_member(case.binding, pending, member, content=content, policy=policy.reopen_policy)
-        assert case.store.retrieve(member.sha256) == content
-    return stage
-
-
-def assert_managed_purge_recovery(landscape_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    def earlier(conn: Connection) -> datetime:
-        return read_landscape_decision_time(conn) - timedelta(hours=1)
-
+def assert_managed_purge_recovery(landscape_url: str, tmp_path: Path) -> None:
     with enrolled_deployment(landscape_url, tmp_path) as case:
-        with monkeypatch.context() as clock:
-            clock.setattr(runtime, "read_landscape_decision_time", earlier)
-            clock.setattr(authority, "read_landscape_decision_time", earlier)
-            clock.setattr(store, "read_landscape_decision_time", earlier)
-            _install_without_seal(case, "expired", b"orphan", b"shared")
-        _install_without_seal(case, "live", b"shared")
-        orphan, shared = sha256(b"orphan").hexdigest(), sha256(b"shared").hexdigest()
-        with case.db.read_only_connection() as conn:
-            now = read_landscape_decision_time(conn)
-            assert conn.scalars(select(holders.c.holder_id).where(holders.c.expires_at <= now)).all() == ["expired"]
-
-    runner = CliRunner()
-    command = ["--managed", "purge", "--settings", str(case.settings), "--retention-days", "1"]
-    for mode in ("--dry-run", "--yes"):
-        result = runner.invoke(app, [*command, mode], env=case.env)
-        assert result.exit_code == 2, (result.output, result.exception)
-        assert result.stderr == "Payload cleanup is unavailable in this build, so no files were removed.\n"
-        with (
-            case.target.launch(inspect_only=True),
-            LandscapeDB.from_url(landscape_url, read_only=True, create_tables=False) as inspection,
-            inspection.read_only_connection() as conn,
-        ):
-            stages = dict(conn.execute(select(holders.c.holder_id, holders.c.state)).tuples().all())
-            states = dict(conn.execute(select(attempts.c.holder_id, attempts.c.state)).tuples().all())
-        assert stages["live"] == PayloadHolderState.STAGING
-        assert states["live"] == PayloadAttemptState.PENDING
-        assert case.store.retrieve(shared) == b"shared"
-        assert stages["expired"] == PayloadHolderState.STAGING
-        assert states["expired"] == PayloadAttemptState.PENDING
-        assert case.store.retrieve(orphan) == b"orphan"
+        for run, contents in (("interrupted", (b"orphan", b"shared")), ("live", (b"shared",))):
+            stage = RunPayloadContext.stage(case.db, root=case.binding.root, run_id=run)
+            for data in contents:
+                key = stage.store.store_as(data, field_name=data.decode(), critical=True)
+                assert key == sha256(data).hexdigest()
+                assert case.store.retrieve(key) == data
+            assert not owner_uses(case.db, "RUN", run)
+            if run == "interrupted":
+                old = time() - 3600
+                for role in stage.admission.inputs:
+                    os.utime(case.binding.root / role.sha256[:2] / role.sha256, (old, old))
+        with patch.object(ActivationTarget, "launch", side_effect=AssertionError("launch")):
+            for mode in ("--dry-run", "--yes"):
+                case.assert_unchanged("purge", "--retention-days", "1", mode)
+        for data in (b"orphan", b"shared"):
+            assert case.store.retrieve(sha256(data).hexdigest()) == data
 
 
-def test_managed_purge_preserves_expired_and_live_direct_stages_after_replace(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert_managed_purge_recovery(f"sqlite:///{tmp_path / 'landscape.db'}", tmp_path, monkeypatch)
+def test_managed_purge_preserves_interrupted_and_live_stages(tmp_path: Path) -> None:
+    assert_managed_purge_recovery(f"sqlite:///{tmp_path / 'landscape.db'}", tmp_path)

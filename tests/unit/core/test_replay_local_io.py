@@ -15,7 +15,7 @@ from elspeth.config_loading import load_settings
 from elspeth.contracts.audit import NodeStateCompleted, NodeStateFailed
 from elspeth.contracts.enums import CallStatus, CallType, NodeStateStatus, NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.payload_dependencies import DependencyFailure
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 from elspeth.contracts.row_data import CallDataResult, CallDataState, RowDataResult, RowDataState
@@ -54,9 +54,6 @@ class _MemoryStore:
 
     def exists(self, content_hash: str) -> bool:
         return content_hash in self.blobs
-
-    def delete(self, content_hash: str) -> bool:
-        return self.blobs.pop(content_hash, None) is not None
 
 
 def test_replay_file_option_uses_archived_content_without_live_file(tmp_path: Path) -> None:
@@ -300,12 +297,23 @@ def test_payload_collector_binds_row_token_and_pdf_receipt_refs() -> None:
     )
     query = SimpleNamespace(
         iter_rows_for_run=lambda run_id: [
-            [SimpleNamespace(row_id="source-row", source_node_id="input", source_row_index=0, source_data_ref=None)]
+            [
+                SimpleNamespace(
+                    row_id="source-row",
+                    source_node_id="input",
+                    source_row_index=0,
+                    source_data_ref=stable_hash({"blob_ref": source_ref, "unrelated_hash": "f" * 64}),
+                )
+            ]
         ],
         get_row_data=lambda row_id: RowDataResult(state=RowDataState.AVAILABLE, data={"blob_ref": source_ref, "unrelated_hash": "f" * 64}),
         get_all_tokens_for_run=lambda run_id: [
             SimpleNamespace(
-                token_id="token", row_id="source-row", token_data_ref=token_ref, step_in_pipeline=graph.get_node_step_map()["expand"]
+                token_id="token",
+                row_id="source-row",
+                token_data_ref=token_ref,
+                join_group_id=None,
+                step_in_pipeline=graph.get_node_step_map()["expand"],
             )
         ],
         get_all_node_states_for_run=lambda run_id: [state],
@@ -363,7 +371,11 @@ def test_payload_collector_reads_blob_ref_from_token_envelope() -> None:
             iter_rows_for_run=lambda _run_id: [],
             get_all_tokens_for_run=lambda _run_id: [
                 SimpleNamespace(
-                    token_id="child", row_id="row", token_data_ref=token_ref, step_in_pipeline=graph.get_node_step_map()["expand"]
+                    token_id="child",
+                    row_id="row",
+                    token_data_ref=token_ref,
+                    join_group_id=None,
+                    step_in_pipeline=graph.get_node_step_map()["expand"],
                 )
             ],
             get_all_node_states_for_run=lambda _run_id: [],
@@ -377,7 +389,7 @@ def test_payload_collector_reads_blob_ref_from_token_envelope() -> None:
     assert refs.input_refs == {ref}
 
     factory.query.get_all_tokens_for_run = lambda _: [
-        SimpleNamespace(token_id="child", row_id="row", token_data_ref=token_ref, step_in_pipeline=900)
+        SimpleNamespace(token_id="child", row_id="row", token_data_ref=token_ref, join_group_id=None, step_in_pipeline=900)
     ]
     with pytest.raises(AuditIntegrityError, match="step"):
         collect_source_payload_refs(factory, "source-run", source_store=store, graph=graph)
@@ -390,7 +402,7 @@ def test_payload_collector_reads_configured_image_ref_list() -> None:
     factory = SimpleNamespace(
         query=SimpleNamespace(
             iter_rows_for_run=lambda _run_id: [
-                [SimpleNamespace(row_id="row", source_node_id="input", source_row_index=0, source_data_ref=None)]
+                [SimpleNamespace(row_id="row", source_node_id="input", source_row_index=0, source_data_ref=stable_hash({"photos": refs}))]
             ],
             get_row_data=lambda _row_id: RowDataResult(state=RowDataState.AVAILABLE, data={"photos": refs}),
             get_all_tokens_for_run=lambda _run_id: [],
@@ -422,7 +434,7 @@ def test_payload_collector_admits_only_configured_multipart_file_refs() -> None:
     factory = SimpleNamespace(
         query=SimpleNamespace(
             iter_rows_for_run=lambda _run_id: [
-                [SimpleNamespace(row_id="row", source_node_id="input", source_row_index=0, source_data_ref=None)]
+                [SimpleNamespace(row_id="row", source_node_id="input", source_row_index=0, source_data_ref=stable_hash(row))]
             ],
             get_row_data=lambda _row_id: RowDataResult(state=RowDataState.AVAILABLE, data=row),
             get_all_tokens_for_run=lambda _run_id: [],
@@ -434,6 +446,7 @@ def test_payload_collector_admits_only_configured_multipart_file_refs() -> None:
 
     collected = collect_source_payload_refs(factory, "source-run", source_store=store, graph=graph)
     assert collected.input_refs == {ref}
+    assert collected.accepted_readers == {("row", "web-node", ref)}
     assert store.reads == []
 
     row["parts"] = "malformed"
@@ -544,7 +557,14 @@ def test_payload_collector_authorizes_only_audited_web_output_hash(canonical: bo
     factory = SimpleNamespace(
         query=SimpleNamespace(
             iter_rows_for_run=lambda run_id: [
-                [SimpleNamespace(row_id="row", source_node_id="input", source_row_index=0, source_data_ref=None)]
+                [
+                    SimpleNamespace(
+                        row_id="row",
+                        source_node_id="input",
+                        source_row_index=0,
+                        source_data_ref=stable_hash({"url": "https://example.org/"}),
+                    )
+                ]
             ],
             get_row_data=lambda row_id: RowDataResult(state=RowDataState.AVAILABLE, data={"url": "https://example.org/"}),
             get_all_tokens_for_run=lambda run_id: [],

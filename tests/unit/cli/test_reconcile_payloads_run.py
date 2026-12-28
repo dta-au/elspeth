@@ -15,9 +15,10 @@ import pytest
 import yaml
 from sqlalchemy import create_engine, text
 
+from elspeth.core.canonical import stable_hash
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.enroll import enroll
-from tests.fixtures.public_purge import _write_settings
+from tests.fixtures.public_purge import _write_settings, tree_listing
 
 DRIVER = Path(__file__).with_name("reconcile_fault_driver.py")
 ROWS = 6
@@ -116,21 +117,38 @@ def _clean(settings: Path) -> tuple[str, ...]:
     return ("--managed", "reconcile-payloads", "--settings", str(settings), "--delete", "--yes")
 
 
+def _assert_registered(url: str, run_id: str, key: str, count: int) -> None:
+    rows = _sql(url, f"SELECT row_id FROM rows WHERE run_id = '{run_id}' AND source_data_ref = '{key}'")
+    assert len(rows) == count
+    uses = _sql(
+        url,
+        f"SELECT site FROM payload_uses u JOIN runs r ON r.run_id = u.owner_id AND r.payload_namespace = u.namespace "
+        f"WHERE r.run_id = '{run_id}' AND r.status = 'completed' AND u.owner_kind = 'RUN' AND u.purpose = 'CONTENT' AND u.digest = '{key}'",
+    )
+    assert {stable_hash((run_id, "rows", row)) + stable_hash("source_data_ref") for (row,) in rows} <= {site for (site,) in uses}
+
+
+def _check_run(base: Path, url: str, target: Path, key: str) -> None:
+    assert (base / "output.jsonl").read_text().splitlines() == ['{"id": "1", "name": "alice"}'] * ROWS
+    ((run_id,),) = _sql(url, f"SELECT DISTINCT run_id FROM rows WHERE source_data_ref = '{key}'")
+    _assert_registered(url, str(run_id), key, ROWS)
+    assert sha256(target.read_bytes()).hexdigest() == key
+
+
 def assert_run_meets_removal(tmp_path: Path, url: str, donor_url: str, mode: str) -> None:
     """An unrecorded copy remains available for the run to supply and register."""
     base, settings, env, key, target = _leftover_store(tmp_path, url, donor_url)
+    before = tree_listing(base / "payloads")
     if mode != "no removal":
         args = _clean(settings)
         if mode == "report":
             args = args[:-2]
         cleanup = _cli(base, env, "cleanup", *args)
         assert cleanup.returncode == 2 and _output(base, "cleanup") == REFUSAL
-    digest = f"SELECT state, incarnation FROM payload_digests WHERE sha256 = '{key}'"
-    assert _sql(url, digest) == [] and target.exists()
+    assert tree_listing(base / "payloads") == before and target.exists()
+    assert not _sql(url, f"SELECT digest FROM payload_uses WHERE digest = '{key}'")
     assert _cli(base, env, "run", *RUN, str(settings)).returncode == 0, _output(base, "run")
-    assert len((base / "output.jsonl").read_text().splitlines()) == ROWS
-    assert _sql(url, digest) == [("ACTIVE", 1)]
-    assert sha256(target.read_bytes()).hexdigest() == key
+    _check_run(base, url, target, key)
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -140,7 +158,7 @@ def test_run_meets_a_removal_sqlite(tmp_path: Path, mode: str) -> None:
     )
 
 
-ADOPTIONS = ("RECONCILE_STAGED", "RECONCILE_LOOKED_UP", "RECONCILE_VERIFIED")
+ADOPTIONS = ("RECONCILE_BEFORE_VERIFY", "RECONCILE_INSTALLED", "RECONCILE_VERIFIED", "RECONCILE_COMMIT")
 
 
 def _reached(flag: Path, proc: subprocess.Popen[bytes]) -> bool:
@@ -160,17 +178,16 @@ def assert_run_keeps_the_leftover_it_uses(tmp_path: Path, url: str, donor_url: s
     proc = _cli(base, env, "run", *RUN, str(settings), wait=False, RECONCILE_FLAG=str(flag), RECONCILE_RELEASE=str(release), **{order: key})
     try:
         assert _reached(flag, proc), _output(base, "run")
+        before = tree_listing(base / "payloads")
         cleanup = _cli(base, env, "cleanup", *_clean(settings))
+        assert tree_listing(base / "payloads") == before
         assert cleanup.returncode == 2 and _output(base, "cleanup") == REFUSAL
         assert unused.read_bytes() == b"unused" and target.exists()
     finally:
         release.write_text("go")
         proc.wait()
     assert proc.returncode == 0, _output(base, "run")
-    assert len((base / "output.jsonl").read_text().splitlines()) == ROWS
-    rows = _sql(url, f"SELECT state, incarnation FROM payload_digests WHERE sha256 = '{key}'")
-    assert rows == [("ACTIVE", 1)] and target.exists()
-    assert sha256(target.read_bytes()).hexdigest() == key
+    _check_run(base, url, target, key)
     assert unused.read_bytes() == b"unused"
 
 

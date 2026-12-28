@@ -14,9 +14,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import timedelta
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -29,21 +27,18 @@ from elspeth.contracts import BatchStatus, CallStatus, CallType, Determinism, Pi
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.coordination import (
-    DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
     CoordinationToken,
-    LeaderInfo,
     StoreUnansweredPolicy,
 )
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.payload_identity import PayloadLedgerError
-from elspeth.contracts.scheduler import TokenWorkStatus
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.sink_effects import SinkEffectLease
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.core.landscape.factory import RecorderFactory
@@ -55,14 +50,13 @@ from elspeth.core.landscape.schema import (
     aggregation_results_table,
     batches_table,
     sink_effects_table,
-    token_work_items_table,
 )
 from elspeth.core.landscape.unanswered import store_unanswered_reason
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError
-from elspeth.core.payload_ledger.store import LedgerStore
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
-from elspeth.engine.executors.sink_effects import _SinkEffectLeaseHeartbeat
+from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam, _SinkEffectLeaseHeartbeat
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
 from elspeth.engine.orchestrator.run_finalization import RunFinalization
@@ -70,110 +64,36 @@ from elspeth.engine.orchestrator.source_lifecycle_recorder import SourceLifecycl
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.batch_stats import BatchStats
 from tests.e2e.recovery.harness import (
-    _DEFAULT_LEASE_SECONDS,
     _SOURCE_ROWS,
     _T0,
     _build_pipeline,
     _coordination_events,
-    _craft_crashed_lease,
     _CrashedRun,
     _duplicate_terminal_outcome_tokens,
     _PassthroughTransform,
-    _run_to_interrupted_checkpoint,
 )
-from tests.fixtures.landscape import expire_leader_seat, expire_sink_effect_lease, expire_worker
+from tests.fixtures.landscape import expire_sink_effect_lease
 from tests.fixtures.landscape_outage import HeldWriteLock, SqliteFault, StatementFault, real_sqlite_error
 from tests.fixtures.plugins import CollectSink
+from tests.fixtures.unanswered_run import (
+    _PENDING_ROW,
+    _claims_of_the_departed_leader_run_out,
+    _complete_and_check_output,
+    _crashed_with_one_pending_row,
+    _during_first_transform_call,
+    _seat_holder,
+    _status,
+    _successor,
+    _time_of_the_departed_leader_runs_out,
+)
 from tests.integration.pipeline import test_barrier_hold_payload as barrier
 
-_PENDING_ROW = {"id": 3, "value": 30}
 # A failed statement reaches the caller as the driver's error or, from a
 # repository, as the audit record error that wraps it.
 _DATABASE_FAILURE = (SQLAlchemyError, LandscapeRecordError)
 
 
 _LEAVE = StoreUnansweredPolicy.LEAVE
-
-
-@dataclass
-class _Successor:
-    """One resume of the crashed run on a database handle of its own, as a new process would hold."""
-
-    db: LandscapeDB
-    orchestrator: Orchestrator
-    config: PipelineConfig
-    graph: ExecutionGraph
-    sink: CollectSink
-    point: Any
-    payload_store: FilesystemPayloadStore
-
-    def resume(self, **arguments: Any) -> RunStatus:
-        return self.orchestrator.resume(self.point, self.config, self.graph, payload_store=self.payload_store, **arguments).status
-
-    def fault(self, kind: SqliteFault, workdir: Path) -> StatementFault:
-        return StatementFault(self.db.engine, real_sqlite_error(kind, workdir))
-
-
-@contextmanager
-def _successor(crashed: _CrashedRun, *, output: CollectSink | None = None) -> Iterator[_Successor]:
-    db = LandscapeDB.from_url(crashed.db.connection_string, create_tables=False)
-    try:
-        checkpoints = CheckpointManager(db)
-        config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS, output=output)
-        point = RecoveryManager(db, checkpoints).get_resume_point(crashed.run_id, graph)
-        assert point is not None
-        yield _Successor(
-            db=db,
-            orchestrator=Orchestrator(db, checkpoint_manager=checkpoints, checkpoint_config=crashed.checkpoint_config, clock=crashed.clock),
-            config=config,
-            graph=graph,
-            sink=sink,
-            point=point,
-            payload_store=FilesystemPayloadStore(crashed.payload_store.base_path),
-        )
-    finally:
-        db.close()
-
-
-def _crashed_with_one_pending_row(tmp_path: Path, *, db: LandscapeDB | None = None) -> _CrashedRun:
-    """Three rows written, every source read to its end, and a fourth row that a dead worker had claimed."""
-    clock = MockClock(start=_T0)
-    crashed = _run_to_interrupted_checkpoint(tmp_path, clock, db=db)
-    _craft_crashed_lease(crashed, ingest_sequence=3, lease_owner="crashed-worker-1", lease_seconds=_DEFAULT_LEASE_SECONDS)
-    clock.advance(_DEFAULT_LEASE_SECONDS + 60)
-    return crashed
-
-
-def _during_first_transform_call(monkeypatch: pytest.MonkeyPatch, action: Callable[[], None]) -> None:
-    """Run ``action`` inside the transform's next call, then let the transform answer as usual."""
-    real = _PassthroughTransform.process
-    pending = [action]
-
-    def process(self: _PassthroughTransform, row: PipelineRow, ctx: Any) -> TransformResult:
-        if pending:
-            pending.pop()()
-        return real(self, row, ctx)
-
-    monkeypatch.setattr(_PassthroughTransform, "process", process)
-
-
-def _status(crashed: _CrashedRun) -> RunStatus:
-    run = RecorderFactory(crashed.db).run_lifecycle.get_run(crashed.run_id)
-    assert run is not None
-    return run.status
-
-
-def _seat_holder(crashed: _CrashedRun) -> LeaderInfo | None:
-    return RecorderFactory(crashed.db).run_coordination.seat_holder(run_id=crashed.run_id)
-
-
-def _complete_and_check_output(crashed: _CrashedRun) -> None:
-    """A successor finishes the run; the pending row is written once and no token is decided twice."""
-    with _successor(crashed) as successor:
-        assert successor.resume() is RunStatus.COMPLETED
-        assert successor.sink.results == [_PENDING_ROW]
-    assert _status(crashed) is RunStatus.COMPLETED
-    assert _duplicate_terminal_outcome_tokens(crashed.db, crashed.run_id) == []
 
 
 def test_a_blip_while_a_resumed_row_is_processed_leaves_the_run_for_a_successor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,31 +124,6 @@ def _answers_again_before_the_end(monkeypatch: pytest.MonkeyPatch, fault: Statem
         real(self, heartbeat)
 
     monkeypatch.setattr(RunFinalization, "stop_heartbeat", stop_heartbeat)
-
-
-def _claims_of_the_departed_leader_run_out(crashed: _CrashedRun) -> None:
-    """Pass the time of the item lease, by the database's clock.
-
-    A leader that could not reach the database could not give back the row it
-    was working on either. The row stays claimed until its lease runs out, and
-    a successor waits for that before it takes the row.
-    """
-    with crashed.db.write_connection() as conn:
-        run_out = read_landscape_transaction_time(conn) - timedelta(seconds=1)
-        conn.execute(
-            update(token_work_items_table)
-            .where(token_work_items_table.c.run_id == crashed.run_id, token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
-            .values(lease_expires_at=run_out)
-        )
-
-
-def _time_of_the_departed_leader_runs_out(crashed: _CrashedRun) -> None:
-    """Pass the time of everything the leader could not give back: its seat, its registration and its claims."""
-    holder = _seat_holder(crashed)
-    if holder is not None:
-        expire_leader_seat(crashed.db, crashed.run_id)
-        expire_worker(crashed.db.engine, holder.leader_worker_id, seconds_ago=2 * DEFAULT_RUN_LIVENESS_WINDOW_SECONDS)
-    _claims_of_the_departed_leader_run_out(crashed)
 
 
 @pytest.mark.parametrize("statements", [2, 3, 4, 10_000])
@@ -379,27 +274,22 @@ def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successo
     held_lock: Callable[[], HeldWriteLock],
     row: str,
 ) -> None:
-    """The ledger lives in the audit database and reports the wait as an error of its own.
-
-    Another connection really holds the write lock during every step of the
-    ledger from the row's transform on, and lets go once the ledger has given
-    up: from then on a failed end could be recorded.
-
-    In a run that is under way, the payloads of a call and of a row's result
-    are staged beside the database and registered afterwards by their owner's
-    transaction, so those steps pass while the lock is held. The step that
-    waits for the lock is the hold on the row that the output is about to
-    write. The ledger's error reaches the run's end as it is; the forms inside
-    a record error are judged in
-    ``tests/unit/core/landscape/test_store_unanswered.py``.
-    """
+    """Hold the write lock during standalone registration after the row was processed."""
     crashed = _crashed_with_one_pending_row(tmp_path)
     lock = held_lock()
     given_up: list[Exception] = []
-    supplied_under_the_lock: list[int] = []
+    supplied: list[int] = []
+    verify = RunPayloadStore.verify
+    fault = SinkEffectCoordinator._fault
+
+    def observe(self: RunPayloadStore, *args: Any, **kwargs: Any) -> Any:
+        result = verify(self, *args, **kwargs)
+        if kwargs.get("content"):
+            supplied.append(len(kwargs["content"]))
+        return result
+
     in_step = threading.Event()
     process = _PassthroughTransform.process
-    acquire_many = LedgerStore.acquire_many
 
     def process_then_store(self: _PassthroughTransform, pending: PipelineRow, ctx: Any) -> TransformResult:
         if not given_up:
@@ -408,23 +298,25 @@ def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successo
                 _record_a_call(ctx)
         return process(self, pending, ctx)
 
-    def acquire_against_the_lock(self: LedgerStore, **arguments: Any) -> Any:
-        if not in_step.is_set() or given_up:
-            return acquire_many(self, **arguments)
-        lock.take()
-        try:
-            # Only this step gets a short time, so that the test need not wait for the real 30 seconds.
-            passed = acquire_many(self, **{**arguments, "deadline": monotonic() + 1})
-            supplied_under_the_lock.append(len(arguments["supplied"]))
-            return passed
-        except Exception as exc:
-            given_up.append(exc)
-            raise
-        finally:
-            lock.let_go()
+    def register(self: SinkEffectCoordinator, seam: SinkEffectExecutionSeam) -> None:
+        if in_step.is_set() and not given_up and seam is SinkEffectExecutionSeam.BEFORE_RESERVATION:
+            store = self._factory.payload_store
+            assert isinstance(store, RunPayloadStore)
+            lock.take()
+            try:
+                with monkeypatch.context() as p:
+                    p.setattr(RunPayloadPolicy, "deadline", lambda self, **kw: monotonic() + 1)
+                    store.store(b"pending sink")
+            except Exception as exc:
+                given_up.append(exc)
+                raise
+            finally:
+                lock.let_go()
+        fault(self, seam)
 
     monkeypatch.setattr(_PassthroughTransform, "process", process_then_store)
-    monkeypatch.setattr(LedgerStore, "acquire_many", acquire_against_the_lock)
+    monkeypatch.setattr(RunPayloadStore, "verify", observe)
+    monkeypatch.setattr(SinkEffectCoordinator, "_fault", register)
 
     with _successor(crashed) as first:
         with pytest.raises(PayloadLedgerError) as ended:
@@ -433,7 +325,7 @@ def test_a_lock_that_the_payload_ledger_gave_up_on_leaves_the_run_for_a_successo
     assert [type(error) for error in given_up] in ([PayloadContentionError], [PayloadDeadlineError])
     assert ended.value is given_up[0]
     # A call brings its request and its response together; without a call no step brings two.
-    assert (2 in supplied_under_the_lock) is (row == "that_recorded_a_call")
+    assert (2 in supplied) is (row == "that_recorded_a_call")
     assert _status(crashed) is RunStatus.RUNNING, repr(ended.value)
     assert _seat_holder(crashed) is None
 

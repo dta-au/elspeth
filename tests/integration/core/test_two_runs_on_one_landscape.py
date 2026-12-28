@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from time import monotonic
 from typing import Any
@@ -16,7 +17,9 @@ from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape import database
+from elspeth.core.landscape.schema import payload_uses_table, rows_table, sink_effect_members_table
 from elspeth.core.landscape.schema import runs_table as runs
 from elspeth.core.payload_ledger import runtime
 from tests.fixtures.public_purge import PublicPurgeDeployment, enrolled_deployment
@@ -47,7 +50,7 @@ def _shorten(monkeypatch: pytest.MonkeyPatch, seconds: float) -> None:
         policy = shipped(shared=shared)
         return replace(policy, operation_seconds=seconds, limits=replace(policy.limits, lock_timeout_ms=100))
 
-    monkeypatch.setattr(runtime.RunPayloadPolicy, "for_storage", brief)
+    monkeypatch.setattr(RunPayloadPolicy, "for_storage", brief)
     monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 2 * seconds)
 
 
@@ -58,8 +61,8 @@ class TwoRunsCases:
         with enrolled_deployment(landscape_url, tmp_path) as case:
             signals = tmp_path / "signals"
             other = replace(case, settings=_with_an_output_of_its_own(case, tmp_path / "other.jsonl"))
-            with _beside(other, _run_that_holds_its_transaction, signals) as holder:
-                store_as = runtime.RunPayloadStore.store_as
+            with _beside(other, partial(_run_that_holds_its_transaction, competing=case.binding), signals) as holder:
+                verify = runtime.RunPayloadStore.verify
                 met: list[float] = []
                 freed: list[float] = []
 
@@ -72,14 +75,15 @@ class TwoRunsCases:
                 def storing(self: runtime.RunPayloadStore, *args: Any, **kwargs: Any) -> Any:
                     if self.authority.active_run and not met:
                         # This run is at work. Its next payload step meets the other run's transaction.
+                        (signals / "competing").touch()
                         _until(signals / "held", holder.is_alive)
                         met.append(monotonic())
                         timer.start()
-                    return store_as(self, *args, **kwargs)
+                    return verify(self, *args, **kwargs)
 
                 if _SHORTENED_SECONDS is not None:
                     _shorten(monkeypatch, _SHORTENED_SECONDS)
-                monkeypatch.setattr(runtime.RunPayloadStore, "store_as", storing)
+                monkeypatch.setattr(runtime.RunPayloadStore, "verify", storing)
                 result = CliRunner().invoke(app, _run_arguments(case.settings), env=case.env)
                 ended = monotonic()
                 timer.cancel()
@@ -90,6 +94,25 @@ class TwoRunsCases:
                 assert holder.exitcode == 0, (signals / "output").read_text()
             with case.db.read_only_connection() as conn:
                 assert list(conn.scalars(select(runs.c.status))) == ["completed", "completed"]
+                digest = stable_hash({"id": "1", "name": "alice"})
+                rows = conn.execute(select(rows_table.c.run_id, rows_table.c.row_id, rows_table.c.source_data_ref)).all()
+                assert len(rows) == len({r.run_id for r in rows}) == 2 and {r.source_data_ref for r in rows} == {digest}
+                u = payload_uses_table.c
+                uses = set(
+                    conn.execute(
+                        select(u.owner_id, u.site).where(
+                            u.namespace == case.binding.namespace, u.owner_kind == "RUN", u.purpose == "CONTENT", u.digest == digest
+                        )
+                    )
+                )
+                members = conn.execute(select(sink_effect_members_table)).all()
+                assert len(members) == 2
+                assert {(m.run_id, m.row_id, m.ordinal, m.payload_hash) for m in members} == {(r.run_id, r.row_id, 0, digest) for r in rows}
+                expected = {(r.run_id, stable_hash((r.run_id, "rows", r.row_id)) + stable_hash("source_data_ref")) for r in rows}
+                for member in members:
+                    prefix = stable_hash((member.run_id, "sink_effect_members", canonical_json((member.effect_id, 0))))
+                    expected.add((member.run_id, prefix + stable_hash("payload_hash")))
+                assert uses == expected
             for output in ("output.jsonl", "other.jsonl"):
                 assert [json.loads(line) for line in (tmp_path / output).read_text().splitlines()] == [{"id": "1", "name": "alice"}]
 

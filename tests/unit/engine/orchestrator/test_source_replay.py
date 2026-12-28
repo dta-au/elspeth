@@ -153,11 +153,13 @@ def test_audited_source_detaches_field_resolution_mapping() -> None:
     assert frozen.field_resolution == {"input": "normalized"}
 
 
-def test_replay_refuses_missing_payload_before_loading_source() -> None:
-    factory, source, _row = _source_audit()
-    factory.query.get_row_data.return_value = RowDataResult(state=RowDataState.PURGED, data=None)
+@pytest.mark.parametrize("state", [RowDataState.MISSING, RowDataState.NEVER_STORED])
+def test_replay_refuses_missing_payload_before_loading_source(state: RowDataState) -> None:
+    factory, source, row = _source_audit()
+    row.source_data_ref = row.source_data_hash if state is RowDataState.MISSING else None
+    factory.query.get_row_data.return_value = RowDataResult(state=state, data=None)
 
-    with pytest.raises(AuditIntegrityError, match="payload is purged"):
+    with pytest.raises(AuditIntegrityError, match=f"payload is {state.value}"):
         prepare_audited_sources(factory, "previous-run", {"primary": source})
 
     source.load.assert_not_called()

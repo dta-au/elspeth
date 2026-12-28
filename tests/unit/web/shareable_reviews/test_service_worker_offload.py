@@ -22,7 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.session_operation import SessionOperationContext
-from elspeth.core.landscape.schema import payload_pins_table
+from elspeth.core.landscape.schema import payload_grants_table
 from elspeth.core.payload_ledger.grants import HeldShare
 from elspeth.web import async_workers
 from elspeth.web.coordination.repository import SessionDerivedCustodyError
@@ -31,6 +31,7 @@ from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.models import composer_completion_events_table
 from elspeth.web.sessions.telemetry import observed_value
 from elspeth.web.shareable_reviews.service import CompositionNotRunnableError, ShareableReviewService
+from elspeth.web.shareable_reviews.signer import InvalidToken
 from tests.helpers.worker_probe import WorkerProbe, run_with_probe
 from tests.unit.web.shareable_reviews.test_service import (
     _OWNER_USERNAME,
@@ -278,7 +279,7 @@ async def test_shareable_link_event_read_is_refused_while_the_instance_drains(ha
 
 
 @pytest.mark.asyncio
-async def test_repeated_cancellation_waits_for_the_actual_read_before_releasing_the_pin(harness: _Harness) -> None:
+async def test_repeated_cancellation_waits_for_the_actual_read_before_returning(harness: _Harness) -> None:
     marked = await harness.service.mark_ready_for_review(
         session_id=harness.session.id,
         user_id=harness.session.user_id,
@@ -295,7 +296,7 @@ async def test_repeated_cancellation_waits_for_the_actual_read_before_releasing_
                 await asyncio.sleep(0)
                 assert not call.done()
             with harness.store.db.read_only_connection() as conn:
-                assert conn.execute(select(payload_pins_table.c.released_at)).scalar_one() is None
+                assert conn.execute(select(payload_grants_table.c.closed_at)).scalar_one() is None
         finally:
             probe.released.set()
         with pytest.raises(asyncio.CancelledError):
@@ -304,7 +305,7 @@ async def test_repeated_cancellation_waits_for_the_actual_read_before_releasing_
     assert probe.outcomes == [True]
     assert threading.get_ident() not in probe.threads
     with harness.store.db.read_only_connection() as conn:
-        assert conn.execute(select(payload_pins_table.c.released_at)).scalar_one() is not None
+        assert conn.execute(select(payload_grants_table.c.closed_at)).scalar_one() is None
 
 
 @pytest.mark.asyncio
@@ -312,27 +313,26 @@ async def test_mark_ready_settles_expired_grants_on_the_dedicated_root(harness: 
     from datetime import UTC, datetime, timedelta
     from uuid import uuid4
 
-    from elspeth.core.landscape.schema import payload_grants_table
-    from elspeth.core.payload_ledger import grants, pins
+    from elspeth.core.payload_ledger import grants
 
     cutoff = datetime.now(UTC) + timedelta(minutes=10)
     expired = harness.service.grants.create(grant_id=str(uuid4()), scope="inspect", expires_at=cutoff, snapshot=b"prior", files=())
     monkeypatch.setattr(grants, "read_landscape_decision_time", lambda _: cutoff)
-    monkeypatch.setattr(pins, "read_landscape_decision_time", lambda _: cutoff)
 
     response = await harness.service.mark_ready_for_review(
         session_id=harness.session.id, user_id=harness.session.user_id, username=_OWNER_USERNAME, session_operation_context=harness.context
     )
     issued = harness.service._signer.verify(response.token).grant
     with harness.store.db.read_only_connection() as conn:
-        closed = dict(conn.execute(select(payload_grants_table.c.holder_id, payload_grants_table.c.closed_at)).tuples().all())
-    assert closed[expired.holder.holder_id] is not None
-    assert closed[issued.holder.holder_id] is None
+        closed = dict(conn.execute(select(payload_grants_table.c.grant_id, payload_grants_table.c.closed_at)).tuples().all())
+    assert closed[expired.grant_id] is not None
+    assert closed[issued.grant_id] is None
     assert harness.store.read(expired.grant_hash) == b"prior"
 
 
 @pytest.mark.asyncio
-async def test_inspect_retains_exact_pin_through_projection_and_releases_on_error(harness: _Harness) -> None:
+@pytest.mark.parametrize("close", [True, False])
+async def test_inspect_rechecks_issue_after_projection(harness: _Harness, close: bool) -> None:
     from elspeth.web.shareable_reviews import service
 
     marked = await harness.service.mark_ready_for_review(
@@ -344,14 +344,19 @@ async def test_inspect_retains_exact_pin_through_projection_and_releases_on_erro
     failure = ValueError("projection stopped")
     caller = threading.get_ident()
 
-    def stop_projection(_state: object) -> str:
-        with harness.store.db.read_only_connection() as conn:
-            assert conn.execute(select(payload_pins_table.c.released_at)).scalar_one() is None
+    grant = harness.service._signer.verify(marked.token).grant
+    from elspeth.web.composer.yaml_generator import generate_public_yaml
+
+    def stop_projection(state: Any) -> str:
         assert threading.get_ident() != caller
+        if close:
+            harness.service.grants.close(grant)
+            return generate_public_yaml(state)
         raise failure
 
-    with patch.object(service, "generate_public_yaml", stop_projection), pytest.raises(ValueError) as exc:
+    with patch.object(service, "generate_public_yaml", stop_projection), pytest.raises(InvalidToken if close else ValueError) as exc:
         await harness.service.resolve_token(token=marked.token)
-    assert exc.value is failure
+    if not close:
+        assert exc.value is failure
     with harness.store.db.read_only_connection() as conn:
-        assert conn.execute(select(payload_pins_table.c.released_at)).scalar_one() is not None
+        assert (conn.execute(select(payload_grants_table.c.closed_at)).scalar_one() is not None) is close

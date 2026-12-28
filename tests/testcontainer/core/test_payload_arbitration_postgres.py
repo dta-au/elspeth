@@ -1,48 +1,31 @@
 """PostgreSQL preference, namespace waits and timeout restoration."""
 
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from queue import Queue
 from threading import Event
 from time import monotonic, sleep
 from unittest.mock import patch
-from uuid import uuid4
 
 import pytest
-from sqlalchemy import Connection, create_engine, make_url, select, text
+from sqlalchemy import Connection, select, text
 from sqlalchemy.exc import OperationalError
-from tests.helpers.postgres_target import postgres_test_target
-from tests.unit.core.payload_ledger.test_arbitration import ArbitrationCases, limits, writer
-from tests.unit.core.payload_ledger.test_arbitration import supplied_binding as supplied_binding
+from tests.fixtures import payload_postgres
+from tests.helpers.payload_arbitration import limits, writer
+from tests.helpers.payload_arbitration import supplied_binding as supplied_binding
+from tests.unit.core.payload_ledger.test_arbitration import ArbitrationCases
 
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import payload_namespaces_table
 from elspeth.core.payload_ledger import arbitration
-from elspeth.core.payload_ledger.liveness import LockMode
+from elspeth.core.payload_ledger.binding import recheck_payload_binding
 
 pytestmark = pytest.mark.testcontainer
 
 
-@pytest.fixture(scope="module")
-def postgres_url() -> Iterator[str]:
-    with postgres_test_target(driver="psycopg") as url:
-        yield url
-
-
-@pytest.fixture
-def ledger_db(postgres_url: str) -> Iterator[LandscapeDB]:
-    schema = f"ledger_{uuid4().hex}"
-    admin = create_engine(postgres_url)
-    try:
-        with admin.begin() as conn:
-            conn.exec_driver_sql(f"CREATE SCHEMA {schema}")
-    finally:
-        admin.dispose()
-    url = make_url(postgres_url).update_query_dict({"options": f"-csearch_path={schema}"})
-    with LandscapeDB.from_url(url.render_as_string(hide_password=False)) as db:
-        yield db
+ledger_db = payload_postgres.ledger_db
+postgres_url = payload_postgres.postgres_url
 
 
 def _settings(conn: Connection) -> dict[str, int]:
@@ -75,10 +58,11 @@ class TestPostgresArbitration(ArbitrationCases):
         with ledger_db.engine.begin() as conn:
             execute = conn.exec_driver_sql
 
-            def change_idle(statement: str) -> object:
-                if statement.startswith("SET LOCAL idle_in_transaction_session_timeout"):
-                    statement = "SET LOCAL idle_in_transaction_session_timeout = '61s'"
-                return execute(statement)
+            def change_idle(statement: str, params: tuple[str, ...] | None = None) -> object:
+                if "set_config('idle_in_transaction_session_timeout'" in statement:
+                    assert params is not None
+                    params = (*params[:2], "61s")
+                return execute(statement, params)
 
             with (
                 patch.object(conn, "exec_driver_sql", side_effect=change_idle),
@@ -97,10 +81,10 @@ class TestPostgresArbitration(ArbitrationCases):
 
         def wait_for_namespace(*, first: bool) -> None:
             budget = replace(limits(), lock_timeout_ms=800 if first else 1200, statement_timeout_ms=1350)
-            with (
-                arbitration.arbitrate(ledger_db, binding, LockMode.SHARED, limits=budget, deadline=monotonic() + 15) as scope,
-                scope.transaction(before_binding=announce if first else None),
-            ):
+            with arbitration._transaction(ledger_db, budget, monotonic() + 15) as conn:
+                if first:
+                    announce(conn)
+                recheck_payload_binding(conn, binding)
                 pytest.fail("namespace still locked")
 
         with ThreadPoolExecutor(max_workers=2) as pool, ledger_db.write_connection() as blocker:
@@ -128,28 +112,19 @@ class TestPostgresArbitration(ArbitrationCases):
     def test_non_lock_statement_timeout_is_not_contention(self, ledger_db: LandscapeDB, binding: PayloadBinding) -> None:
         budget = replace(limits(), statement_timeout_ms=250)
         with (
-            arbitration.arbitrate(ledger_db, binding, LockMode.SHARED, limits=budget, deadline=monotonic() + 10) as scope,
             pytest.raises(OperationalError) as failure,
-            scope.transaction() as conn,
+            arbitration._transaction(ledger_db, budget, monotonic() + 10) as conn,
         ):
             conn.exec_driver_sql("SELECT pg_sleep(2)")
         assert failure.value.orig.diag.sqlstate == "57014"
 
-    def test_remaining_budget_after_holder_is_respected(self, ledger_db: LandscapeDB, binding: PayloadBinding) -> None:
-        budget = replace(limits(), lock_timeout_ms=1000)
+    def test_remaining_budget_limits_lock_wait(self, ledger_db: LandscapeDB) -> None:
         with (
-            patch.object(arbitration, "monotonic", return_value=10.0) as clock,
-            arbitration.arbitrate(ledger_db, binding, LockMode.SHARED, limits=budget, deadline=20.0) as scope,
+            patch.object(arbitration, "monotonic", return_value=19.5),
+            arbitration._transaction(ledger_db, replace(limits(), lock_timeout_ms=1000), 20.0) as conn,
         ):
-
-            def take_holder(conn: Connection) -> None:
-                assert _settings(conn)["lock_timeout"] == 1000
-                clock.return_value = 19.5
-
-            with scope.transaction(before_binding=take_holder) as conn:
-                settings = _settings(conn)
-                assert 0 < settings["lock_timeout"] <= 500
-                assert settings["lock_timeout"] < settings["statement_timeout"]
+            settings = _settings(conn)
+            assert 0 < settings["lock_timeout"] < settings["statement_timeout"] <= 500
 
     @pytest.mark.parametrize("fail", [False, True])
     def test_limits_local_on_same_backend(self, ledger_db: LandscapeDB, binding: PayloadBinding, fail: bool) -> None:
@@ -168,14 +143,13 @@ class TestPostgresArbitration(ArbitrationCases):
             if fail:
                 raise ValueError("decision rejected")
 
-        with writer(ledger_db, binding) as scope:
-            if fail:
-                with pytest.raises(ValueError, match="decision rejected"), scope.transaction(before_binding=before_binding):
-                    pytest.fail("unexpected decision")
-            else:
-                with scope.transaction(before_binding=before_binding) as conn:
-                    assert _settings(conn) == expected
-                    assert conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() == pid
+        if fail:
+            with pytest.raises(ValueError, match="decision rejected"), writer(ledger_db, binding) as conn:
+                before_binding(conn)
+        else:
+            with writer(ledger_db, binding) as conn:
+                before_binding(conn)
+                assert conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() == pid
         with ledger_db.connection() as after:
             assert after.exec_driver_sql("SELECT pg_backend_pid()").scalar_one() == pid
             assert _settings(after) == original
@@ -189,14 +163,14 @@ class TestPostgresArbitration(ArbitrationCases):
                 ready.set()
                 assert finish.wait(20)
 
-        with ThreadPoolExecutor(max_workers=1) as pool, writer(ledger_db, binding) as scope:
+        with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(hold_namespace)
             try:
                 assert ready.wait(20)
-                with pytest.raises(arbitration.PayloadContentionError), scope.transaction():
+                with pytest.raises(arbitration.PayloadContentionError), writer(ledger_db, binding):
                     pytest.fail("row still locked")
             finally:
                 finish.set()
                 future.result()
-            with scope.transaction() as available:
+            with writer(ledger_db, binding) as available:
                 assert available.in_transaction()

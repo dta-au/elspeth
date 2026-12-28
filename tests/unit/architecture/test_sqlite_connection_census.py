@@ -457,6 +457,29 @@ def test_unlisted_writable_connection_fails_census(source: str, factory: str) ->
     assert factory in str(excinfo.value)
 
 
+@pytest.mark.parametrize(
+    ("path", "owner"),
+    [
+        ("core/payload_ledger/durability.py", "_confirm"),
+        ("core/payload_ledger/arbitration.py", "_transaction"),
+        ("core/landscape/journal.py", "LandscapeJournal.prepare_call"),
+    ],
+)
+def test_owner_and_confirmation_do_not_open_an_independent_sqlite_database(path: str, owner: str) -> None:
+    tree = ast.parse((_SRC / path).read_text())
+    body = tree.body
+    for part in owner.split("."):
+        [definition] = [node for node in body if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name == part]
+        body = definition.body
+    assert not scan_connections(path, tree)
+    tree.body.append(ast.Import(names=[ast.alias(name="sqlite3")]))
+    body.extend(ast.parse("sqlite3.connect('extra.db')").body)
+    [extra] = scan_connections(path, tree)
+    assert extra.key == (path, owner, "sqlite3.connect", 1)
+    with pytest.raises(AssertionError, match="Unclassified connection sites"):
+        _assert_census([extra], {})
+
+
 def test_read_only_uri_is_classified() -> None:
     tree = ast.parse("from sqlite3 import connect as open_db\nopen_db('file:fixture.db?mode=ro', uri=True)")
     key = ("plant.py", "<module>", "sqlite3.connect", 1)

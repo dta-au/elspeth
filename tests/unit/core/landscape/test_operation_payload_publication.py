@@ -1,6 +1,5 @@
 """Real operation publication from a promoted RUN, through final source evidence."""
 
-from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,27 +14,19 @@ from elspeth.contracts.payload_identity import PayloadAuthorityError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.execution.operation_payloads import OperationPayload
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import PayloadDeclarationKind, PayloadEdgeRole
 from elspeth.core.landscape.schema import operations_table as operations
-from elspeth.core.landscape.schema import payload_associations_table as fields
-from elspeth.core.landscape.schema import payload_attempts_table as attempts
-from elspeth.core.landscape.schema import payload_declarations_table as declarations
-from elspeth.core.landscape.schema import payload_edges_table as edges
-from elspeth.core.landscape.schema import payload_publications_table as publications
+from elspeth.core.landscape.schema import payload_uses_table as uses
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
-from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from tests.fixtures.landscape import leader_token_for, register_test_node
+from tests.fixtures.payload_files import sqlite_ledger as sqlite_ledger
 from tests.fixtures.run_payload_admission import active_run_payload
 from tests.fixtures.stores import MockPayloadStore
-
-
-@pytest.fixture
-def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
-    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'operations.db'}") as db:
-        yield db
+from tests.helpers.payload_writes import owner_uses
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,9 +44,13 @@ class _Run:
             operation_id, "completed", coordination_token=self.token, output_data=data, duration_ms=4.5
         )
 
-    def attempt_ids(self) -> set[str]:
-        with self.db.read_only_connection() as conn:
-            return set(conn.scalars(select(attempts.c.attempt_id)))
+    def sites(self, op: str) -> set[tuple[str, str]]:
+        prefix = stable_hash((self.store.run_id, "operations", op))
+        return {
+            (site[64:], digest)
+            for _, _, _, purpose, site, digest in owner_uses(self.db, "RUN", self.store.run_id)
+            if purpose == "CONTENT" and site.startswith(prefix)
+        }
 
 
 class OperationCases:
@@ -78,7 +73,7 @@ class OperationCases:
         return _Run(ledger_db, store, factory, token)
 
     @pytest.mark.parametrize("failed", [False, True])
-    def test_zero_edge_declaration_without_source_output(self, active: _Run, failed: bool) -> None:
+    def test_empty_operation_has_no_sites(self, active: _Run, failed: bool) -> None:
         operation = active.begin()
         if failed:
             active.factory.execution.complete_operation(
@@ -87,19 +82,19 @@ class OperationCases:
         else:
             active.complete(operation)
         with active.db.read_only_connection() as conn:
-            assert conn.execute(
-                select(declarations.c.kind, declarations.c.metadata_sha256, declarations.c.edge_count).where(
-                    declarations.c.operation_id == operation
-                )
-            ).one() == (PayloadDeclarationKind.SOURCE_LOAD, None, 0)
-            assert conn.scalar(select(edges.c.publication_id)) is None
+            assert conn.execute(select(operations.c.status, operations.c.output_data_ref)).one() == (
+                "failed" if failed else "completed",
+                None,
+            )
+        assert active.sites(operation) == set()
 
-    @pytest.mark.parametrize(("node_id", "critical"), [("source", True), ("fixed", False)])
-    def test_exact_source_fields_and_input_edge(self, active: _Run, node_id: str, critical: bool) -> None:
-        source_input = {"source_plugin": "csv"}
-        output = {"count": 4}
+    @pytest.mark.parametrize("node_id", ["source", "fixed"])
+    def test_exact_source_fields_and_classification_input(self, active: _Run, node_id: str) -> None:
+        source_input: dict[str, object] = {"source_plugin": "csv"}
+        output: dict[str, object] = {"count": 4}
         op = active.begin(source_input, node_id=node_id)
         src, dst = stable_hash(source_input), stable_hash(output)
+        assert active.sites(op) == {(stable_hash("input_data_ref"), src)}
         active.complete(op, output)
         with active.db.read_only_connection() as conn:
             assert conn.execute(
@@ -107,20 +102,18 @@ class OperationCases:
                     operations.c.input_data_ref, operations.c.input_data_hash, operations.c.output_data_ref, operations.c.output_data_hash
                 )
             ).one() == (src, src, dst, dst)
-            publication_id = conn.scalar(
-                select(publications.c.publication_id).where(
-                    publications.c.owner_table == "operations", publications.c.owner_key == op, publications.c.operation_id == op
-                )
-            )
-            assert publication_id is not None
-            assert set(
-                conn.execute(
-                    select(fields.c.field_name, fields.c.sha256, fields.c.critical).where(fields.c.publication_id == publication_id)
-                )
-            ) == {("input_data_ref", src, critical), ("output_data_ref", dst, critical)}
-            assert conn.execute(
-                select(edges.c.role, edges.c.left_sha256, edges.c.right_sha256).where(edges.c.publication_id == publication_id)
-            ).one() == (PayloadEdgeRole.CLASSIFICATION_INPUT, dst, src)
+        assert active.sites(op) == {(stable_hash("input_data_ref"), src), (stable_hash("output_data_ref"), dst)}
+
+    def test_lost_input_site_cannot_be_extended(self, active: _Run) -> None:
+        op = active.begin({"snapshot_for_resume": False})
+        with active.db.write_connection() as conn:
+            conn.exec_driver_sql("DROP TRIGGER trg_payload_uses_delete" + (" ON payload_uses" if conn.dialect.name == "postgresql" else ""))
+            assert conn.execute(uses.delete()).rowcount == 1
+        with pytest.raises(AuditIntegrityError, match="site"):
+            active.complete(op, {"count": 4})
+        assert active.sites(op) == set()
+        with active.db.read_only_connection() as conn:
+            assert conn.execute(select(operations.c.status, operations.c.output_data_ref)).one() == ("open", None)
 
     def test_snapshot_roles_and_repeated_provenance(self, active: _Run) -> None:
         child = active.store.store(b"finite source bytes")
@@ -128,24 +121,17 @@ class OperationCases:
         ids = [active.begin({"snapshot_for_resume": True}) for _ in range(2)]
         for op in ids:
             active.complete(op, metadata)
-        with active.db.read_only_connection() as conn:
-            pub = publications.c
-            declaration = declarations.c
-            records = conn.execute(
-                select(pub.operation_id, declaration.metadata_sha256, declaration.snapshot_child_sha256, declaration.edge_count)
-                .join_from(publications, declarations, declaration.publication_id == pub.publication_id)
-                .where(declaration.kind == PayloadDeclarationKind.SOURCE_LOAD)
-            ).all()
-            assert set(records) == {(op, stable_hash(metadata), child, 1) for op in ids}
-            assert conn.scalars(select(edges.c.role)).all() == [PayloadEdgeRole.SNAPSHOT_CHILD] * 2
-            child_fields = fields.c
-            assert conn.scalars(select(child_fields.critical).where(child_fields.field_name == "source_snapshot_ref")).all() == [False] * 2
+            assert active.sites(op) == {
+                (stable_hash("input_data_ref"), stable_hash({"snapshot_for_resume": True})),
+                (stable_hash("output_data_ref"), stable_hash(metadata)),
+                (stable_hash("source_snapshot_ref"), child),
+            }
 
     def test_duplicate_and_foreign_refusals_never_acquire(self, active: _Run) -> None:
         op = active.begin()
         active.complete(op)
         active.factory.run_lifecycle.begin_run({}, "v1", run_id="other")
-        before = active.attempt_ids()
+        before = owner_uses(active.db, "RUN", active.store.run_id)
         with pytest.raises(FrameworkBugError, match="non-existent"):
             active.complete("missing", {"key": 1})
         with pytest.raises(FrameworkBugError, match="already-completed"):
@@ -154,7 +140,7 @@ class OperationCases:
             active.factory.execution.complete_operation(
                 op, "completed", coordination_token=leader_token_for(active.db, "other"), output_data={"key": 3}, duration_ms=4
             )
-        assert active.attempt_ids() == before
+        assert owner_uses(active.db, "RUN", active.store.run_id) == before
 
     @pytest.mark.parametrize("on_begin", [False, True])
     def test_publication_failure_rolls_back_business_dml(self, active: _Run, on_begin: bool) -> None:
@@ -163,7 +149,7 @@ class OperationCases:
 
         def fail(connection: Connection, cursor: object, statement: str, params: object, context: ExecutionContext, many: bool) -> None:
             operation = context.invoked_statement
-            if isinstance(operation, Insert) and operation.table is publications:
+            if isinstance(operation, Insert) and operation.table is uses:
                 observed.append(connection.execute(select(operations.c.status)).scalar_one())
                 raise LookupError("publication interrupted")
 
@@ -179,7 +165,7 @@ class OperationCases:
         assert observed == ["open" if on_begin else "completed"]
         with active.db.read_only_connection() as conn:
             assert conn.scalar(select(operations.c.status)) == (None if on_begin else "open")
-            assert conn.scalar(select(fields.c.field_name)) is None
+            assert conn.scalar(select(uses.c.site)) is None
 
     def test_refuses_wrong_store_before_writing(self, active: _Run, tmp_path: Path) -> None:
         raw = FilesystemPayloadStore(tmp_path / "unbound")
@@ -232,8 +218,7 @@ class OperationCases:
             active.complete(identity, bad)
         observed = active.factory.execution.get_operation(identity)
         assert observed is not None and observed.status == "open"
-        with active.db.read_only_connection() as conn:
-            assert conn.scalar(select(edges.c.publication_id)) is None
+        assert active.sites(identity) == {(stable_hash("input_data_ref"), stable_hash({"snapshot_for_resume": True}))}
 
     @pytest.mark.parametrize("race_before_acquisition", [True, False])
     def test_winning_completion_prevents_further_output(
@@ -241,46 +226,42 @@ class OperationCases:
     ) -> None:
         """Exercise a winner at each side of acquisition, with no database lock held."""
         identity = active.begin()
-        before = active.attempt_ids()
-        acquire = RunPayloadStore.store
+        verify = RunPayloadStore.verify
 
-        def compete(self: RunPayloadStore, content: bytes) -> str:
+        def compete(self: RunPayloadStore, *args, **kwargs):
             if race_before_acquisition:
                 active.complete(identity)
-            digest = acquire(self, content)
+            facts = verify(self, *args, **kwargs)
             if not race_before_acquisition:
                 active.complete(identity)
-            return digest
+            return facts
 
-        monkeypatch.setattr(RunPayloadStore, "store", compete)
+        monkeypatch.setattr(RunPayloadStore, "verify", compete)
         if race_before_acquisition:
             with pytest.raises(PayloadAuthorityError, match="open operation"):
                 active.complete(identity, {"late": True})
-            assert active.attempt_ids() == before
         else:
             with pytest.raises(FrameworkBugError, match="already-completed"):
                 active.complete(identity, {"late": True})
-            assert len(active.attempt_ids() - before) == 1
+        assert active.sites(identity) == set()
         with active.db.read_only_connection() as conn:
             assert conn.execute(select(operations.c.status, operations.c.output_data_ref)).one() == ("completed", None)
-            assert conn.scalar(select(fields.c.sha256)) is None
-            assert conn.execute(select(declarations.c.edge_count).where(declarations.c.operation_id == identity)).scalar_one() == 0
 
     def test_lost_confirmation_cannot_report_success(self, active: _Run, monkeypatch: pytest.MonkeyPatch) -> None:
         identity = active.begin()
         reads: list[str] = []
 
-        def reject(self: RunPayloadPublication, conn: Connection) -> bool:
+        def reject(self: OperationPayload, conn: Connection, operation: object) -> bool:
             reads.append(conn.execute(select(operations.c.status)).scalar_one())
             return False
 
-        monkeypatch.setattr(RunPayloadPublication, "matches_on", reject)
+        monkeypatch.setattr(OperationPayload, "matches_on", reject)
         with pytest.raises(PayloadCommitUnknown, match="not confirmed"):
             active.complete(identity, {"count": 3})
         assert reads == ["completed"]
         with active.db.read_only_connection() as conn:
             assert conn.scalar(select(operations.c.output_data_ref)) == stable_hash({"count": 3})
-            assert conn.scalar(select(fields.c.sha256)) == stable_hash({"count": 3})
+            assert conn.scalar(select(uses.c.digest)) == stable_hash({"count": 3})
 
     def test_changed_operation_cannot_publish_the_original_input(self, active: _Run) -> None:
         """A write changed after INSERT must fail before an inconsistent publication commits."""
@@ -298,36 +279,29 @@ class OperationCases:
             event.remove(active.db.engine, "after_cursor_execute", drift)
         with active.db.read_only_connection() as conn:
             assert conn.scalar(select(operations.c.operation_id)) is None
-            assert conn.scalar(select(fields.c.field_name)) is None
+            assert conn.scalar(select(uses.c.site)) is None
 
     @pytest.mark.parametrize("field", ["input_data_ref", "output_data_ref"])
     def test_open_owner_bindings_must_match_before_output_acquisition(self, active: _Run, field: str) -> None:
         identity = active.begin({"source_plugin": "csv"})
-        before = active.attempt_ids()
+        before = owner_uses(active.db, "RUN", active.store.run_id)
         with active.db.write_connection() as conn:
             conn.execute(operations.update().where(operations.c.operation_id == identity).values({field: "0" * 64}))
         with pytest.raises(AuditIntegrityError, match="open operation"):
             active.complete(identity, {"count": 4})
-        assert active.attempt_ids() == before
+        assert owner_uses(active.db, "RUN", active.store.run_id) == before
         with active.db.read_only_connection() as conn:
             assert conn.scalar(select(operations.c.status)) == "open"
-            assert conn.scalar(select(declarations.c.kind).where(declarations.c.operation_id == identity)) is None
 
     def test_non_source_operation_keeps_both_direct_fields_without_source_edges(self, active: _Run) -> None:
         op = active.factory.execution.begin_operation(
             "source", "runtime_preflight", coordination_token=active.token, input_data={"value": 1}
         )
         active.complete(op.operation_id, {"pass": True})
-        with active.db.read_only_connection() as conn:
-            assert set(conn.execute(select(fields.c.field_name, fields.c.sha256, fields.c.critical))) == {
-                ("input_data_ref", stable_hash({"value": 1}), True),
-                ("output_data_ref", stable_hash({"pass": True}), True),
-            }
-            assert conn.scalar(select(edges.c.publication_id)) is None
-            assert (
-                conn.scalar(select(declarations.c.kind).where(declarations.c.operation_id == op.operation_id))
-                == PayloadDeclarationKind.PLAIN
-            )
+        assert active.sites(op.operation_id) == {
+            (stable_hash("input_data_ref"), stable_hash({"value": 1})),
+            (stable_hash("output_data_ref"), stable_hash({"pass": True})),
+        }
 
 
 class TestOperationPublicationSQLite(OperationCases):

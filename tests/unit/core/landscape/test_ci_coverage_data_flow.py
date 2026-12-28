@@ -18,6 +18,7 @@ from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.scheduler import SourceIngestSpec
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.canonical import stable_hash
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, batch_retry_lineage_ids_on
 from elspeth.core.landscape.database import LandscapeDB
@@ -27,8 +28,7 @@ from elspeth.core.landscape.schema import (
     batches_table,
     coalesce_effects_table,
     group_records_table,
-    payload_associations_table,
-    payload_publications_table,
+    payload_uses_table,
     rows_table,
     sidecar_journal_outbox_table,
     sidecar_journal_receipts_table,
@@ -520,11 +520,13 @@ def test_database_silent_insert_refusal_rolls_back_entire_opener(opener_setup: R
         token_lineage_frames_table,
         group_records_table,
         token_outcomes_table,
-        payload_publications_table,
-        payload_associations_table,
+        payload_uses_table,
     )
     with setup.db.engine.begin() as conn:
-        before = tuple(conn.scalar(select(func.count()).select_from(table)) for table in tables)
+        before = {table.name: tuple(conn.execute(select(table).order_by(*table.primary_key))) for table in tables}
+        assert {(r.site, r.digest) for r in before["payload_uses"]} == {
+            (stable_hash((setup.run_id, "rows", "row")) + stable_hash("source_data_ref"), stable_hash(data))
+        }
         # SQLite genuinely reports zero affected rows: this is not a mocked
         # result object. No partial lineage or source acceptance may survive.
         conn.exec_driver_sql(f"CREATE TRIGGER refuse_insert BEFORE INSERT ON {table_name} BEGIN SELECT RAISE(IGNORE); END")
@@ -565,7 +567,7 @@ def test_database_silent_insert_refusal_rolls_back_entire_opener(opener_setup: R
             )
 
     with setup.db.connection() as conn:
-        after = tuple(conn.scalar(select(func.count()).select_from(table)) for table in tables)
+        after = {table.name: tuple(conn.execute(select(table).order_by(*table.primary_key))) for table in tables}
     assert after == before
 
 

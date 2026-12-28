@@ -6,7 +6,6 @@ import asyncio
 import base64
 import json
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, cast
@@ -17,12 +16,16 @@ import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 from pydantic import SecretBytes
-from sqlalchemy import insert
+from sqlalchemy import select
 
+from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.schema import run_attributions_table
+from elspeth.core.landscape.schema import payload_uses_table as uses
 from elspeth.core.llm_profiles import LLMProfileSettings
-from elspeth.core.payload_ledger.runtime import RunPayloadContext
+from elspeth.core.payload_ledger import files
+from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
+from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.plugins.transforms import web_scrape
 from elspeth.plugins.transforms.aws import textract_inline_analysis
 from elspeth.plugins.transforms.llm.transform import LLMTransform
@@ -30,7 +33,7 @@ from elspeth.web.app import create_app
 from elspeth.web.config import WebSettings
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
-from tests.unit.core.payload_ledger.test_runtime import promoted
+from tests.fixtures.run_payload_admission import promoted
 from tests.unit.plugins.llm.test_image_binding_strategies import FakeProvider
 
 _PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==")
@@ -343,17 +346,17 @@ def _store_foreign_content(settings: WebSettings, shared_file: bytes) -> tuple[d
     landscape_url, payload_root = settings.landscape_url, settings.payload_store_path
     assert landscape_url is not None and payload_root is not None
     with LandscapeDB.from_url(landscape_url) as db:
-        context = RunPayloadContext.stage(db, root=payload_root, run_id="foreign-content-run")
+        context = RunPayloadContext.stage(
+            db,
+            root=payload_root,
+            run_id="foreign-content-run",
+            policy=RunPayloadPolicy(read_user_id="owner", read_auth_provider_type="local"),
+        )
         digests = {name: context.store.store_as(content, field_name=name, critical=True) for name, content in contents.items()}
         promoted(context)
-        with db.write_connection() as conn:
-            conn.execute(
-                insert(run_attributions_table).values(
-                    run_id=context.run_id,
-                    recorded_at=datetime.now(UTC),
-                    initiated_by_user_id="owner",
-                    auth_provider_type="local",
-                )
+        with db.read_only_connection() as conn:
+            assert set(conn.scalars(select(uses.c.digest).where(uses.c.owner_id == context.run_id, uses.c.purpose == "SUPPLIED"))) == set(
+                digests.values()
             )
     return {name: digest for name, digest in digests.items() if name != "shared"}, digests["shared"]
 
@@ -400,19 +403,11 @@ async def _read_all(
     owned, owned_blob_ids = await _upload_reader_content(client, auth, session_id, shared_file)
     owned_readers = _readers(owned)
     other_readers = _readers(other)
-    missing_readers = _readers(dict.fromkeys(owned, _UNKNOWN))
     document = _reader_document(owned_readers)
     source_blob_ids: dict[str, str] = {}
     for name, owned_reader in owned_readers.items():
         slug = _reader_slug(name)
-        rows = [
-            {"case": case, **reader.row}
-            for case, reader in (
-                ("owned", owned_reader),
-                ("other", other_readers[name]),
-                ("missing", missing_readers[name]),
-            )
-        ]
+        rows = [{"case": "owned", **owned_reader.row}, {"case": "refused", **other_readers[name].row}]
         blob = await _upload(
             client,
             auth,
@@ -449,24 +444,6 @@ def _replace_digests(value: Any, digests: frozenset[str]) -> Any:
     return value
 
 
-def _row_digest(value: Any) -> str:
-    found: set[str] = set()
-
-    def visit(item: Any) -> None:
-        if isinstance(item, str) and len(item) == 64 and all(character in "0123456789abcdef" for character in item):
-            found.add(item)
-        elif isinstance(item, list):
-            for child in item:
-                visit(child)
-        elif isinstance(item, dict):
-            for child in item.values():
-                visit(child)
-
-    visit(value)
-    assert len(found) == 1, found
-    return found.pop()
-
-
 def _diagnostic_error(diagnostics: dict[str, Any], *, node_name: str, digest: str) -> dict[str, Any]:
     matches = [
         state["error"]
@@ -476,8 +453,51 @@ def _diagnostic_error(diagnostics: dict[str, Any], *, node_name: str, digest: st
         and state["status"] == "failed"
         and digest in json.dumps(state["error"], sort_keys=True)
     ]
-    assert len(matches) == 1, matches
-    return cast(dict[str, Any], matches[0])
+    (error,) = matches
+    assert error["reason"] == "blob_not_found"
+    return cast(dict[str, Any], error)
+
+
+async def _cold_retry(client: AsyncClient, auth: dict[str, str], settings: WebSettings, sessions: Any) -> None:
+    session = await _session(client, auth, "temporary entitlement")
+    data = b"borrowed by reference"
+    blob = await _upload(client, auth, session, "borrow.txt", data, "text/plain")
+    key = sha256(data).hexdigest()
+
+    async def policy() -> RunPayloadPolicy:
+        ready = await sessions.list_user_blob_content_hashes("reader", "local")
+        return RunPayloadPolicy(read_user_id="reader", read_auth_provider_type="local", read_content_hashes=ready)
+
+    with LandscapeDB.from_url(settings.get_landscape_url()) as db:
+        root = settings.get_payload_store_path()
+        supplier = RunPayloadContext.stage(
+            db, root=root, run_id="supplier", policy=RunPayloadPolicy(read_user_id="owner", read_auth_provider_type="local")
+        )
+        assert supplier.activate(token=promoted(supplier)).store(data) == key
+        consumer = RunPayloadContext.stage(db, root=root, run_id="consumer", policy=await policy())
+        token = promoted(consumer)
+        assert PluginPayloadStore(consumer.activate(token=token)).retrieve(key) == data
+        with db.read_only_connection() as conn:
+            assert conn.execute(select(uses).where(uses.c.owner_id == "consumer")).one() == (
+                "parent",
+                "RUN",
+                "consumer",
+                "CONTENT",
+                "",
+                key,
+            )
+        deleted = await client.delete(f"/api/sessions/{session}/blobs/{blob['id']}", headers=auth)
+        assert deleted.status_code == 204, deleted.text
+        current = await policy()
+        assert key not in current.read_content_hashes
+
+        def resume() -> RunPayloadStore:
+            return RunPayloadStore.resume(db, binding=consumer.store.binding, token=token, policy=current)
+
+        with patch.object(files, "read", side_effect=AssertionError("revoked before file read")), pytest.raises(PayloadNotFoundError):
+            PluginPayloadStore(resume()).retrieve(key)
+        assert resume().store(data) == key
+        assert PluginPayloadStore(resume()).retrieve(key) == data
 
 
 @pytest.mark.asyncio
@@ -501,48 +521,79 @@ async def test_web_run_reads_stored_content_that_belongs_to_its_user(tmp_path: P
             reader_auth = await _login(client, "reader")
             other, shared_digest = _store_foreign_content(settings, shared_file)
 
-            session_id, run_id, owned, manifest, outputs = await _read_all(client, reader_auth, shared_file, other)
-            assert owned["text"] == shared_digest
-            status = await client.get(f"/api/runs/{run_id}", headers=reader_auth)
-            diagnostics = await client.get(f"/api/runs/{run_id}/diagnostics", headers=reader_auth, params={"limit": 100})
-            story = await client.get(f"/api/sessions/{session_id}/runs/{run_id}/audit-story", headers=reader_auth)
-            audit_view = await client.get("/api/workflow/audit-view", headers=reader_auth)
-            audit_export = await client.get(f"/api/sessions/{session_id}/audit-export", headers=reader_auth)
-            for response in (status, diagnostics, story, audit_export):
-                assert response.status_code == 200, response.text
-            assert audit_view.status_code == 409, audit_view.text
-            status_body = status.json()
-            diagnostics_body = diagnostics.json()
-            story_body = story.json()
-            audit_view_body = {"status_code": audit_view.status_code, "body": audit_view.json()}
-            audit_export_body = audit_export.json()
-            assert status_body["status"] == "completed_with_failures"
-            all_digests = frozenset((*owned.values(), *other.values(), _UNKNOWN))
-            owned_readers = _readers(owned)
-            other_readers = _readers(other)
-            missing_readers = _readers(dict.fromkeys(owned, _UNKNOWN))
+            sessions = app.state.session_service
+            await _cold_retry(client, reader_auth, settings, sessions)
+            from elspeth.web.execution import service
 
-            for name in owned_readers:
-                slug = _reader_slug(name)
-                assert any(row["case"] == "owned" for row in outputs[f"ok_{slug}"]), name
-                refused_rows = {row["case"]: row for row in outputs[f"failed_{slug}"]}
-                assert set(refused_rows) == {"other", "missing"}, name
-                answers: dict[str, Any] = {}
-                for case, reader in (("other", other_readers[name]), ("missing", missing_readers[name])):
-                    digest = _row_digest(reader.row)
-                    error = _diagnostic_error(diagnostics_body, node_name=f"read_{slug}", digest=digest)
-                    assert error["reason"] == "blob_not_found", (name, case, error)
-                    answers[case] = _replace_digests(
-                        {
-                            "row_outcome": {**refused_rows[case], "case": "refused"},
-                            "error_code": error["reason"],
-                            "error_text": error.get("error"),
-                            "diagnostic": error,
-                            "run_status_page": status_body,
-                            "audit_view": audit_view_body,
-                            "audit_story": story_body,
-                            "exports": {"manifest": manifest, "session_audit": audit_export_body},
-                        },
-                        all_digests,
+            stage = service._stage_web_payloads
+            answers = []
+            for denied in (other, dict.fromkeys(other, _UNKNOWN)):
+                forbidden = frozenset(denied.values())
+
+                def check_policy(*args: Any, refused: frozenset[str] = forbidden, **kwargs: Any) -> RunPayloadContext:
+                    policy = kwargs["policy"]
+                    visible.assert_awaited_with("reader", "local")
+                    assert (policy.read_user_id, policy.read_auth_provider_type) == ("reader", "local")
+                    assert shared_digest in policy.read_content_hashes
+                    assert policy.read_content_hashes.isdisjoint(refused)
+                    return stage(*args, **kwargs)
+
+                with (
+                    patch.object(service, "_stage_web_payloads", side_effect=check_policy) as staging,
+                    patch.object(sessions, "list_user_blob_content_hashes", wraps=sessions.list_user_blob_content_hashes) as visible,
+                    patch.object(files, "read", wraps=files.read) as reads,
+                ):
+                    session_id, run_id, owned, manifest, outputs = await _read_all(client, reader_auth, shared_file, denied)
+                assert owned["text"] == shared_digest
+                staging.assert_called()
+                looked_up = {call.args[1] for call in reads.call_args_list}
+                assert shared_digest in looked_up and looked_up.isdisjoint(denied.values())
+                status, diagnostics, story, export = [
+                    await client.get(url, headers=reader_auth)
+                    for url in (
+                        f"/api/runs/{run_id}",
+                        f"/api/runs/{run_id}/diagnostics?limit=100",
+                        f"/api/sessions/{session_id}/runs/{run_id}/audit-story",
+                        f"/api/sessions/{session_id}/audit-export",
                     )
-                assert answers["other"] == answers["missing"], name
+                ]
+                for response in (status, diagnostics, story, export):
+                    assert response.status_code == 200, response.text
+                view = await client.get("/api/workflow/audit-view", headers=reader_auth)
+                assert view.status_code == 409, view.text
+                assert status.json()["status"] == "completed_with_failures"
+                failures = {}
+                for name, reader in _readers(denied).items():
+                    slug = _reader_slug(name)
+                    assert any(row["case"] == "owned" for row in outputs[f"ok_{slug}"])
+                    (refused,) = outputs[f"failed_{slug}"]
+                    assert refused["case"] == "refused"
+                    (digest,) = {key for key in denied.values() if key in json.dumps(reader.row)}
+                    failures[name] = [refused, _diagnostic_error(diagnostics.json(), node_name=f"read_{slug}", digest=digest)]
+                stable_status = {
+                    k: v for k, v in status.json().items() if k not in ("run_id", "landscape_run_id", "started_at", "finished_at")
+                }
+                stable_story = {
+                    k: v
+                    for k, v in story.json().items()
+                    if k not in ("run_id", "session_id", "started_at", "source_data_hash", "cache_key")
+                }
+                artifacts = sorted(
+                    (
+                        Path(a["path_or_uri"]).name,
+                        a["artifact_type"],
+                        a["downloadable"],
+                        a["exists_now"],
+                        a["storage_kind"],
+                        a["size_bytes"],
+                    )
+                    for a in manifest["artifacts"]
+                )
+                summary = diagnostics.json()["summary"]
+                summary.pop("latest_activity_at")
+                answers.append(
+                    _replace_digests(
+                        [failures, summary, stable_status, stable_story, view.json(), artifacts, export.json()], frozenset(denied.values())
+                    )
+                )
+            assert answers[0] == answers[1]

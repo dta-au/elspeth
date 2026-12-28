@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
-import signal
 import stat
 import subprocess
 import sys
@@ -18,9 +17,10 @@ import pytest
 
 from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.payload_ledger import activation, effects
+from elspeth.core.payload_ledger import activation
 from elspeth.core.payload_ledger.activation import ActivationError, ActivationTarget, BackupSet, component_digest
 from elspeth.core.payload_ledger.provisioning import provision_payload_root, provision_share_root, require_ready_payload_root
+from tests.fixtures.payload_restore import _preserve_sidecars
 
 
 def test_missing_activation_never_admits_a_ready_pair_or_creates_control(tmp_path: Path) -> None:
@@ -209,15 +209,6 @@ def _hold_launch(target: ActivationTarget, pipe: Connection) -> None:
         pipe.recv()
 
 
-def _preserve_sidecars(database: Path, destination: Path) -> None:
-    # Even read-only admission of a WAL database may create these.
-    destination.mkdir()
-    for suffix in ("-wal", "-shm", "-journal"):
-        path = Path(str(database) + suffix)
-        if path.exists():
-            path.rename(destination / path.name)
-
-
 def test_restore_activation_survives_component_replacement(tmp_path: Path) -> None:
     target = _enroll(tmp_path)
     old = target.require_active()
@@ -390,32 +381,6 @@ def test_lost_activation_reply_requires_exact_completed_successor(tmp_path: Path
         outgoing.confirm_restored(backup)
 
 
-def test_rejected_installed_drain_can_be_checked_again_without_changing_the_backup(tmp_path: Path) -> None:
-    from tests.unit.core.payload_ledger.test_issuance import _open
-
-    target = _enroll(tmp_path)
-    incoming = tmp_path / "incoming"
-    _enroll(incoming)
-    database, root = incoming / "landscape.db", incoming / "payloads"
-    with LandscapeDB.from_url(f"sqlite:///{database}") as db:
-        _open(db, require_ready_payload_root(db, root))
-    backup = BackupSet(backup_id="blocked", landscape=component_digest(database), payloads=component_digest(root))
-    with target.restore(backup) as operation:
-        (tmp_path / database.name).rename(tmp_path / "outgoing.db")
-        (tmp_path / root.name).rename(tmp_path / "outgoing-payloads")
-        database.rename(tmp_path / database.name)
-        root.rename(tmp_path / root.name)
-        operation.complete("landscape")
-        operation.complete("payloads")
-    before = component_digest(tmp_path)
-    for _ in range(2):
-        with target.restore(backup) as resumed, pytest.raises(ActivationError, match="drain"):
-            resumed.activate()
-        assert component_digest(tmp_path) == before
-        with pytest.raises(ActivationError, match="offline"):
-            target.require_active()
-
-
 def test_incomplete_outgoing_sidecars_refuse_preflight_without_changing_activation(tmp_path: Path) -> None:
     target = _enroll(tmp_path)
     database = tmp_path / "landscape.db"
@@ -451,93 +416,13 @@ def test_live_launcher_blocks_restore_even_before_its_first_db_open(tmp_path: Pa
         pass
 
 
-@pytest.mark.parametrize("issued", [False, True])
-def test_unresolved_executor_blocks_first_replacement_without_stranding_service(tmp_path: Path, issued: bool) -> None:
-    from elspeth.core.payload_ledger import issuance
-    from tests.unit.core.payload_ledger.test_issuance import X, _open, reserve_for_test
-
-    target = _enroll(tmp_path)
-    database = tmp_path / "landscape.db"
-    root = tmp_path / "payloads"
-    backup = BackupSet(backup_id="previous", landscape=component_digest(database), payloads=component_digest(root))
-    original = target.record_path.read_bytes()
-    with target.launch(), LandscapeDB.from_url(f"sqlite:///{database}") as db:
-        binding = require_ready_payload_root(db, root)
-        epoch = _open(db, binding)
-        if issued:
-            reservation = reserve_for_test(db, binding, epoch, sha256=X)
-            with db.write_connection() as conn:
-                issuance.issue_on(conn, binding, reservation, issuance_id="unresolved")
-    for _ in range(2):
-        with pytest.raises(ActivationError, match="drain"), target.restore(backup):
-            pytest.fail("issued a replacement permit despite an unresolved executor")
-        assert target.record_path.read_bytes() == original
-        with target.launch() as active:
-            active.verify_existing()
-
-
-def _pause_after_open(target: ActivationTarget, url: str, root: Path, pipe: Connection) -> None:
-    from tests.unit.core.payload_ledger.test_arbitration import purge
-    from tests.unit.core.payload_ledger.test_effects import _local
-
-    with pipe, target.launch(), LandscapeDB.from_url(url) as db, purge(db, require_ready_payload_root(db, root)) as scope:
-        issuer = effects.PayloadIssuer(scope, storage=effects.StorageProfile.LOCAL, epoch_id="lost", local=_local(scope))
-        pipe.send(issuer.epoch)
-        pipe.recv()
-
-
-@pytest.mark.timing_sensitive
-def test_successor_close_does_not_prove_lost_executor_exit(tmp_path: Path) -> None:
-    from elspeth.core.payload_ledger import issuance
-    from tests.unit.core.payload_ledger.test_arbitration import purge
-    from tests.unit.core.payload_ledger.test_effects import _local
-
-    target = _enroll(tmp_path)
-    database, root = tmp_path / "landscape.db", tmp_path / "payloads"
-    url = f"sqlite:///{database}"
-    backup = BackupSet(backup_id="previous", landscape=component_digest(database), payloads=component_digest(root))
-    original = target.record_path.read_bytes()
-    context = multiprocessing.get_context("spawn")
-    parent, child = context.Pipe()
-    with parent, child:
-        process = context.Process(target=_pause_after_open, args=(target, url, root, child))
-        process.start()
-        try:
-            child.close()
-            assert parent.poll(30)
-            lost = parent.recv()
-        finally:
-            if process.is_alive():
-                process.kill()
-            process.join(20)
-            assert process.exitcode == -signal.SIGKILL
-            process.close()
-
-    with target.launch(), LandscapeDB.from_url(url) as db:
-        binding = require_ready_payload_root(db, root)
-        with purge(db, binding) as scope:
-            successor = effects.PayloadIssuer(scope, storage=effects.StorageProfile.LOCAL, epoch_id="successor", local=_local(scope))
-            joined = successor.join()
-            with scope.transaction() as conn:
-                issuance.close_epoch_on(conn, binding, joined, close_id="done")
-        with db.read_only_connection() as conn:
-            assert issuance.confirm_close_on(conn, successor.epoch, close_id="done")
-            assert issuance.confirm_epoch_on(conn, lost)
-
-    with pytest.raises(ActivationError, match="drain"), target.restore(backup):
-        pytest.fail("the restore controller has no independent evidence of the lost executor's exit")
-    assert target.record_path.read_bytes() == original
-    with target.launch() as active:
-        active.verify_existing()
-
-
 @pytest.mark.parametrize("missing", [None, "sessions.db", "auth.db"])
 def test_web_restore_requires_actual_grants_files_sessions_blobs_and_auth(tmp_path: Path, missing: str | None) -> None:
     from elspeth.core.payload_ledger.grants import ShareGrants
     from elspeth.web.auth.local import LocalAuthProvider
     from elspeth.web.sessions.engine import create_session_engine
     from elspeth.web.sessions.schema import initialize_session_schema
-    from tests.unit.core.payload_ledger.test_grants import _issue
+    from tests.fixtures.payload_grants import _issue
 
     control = tmp_path / "control"
     control.mkdir()
@@ -636,16 +521,16 @@ def test_unqualified_mount_prevents_launch_and_restore(tmp_path: Path, destinati
         cold.bind(parent, provision_share_root(db, parent))
     target.require_active()
     original = target.record_path.read_bytes()
-    observe = effects._observe_mount
+    observe = activation._mount_id
     rejected = (control if destination == "control" else data / destination).stat()
 
-    def observe_with_remote_mount(fd: int) -> effects.MountObservation:
+    def observe_with_remote_mount(fd: int) -> int:
         mount = observe(fd)
         if os.path.samestat(os.fstat(fd), rejected):
-            return replace(mount, filesystem="nfs")
+            return -1
         return mount
 
-    monkeypatch.setattr(effects, "_observe_mount", observe_with_remote_mount)
+    monkeypatch.setattr(activation, "_mount_id", observe_with_remote_mount)
     with pytest.raises(ActivationError, match="mount"):
         target.require_active()
     backup = BackupSet(backup_id="previous", landscape="1" * 64, payloads="2" * 64, sessions="3" * 64, blobs="4" * 64, auth="5" * 64)
@@ -716,16 +601,16 @@ sys.exit(2)
 
 
 def test_existing_checks_require_current_schema_and_bound_files_without_repair(tmp_path: Path) -> None:
+    from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH
     from elspeth.core.payload_ledger.provisioning import IDENTITY_RECORD_NAME
-    from tests.unit.core.payload_ledger.test_issuance import _open
 
     target = _enroll(tmp_path)
     database = tmp_path / "landscape.db"
     root = tmp_path / "payloads"
     with target.launch() as active:
         with LandscapeDB.from_url(f"sqlite:///{database}") as db:
-            _open(db, require_ready_payload_root(db, root))
-        # An open epoch is a restore restriction. Normal readers are allowed.
+            assert SQLITE_SCHEMA_EPOCH == 57
+            active.require_binding(require_ready_payload_root(db, root))
         active.verify_existing()
         identity = root / IDENTITY_RECORD_NAME
         identity.rename(tmp_path / "saved")

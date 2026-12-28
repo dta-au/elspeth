@@ -1,89 +1,66 @@
-"""PostgreSQL grant activation, closure, use pins and import handoff."""
+"""PostgreSQL serializes use and acceptance with grant close."""
 
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
-from queue import Queue
-from time import monotonic
-from uuid import uuid4
+from unittest.mock import patch
 
 import pytest
-from sqlalchemy import create_engine, func, make_url, select
-from tests.helpers.postgres_target import postgres_test_target
-from tests.unit.core.payload_ledger.test_pins import PinCases, make_share
+from sqlalchemy import select
+from tests.fixtures import payload_postgres as postgres
+from tests.fixtures.payload_grants import _COPY, _DIGEST, make_share
+from tests.helpers.payload_clock import _wait_until_blocked
+from tests.unit.core.payload_ledger.test_pins import MembershipCases
 
-from elspeth.contracts.payload_identity import PayloadLedgerError
+from elspeth.contracts.payload_identity import PayloadGrantError
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.schema import payload_imports_table, payload_pins_table
-from elspeth.core.payload_ledger.pins import accept_import_on, close_grant_on, require_grant_on
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
+from elspeth.core.landscape.schema import payload_grants_table as grants
+from elspeth.core.landscape.schema import payload_imports_table
+from elspeth.core.payload_ledger import files
+from elspeth.core.payload_ledger import grants as module
 
+ledger_db, postgres_url = postgres.ledger_db, postgres.postgres_url
 pytestmark = pytest.mark.testcontainer
 
 
-@pytest.fixture(scope="module")
-def postgres_url() -> Iterator[str]:
-    with postgres_test_target(driver="psycopg") as url:
-        yield url
-
-
-@pytest.fixture
-def ledger_db(postgres_url: str) -> Iterator[LandscapeDB]:
-    schema = f"ledger_{uuid4().hex}"
-    admin = create_engine(postgres_url)
-    try:
-        with admin.begin() as conn:
-            conn.exec_driver_sql(f"CREATE SCHEMA {schema}")
-    finally:
-        admin.dispose()
-    url = make_url(postgres_url).update_query_dict({"options": f"-csearch_path={schema}"})
-    with LandscapeDB.from_url(url.render_as_string(hide_password=False)) as db:
-        yield db
-
-
-@pytest.fixture
-def skip_member(ledger_db: LandscapeDB) -> None:
-    with ledger_db.write_connection() as conn:
-        conn.exec_driver_sql("CREATE FUNCTION skip_member() RETURNS trigger AS $$ BEGIN RETURN NULL; END; $$ LANGUAGE plpgsql")
-        conn.exec_driver_sql(
-            "CREATE TRIGGER skip_member BEFORE INSERT ON payload_pin_members FOR EACH ROW "
-            "WHEN (left(NEW.sha256,1) = 'b') EXECUTE FUNCTION skip_member()"
-        )
-
-
-class TestPinsPostgres(PinCases):
+class TestMembershipPostgres(MembershipCases):
     """Apply the same exact evidence requirements to PostgreSQL."""
 
 
-@pytest.mark.parametrize("operation", ["pin", "remint", "import"])
-def test_concurrent_use_waits_for_close_and_rechecks_authority(ledger_db: LandscapeDB, tmp_path: Path, operation: str) -> None:
-    share = make_share(ledger_db, tmp_path)
-    with ledger_db.write_connection() as conn:
-        grant = share.activate(conn).grant
-        pin = share.issue(conn, grant)
-    waiting: Queue[int] = Queue(maxsize=1)
+@pytest.mark.parametrize("operation", ["read", "remint", "import"])
+@pytest.mark.parametrize("change", ["close", "expire"])
+def test_concurrent_use_rechecks_authority(
+    ledger_db: LandscapeDB, tmp_path: Path, operation: str, change: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, grant = make_share(ledger_db, tmp_path)
+    end = grant.expires_at - timedelta(minutes=1)
+    with service.hold(grant, expires_at=end) as held:
 
-    def admit_reader() -> None:
-        with ledger_db.write_connection() as conn:
-            waiting.put(conn.execute(select(func.pg_backend_pid())).scalar_one())
-            if operation == "pin":
-                share.issue(conn, grant, pin_id="second")
+        def admit_reader() -> None:
+            if operation == "read":
+                held.retrieve(_DIGEST)
             elif operation == "remint":
-                require_grant_on(conn, share.binding, grant)
+                service.remint(grant_id=grant.grant_id, snapshot_sha256=_DIGEST, expires_at=grant.expires_at, bearer_expires_at=end)
             else:
-                accept_import_on(conn, share.binding, grant, pin, import_id="import", destination_id="private", manifest_hash="d" * 64)
+                held.accept_import(import_id=held.import_id, destination_id="private", manifest_hash=_COPY)
 
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        with ledger_db.write_connection() as writer:
-            close_grant_on(writer, share.binding, grant, retirement_id="closing")
-            reader = pool.submit(admit_reader)
-            waiter = waiting.get(timeout=20)
-            blocker = writer.execute(select(func.pg_backend_pid())).scalar_one()
-            deadline = monotonic() + 20
-            while blocker not in writer.execute(select(func.pg_blocking_pids(waiter))).scalar_one():
-                if reader.done() or monotonic() >= deadline:
-                    pytest.fail("Concurrent use did not wait for closure")
-        with pytest.raises(PayloadLedgerError):
-            reader.result()
+        with (
+            patch.object(files, "read", side_effect=AssertionError("read without live authority")),
+            ThreadPoolExecutor(max_workers=1) as pool,
+        ):
+            with ledger_db.write_connection() as writer:
+                assert writer.scalar(select(grants.c.grant_id).with_for_update()) == grant.grant_id
+                reader = pool.submit(admit_reader)
+                _wait_until_blocked(ledger_db)
+                assert not reader.done()
+                if change == "close":
+                    writer.execute(
+                        grants.update().where(grants.c.grant_id == grant.grant_id).values(closed_at=read_landscape_decision_time(writer))
+                    )
+                else:
+                    monkeypatch.setattr(module, "read_landscape_decision_time", lambda conn: end)
+            with pytest.raises(PayloadGrantError):
+                reader.result()
     with ledger_db.read_only_connection() as check:
-        assert check.scalars(select(payload_pins_table.c.pin_id)).all() == [pin.pin_id]
         assert check.scalar(select(payload_imports_table.c.import_id)) is None

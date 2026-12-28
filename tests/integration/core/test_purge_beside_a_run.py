@@ -15,14 +15,16 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import Connection, func, select
 from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.contracts import ReproducibilityGrade as Grade
+from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.core.landscape.execution.sink_effect_reservation import SinkEffectReservation
 from elspeth.core.landscape.schema import runs_table as runs
-from tests.fixtures.public_purge import PublicPurgeDeployment, enrolled_deployment
+from elspeth.core.payload_ledger.binding import recheck_payload_binding
+from tests.fixtures.public_purge import PublicPurgeDeployment, assert_refused, enrolled_deployment
 
 
 @pytest.fixture
@@ -50,16 +52,21 @@ def _run_arguments(settings: Path) -> list[str]:
     return ["--managed", "run", "--settings", str(settings), "--execute"]
 
 
-def _run_that_holds_its_transaction(settings: Path, env: dict[str, str], signals: Path) -> None:
+def _run_that_holds_its_transaction(settings: Path, env: dict[str, str], signals: Path, *, competing: PayloadBinding | None = None) -> None:
     reserve = SinkEffectReservation._reserve_pipeline_locked
 
-    def held(self: SinkEffectReservation, *args: Any, **kwargs: Any) -> Any:
-        reserved = reserve(self, *args, **kwargs)
+    def held(self: SinkEffectReservation, conn: Connection, *args: Any, **kwargs: Any) -> Any:
+        reserved = reserve(self, conn, *args, **kwargs)
+        if competing is not None:
+            # Hold namespace arbitration explicitly. Ordinary output writes can share a read lock.
+            recheck_payload_binding(conn, competing)
         # The output's evidence is published in this transaction and is not committed yet.
         _hold(signals)
         return reserved
 
     (signals / "ready").touch()
+    if competing is not None:
+        _until(signals / "competing")
     with patch.object(SinkEffectReservation, "_reserve_pipeline_locked", held):
         result = CliRunner().invoke(app, _run_arguments(settings), env=env)
     (signals / "output").write_text(result.output)
@@ -95,16 +102,12 @@ class PurgeBesideARunCases:
             signals = tmp_path / "signals"
             with _beside(case, _run_that_holds_its_transaction, signals) as run:
                 _until(signals / "held", run.is_alive)
-                blocked = CliRunner().invoke(app, _purge_arguments(case.settings), env=case.env)
+                assert_refused(_purge_arguments(case.settings), case.env)
                 assert run.is_alive()
-                assert case.store.exists(old)
-                assert blocked.exit_code == 2, (blocked.output, blocked.exception)
-                assert blocked.stderr == "Payload cleanup is unavailable in this build, so no files were removed.\n"
+                assert case.store.retrieve(old) == b"old"
             assert run.exitcode == 0, (signals / "output").read_text()
             assert _run_statuses(case) == ["completed"]
-            repeated = CliRunner().invoke(app, _purge_arguments(case.settings), env=case.env)
-            assert repeated.exit_code == 2, (repeated.output, repeated.exception)
-            assert repeated.stderr == "Payload cleanup is unavailable in this build, so no files were removed.\n"
+            case.assert_unchanged("purge", "--yes", "--retention-days", "90")
             assert case.store.retrieve(old) == b"old"
             assert [json.loads(line) for line in (tmp_path / "output.jsonl").read_text().splitlines()] == [{"id": "1", "name": "alice"}]
             with case.db.read_only_connection() as conn:

@@ -21,11 +21,12 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.errors import GracefulShutdownError, IncompleteSourceResumeError, OrchestrationInvariantError
 from elspeth.contracts.source_end import SourceReading
+from elspeth.core.canonical import stable_hash
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import operations_table, payload_declarations_table, rows_table, run_sources_table, token_outcomes_table
+from elspeth.core.landscape.schema import operations_table, payload_uses_table, rows_table, run_sources_table, token_outcomes_table
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, source_iteration
@@ -187,18 +188,25 @@ def test_snapshot_file_source_resumes_remaining_rows_without_reopening_input(
     def decode_after_operation_commit(content: bytes, *, source_name: str) -> SourceReading:
         nonlocal snapshot_published
         assert not snapshot_published
-        operation, declaration = operations_table.c, payload_declarations_table.c
+        operation = operations_table.c
         with db.connection() as conn:
-            run, status, metadata, child = conn.execute(
-                select(operation.run_id, operation.status, operation.output_data_ref, declaration.snapshot_child_sha256)
-                .join_from(operations_table, payload_declarations_table, declaration.operation_id == operation.operation_id)
-                .where(operation.operation_type == "source_load", declaration.metadata_sha256 == operation.output_data_ref)
-            ).one()
             assert conn.execute(select(rows_table.c.row_id)).first() is None
-        assert status == "completed"
-        assert metadata is not None
-        assert child == sha256(content).hexdigest()
-        assert DiagnosticPayloadStore(db, payload_store.base_path, run_id=run).retrieve(child) == content
+            op = conn.execute(select(operations_table).where(operation.operation_type == "source_load")).one()
+            uses = payload_uses_table.c
+            prefix = stable_hash((op.run_id, "operations", op.operation_id))
+            sites = dict(
+                conn.execute(
+                    select(uses.site, uses.digest).where(
+                        uses.owner_id == op.run_id, uses.owner_kind == "RUN", uses.purpose == "CONTENT", uses.site.startswith(prefix)
+                    )
+                )
+                .tuples()
+                .all()
+            )
+        assert op.status == "completed" and op.output_data_ref is not None
+        assert sites[prefix + stable_hash("output_data_ref")] == op.output_data_ref == op.output_data_hash
+        assert sites[prefix + stable_hash("source_snapshot_ref")] == sha256(content).hexdigest()
+        assert DiagnosticPayloadStore(db, payload_store.base_path, run_id=op.run_id).retrieve(sha256(content).hexdigest()) == content
         snapshot_published = True
         return original_decode(content, source_name=source_name)
 

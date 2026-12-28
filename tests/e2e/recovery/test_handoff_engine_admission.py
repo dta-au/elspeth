@@ -3,27 +3,22 @@
 import threading
 from pathlib import Path
 from unittest.mock import patch
-from uuid import uuid4
 
 import pytest
-from sqlalchemy import select
 
 from elspeth import __version__
 from elspeth.contracts import NodeType
 from elspeth.contracts.checkpoint import CheckpointDraft, ResumeRefusalCause
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
-from elspeth.contracts.payload_admission import ClaimRequest
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
-from elspeth.core.landscape.schema import PayloadAttemptState, checkpoints_table, nodes_table, payload_attempts_table, runs_table
-from elspeth.core.payload_ledger.admission import matches_admission_on, resolve_run_authority_on
-from elspeth.core.payload_ledger.attempts import claim_on
+from elspeth.core.landscape.schema import checkpoints_table, nodes_table, runs_table
+from elspeth.core.payload_ledger.admission import matches_admission_on
 from elspeth.core.payload_ledger.permit import stage_for_permit
-from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from tests.e2e.recovery.harness import (
@@ -39,6 +34,7 @@ from tests.e2e.recovery.harness import (
     _run_to_interrupted_checkpoint,
 )
 from tests.fixtures.landscape import make_landscape_db
+from tests.fixtures.run_payload_admission import WEB_POLICY
 from tests.fixtures.stores import MockPayloadStore
 from tests.helpers.checkpoint import remove_recorded_engine_version
 
@@ -300,32 +296,27 @@ def test_resume_owner_loss_after_initial_guard_does_not_terminalize(tmp_path: Pa
     assert result.status.value == "completed"
 
 
-@pytest.mark.parametrize("pending", [False, True], ids=["clean", "pending-attempt"])
-def test_prepared_permit_restarts_after_graph_registration_interrupt(tmp_path: Path, pending: bool) -> None:
+def test_prepared_permit_restarts_after_graph_registration_interrupt(tmp_path: Path) -> None:
     db = make_landscape_db()
     binding = RunStartPermitBinding("prepared-retry", "permit-1", 1, "a" * 64)
-    payload = stage_for_permit(db, root=tmp_path / "payloads", permit=binding).admission
-    store = FilesystemPayloadStore(payload.binding.root)
+    stage = stage_for_permit(db, root=tmp_path / "payloads", permit=binding, policy=WEB_POLICY)
+    payload = stage.admission
+    store = stage.store
     config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS)
     original = Orchestrator(db)
     register = original._register_graph_nodes_and_edges
-    attempt_id = uuid4().hex
-    attempt_state = select(payload_attempts_table.c.state).where(payload_attempts_table.c.attempt_id == attempt_id)
 
     def crash_after_graph(
         factory: RecorderFactory, run_id: str, config: PipelineConfig, graph: ExecutionGraph, coordination_token: CoordinationToken
     ) -> None:
         register(factory, run_id, config, graph, coordination_token)
-        if pending:
-            # Simulate owner loss between the fenced claim and its first byte write.
-            with db.write_connection() as conn:
-                authority = resolve_run_authority_on(conn, payload.binding, token=coordination_token, prepared_permit=binding)
-                claim_on(conn, payload.binding, authority, attempt_id=attempt_id, members=(ClaimRequest("d" * 64, True),))
         raise KeyboardInterrupt("process died after graph registration")
 
     kwargs = {
         "payload_store": store,
-        "payload_admission": payload,
+        "payload_context": stage,
+        "initiated_by_user_id": WEB_POLICY.read_user_id,
+        "auth_provider_type": WEB_POLICY.read_auth_provider_type,
         "shutdown_event": threading.Event(),
         "run_id": binding.run_id,
         "run_start_permit": binding,
@@ -339,18 +330,17 @@ def test_prepared_permit_restarts_after_graph_registration_interrupt(tmp_path: P
     assert admission.state is RunStartAdmissionState.PREPARED
     with db.engine.connect() as conn:
         assert matches_admission_on(conn, run_id=binding.run_id, admission=payload, permit=binding)
-        if pending:
-            assert conn.execute(attempt_state).scalar_one() == PayloadAttemptState.PENDING
     assert sink.results == []
     assert RecorderFactory(db, payload_store=store).run_coordination.seat_holder(run_id=binding.run_id) is None
     fresh_config, fresh_graph, fresh_sink, _ = _build_pipeline(_SOURCE_ROWS)
+    retry = stage_for_permit(db, root=payload.binding.root, permit=binding, policy=WEB_POLICY)
+    assert retry.admission == payload
+    kwargs.update(payload_context=retry, payload_store=retry.store)
     result = Orchestrator(db).run(fresh_config, fresh_graph, **kwargs)
     assert result.status.value == "completed"
     assert len(fresh_sink.results) == len(_SOURCE_ROWS)
     with db.engine.connect() as conn:
         assert matches_admission_on(conn, run_id=binding.run_id, admission=payload, permit=binding)
-        if pending:
-            assert conn.execute(attempt_state).scalar_one() == PayloadAttemptState.INVALIDATED
 
     events_before_retry = _coordination_events(db, binding.run_id)
     duplicate_config, duplicate_graph, duplicate_sink, _ = _build_pipeline(_SOURCE_ROWS)
@@ -364,8 +354,8 @@ def test_prepared_permit_restarts_after_graph_registration_interrupt(tmp_path: P
 def test_duplicate_prepared_dispatch_does_not_borrow_live_leader_token(tmp_path: Path) -> None:
     db = make_landscape_db()
     binding = RunStartPermitBinding("prepared-contended", "permit-1", 1, "a" * 64)
-    payload = stage_for_permit(db, root=tmp_path / "payloads", permit=binding).admission
-    store = FilesystemPayloadStore(payload.binding.root)
+    stage = stage_for_permit(db, root=tmp_path / "payloads", permit=binding, policy=WEB_POLICY)
+    store = stage.store
     config, graph, sink, _source = _build_pipeline(_SOURCE_ROWS)
 
     def race_dispatch() -> None:
@@ -376,7 +366,9 @@ def test_duplicate_prepared_dispatch_does_not_borrow_live_leader_token(tmp_path:
                 competitor_config,
                 competitor_graph,
                 payload_store=store,
-                payload_admission=payload,
+                payload_context=stage,
+                initiated_by_user_id=WEB_POLICY.read_user_id,
+                auth_provider_type=WEB_POLICY.read_auth_provider_type,
                 shutdown_event=threading.Event(),
                 run_start_permit=binding,
                 openrouter_catalog_sha256="0" * 64,
@@ -389,7 +381,9 @@ def test_duplicate_prepared_dispatch_does_not_borrow_live_leader_token(tmp_path:
         config,
         graph,
         payload_store=store,
-        payload_admission=payload,
+        payload_context=stage,
+        initiated_by_user_id=WEB_POLICY.read_user_id,
+        auth_provider_type=WEB_POLICY.read_auth_provider_type,
         shutdown_event=threading.Event(),
         run_start_permit=binding,
         openrouter_catalog_sha256="0" * 64,

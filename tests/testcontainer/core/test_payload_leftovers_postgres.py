@@ -3,8 +3,8 @@
 from pathlib import Path
 
 import pytest
+from tests.fixtures import payload_postgres as postgres
 from tests.helpers.postgres_target import postgres_test_target
-from tests.testcontainer.core import test_payload_arbitration_postgres as postgres
 from tests.unit.cli.test_purge_during_run import PURGE_CASES, assert_run_after_refused_purge
 from tests.unit.cli.test_reconcile_payloads_command import assert_managed_reconcile
 from tests.unit.cli.test_reconcile_payloads_resume import CASES, assert_stopped_run_can_go_on
@@ -16,8 +16,6 @@ from tests.unit.cli.test_reconcile_payloads_run import (
 )
 from tests.unit.core.payload_ledger.test_leftovers import LeftoverCases
 from tests.unit.core.payload_ledger.test_leftovers import root as root
-from tests.unit.core.payload_ledger.test_leftovers import second as second
-from tests.unit.core.payload_ledger.test_leftovers import store as store
 
 pytestmark = pytest.mark.testcontainer
 ledger_db = postgres.ledger_db

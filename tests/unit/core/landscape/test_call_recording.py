@@ -22,7 +22,7 @@ from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import calls_table, operations_table, run_workers_table, token_work_items_table
+from elspeth.core.landscape.schema import calls_table, operations_table, payload_uses_table, run_workers_table, token_work_items_table
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from tests.fixtures.landscape import (
     claim_test_work_item,
@@ -1531,7 +1531,7 @@ class TestFindCallByRequestHash:
 
 @pytest.fixture
 def stored_call_parent(tmp_path: Path) -> Iterator[tuple[RecorderFactory, RunPayloadStore, NodeStateOpen]]:
-    """Use the real RUN holder for payloads written and read by the call repository."""
+    """Use the active run store for payloads written and read by the call repository."""
     from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
     from elspeth.core.dag import ExecutionGraph
     from elspeth.core.landscape.scheduler.payload_codec import serialize_row_payload
@@ -1725,21 +1725,20 @@ class TestGetCallResponseData:
         assert result.state == CallDataState.NEVER_STORED
         assert result.data is None
 
-    def test_raises_on_non_dict_response_payload(self, stored_call_parent):
-        """Bug gxan: non-dict JSON must raise AuditIntegrityError."""
-        import json
-
+    @pytest.mark.parametrize(
+        "content,defect,reason",
+        [
+            (b"[1,2,3]", "array", "expected JSON object"),
+            (b'{"text":NaN}', "nonfinite", "Corrupt call response payload"),
+            (b'{"text":"forged"}', "mismatch", "response ref differs from its hash"),
+            (b'{"text":"orphaned"}', "absent", "response ref differs from its hash"),
+        ],
+    )
+    def test_reader_rejects_corrupt_recorded_response(self, stored_call_parent, content, defect, reason):
         factory, store, state = stored_call_parent
-
-        # Store a JSON array (not a dict) as the response payload
-        list_payload = json.dumps([1, 2, 3]).encode("utf-8")
-        response_ref = store.store(list_payload)
-
-        idx = factory.execution.allocate_call_index(
-            state.state_id,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
+        member = leader_coordination_token(factory, "run-1").membership
+        work = _claim_state(factory, state.state_id, member_token=member)
+        idx = factory.execution.allocate_call_index(state.state_id, member_token=member, work_item=work)
         call = factory.execution.record_call(
             state.state_id,
             idx,
@@ -1747,88 +1746,26 @@ class TestGetCallResponseData:
             CallStatus.SUCCESS,
             request_data=RawCallPayload({"prompt": "hello"}),
             response_data=RawCallPayload({"text": "world"}),
-            response_ref=response_ref,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
+            member_token=member,
+            work_item=work,
         )
-
-        with pytest.raises(AuditIntegrityError, match="expected JSON object"):
-            factory.execution.get_call_response_data(call.call_id)
-
-    def test_raises_when_response_payload_ref_hash_mismatches_audit_row(self, stored_call_parent):
-        factory, store, state = stored_call_parent
-
-        forged_response_ref = store.store(b'{"text":"forged"}')
-
-        idx = factory.execution.allocate_call_index(
-            state.state_id,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
-        call = factory.execution.record_call(
-            state.state_id,
-            idx,
-            CallType.LLM,
-            CallStatus.SUCCESS,
-            request_data=RawCallPayload({"prompt": "hello"}),
-            response_data=RawCallPayload({"text": "world"}),
-            response_ref=forged_response_ref,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
-
-        assert call.response_hash == stable_hash({"text": "world"})
-        with pytest.raises(AuditIntegrityError, match="response payload hash mismatch"):
-            factory.execution.get_call_response_data(call.call_id)
-
-    def test_raises_audit_integrity_for_non_finite_response_payload(self, stored_call_parent):
-        factory, store, state = stored_call_parent
-
-        non_finite_response_ref = store.store(b'{"text": NaN}')
-
-        idx = factory.execution.allocate_call_index(
-            state.state_id,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
-        call = factory.execution.record_call(
-            state.state_id,
-            idx,
-            CallType.LLM,
-            CallStatus.SUCCESS,
-            request_data=RawCallPayload({"prompt": "hello"}),
-            response_data=RawCallPayload({"text": "world"}),
-            response_ref=non_finite_response_ref,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
-
-        with pytest.raises(AuditIntegrityError, match="Corrupt call response payload"):
-            factory.execution.get_call_response_data(call.call_id)
-
-    def test_raises_when_available_response_payload_has_no_audit_hash(self, stored_call_parent):
-        factory, store, state = stored_call_parent
-
-        ref_without_audit_hash = store.store(b'{"text":"orphaned"}')
-
-        idx = factory.execution.allocate_call_index(
-            state.state_id,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
-        call = factory.execution.record_call(
-            state.state_id,
-            idx,
-            CallType.LLM,
-            CallStatus.SUCCESS,
-            request_data=RawCallPayload({"prompt": "hello"}),
-            response_ref=ref_without_audit_hash,
-            member_token=leader_coordination_token(factory, "run-1").membership,
-            work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
-        )
-
-        assert call.response_hash is None
-        with pytest.raises(AuditIntegrityError, match="without response hash"):
+        assert call.response_ref == call.response_hash == stable_hash({"text": "world"})
+        assert factory.execution.get_call_response_data(call.call_id).data == {"text": "world"}
+        # Damage persisted evidence after a valid publication. For malformed JSON,
+        # keep every digest consistent so the reader must inspect the bytes.
+        ref = store.store(content)
+        audit_hash = {"absent": None, "mismatch": call.response_hash}.get(defect, ref)
+        site = stable_hash(("run-1", "calls", call.call_id)) + stable_hash("response_ref")
+        with store.db.write_connection() as conn:
+            conn.exec_driver_sql("DROP TRIGGER trg_payload_uses_update")
+            assert conn.execute(payload_uses_table.update().where(payload_uses_table.c.site == site).values(digest=ref)).rowcount == 1
+            assert (
+                conn.execute(
+                    calls_table.update().where(calls_table.c.call_id == call.call_id).values(response_ref=ref, response_hash=audit_hash)
+                ).rowcount
+                == 1
+            )
+        with pytest.raises(AuditIntegrityError, match=reason):
             factory.execution.get_call_response_data(call.call_id)
 
     def test_returns_response_payload_with_bytes_canonical_hash_domain(self, stored_call_parent):
@@ -1998,8 +1935,8 @@ class TestGetCallResponseData:
         assert result.state == CallDataState.CALL_NOT_FOUND
         assert result.data is None
 
-    def test_purged_when_payload_removed(self, stored_call_parent, tmp_path):
-        """When the payload store no longer has the file, state is PURGED."""
+    def test_missing_when_archive_copy_is_absent(self, stored_call_parent, tmp_path):
+        """When the payload store no longer has the file, state is MISSING."""
         from elspeth.core.payload_store import FilesystemPayloadStore
 
         factory, store, state = stored_call_parent
@@ -2024,7 +1961,6 @@ class TestGetCallResponseData:
         # its copy, leaving the active RUN's protected canonical bytes intact.
         assert call.response_ref is not None
         archive = FilesystemPayloadStore(tmp_path / "archive")
-        # The item writer and this reader hold independent proof of the same bytes.
         assert factory.execution.get_call_response_data(call.call_id).data == {"text": "world"}
         assert archive.store(store.retrieve(call.response_ref)) == call.response_ref
         reader = RecorderFactory.read_only(store.db, payload_store=archive)
@@ -2034,7 +1970,7 @@ class TestGetCallResponseData:
         (archive.base_path / call.response_ref[:2] / call.response_ref).unlink()
 
         result = reader.execution.get_call_response_data(call.call_id)
-        assert result.state == CallDataState.PURGED
+        assert result.state == CallDataState.MISSING
         assert result.data is None
         assert factory.execution.get_call_response_data(call.call_id).state == CallDataState.AVAILABLE
 

@@ -11,53 +11,17 @@ from unittest.mock import patch
 import pytest
 import typer
 import yaml
-from sqlalchemy import select
 from typer.testing import CliRunner
 
-from elspeth.cli import _validate_existing_sqlite_db_url, app
+from elspeth.cli import _validate_existing_sqlite_db_url
 from elspeth.config_loading import load_settings, load_store_settings
 from elspeth.contracts import ReproducibilityGrade
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.journal import LandscapeJournal
-from elspeth.core.landscape.schema import metadata
 from elspeth.core.payload_ledger import activation
-from tests.fixtures.public_purge import enrolled_deployment
+from tests.fixtures.public_purge import _database_rows, assert_refused, enrolled_deployment, tree_listing
 
 runner = CliRunner()
-REFUSAL = "Payload cleanup is unavailable in this build, so no files were removed.\n"
-
-
-def _database_rows(db: LandscapeDB) -> dict[str, list[tuple[object, ...]]]:
-    """Every row of every audit table, in primary-key order."""
-    with db.read_only_connection() as conn:
-        return {
-            table.name: [tuple(row) for row in conn.execute(select(table).order_by(*table.primary_key.columns))]
-            for table in metadata.tables.values()
-        }
-
-
-def tree_listing(root: Path) -> dict[str, tuple[str, str, int]]:
-    """Every entry below ``root``: kind, content digest (files) and modification time in nanoseconds.
-
-    A created directory or file, a deleted one, a rewritten one and a touched one
-    (an SQLite open that writes its header, a mkdir of the payload root) all change
-    this listing.
-    """
-    listing: dict[str, tuple[str, str, int]] = {}
-    for path in sorted(root.rglob("*")):
-        stat = path.stat()
-        if path.is_dir():
-            listing[str(path.relative_to(root))] = ("dir", "", stat.st_mtime_ns)
-        else:
-            listing[str(path.relative_to(root))] = ("file", hashlib.sha256(path.read_bytes()).hexdigest(), stat.st_mtime_ns)
-    return listing
-
-
-def assert_refused(command: list[str], env: dict[str, str] | None = None) -> None:
-    result = runner.invoke(app, command, env=env, catch_exceptions=False)
-    assert result.exit_code == 2, (command, result.output, result.exception)
-    assert result.stdout == ""
-    assert result.stderr == REFUSAL
 
 
 @pytest.mark.parametrize(
@@ -205,16 +169,41 @@ def test_cold_managed_purge_does_not_create_sidecars(tmp_path: Path, preview: bo
 
 def test_purge_leaves_a_multiply_linked_payload_untouched_before_and_after_repair(tmp_path: Path) -> None:
     with enrolled_deployment(f"sqlite:///{tmp_path / 'landscape.db'}", tmp_path) as case:
-        case.published_run("expired", b"old", grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True, age_days=90)
-        (payload,) = tmp_path.rglob(hashlib.sha256(b"old").hexdigest())
+        from elspeth.contracts import NodeType
+        from elspeth.contracts.errors import AuditIntegrityError
+        from elspeth.core.canonical import canonical_json, stable_hash
+        from elspeth.core.dag import ExecutionGraph
+        from elspeth.core.landscape.factory import RecorderFactory
+        from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+        from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
+        from tests.fixtures.run_payload_admission import active_run_payload
+        from tests.helpers.payload_writes import _row, _source
+
+        data: dict[str, object] = {"value": "old"}
+        content = canonical_json(data).encode()
+        case.published_run("expired", content, grade=ReproducibilityGrade.REPLAY_REPRODUCIBLE, critical=True, age_days=90)
+        graph = ExecutionGraph()
+        graph.add_node("source", node_type=NodeType.SOURCE, plugin_name="csv")
+        writer = active_run_payload(case.db, case.binding.root, "consumer", dependencies=PayloadDependencyPlan.from_graph(graph))
+        _source(writer)
+        digest = _row(writer, "linked", data)
+        assert digest == stable_hash(data)
+        payload = case.binding.root / digest[:2] / digest
         second = tmp_path / "second-link"
         second.hardlink_to(payload)
-        args = ["--managed", "purge", "--settings", str(case.settings), "--yes"]
-        assert_refused(args, case.env)
+        case.assert_unchanged("purge", "--yes")
         assert payload.samefile(second)
+        # The interim command cannot inspect files. Exercise diagnosis and retry
+        # through a real audit read of the same file.
+        reader = DiagnosticPayloadStore(case.db, case.binding.root, run_id="consumer")
+        query = RecorderFactory(case.db, payload_store=reader).query
+        with pytest.raises(AuditIntegrityError, match=rf"ref={digest}.*Expected a single regular payload file"):
+            query.get_row_data("linked")
+        assert payload.read_bytes() == content
         second.unlink()
-        assert_refused(args, case.env)
-        assert payload.read_bytes() == b"old"
+        assert query.get_row_data("linked").data == data
+        case.assert_unchanged("purge", "--yes")
+        assert payload.read_bytes() == content
 
 
 @pytest.mark.parametrize("mode", ["--yes", "--dry-run"])

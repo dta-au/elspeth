@@ -1,0 +1,110 @@
+"""Real PostgreSQL takeover fencing and indexed payload and scheduler reads."""
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from queue import Queue
+from threading import Event
+from typing import Any
+
+import pytest
+from sqlalchemy import Connection, event
+from tests.fixtures import payload_postgres
+from tests.fixtures.landscape import expire_leader_seat
+from tests.fixtures.payload_postgres import postgres_url as postgres_url
+from tests.testcontainer.core.test_coordination_deadline_finalization_postgres import _wait_for_blocker
+from tests.unit.core.payload_ledger.test_cut_regressions import _enqueue, _start, _statements
+
+from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.scheduler import TokenWorkStatus
+from elspeth.core.checkpoint.recovery import NonResumableRunError
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
+from elspeth.core.landscape.scheduler.leases import SchedulerLeaseRepository
+from elspeth.core.payload_ledger.member import for_member
+from elspeth.core.payload_ledger.uses import PayloadUse, sites_on, write_uses_on
+
+ledger_db = payload_postgres.ledger_db
+pytestmark = pytest.mark.testcontainer
+
+
+def test_postgres_takeover_during_member_registration_has_no_lock_cycle(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    run = _start(ledger_db, tmp_path)
+    leader = run.authority.token
+    assert leader
+    member = for_member(run, member_token=leader.membership)
+    expire_leader_seat(ledger_db, run.run_id)
+    pids: Queue[int] = Queue()
+    repo = RunCoordinationRepository(ledger_db.engine)
+    worker_locked = Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+
+        def takeover() -> None:
+            assert worker_locked.wait(timeout=8)
+
+            def wait(conn: Connection, cursor: object, sql: str, *args: object) -> None:
+                if "FROM run_workers " in sql.replace("\n", " ") and "FOR UPDATE" in sql:
+                    pids.put(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
+
+            event.listen(ledger_db.engine, "before_cursor_execute", wait)
+            try:
+                repo.acquire_run_leadership(
+                    run_id=run.run_id, worker_id="next", entry_point="resume", window_seconds=60, payload_binding=run.binding
+                )
+            finally:
+                event.remove(ledger_db.engine, "before_cursor_execute", wait)
+
+        pending = pool.submit(takeover)
+
+        def locked(conn: Connection, cursor: object, sql: str, *args: object) -> None:
+            if sql.startswith("UPDATE run_workers SET status=") and not worker_locked.is_set():
+                worker = conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one()
+                worker_locked.set()
+                _wait_for_blocker(ledger_db, waiter=pids.get(timeout=5), blocker=worker)
+
+        event.listen(ledger_db.engine, "after_cursor_execute", locked)
+        try:
+            member.store(b"member")
+        finally:
+            event.remove(ledger_db.engine, "after_cursor_execute", locked)
+        pending.result(timeout=15)
+
+
+@pytest.mark.parametrize("purpose", ["export", "reconciliation"])
+def test_terminal_takeover_bounds_wait_before_first_lock(ledger_db: LandscapeDB, tmp_path: Path, purpose: str) -> None:
+    run = _start(ledger_db, tmp_path)
+    repo = RunCoordinationRepository(ledger_db.engine)
+    with _statements(ledger_db) as sql, pytest.raises(NonResumableRunError):
+        if purpose == "export":
+            repo.acquire_export_leadership(run_id=run.run_id, worker_id="next", window_seconds=60, payload_binding=run.binding)
+        else:
+            repo.acquire_reconciliation_leadership(
+                run_id=run.run_id, worker_id="next", window_seconds=60, expected_status=RunStatus.COMPLETED, payload_binding=run.binding
+            )
+    assert next(i for i, q in enumerate(sql) if q.startswith("SET LOCAL lock_timeout")) < next(
+        i for i, q in enumerate(sql) if "FOR UPDATE" in q
+    )
+
+
+def test_postgres_payload_prefix_and_claim_indexes(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+    run = _start(ledger_db, tmp_path)
+    _enqueue(run, 0)
+    facts = [
+        PayloadUse(run.binding.namespace, "RUN", run.run_id, "CONTENT", stable_hash(i) + "a" * 64, stable_hash(i)) for i in range(2500)
+    ]
+    with ledger_db.write_connection() as conn:
+        write_uses_on(conn, facts)
+        conn.exec_driver_sql("ANALYZE payload_uses")
+    plans: list[str] = []
+
+    def explain(conn: Connection, cursor: object, sql: str, params: Any, *args: object) -> None:
+        if sql.startswith("SELECT") and ("FROM payload_uses" in sql or "FROM token_work_items" in sql):
+            plans.append("\n".join(row[0] for row in conn.exec_driver_sql("EXPLAIN " + sql, params)))
+
+    with ledger_db.read_only_connection() as conn:
+        event.listen(conn, "before_cursor_execute", explain)
+        assert sites_on(conn, namespace=run.binding.namespace, run_id=run.run_id, prefixes=[stable_hash(7)]) == {facts[7]}
+        assert SchedulerLeaseRepository._candidate_on(conn, run_id=run.run_id, status=TokenWorkStatus.READY)
+    prefix, claim = plans
+    assert any("Index Cond" in line and "site" in line and ">=" in line and "<=" in line for line in prefix.splitlines()), prefix
+    assert "ix_token_work_items_ready" in claim and "Sort" not in claim, claim

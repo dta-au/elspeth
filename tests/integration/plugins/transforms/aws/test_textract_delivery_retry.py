@@ -7,7 +7,7 @@ from itertools import count
 
 import pytest
 import yaml
-from sqlalchemy import delete, select, update
+from sqlalchemy import select, update
 from tests.integration.plugins.transforms.aws.test_textract_document_analysis_pipeline import (
     _FakeS3SDK,
     _FakeTextractSDK,
@@ -252,7 +252,6 @@ def test_delivery_decision_must_be_in_the_failed_attempt_context(delivery_pipeli
 @pytest.mark.parametrize(
     ("damage", "message"),
     [
-        ("no-final-poll", "published payloads for 1 calls which it does not record"),
         ("final-poll-at-the-other-attempt", "The recorded time limit does not agree with the recorded calls"),
         ("extra-poll", "1 unconsumed source calls"),
     ],
@@ -263,15 +262,13 @@ def test_replay_requires_exact_call_history_for_delivery_timeout(delivery_pipeli
     final_poll = calls[4]
     assert final_poll.state_id == failed.state_id and final_poll.call_index == 4
     with db.engine.begin() as connection:
-        if damage == "no-final-poll":
-            assert connection.execute(delete(calls_table).where(calls_table.c.call_id == final_poll.call_id)).rowcount == 1
-        elif damage == "final-poll-at-the-other-attempt":
+        if damage == "final-poll-at-the-other-attempt":
             behind = max(call.call_index for call in calls if call.state_id == completed.state_id) + 1
             moved = update(calls_table).where(calls_table.c.call_id == final_poll.call_id)
             assert connection.execute(moved.values(state_id=completed.state_id, call_index=behind)).rowcount == 1
         else:
             # Rotate the initial IN_PROGRESS poll behind the two complete pages.
-            # All payloads retain their original call ownership and publications.
+            # All payloads retain their original call IDs and field roles.
             for poll, index in ((calls[2], 5), (calls[3], 2), (final_poll, 3), (calls[2], 4)):
                 result = connection.execute(update(calls_table).where(calls_table.c.call_id == poll.call_id).values(call_index=index))
                 assert result.rowcount == 1

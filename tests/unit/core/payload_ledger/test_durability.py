@@ -7,7 +7,7 @@ from datetime import timedelta
 from functools import partial
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import Connection, event, select
@@ -17,6 +17,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.lease_deadlines import DeadlineKey, DeadlineKind, LeaseDeadlineExpiredError, record_issued_deadline
 from elspeth.core.payload_ledger import arbitration
+from elspeth.core.payload_ledger.binding import recheck_payload_binding
 from elspeth.core.payload_ledger.durability import (
     POSTGRES_DURABILITY_COLUMNS,
     POSTGRES_DURABILITY_SQL,
@@ -26,11 +27,9 @@ from elspeth.core.payload_ledger.durability import (
     _postgres_route,
     durable_transaction,
     require_postgres_route,
-    require_removal_route,
 )
-from elspeth.core.payload_ledger.liveness import LockMode
 from elspeth.core.payload_ledger.provisioning import provision_payload_root
-from tests.unit.core.payload_ledger.test_arbitration import limits, one_clock
+from tests.helpers.payload_arbitration import limits, one_clock
 
 _INSERT = "INSERT INTO stable_cases VALUES (11, 'ns', 4, 'sealed')"
 
@@ -59,8 +58,7 @@ def ledger_db(tmp_path: Path) -> Iterator[LandscapeDB]:
 
 
 class DurabilityCases:
-    @pytest.mark.parametrize("mode", [LockMode.SHARED, LockMode.EXCLUSIVE])
-    def test_arbitration_confirmation_outlasts_the_writers_budget(self, ledger_db: LandscapeDB, tmp_path: Path, mode: LockMode) -> None:
+    def test_arbitration_confirmation_outlasts_the_writers_budget(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         binding = provision_payload_root(ledger_db, tmp_path / "root")
         owners: list[Connection] = []
         reads: list[Connection] = []
@@ -72,13 +70,12 @@ class DurabilityCases:
 
         with (
             one_clock(10.0) as clock,
-            arbitration.arbitrate(
-                ledger_db, binding, mode, limits=limits(), deadline=20.0, owner_id="cleanup" if mode is LockMode.EXCLUSIVE else None
-            ) as scope,
         ):
             with durable_transaction(
-                ledger_db, transaction=partial(scope.transaction, before_binding=owners.append), confirm=readback
+                ledger_db, transaction=partial(arbitration._transaction, ledger_db, limits(), 20.0), confirm=readback
             ) as conn:
+                owners.append(conn)
+                recheck_payload_binding(conn, binding)
                 conn.exec_driver_sql(_INSERT)
                 # The writer's budget ends before COMMIT. Only the read can decide the commit.
                 clock.return_value = 20.0
@@ -86,8 +83,7 @@ class DurabilityCases:
             # Leave the scope inside the confirmation's own budget.
             clock.return_value = 10.0
 
-    @pytest.mark.parametrize("mode", [LockMode.SHARED, LockMode.EXCLUSIVE])
-    def test_a_slow_confirmation_that_finds_the_commit_confirms_it(self, ledger_db: LandscapeDB, tmp_path: Path, mode: LockMode) -> None:
+    def test_a_slow_confirmation_that_finds_the_commit_confirms_it(self, ledger_db: LandscapeDB, tmp_path: Path) -> None:
         """The budget limits the waits. How long the read itself works does not make a commit unknown."""
         binding = provision_payload_root(ledger_db, tmp_path / "root")
         reads: list[Connection] = []
@@ -100,18 +96,17 @@ class DurabilityCases:
 
         with (
             one_clock(10.0) as clock,
-            arbitration.arbitrate(
-                ledger_db, binding, mode, limits=limits(), deadline=20.0, owner_id="cleanup" if mode is LockMode.EXCLUSIVE else None
-            ) as scope,
-            durable_transaction(ledger_db, transaction=scope.transaction, confirm=readback) as conn,
+            durable_transaction(
+                ledger_db, transaction=partial(arbitration._transaction, ledger_db, limits(), 20.0), confirm=readback
+            ) as conn,
         ):
+            recheck_payload_binding(conn, binding)
             conn.exec_driver_sql(_INSERT)
             clock.return_value = 20.0
         assert len(reads) == 1
 
-    @pytest.mark.parametrize("mode", [LockMode.SHARED, LockMode.EXCLUSIVE])
     def test_a_confirmation_whose_attempts_fail_until_its_budget_ends_is_an_unknown_commit(
-        self, ledger_db: LandscapeDB, tmp_path: Path, mode: LockMode
+        self, ledger_db: LandscapeDB, tmp_path: Path
     ) -> None:
         """The time of an attempt that failed counts, and so do the pauses. Only the read is repeated."""
         binding = provision_payload_root(ledger_db, tmp_path / "root")
@@ -134,11 +129,12 @@ class DurabilityCases:
             one_clock(10.0) as clock,
             patch.object(arbitration, "sleep", pause),
             pytest.raises(PayloadCommitUnknown) as unknown,
-            arbitration.arbitrate(
-                ledger_db, binding, mode, limits=limits(), deadline=20.0, owner_id="cleanup" if mode is LockMode.EXCLUSIVE else None
-            ) as scope,
-            durable_transaction(ledger_db, transaction=partial(scope.transaction, before_binding=owners.append), confirm=readback) as conn,
+            durable_transaction(
+                ledger_db, transaction=partial(arbitration._transaction, ledger_db, limits(), 20.0), confirm=readback
+            ) as conn,
         ):
+            owners.append(conn)
+            recheck_payload_binding(conn, binding)
             conn.exec_driver_sql(_INSERT)
             clock.return_value = 20.0
         assert unknown.value.__cause__ is failure
@@ -292,22 +288,21 @@ def test_guard_installed_by_all_constructors(factory: str, tmp_path: Path) -> No
             conn.exec_driver_sql(_INSERT)
 
 
-def test_arbitration_transaction_with_before_binding_callback(ledger_db: LandscapeDB, tmp_path: Path) -> None:
+def test_arbitration_transaction_full_sync_and_bounded_readback(ledger_db: LandscapeDB, tmp_path: Path) -> None:
     from time import monotonic
 
     binding = provision_payload_root(ledger_db, tmp_path / "root")
-    opened: list[Connection] = []
 
     def confirm(reader: Connection) -> bool:
         assert reader.exec_driver_sql("PRAGMA query_only").scalar_one() == 1
         assert reader.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == limits().lock_timeout_ms
         return exact_readback(reader)
 
-    with arbitration.arbitrate(ledger_db, binding, LockMode.SHARED, limits=limits(), deadline=monotonic() + 10) as scope:
-        opener = partial(scope.transaction, before_binding=opened.append)
-        with durable_transaction(scope.db, transaction=opener, confirm=confirm) as conn:
-            assert opened == [conn]
-            conn.exec_driver_sql(_INSERT)
+    opener = partial(arbitration._transaction, ledger_db, limits(), monotonic() + 10)
+    with durable_transaction(ledger_db, transaction=opener, confirm=confirm) as conn:
+        assert conn.exec_driver_sql("PRAGMA synchronous").scalar_one() == 2
+        recheck_payload_binding(conn, binding)
+        conn.exec_driver_sql(_INSERT)
     with ledger_db.connection() as conn:
         assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar_one() == 5000
 
@@ -461,37 +456,3 @@ def test_postgres_refusal_never_prints_raw_values(settings: tuple[object, ...]) 
     with pytest.raises(PayloadDurabilityError) as refused:
         require_postgres_route(*settings)
     assert "private" not in str(refused.value)
-
-
-def _reporting(settings: tuple[object, ...]) -> MagicMock:
-    conn = MagicMock(spec_set=("dialect", "exec_driver_sql"))
-    conn.dialect.name = "postgresql"
-    conn.exec_driver_sql.return_value.one.return_value = settings
-    return conn
-
-
-@pytest.mark.parametrize(
-    ("settings", "allowed"),
-    [
-        (("on", "on", "on", "", False, False), True),
-        (("on", "on", "local", "", False, False), True),
-        (("on", "on", "on", "private_standby", False, False), False),
-        (("on", "on", "local", "private_standby", False, False), False),
-        # A failover on Aurora keeps the same storage volume, so names there decide nothing.
-        (("on", "off", "on", "private_standby", False, True), True),
-    ],
-)
-def test_only_an_ordinary_server_with_standbys_refuses_a_removal(settings: tuple[object, ...], allowed: bool) -> None:
-    conn = _reporting(settings)
-    if allowed:
-        require_removal_route(conn)
-        return
-    with pytest.raises(PayloadDurabilityError, match=r"^Payload removal is refused while .*synchronous_standby_names=set") as refused:
-        require_removal_route(conn)
-    assert "private" not in str(refused.value)
-
-
-def test_a_removal_needs_every_requirement_of_a_run() -> None:
-    conn = _reporting(("on", "off", "on", "", False, False))
-    with pytest.raises(PayloadDurabilityError, match="full_page_writes=off"):
-        require_removal_route(conn)

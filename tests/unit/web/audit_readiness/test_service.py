@@ -1284,11 +1284,7 @@ def test_retention_row_describes_unavailable_cleanup():
     assert "purge" not in row.detail
     assert "retention_days" not in row.detail
     assert "replay" in row.detail
-
-
-def test_retention_row_has_no_default_period():
-    row = _retention_row(_make_service(_state(), _OK))
-    assert row.detail is not None
+    assert "Keep payloads with their database" in row.detail
     assert not any(character.isdigit() for character in row.summary + row.detail)
 
 

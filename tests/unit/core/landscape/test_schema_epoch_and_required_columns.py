@@ -70,12 +70,17 @@ def test_current_epoch_and_required_landscape_shape() -> None:
     # Epoch 54 binds an error handoff to the decision that produced it.
     # Epoch 55 lets the end of a payload pin and of a RUN reservation move later.
     # Epoch 56 records a source that was not read to its end as cut_short.
-    assert SQLITE_SCHEMA_EPOCH == 56
+    assert SQLITE_SCHEMA_EPOCH == 57
     assert ("runs", "rate_limit_policy_json") in set(_REQUIRED_COLUMNS)
     assert ("calls", "limiter_wait_ms") in set(_REQUIRED_COLUMNS)
     assert ("calls", "calls_limiter_wait_nonnegative") in set(_REQUIRED_CHECK_CONSTRAINTS)
-    assert ("payload_digests", "incarnation") in _REQUIRED_COLUMNS
-    assert ("payload_quarantine", "ix_payload_quarantine_unresolved") in _REQUIRED_INDEXES
+    assert {
+        ("payload_uses", "site"),
+        ("payload_refusals", "decision_key"),
+        ("runs", "payload_inputs_json"),
+        ("runs", "payload_namespace"),
+    } <= set(_REQUIRED_COLUMNS)
+    assert ("payload_uses", "uq_payload_use_site") in _REQUIRED_INDEXES
     assert ("run_prompt_inputs", "content_sha256") in set(_REQUIRED_COLUMNS)
     assert ("calls", "returned_model") in set(_REQUIRED_COLUMNS)
     assert ("rows", "source_contract_json") in set(_REQUIRED_COLUMNS)
@@ -98,18 +103,19 @@ def test_epoch_54_requires_pending_decision_shape() -> None:
             assert f"'{kind}'" in ddl
 
 
-def test_epoch_55_refuses_prior_landscape_without_restamping(tmp_path: Path) -> None:
+@pytest.mark.parametrize("prior", [54, 56])
+def test_epoch_57_refuses_prior_landscape_without_restamping(tmp_path: Path, prior: int) -> None:
     url = f"sqlite:///{tmp_path / 'prior.db'}"
     with LandscapeDB.from_url(url) as db, db.engine.begin() as conn:
-        conn.execute(schema_identity_table.update().values(schema_epoch=54))
-        conn.exec_driver_sql("PRAGMA user_version = 54")
+        conn.execute(schema_identity_table.update().values(schema_epoch=prior))
+        conn.exec_driver_sql(f"PRAGMA user_version = {prior}")
     with pytest.raises(SchemaCompatibilityError, match="epoch"):
         LandscapeDB.from_url(url).close()
     engine = create_engine(url)
     try:
         with engine.connect() as conn:
-            assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == 54
-            assert conn.execute(select(schema_identity_table.c.schema_epoch)).scalar_one() == 54
+            assert conn.exec_driver_sql("PRAGMA user_version").scalar_one() == prior
+            assert conn.execute(select(schema_identity_table.c.schema_epoch)).scalar_one() == prior
     finally:
         engine.dispose()
 

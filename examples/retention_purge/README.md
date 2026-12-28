@@ -1,8 +1,8 @@
-# Payload retention and managed cleanup
+# Inspect retained payloads
 
-Run a five-row document classification pipeline, check that an unmanaged
-preview is refused and inspect a retained row. This standalone example
-leaves the payloads in place. Run these commands from the repository root.
+Run a five-row document classification pipeline, check the cleanup refusal
+and inspect a retained row. Run these commands from the repository root.
+Payload cleanup will follow in a separate change.
 
 ## Running
 
@@ -23,23 +23,20 @@ run status is `completed` with exit code 0.
 ls examples/retention_purge/runs/payloads/
 ```
 
-### Step 3: Check the refusal outside managed mode
+### Step 3: Check the cleanup refusal
 
-Run this command separately. **Exit code 1 is expected.**
+Run this command separately. **Exit code 2 is expected.**
 
 ```bash
 elspeth purge --settings examples/retention_purge/settings.yaml --dry-run
 ```
 
-The command reports `Use elspeth --managed purge on the enrolled host.`
-The example has no managed deployment. The refusal leaves the completed
-run and its payloads unchanged. Continue to step 4.
+Both `purge` and `reconcile-payloads` write the same message to standard
+error, including in managed mode.
 
-For an enrolled single-host Linux deployment, follow the
-[managed cleanup instructions](../../docs/runbooks/database-maintenance.md#preview-and-confirm).
-Use verified local storage and stop managed clients cleanly before a
-SQLite preview. If preview reports a busy deployment, wait for shutdown
-and retry. Preserve all database files and sidecars.
+> Payload cleanup is unavailable in this build, so no files were removed.
+
+The completed run and its files remain in place. Repeat step 2 to check.
 
 ### Step 4: Verify the audit trail
 
@@ -72,18 +69,9 @@ as unavailable.
 payload_store:
   backend: filesystem
   base_path: examples/retention_purge/runs/payloads
-  retention_days: 7
 ```
 
-An explicit managed purge uses this positive whole number of days to
-select runs finished more than seven days ago. The setting schedules
-no automatic deletion. A preview makes no changes. Confirmed cleanup
-can require several explicit invocations.
-
 ## Payload Store vs Audit Trail
-
-Landscape keeps the audit records even when managed cleanup retires a
-run's payloads.
 
 | Payload store (blob content) | Audit trail |
 |------------------------------|-------------|
@@ -92,7 +80,5 @@ run's payloads.
 | External call request/response | Call records + timing + hashes |
 | Routing reason payloads | Routing events + decision metadata |
 
-You can compare retained bytes with the recorded hash. A hash alone cannot
-reconstruct deleted content. Runs can share identical payload bytes, so
-retiring a reference need not remove a file. Retiring a run's payloads
-can prevent replay even when another run still needs those bytes.
+Keep the payload directory with its audit database. A hash can verify
+retained bytes but cannot reconstruct missing content.

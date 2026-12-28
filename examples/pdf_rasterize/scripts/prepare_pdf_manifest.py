@@ -13,6 +13,9 @@ from elspeth.core.landscape import LandscapeDB
 from elspeth.core.payload_ledger.provisioning import preflight_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from examples.prepare_payloads import register_inputs
+
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE_DIR = ROOT / "examples" / "pdf_rasterize"
 PAYLOAD_DIR = EXAMPLE_DIR / "runs" / "payloads"
@@ -32,7 +35,7 @@ def write_manifest(stage: RunPayloadContext) -> None:
         writer.writeheader()
         for manifest_index, (document_name, path) in enumerate(INPUTS):
             content = path.read_bytes()
-            blob_ref = stage.store.store(content)
+            blob_ref = stage.store.store_as(content, field_name=path.name, critical=True)
             writer.writerow(
                 {
                     "manifest_index": manifest_index,
@@ -41,6 +44,7 @@ def write_manifest(stage: RunPayloadContext) -> None:
                 }
             )
 
+    register_inputs(stage, example=EXAMPLE_DIR.name)
     sys.stdout.write(f"Wrote {MANIFEST_PATH.relative_to(ROOT)}\n")
     sys.stdout.write(f"Staged {len(INPUTS)} document(s) in {PAYLOAD_DIR.relative_to(ROOT)}\n")
 
@@ -57,15 +61,12 @@ def main() -> None:
     with LandscapeDB.from_url(url) as db:
         stage = RunPayloadContext.stage(db, root=PAYLOAD_DIR, run_id=uuid4().hex)
         write_manifest(stage)
-        if args.execute_with is None:
-            return  # Manual preparation leaves the staging lease for the subsequent CLI run.
+    if args.execute_with is not None:
         sys.stdout.write("Executing pdf_rasterize pipeline...\n")
         sys.stdout.flush()
         result = subprocess.run(
             [args.execute_with, "run", "--settings", "examples/pdf_rasterize/settings.yaml", "--execute"], cwd=ROOT, check=False
         )
-        # The CLI owns its adopted inputs, including the quarantined PDF.
-        stage.retire_staging()
         raise SystemExit(result.returncode)
 
 

@@ -89,6 +89,13 @@ def test_run_and_inspect_share_the_enrolled_target_until_close(deployment, tmp_p
     assert source["payload_available"] is True
     assert source["source_data"] == {"id": "1", "name": "alice"}
     assert observed and set(observed) == {f"sqlite:///{tmp_path / 'landscape.db'}"}, (details.output, details.exception)
+    from tests.fixtures.public_purge import assert_refused, tree_listing
+
+    observed.clear()
+    before = tree_listing(tmp_path)
+    for verb in ("purge", "reconcile-payloads"):
+        assert_refused(["--managed", verb, "--settings", str(settings), "--yes"], env)
+        assert tree_listing(tmp_path) == before and not observed
     monkeypatch.setattr(LandscapeDB, "close", close)
     with target.restore(backup):
         pass

@@ -31,14 +31,12 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.payload_identity import PayloadGrantError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.canonical import canonical_json
-from elspeth.core.landscape.database_clock import read_landscape_decision_time
-from elspeth.core.landscape.schema import payload_holders_table
+from elspeth.core.landscape.schema import payload_grants_table, payload_uses_table
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.core.payload_ledger.provisioning import IDENTITY_RECORD_NAME, PayloadRootPopulatedError, require_ready_payload_root
-from elspeth.core.payload_ledger.retirement import retirement_page_on
-from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -46,8 +44,7 @@ from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.sessions.models import blobs_table, composer_completion_events_table, composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.identities import ensure_test_identity
-from tests.fixtures.public_purge import PublicPurgeDeployment, _write_settings
-from tests.fixtures.retention import PurgeManager
+from tests.fixtures.run_payload_admission import _admit
 
 from .conftest import (
     _TEST_AUTHED_USER_ID,
@@ -143,7 +140,7 @@ def test_mark_ready_for_review_records_audit_row(
     assert rows[0].payload_digest == digest
     assert rows[0].actor == "alice"
     grant = client.app.state.share_token_signer.verify(response.json()["token"]).grant
-    assert grant.holder.holder_id == rows[0].id
+    assert grant.grant_id == rows[0].id
     assert grant.grant_hash == digest.removeprefix("sha256:")
 
 
@@ -666,9 +663,8 @@ def test_get_shared_inspect_blob_expired_returns_404(
     assert parent.is_file()
 
 
-@pytest.mark.parametrize("live_parent", [False, True], ids=["expired", "retained"])
-def test_new_view_only_share_survives_main_store_purge(tmp_path: Path, live_parent: bool) -> None:
-    """Enroll both Web stores, then retire a run holding the same bytes as an independent grant."""
+@pytest.mark.parametrize("live_parent", [False, True], ids=["absent", "present"])
+def test_new_view_only_share_is_independent_of_parent(tmp_path: Path, live_parent: bool) -> None:
     data = tmp_path / "web"
     root = data / "payloads"
     url = f"sqlite:///{data / 'runs' / 'audit.db'}"
@@ -682,46 +678,35 @@ def test_new_view_only_share_survives_main_store_purge(tmp_path: Path, live_pare
         grants = client.app.state.share_grants
         parent = require_ready_payload_root(grants.db, root)
         cold.bind(parent, grants.binding)
-        store = FilesystemPayloadStore.open_existing(parent)
-        case = PublicPurgeDeployment(grants.db, parent, store, target, _write_settings(tmp_path, "sqlite", root), url)
         session_id = _seed_session_with_state(client, user_id=_TEST_AUTHED_USER_ID)
         token = _mint_token(client, session_id)
         signer = client.app.state.share_token_signer
         payload = signer.verify(token)
         digest = payload.grant.grant_hash
         snapshot = _read_share(client, digest)
-        case.published_run("expired", snapshot, grade=None, critical=True)
-        if live_parent:
-            case.published_run("retained", snapshot, grade=None, critical=True, age_days=None)
+        assert _admit(grants.db, parent.root, "independent", snapshot) == digest
         duplicate = root / digest[:2] / digest
         assert duplicate.read_bytes() == snapshot
         assert not duplicate.samefile(_share_path(client, digest))
-        legacy = signer.sign(replace(payload, version=1))
-        assert client.get(f"/api/sessions/shared/{legacy}").status_code == 401
-
-        result = PurgeManager(case.db, store).purge_payloads(target=target, actor_id="operator", retention_days=90)
-        assert result.complete and result.physical_removals == (0 if live_parent else 1)
-        assert case.header("expired").payloads_purged_at is not None
+        if not live_parent:
+            duplicate.unlink()
         assert duplicate.exists() is live_parent
-        if live_parent:
-            assert duplicate.read_bytes() == snapshot
-            assert case.header("retained").payloads_purged_at is None
-        assert client.get(f"/api/sessions/shared/{legacy}").status_code == 401
+        for version in (1, 2):
+            legacy = signer.sign(replace(payload, version=version))
+            assert client.get(f"/api/sessions/shared/{legacy}").status_code == 401
         inspected = client.get(f"/api/sessions/shared/{token}")
         assert inspected.status_code == 200, inspected.text
         reminted = client.get(f"/api/sessions/{session_id}/shareable-link")
         assert reminted.status_code == 200, reminted.text
 
-        # Closing prevents new readers. Only the outstanding pin still protects the grant.
-        with grants.hold(payload.grant, owner_id="viewer") as held:
+        assert signer.verify(reminted.json()["token"]).grant == payload.grant
+        with grants.hold(payload.grant, expires_at=payload.expires_at) as held:
             assert held.retrieve(digest) == snapshot
             grants.close(payload.grant)
-            with case.db.write_connection() as conn:
-                cutoff = read_landscape_decision_time(conn)
-                assert retirement_page_on(conn, grants.binding, cutoff=cutoff) == ()
-        with case.db.write_connection() as conn:
-            (candidate,) = retirement_page_on(conn, grants.binding, cutoff=cutoff)
-            assert (candidate.holder, candidate.sha256) == (payload.grant.holder, digest)
+            with pytest.raises(PayloadGrantError):
+                held.retrieve(digest)
+        assert client.get(f"/api/sessions/shared/{token}").status_code == 401
+        assert client.get(f"/api/sessions/{session_id}/shareable-link").status_code == 409
 
 
 def _seed_uploaded_file_source(client: TestClient, session_id: UUID, content: bytes) -> dict[str, str]:
@@ -991,9 +976,8 @@ def test_mark_ready_for_review_audit_write_failure_returns_no_token(
     with pytest.raises(_AuditWriteBoom):
         client.post(f"/api/sessions/{session_id}/mark-ready-for-review")
     with grants.db.engine.connect() as conn:
-        assert (
-            conn.execute(select(payload_holders_table).where(payload_holders_table.c.namespace == grants.binding.namespace)).first() is None
-        )
+        assert conn.scalar(select(payload_grants_table.c.grant_id)) is None
+        assert conn.scalar(select(payload_uses_table.c.digest).where(payload_uses_table.c.namespace == grants.binding.namespace)) is None
     assert set(grants.binding.root.rglob("*")) == before
 
 
@@ -1215,7 +1199,10 @@ def test_share_remains_readable_after_delete_archives_the_originating_session(
         event = conn.execute(
             select(composer_completion_events_table).where(composer_completion_events_table.c.session_id == str(session_id))
         ).one()
-    assert event.id == client.app.state.share_token_signer.verify(token).grant.holder.holder_id
+    from fastapi import FastAPI
+
+    assert isinstance(client.app, FastAPI)
+    assert event.id == client.app.state.share_token_signer.verify(token).grant.grant_id
     resolved = client.get(f"/api/sessions/shared/{token}")
     assert resolved.status_code == 200, resolved.text
     assert resolved.json() == expected.json()

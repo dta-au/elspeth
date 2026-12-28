@@ -7,18 +7,18 @@ from types import MappingProxyType
 from typing import cast
 
 import pytest
-from sqlalchemy import select
 
+from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.payload_dependencies import DependencyKind, PayloadDependency
 from elspeth.contracts.sink_effects import SinkEffectMember
 from elspeth.contracts.types import CollectorName, NodeID
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.execution.result_payloads import SinkPayloads
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
-from elspeth.core.landscape.schema import payload_attempts_table
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan, _Projection
+from tests.fixtures.run_payload_admission import promoted, staged
+from tests.helpers.payload_writes import owner_uses
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_request
-from tests.unit.core.payload_ledger.test_runtime import promoted, staged
 
 
 def _assert_read_only[K, V](mapping: Mapping[K, V]) -> None:
@@ -31,7 +31,11 @@ def test_plan_detaches_nodes_barriers_and_collectors() -> None:
     nodes = {"input": _Projection((), (), {}, {}, None, None)}
     barriers = {"merge": "input"}
     collectors = {CollectorName("parts"): NodeID("input")}
-    plan = PayloadDependencyPlan(MappingProxyType(nodes), barriers, collectors)
+    steps = {NodeID("input"): 1}
+    plan = PayloadDependencyPlan(MappingProxyType(nodes), barriers, collectors, steps)
+    steps.clear()
+    assert plan.producer_at(1) == "input"
+    _assert_read_only(plan._steps)
     nodes.clear()
     barriers["merge"] = "other"
     collectors.clear()
@@ -48,7 +52,7 @@ def test_projection_detaches_route_and_source_maps_but_preserves_dependencies() 
     sources = {"blob": dependency}
     routes = {"out": ()}
     projection = _Projection((), (), routes, MappingProxyType(sources), None, None)
-    plan = PayloadDependencyPlan({"input": projection}, {}, {})
+    plan = PayloadDependencyPlan({"input": projection}, {}, {}, {})
     sources.clear()
     routes.clear()
     row = {"blob_id": "blob", "blob_ref": "a" * 64}
@@ -58,9 +62,11 @@ def test_projection_detaches_route_and_source_maps_but_preserves_dependencies() 
     _assert_read_only(projection.routes)
 
 
-def test_duplicate_sink_members_share_one_seal_and_keep_its_identity(tmp_path: Path) -> None:
+def test_duplicate_sink_members_keep_their_frozen_rows(tmp_path: Path) -> None:
     digest = sha256(b"{}").hexdigest()
-    members = tuple(SinkEffectMember(i, f"token-{i}", f"row-{i}", i, "[]", sha256(b"[]").hexdigest(), digest, {}) for i in range(2))
+    row: dict[str, int] = {}
+    members = tuple(SinkEffectMember(i, f"token-{i}", f"row-{i}", i, "[]", sha256(b"[]").hexdigest(), digest, row) for i in range(2))
+    row["changed"] = 1
     with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'ledger.db'}") as db:
         context = staged(db, tmp_path)
         token = promoted(context)
@@ -68,13 +74,18 @@ def test_duplicate_sink_members_share_one_seal_and_keep_its_identity(tmp_path: P
         request = _pipeline_request(context.run_id, "sink", members)
         acquired = SinkPayloads.acquire(db, store, token, request, existing=frozenset())
         assert acquired is not None
-        hold = acquired.holds[digest]
-        # One attempt covers both members. It is registered when the sink effect is published, so no row names it yet.
-        assert list(store._ledger.staging.entries) == [hold.sealed.attempt_id]
-        with db.read_only_connection() as conn:
-            assert conn.scalars(select(payload_attempts_table.c.attempt_id)).all() == []
-        original = {digest: hold}
-        prepared = SinkPayloads(store, original)
-        original.clear()
-        assert prepared.holds[digest] is hold
-        _assert_read_only(acquired.holds)
+        assert acquired.digests == frozenset({digest}) and acquired.supplied == ()
+        assert [member.row for member in request.members] == [{}, {}]
+        assert (store.binding.root / digest[:2] / digest).read_bytes() == b"{}"
+        assert not owner_uses(db, "RUN", store.run_id)
+
+
+def test_detached_call_and_output_evidence() -> None:
+    from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+
+    values = {"nested": [1]}
+    call = RawCallPayload(values)
+    output = PipelineRow(values, SchemaContract(mode="OBSERVED", fields=(), locked=True))
+    values["nested"].append(2)
+    assert call.to_dict() == {"nested": [1]}
+    assert tuple(output["nested"]) == (1,)

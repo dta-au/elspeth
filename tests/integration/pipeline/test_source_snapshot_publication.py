@@ -1,4 +1,4 @@
-"""Finite source iteration must seal the child before publishing operation metadata."""
+"""Finite source iteration must register the child before publishing operation metadata."""
 
 from hashlib import sha256
 from pathlib import Path
@@ -6,21 +6,24 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
-from elspeth.contracts.payload_dependencies import DependencyKind, PayloadDependency
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.schema import PayloadEdgeRole, operations_table, payload_edges_table, rows_table
-from elspeth.core.landscape.schema import payload_associations_table as fields
-from elspeth.core.landscape.schema import payload_publications_table as publications
+from elspeth.core.landscape.execution.operation_payloads import hold_operation_input
+from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.schema import operations_table, payload_uses_table, rows_table
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, source_iteration
+from elspeth.engine.orchestrator.source_snapshot import encode_source_snapshot, load_committed_source_snapshot
 from elspeth.plugins.sources.blob_rows import BlobRowsSource
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.fixtures.base_classes import as_sink, as_source
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink
 from tests.fixtures.run_payload_admission import active_run_payload
+from tests.helpers.payload_writes import _leader, _source, source_snapshot
 
 
 class _StopAtSnapshot(Exception):
@@ -68,18 +71,44 @@ def test_live_snapshot_child_precedes_metadata_and_first_row(tmp_path: Path, mon
         assert len(seen) == 1 and seen[0][0] == "open"
         with db.read_only_connection() as conn:
             assert conn.scalar(select(rows_table.c.row_id)) is None
-            status, metadata = conn.execute(select(op.status, op.output_data_ref).where(op.operation_type == "source_load")).one()
-            edge = payload_edges_table.c
+            row = conn.execute(select(operations_table).where(op.operation_type == "source_load")).one()
+            assert row.input_data_ref == row.input_data_hash == stable_hash({"source_plugin": "json", "snapshot_for_resume": True})
+            prefix = stable_hash((row.run_id, "operations", row.operation_id))
+            expected = {(prefix + stable_hash("input_data_ref"), row.input_data_hash)}
             if fail_child:
-                assert (status, metadata) == ("failed", None)
-                assert conn.scalar(select(edge.role)) is None
+                assert (row.status, row.output_data_ref) == ("failed", None)
             else:
-                assert status == "completed" and metadata is not None
-                assert conn.execute(select(edge.role, edge.left_sha256, edge.right_sha256)).one() == (
-                    PayloadEdgeRole.SNAPSHOT_CHILD,
-                    metadata,
-                    seen[0][1],
+                metadata = stable_hash({"source_snapshot_version": 3, "source_snapshot_ref": seen[0][1]})
+                assert row.status == "completed" and row.output_data_ref == row.output_data_hash == metadata
+                expected.update(
+                    {(prefix + stable_hash("output_data_ref"), metadata), (prefix + stable_hash("source_snapshot_ref"), seen[0][1])}
                 )
+            u = payload_uses_table.c
+            assert set(conn.execute(select(u.site, u.digest).where(u.site.startswith(prefix)))) == expected
+
+
+@pytest.mark.parametrize("missing", ["input_data_ref", "output_data_ref", "source_snapshot_ref"])
+def test_snapshot_recovery_requires_each_original_operation_site(tmp_path: Path, missing: str) -> None:
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        store, token = _leader(db, tmp_path)
+        _source(store)
+        operation, _ = source_snapshot(store, encode_source_snapshot([], source_name="primary", max_bytes=1024))
+        reader = RunPayloadStore.resume(db, binding=store.binding, token=token)
+        factory = RecorderFactory(db, payload_store=reader)
+        input_ref = stable_hash({"source_plugin": "csv", "snapshot_for_resume": True})
+
+        def recover() -> None:
+            hold_operation_input(reader, operation_id=operation, ref=input_ref)
+            stream = load_committed_source_snapshot(factory, reader, run_id=store.run_id, source_id="source", source_name="primary")
+            assert stream.rows == () and stream.stop is None
+
+        recover()
+        site = stable_hash((store.run_id, "operations", operation)) + stable_hash(missing)
+        with db.write_connection() as conn:
+            conn.exec_driver_sql("DROP TRIGGER trg_payload_uses_delete")
+            assert conn.execute(payload_uses_table.delete().where(payload_uses_table.c.site == site)).rowcount == 1
+        with pytest.raises(AuditIntegrityError, match="site"):
+            recover()
 
 
 def test_local_blob_source_adopts_all_descriptors_before_its_first_existence_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -110,20 +139,16 @@ def test_local_blob_source_adopts_all_descriptors_before_its_first_existence_che
                     op = conn.execute(select(operations_table).where(operations_table.c.operation_type == "source_load")).one()
                     assert op.status == "open"
                     assert conn.scalar(select(rows_table.c.row_id)) is None
-                    actual = conn.execute(
-                        select(fields.c.field_name, fields.c.sha256, fields.c.critical)
-                        .join_from(fields, publications, fields.c.publication_id == publications.c.publication_id)
-                        .where(
-                            publications.c.owner_table == "operations",
-                            publications.c.owner_key == op.operation_id,
-                            publications.c.operation_id == f"begin:{op.operation_id}",
-                            fields.c.field_name != "input_data_ref",
+                    prefix = stable_hash((op.run_id, "operations", op.operation_id))
+                    u = payload_uses_table.c
+                    assert op.input_data_ref == op.input_data_hash == stable_hash({"source_plugin": "blob_rows"})
+                    assert set(conn.execute(select(u.site, u.digest).where(u.site.startswith(prefix)))) == {
+                        (
+                            prefix + stable_hash(canonical_json(["source", op.node_id, "blobs.payload_ref", index])),
+                            ref,
                         )
-                    )
-                    assert set(actual) == {
-                        (PayloadDependency(ref, op.node_id, "blobs.payload_ref", DependencyKind.SOURCE, index).location, ref, True)
                         for index, ref in enumerate(refs)
-                    }
+                    } | {(prefix + stable_hash("input_data_ref"), op.input_data_hash)}
             checked.append(content_hash)
             return exists(self, content_hash)
 

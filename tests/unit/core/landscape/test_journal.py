@@ -31,7 +31,9 @@ from sqlalchemy.exc import IntegrityError as SQLAlchemyIntegrityError
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_identity import PayloadAssociation
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.canonical import stable_hash
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -44,6 +46,7 @@ from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from tests.fixtures.landscape import register_test_node
 from tests.fixtures.run_payload_admission import active_run_payload
+from tests.helpers.payload_writes import expected_sites, owner_uses
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -75,23 +78,6 @@ class _ConnectionDouble:
         self.info: dict[str, Any] = {}
         if buffer is not None:
             self.info["landscape_journal_buffer_stack"] = [buffer]
-
-
-class _PayloadStoreDouble:
-    """Configurable payload store double for journal enrichment tests."""
-
-    def __init__(self, *, content: bytes | None = None, error: BaseException | None = None) -> None:
-        self.content = content
-        self.error = error
-        self.refs: list[str] = []
-
-    def retrieve_bounded(self, ref: str, *, max_bytes: int) -> bytes | None:
-        self.refs.append(ref)
-        if self.error is not None:
-            raise self.error
-        if self.content is None:
-            raise AssertionError("PayloadStoreDouble content was not configured")
-        return self.content if len(self.content) <= max_bytes else None
 
 
 class _EngineSentinel:
@@ -426,87 +412,46 @@ class TestAfterCursorExecute:
 
         assert len(existing_buffer) == 1
 
-    def test_payload_reads_finish_before_call_transaction(self, tmp_path: Path) -> None:
-        journal = _make_journal(
-            tmp_path,
-            include_payloads=True,
-            payload_base_path=str(tmp_path / "payloads"),
-        )
-        payload_store = _PayloadStoreDouble(content=b"payload content")
-        journal._payload_store = payload_store
-        engine = create_engine("sqlite:///:memory:")
-        metadata = MetaData()
-        calls = Table(
-            "calls",
-            metadata,
-            Column("call_id", String),
-            Column("request_ref", String),
-            Column("response_ref", String),
-        )
-        metadata.create_all(engine)
-        sidecar_journal_outbox_table.create(engine)
-        sidecar_journal_receipts_table.create(engine)
-        journal.attach(engine)
-
-        prepared = journal.prepare_call(request_ref="req-ref", response_ref="resp-ref")
-        assert prepared is not None
-        assert payload_store.refs == ["req-ref", "resp-ref"]
-        with engine.connect() as conn:
-            transaction = conn.begin()
-            conn.execute(insert(calls).values(call_id="c1"))
-            conn.execute(
-                update(calls)
-                .where(calls.c.call_id == bindparam("journal_call_id", "c1"))
-                .values(request_ref="req-ref", response_ref="resp-ref"),
-                execution_options=prepared.bind("c1"),
-            )
-            assert not journal._path.exists()
-            transaction.commit()
-
-        assert payload_store.refs == ["req-ref", "resp-ref"]
-        records = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
-        call_updates = [record for record in records if record["statement"].lstrip().upper().startswith("UPDATE CALLS SET")]
-        assert call_updates[0]["request_payload"] == "payload content"
-
-    def test_payload_enrichment_uses_structured_sqlalchemy_context_not_sql_parser(self, tmp_path: Path) -> None:
+    def test_structured_call_update_reads_both_payloads_only_before_transaction(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         assert not hasattr(LandscapeJournal, "_parse_insert_statement")
         assert not hasattr(LandscapeJournal, "_parse_update_statement")
+        journal = _make_journal(tmp_path, include_payloads=True, payload_base_path=str(tmp_path / "payloads"))
+        store = journal._payload_store
+        assert store is not None
+        request, response = store.store(b"payload content"), store.store(b"response content")
+        refs: list[str] = []
+        read = store.retrieve_bounded
 
-        journal = _make_journal(
-            tmp_path,
-            include_payloads=True,
-            payload_base_path=str(tmp_path / "payloads"),
-        )
-        journal._payload_store = _PayloadStoreDouble(content=b"payload content")
+        def observe(ref: str, *, max_bytes: int) -> bytes | None:
+            refs.append(ref)
+            return read(ref, max_bytes=max_bytes)
+
+        monkeypatch.setattr(store, "retrieve_bounded", observe)
         engine = create_engine("sqlite:///:memory:")
-        metadata = MetaData()
-        calls = Table(
-            "calls",
-            metadata,
-            Column("call_id", String),
-            Column("request_ref", String),
-            Column("response_ref", String),
-        )
-        metadata.create_all(engine)
+        calls = Table("calls", MetaData(), Column("call_id", String), Column("request_ref", String), Column("response_ref", String))
+        calls.create(engine)
         sidecar_journal_outbox_table.create(engine)
         sidecar_journal_receipts_table.create(engine)
-
         journal.attach(engine)
-        prepared = journal.prepare_call(request_ref="req-ref", response_ref="resp-ref")
+        prepared = journal.prepare_call(request_ref=request, response_ref=response)
         assert prepared is not None
+        assert refs == [request, response]
         with engine.begin() as conn:
             conn.execute(insert(calls).values(call_id="c1"))
             conn.execute(
                 update(calls)
                 .where(calls.c.call_id == bindparam("journal_call_id", "c1"))
-                .values(request_ref="req-ref", response_ref="resp-ref"),
+                .values(request_ref=request, response_ref=response),
                 execution_options=prepared.bind("c1"),
             )
-
-        records = [json.loads(line) for line in (tmp_path / "journal.jsonl").read_text(encoding="utf-8").splitlines()]
-        call_updates = [record for record in records if record["statement"].lstrip().upper().startswith("UPDATE CALLS SET")]
-        assert call_updates[0]["request_ref"] == "req-ref"
-        assert call_updates[0]["request_payload"] == "payload content"
+            assert not journal._path.exists()
+        assert refs == [request, response]
+        records = [json.loads(line) for line in journal._path.read_text(encoding="utf-8").splitlines()]
+        (updated,) = [record for record in records if record["statement"].lstrip().upper().startswith("UPDATE CALLS SET")]
+        assert (updated["request_ref"], updated["response_ref"]) == (request, response)
+        assert (updated["request_payload"], updated["response_payload"]) == ("payload content", "response content")
 
 
 class TestBeforeCommitOutbox:
@@ -768,7 +713,7 @@ class TestAttach:
 
 def _resolve_field(journal: LandscapeJournal, ref: str) -> tuple[str | None, str | None]:
     assert journal._payload_store is not None
-    prepared = prepare_field(journal._payload_store, ref, supplied=None, hold=None, max_bytes=1024)
+    prepared = prepare_field(journal._payload_store, ref, supplied=None, max_bytes=1024)
     assert prepared is not None
     return prepared.resolve(strict=journal._fail_on_error)
 
@@ -784,137 +729,50 @@ class TestLoadPayload:
         journal = _make_journal(tmp_path)
         assert journal.prepare_call(request_ref="some-ref", response_ref=None) is None
 
-    def test_successful_read(self, tmp_path: Path) -> None:
-        journal = _make_journal(
-            tmp_path,
-            include_payloads=True,
-            payload_base_path=str(tmp_path / "payloads"),
-        )
-        journal._payload_store = _PayloadStoreDouble(content=b'{"key": "value"}')
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_successful_read_and_corruption(self, tmp_path: Path, strict: bool) -> None:
+        root = tmp_path / "payloads"
+        journal = _make_journal(tmp_path, include_payloads=True, payload_base_path=str(root), fail_on_error=strict)
+        assert journal._payload_store is not None
+        ref = journal._payload_store.store(b'{"key": "value"}')
+        assert _resolve_field(journal, ref) == ('{"key": "value"}', None)
+        (root / ref[:2] / ref).write_bytes(b"changed")
+        with pytest.raises(AuditIntegrityError, match="corruption or tampering"):
+            _resolve_field(journal, ref)
 
-        content, error = _resolve_field(journal, "some-ref")
-        assert content == '{"key": "value"}'
-        assert error is None
-
-    def test_read_failure_missing_blob_returns_error(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("strict", [False, True])
+    @pytest.mark.parametrize("fault", ["missing", "io", "programming"])
+    def test_payload_read_failure(self, tmp_path: Path, strict: bool, fault: str, monkeypatch: pytest.MonkeyPatch) -> None:
         from elspeth.contracts.payload_store import PayloadNotFoundError
 
-        journal = _make_journal(
-            tmp_path,
-            include_payloads=True,
-            payload_base_path=str(tmp_path / "payloads"),
-        )
-        journal._payload_store = _PayloadStoreDouble(error=PayloadNotFoundError("deadbeef" * 8))
+        journal = _make_journal(tmp_path, include_payloads=True, payload_base_path=str(tmp_path / "payloads"), fail_on_error=strict)
+        store = journal._payload_store
+        assert store is not None
+        ref = "deadbeef" * 8
+        expected: type[Exception] = PayloadNotFoundError
+        if fault != "missing":
+            ref = store.store(b"read me")
+            error = TypeError("bad type in store") if fault == "programming" else OSError("disk failure")
+            expected = type(error)
 
-        content, error = _resolve_field(journal, "some-ref")
-        assert content is None
-        assert error is not None
-        assert "payload_read_failed" in error
+            def fail(*args: object, **kwargs: object) -> None:
+                raise error
 
-    def test_read_failure_os_error_returns_error(self, tmp_path: Path) -> None:
-        journal = _make_journal(
-            tmp_path,
-            include_payloads=True,
-            payload_base_path=str(tmp_path / "payloads"),
-        )
-        journal._payload_store = _PayloadStoreDouble(error=OSError("disk failure"))
-
-        content, error = _resolve_field(journal, "some-ref")
-        assert content is None
-        assert error is not None
-        assert "payload_read_failed" in error
-
-    def test_read_failure_missing_blob_with_fail_on_error_raises(self, tmp_path: Path) -> None:
-        from elspeth.contracts.payload_store import PayloadNotFoundError
-
-        journal = _make_journal(
-            tmp_path,
-            fail_on_error=True,
-            include_payloads=True,
-            payload_base_path=str(tmp_path / "payloads"),
-        )
-        journal._payload_store = _PayloadStoreDouble(error=PayloadNotFoundError("deadbeef" * 8))
-
-        with pytest.raises(PayloadNotFoundError):
-            _resolve_field(journal, "some-ref")
-
-    def test_read_failure_os_error_with_fail_on_error_raises(self, tmp_path: Path) -> None:
-        journal = _make_journal(
-            tmp_path,
-            fail_on_error=True,
-            include_payloads=True,
-            payload_base_path=str(tmp_path / "payloads"),
-        )
-        journal._payload_store = _PayloadStoreDouble(error=OSError("disk failure"))
-
-        with pytest.raises(OSError):
-            _resolve_field(journal, "some-ref")
-
-    def test_programming_error_in_retrieve_not_caught(self, tmp_path: Path) -> None:
-        """TypeError/AttributeError in payload store must crash, not be silently swallowed."""
-        journal = _make_journal(
-            tmp_path,
-            include_payloads=True,
-            payload_base_path=str(tmp_path / "payloads"),
-        )
-        journal._payload_store = _PayloadStoreDouble(error=TypeError("bad type in store"))
-
-        with pytest.raises(TypeError, match="bad type in store"):
-            _resolve_field(journal, "some-ref")
-
-    def test_integrity_error_always_crashes_as_audit_violation(self, tmp_path: Path) -> None:
-        """IntegrityError (hash mismatch) must always crash as AuditIntegrityError.
-
-        Payload integrity failures indicate corruption or tampering — Tier 1
-        violations that must never be silently swallowed, regardless of
-        _fail_on_error setting. A pipeline that continues past a hash
-        mismatch would be operating on potentially tampered data.
-        """
-        from elspeth.contracts.errors import AuditIntegrityError
-        from elspeth.contracts.payload_store import IntegrityError
-
-        journal = _make_journal(
-            tmp_path,
-            include_payloads=True,
-            payload_base_path=str(tmp_path / "payloads"),
-        )
-        journal._payload_store = _PayloadStoreDouble(error=IntegrityError("expected abc123, got def456"))
-
-        with pytest.raises(AuditIntegrityError, match="corruption or tampering"):
-            _resolve_field(journal, "some-ref")
-
-    def test_integrity_error_with_fail_on_error_also_crashes(self, tmp_path: Path) -> None:
-        """IntegrityError crashes as AuditIntegrityError even with fail_on_error=True.
-
-        _fail_on_error only controls OSError/PayloadNotFoundError behavior.
-        IntegrityError always crashes regardless.
-        """
-        from elspeth.contracts.errors import AuditIntegrityError
-        from elspeth.contracts.payload_store import IntegrityError
-
-        journal = _make_journal(
-            tmp_path,
-            fail_on_error=True,
-            include_payloads=True,
-            payload_base_path=str(tmp_path / "payloads"),
-        )
-        journal._payload_store = _PayloadStoreDouble(error=IntegrityError("expected abc123, got def456"))
-
-        with pytest.raises(AuditIntegrityError, match="corruption or tampering"):
-            _resolve_field(journal, "some-ref")
+            monkeypatch.setattr(store, "_read_payload_file", fail)
+        if strict or fault == "programming":
+            with pytest.raises(expected) as caught:
+                _resolve_field(journal, ref)
+            if fault != "missing":
+                assert str(caught.value) == str(error)
+            return
+        content, detail = _resolve_field(journal, ref)
+        assert content is None and detail is not None and "payload_read_failed" in detail
 
     def test_decode_failure_returns_error(self, tmp_path: Path) -> None:
-        journal = _make_journal(
-            tmp_path,
-            include_payloads=True,
-            payload_base_path=str(tmp_path / "payloads"),
-        )
-        journal._payload_store = _PayloadStoreDouble(content=b"\x80\x81\x82")  # Invalid UTF-8
-
-        content, error = _resolve_field(journal, "some-ref")
-        assert content is None
-        assert error is not None
-        assert "payload_decode_failed" in error
+        journal = _make_journal(tmp_path, include_payloads=True, payload_base_path=str(tmp_path / "payloads"))
+        assert journal._payload_store is not None
+        content, error = _resolve_field(journal, journal._payload_store.store(b"\x80\x81\x82"))
+        assert content is None and error is not None and "payload_decode_failed" in error
 
 
 class TestEnrichWithPayloads:
@@ -1037,6 +895,7 @@ class TestPayloadEnrichmentProductionPath:
                 lease_seconds=300,
             )
             state = factory.execution.begin_node_state(token.token_id, "llm", 1, data, member_token=leader.membership)
+            before = owner_uses(db, "RUN", store.run_id)
             call = factory.execution.record_call(
                 state_id=state.state_id,
                 call_index=0,
@@ -1047,6 +906,11 @@ class TestPayloadEnrichmentProductionPath:
                 member_token=leader.membership,
                 work_item=item,
             )
+            roles = [
+                PayloadAssociation("request_ref", stable_hash({"model": "gpt-4", "prompt": "Hi"}), False),
+                PayloadAssociation("response_ref", stable_hash({"content": "Hello!"}), False),
+            ]
+            assert owner_uses(db, "RUN", store.run_id) == before | expected_sites(store, "calls", call.call_id, roles)
 
         records = [json.loads(line) for line in journal_path.read_text(encoding="utf-8").splitlines()]
         call_updates = [record for record in records if record["statement"].lstrip().upper().startswith("UPDATE CALLS SET")]

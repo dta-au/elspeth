@@ -12,7 +12,6 @@ an acceptable answer for any output.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +27,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from tests.fixtures.base_classes import _TestSchema, as_sink, as_source, as_transform
 from tests.fixtures.pipeline import build_linear_pipeline
 from tests.fixtures.plugins import CollectSink, PassTransform
+from tests.fixtures.public_purge import assert_refused
 from tests.fixtures.retention import RetentionLandscape, enrolled_landscape
 
 
@@ -153,14 +153,7 @@ class TestLineageCompleteness:
 
 
 class TestLineageAfterRetention:
-    """Tests for lineage availability after payload retention purge."""
-
-    def test_lineage_hashes_survive_payload_purge(self, deployment: RetentionLandscape) -> None:
-        """Run 1 row, purge payloads, verify hash remains but payload is gone.
-
-        ELSPETH design: Hashes survive payload deletion -- integrity is
-        always verifiable even after payloads are purged.
-        """
+    def test_lineage_survives_refusal_and_then_file_loss(self, deployment: RetentionLandscape) -> None:
         source_data = [{"id": "row_1", "value": 100}]
         run_id, factory, _sink = _run_pipeline(deployment, source_data, transforms=[PassTransform()])
         rows = factory.query.get_rows(run_id)
@@ -174,18 +167,13 @@ class TestLineageAfterRetention:
         before = factory.query.get_row_data(row.row_id)
         assert before.state == RowDataState.AVAILABLE
 
-        deployment.age(run_id, timedelta(days=2))
-        preview = deployment.preview(1)
-        assert (run_id, row.source_data_ref) in {(item.holder.holder_id, item.sha256) for item in preview.retirements}
-        assert deployment.store.exists(row.source_data_ref)
-        result = deployment.purge(1)
-        assert result.complete
-        assert result.physical_removals > 0
-        assert not deployment.store.exists(row.source_data_ref)
-
-        # Payload should now be purged, but hash remains
+        for mode in ("--dry-run", "--yes"):
+            assert_refused(["purge", mode])
+            assert factory.query.get_row_data(row.row_id) == before
+            assert deployment.store.exists(row.source_data_ref)
+        deployment.damage_file(row.source_data_ref)
         after = factory.query.get_row_data(row.row_id)
-        assert after.state == RowDataState.PURGED
+        assert after.state == RowDataState.MISSING and after.data is None
 
         lineage = factory.query.explain_row(run_id, row.row_id)
         assert lineage is not None

@@ -13,13 +13,16 @@ from elspeth.core.landscape import LandscapeDB
 from elspeth.core.payload_ledger.provisioning import preflight_payload_root
 from elspeth.core.payload_ledger.runtime import RunPayloadContext
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from examples.prepare_payloads import register_inputs
+
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE_DIR = ROOT / "examples" / "blob_transforms"
 INPUT_DIR = EXAMPLE_DIR / "input"
 
 
 def prepare(kind: str, files: tuple[str, ...], cli: str | None) -> None:
-    """Hold the inputs until the consumer has acquired its own verified references."""
+    """Register the inputs before handing the manifest to the CLI."""
     stem = "offline" if kind == "csv" else f"{kind}_blob"
     root = EXAMPLE_DIR / "runs" / "payloads" / stem
     url = f"sqlite:///{EXAMPLE_DIR / 'runs' / (stem + '_audit.db')}"
@@ -41,22 +44,20 @@ def prepare(kind: str, files: tuple[str, ...], cli: str | None) -> None:
                     "manifest_index": index,
                     "source_name": path.stem,
                     "source_url": path.as_posix() if kind == "csv" else path.relative_to(ROOT).as_posix(),
-                    "blob_ref": stage.store.store(path.read_bytes()),
+                    "blob_ref": stage.store.store_as(path.read_bytes(), field_name=name, critical=True),
                 }
                 if kind == "json":
                     row["blob_content_type"] = "application/json"
                 writer.writerow(row)
+        register_inputs(stage, example=EXAMPLE_DIR.name)
         sys.stdout.write(f"Wrote {manifest.relative_to(ROOT)} ({len(files)} blobs)\n")
         sys.stdout.flush()
 
-        # A manual preparation leaves the normal direct staging lease in place.
-        # The launcher can release it immediately after successful consumption.
-        if cli is not None:
-            settings = EXAMPLE_DIR / f"settings_expand_{kind}_blobs.yaml"
-            result = subprocess.run([cli, "run", "--settings", str(settings), "--execute"], cwd=ROOT, check=False)
-            if result.returncode:
-                raise SystemExit(result.returncode)
-            stage.retire_staging()
+    if cli is not None:
+        settings = EXAMPLE_DIR / f"settings_expand_{kind}_blobs.yaml"
+        result = subprocess.run([cli, "run", "--settings", str(settings), "--execute"], cwd=ROOT, check=False)
+        if result.returncode:
+            raise SystemExit(result.returncode)
 
 
 def main() -> None:

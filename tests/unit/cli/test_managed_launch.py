@@ -127,6 +127,21 @@ def test_launch_refuses_missing_component_without_recreating_it(enrolled: Activa
     assert not component.exists()
 
 
+@pytest.mark.parametrize("command", ["purge", "reconcile-payloads"])
+def test_refusal_precedes_launch_and_journal(enrolled: ActivationTarget, command: str) -> None:
+    from elspeth.core.landscape.journal import LandscapeJournal
+    from tests.fixtures.public_purge import assert_refused, tree_listing
+
+    root = enrolled.record_path.parent.parent
+    before = tree_listing(root)
+    with (
+        patch.object(ActivationTarget, "launch", side_effect=AssertionError("launch")),
+        patch.object(LandscapeJournal, "_append_payload_locked", side_effect=AssertionError("journal")),
+    ):
+        assert_refused(["--managed", command, "--settings", "absent.yaml"])
+    assert tree_listing(root) == before
+
+
 def test_bare_app_factory_cannot_enter_a_managed_deployment(target: ActivationTarget) -> None:
     from elspeth.web.app import create_app
 

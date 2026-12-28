@@ -1,20 +1,14 @@
 """Call publication on a disposable PostgreSQL database."""
 
-from collections.abc import Iterator
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import create_engine, make_url
-from tests.helpers.postgres_target import postgres_test_target
+from tests.fixtures import payload_postgres
 from tests.unit.core.landscape.test_call_payload_publication import CallPublicationCases
 
+postgres_url = payload_postgres.postgres_url
 pytestmark = pytest.mark.testcontainer
-
-
-@pytest.fixture(scope="module")
-def postgres_url() -> Iterator[str]:
-    with postgres_test_target(driver="psycopg") as url:
-        yield url
 
 
 @pytest.fixture

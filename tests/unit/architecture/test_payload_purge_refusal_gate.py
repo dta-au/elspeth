@@ -30,7 +30,7 @@ PACKAGE_ROOT = SRC_ROOT / "elspeth"
 CLI = PACKAGE_ROOT / "cli.py"
 RETENTION_PACKAGE = "elspeth.core.retention"
 
-# Production deletes payloads through ledger effects. No direct store.delete is admitted.
+# Retain unrelated deletion routes only.
 EXPECTED_DELETE_SITES: Counter[tuple[str, str, str]] = Counter(
     {
         ("elspeth/composer_mcp/server.py", "_dispatch_session_tool", "manager"): 1,
@@ -66,21 +66,7 @@ _ENTRY_NAMES = frozenset(
         "leftover_summary",
     }
 )
-_EXPECTED_REFERENCES = Counter(
-    {
-        ("core/payload_ledger/executor.py", "<module>", "define execute_purge_pass"): 1,
-        ("core/payload_ledger/executor.py", "<module>", "define execute_purge_batch"): 1,
-        ("core/payload_ledger/discovery.py", "<module>", "define preview_purge"): 1,
-        ("core/payload_ledger/executor.py", "<module>", "define execute_reconcile_batch"): 1,
-        ("core/payload_ledger/reconciliation.py", "<module>", "define ReconciliationScan"): 1,
-        ("core/payload_ledger/reconciliation.py", "ReconciliationScan.step", "executor.execute_reconcile_batch"): 1,
-        ("core/payload_ledger/leftovers.py", "<module>", "define LeftoverSweep"): 1,
-        ("core/payload_ledger/leftovers.py", "<module>", "define run_sweep"): 1,
-        ("core/payload_ledger/leftovers.py", "run_sweep", "LeftoverSweep"): 1,
-        ("core/payload_ledger/leftovers.py", "LeftoverSweep._batch", "executor.execute_reconcile_batch"): 1,
-        ("core/payload_ledger/leftovers.py", "LeftoverSweep.settle", "executor.execute_reconcile_batch"): 1,
-    }
-)
+_EXPECTED_REFERENCES: Counter[Reference] = Counter()
 
 
 def _retention(name: str) -> bool:
@@ -333,7 +319,7 @@ def test_no_production_callers_reach_ledger_maintenance_from_outside_the_ledger(
     )
 
 
-def test_ledger_effects_replace_all_direct_store_deletes() -> None:
+def test_payload_removal_is_absent() -> None:
     """Pin the static deletion and payload inventory, without claiming dynamic dispatch coverage."""
     found: Counter[tuple[str, str, str]] = Counter()
     scanned: set[str] = set()
@@ -343,7 +329,7 @@ def test_ledger_effects_replace_all_direct_store_deletes() -> None:
     assert len(scanned) > 500, f"the gate scanned only {len(scanned)} modules; it is not measuring the tree"
     assert not EXPECTED_SITES.keys() - scanned, f"Missing payload inventory modules: {EXPECTED_SITES.keys() - scanned}"
     assert found == EXPECTED_DELETE_SITES, (
-        "Review changes to .delete sites. Payload removal belongs to the ledger. "
+        "Review changes to .delete sites. No payload removal is permitted. "
         f"Added {dict(found - EXPECTED_DELETE_SITES)}, removed {dict(EXPECTED_DELETE_SITES - found)}"
     )
 
@@ -512,14 +498,10 @@ def test_payload_inventory_plant(path: str, source: str, kind: str, expression: 
             "for_claim(store, member_token=member_token, work_item=work_item)\n                if work_item is not None",
             "for_claim(store, member_token=member_token, work_item=other)\n                if work_item is not None",
         ),
-        ("core/payload_ledger/effects.py", "os.unlink(key, dir_fd=shard_fd)", "os.unlink(key, dir_fd=root_fd)"),
-        ("core/payload_ledger/effects.py", "os.unlink(name, dir_fd=shard_fd)", "os.unlink(key, dir_fd=shard_fd)"),
-        ("core/payload_ledger/effects.py", "os.unlink(expected.name, dir_fd=shard_fd)", "os.unlink(expected.name, dir_fd=root_fd)"),
-        (
-            "core/payload_ledger/effects.py",
-            "self._confirm_active(self._scope, permit, for_dispatch=True)",
-            "self._confirm_active(self._scope, permit, for_dispatch=False)",
-        ),
+        ("core/payload_ledger/admission.py", "write_uses_on(conn, facts)", "write_uses_on(other, facts)"),
+        ("core/payload_ledger/grants.py", "write_uses_on(conn, expected)", "write_uses_on(other, expected)"),
+        ("core/payload_ledger/plugin_access.py", "declared=declared, row_ids=self._row_ids", "declared=True, row_ids=self._row_ids"),
+        ("core/payload_ledger/inspection.py", "run_id=self.run_id", "run_id=other"),
         ("core/payload_ledger/files.py", "src_dir_fd=shard_fd, dst_dir_fd=shard_fd", "src_dir_fd=shard_fd, dst_dir_fd=root_fd"),
         ("web/app.py", "provision_share_root(db, parent)", "provision_share_root(db, other)"),
         ("web/app.py", "grants=share_grants,", "grants=other.share_grants,"),
@@ -582,9 +564,9 @@ def test_payload_operand_change(path: str, before: str, after: str) -> None:
             "route",
             "for_claim(store, member_token=member_token, work_item=work_item)",
         ),
-        ("core/payload_ledger/effects.py", "PayloadIssuer.dispatch", "filesystem", "os.unlink(key, dir_fd=shard_fd)"),
-        ("core/payload_ledger/effects.py", "cleanup_temp", "filesystem", "os.unlink(name, dir_fd=shard_fd)"),
-        ("core/payload_ledger/effects.py", "cleanup_orphan_temp", "filesystem", "os.unlink(expected.name, dir_fd=shard_fd)"),
+        ("core/payload_ledger/admission.py", "_check_header", "route", "write_uses_on(conn, facts)"),
+        ("core/payload_ledger/grants.py", "ShareGrants._decide_import", "route", "write_uses_on(conn, expected)"),
+        ("core/payload_ledger/store.py", "LedgerStore.register.save", "route", "write_uses_on(conn, facts)"),
         ("web/readiness.py", "_probe_directory", "filesystem", "tempfile.mkstemp(prefix='.readiness-probe-', dir=directory)"),
         ("cli.py", "abandon", "argument", "ready_binding[1] = settings_config.payload_store"),
         (

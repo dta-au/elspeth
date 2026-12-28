@@ -1,4 +1,4 @@
-"""The managed command must honor the same activation and preview rules on PostgreSQL."""
+"""The managed command must honor the same early refusal rules on PostgreSQL."""
 
 from pathlib import Path
 
@@ -20,6 +20,6 @@ def test_purge_journal_postgres(tmp_path: Path) -> None:
         assert_purge_journal(tmp_path, postgres_url)
 
 
-def test_managed_purge_recovery_postgres(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_managed_purge_recovery_postgres(tmp_path: Path) -> None:
     with postgres_test_target(driver="psycopg") as postgres_url:
-        assert_managed_purge_recovery(postgres_url, tmp_path, monkeypatch)
+        assert_managed_purge_recovery(postgres_url, tmp_path)

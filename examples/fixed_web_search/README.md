@@ -19,7 +19,8 @@ Run the local fixtures with
 HTML list items; the second uses `term` and HTML articles with detail links
 and registration text. The form variant sends ordered URL-encoded POST fields,
 including a repeated `scope` field and a Unicode search value. The multipart
-variant submits ordered text and a content-addressed file part. It also has a
+variant first registers the attachments in a local preparation run with
+status `empty`, then submits ordered text and a content-addressed file part. It also has a
 fourth malformed input row that is routed to the error sink, both live and in
 replay and verify. Each variant asserts three HTTP requests and three output
 rows, including one result, multiple possible results, and no results. Each

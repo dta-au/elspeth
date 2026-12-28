@@ -5189,7 +5189,7 @@ transforms:
         from starlette.requests import Request as StarletteRequest
 
         from elspeth.contracts.freeze import deep_thaw
-        from elspeth.contracts.payload_identity import HolderKey, ImportAcceptance, PayloadHolderKind, ShareGrant
+        from elspeth.contracts.payload_identity import ImportAcceptance, ShareGrant
         from elspeth.web.sessions.protocol import SessionNotFoundError
         from elspeth.web.sessions.routes.composer.state import (
             ImportStateYamlRequest,
@@ -5237,7 +5237,7 @@ transforms:
         now = datetime.now(UTC)
         grant = ShareGrant(
             "shares",
-            HolderKey(PayloadHolderKind.SHARE, "share", 1),
+            "share",
             "import",
             hashlib.sha256(snapshot).hexdigest(),
             now + timedelta(hours=1),
@@ -5248,7 +5248,7 @@ transforms:
             app.state.session_engine, private_file_limit=app.state.settings.max_blob_storage_per_session_bytes
         )
         imports.prepare(PreparedImport(manifest, snapshot, (content,)))
-        receipt = ImportAcceptance(manifest.import_id, manifest.import_id, str(manifest.destination_id), manifest.manifest_hash, now)
+        receipt = ImportAcceptance(manifest.import_id, grant.grant_id, str(manifest.destination_id), manifest.manifest_hash, now)
         accepted = imports.accept(manifest, receipt)
         session = await service.create_session("alice", "Copy of Tom's pipeline", "local", shared_import=accepted)
         with pytest.raises(SessionNotFoundError):

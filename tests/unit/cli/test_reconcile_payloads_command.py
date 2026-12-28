@@ -9,9 +9,7 @@ from uuid import uuid4
 
 from elspeth.contracts import ReproducibilityGrade
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.payload_ledger import leftovers
-from tests.fixtures.public_purge import PublicPurgeDeployment, enrolled_deployment
-from tests.unit.cli.test_purge_command import _database_rows, assert_refused, tree_listing
+from tests.fixtures.public_purge import PublicPurgeDeployment, _database_rows, assert_refused, enrolled_deployment, tree_listing
 
 _LEFT = b"written by a run that stopped before recording it"
 _KEPT = b"recorded by a finished run"
@@ -44,7 +42,14 @@ def assert_managed_reconcile(tmp_path: Path, landscape_url: str) -> None:
         note.write_text("operator note")
 
     rows = _rows(case)
-    for args in ((), ("--delete",), ("--delete", "--yes"), ("--delete", "--yes", "--database-is-current")):
+    for args in (
+        (),
+        ("--report",),
+        ("--min-age-hours", "1"),
+        ("--delete",),
+        ("--delete", "--yes"),
+        ("--delete", "--yes", "--database-is-current"),
+    ):
         tree = tree_listing(tmp_path)
         assert_refused(_command(case, *args), case.env)
         assert tree_listing(tmp_path) == tree
@@ -78,7 +83,7 @@ def test_refusal_precedes_folder_checks_and_sweep(tmp_path: Path) -> None:
         key = case.store.store(_LEFT)
         file = case.binding.root / key[:2] / key
     file.parent.chmod(0o770)
-    with patch.object(leftovers, "LeftoverSweep", side_effect=AssertionError("sweep")):
+    with patch("os.scandir", side_effect=AssertionError("sweep")):
         for args in ((), ("--delete", "--yes")):
             assert_refused(_command(case, *args), case.env)
     assert file.read_bytes() == _LEFT

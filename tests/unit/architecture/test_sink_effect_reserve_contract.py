@@ -183,13 +183,14 @@ def test_sink_receipt_refuses_replaced_or_misrouted_header_binder(
         ),
         ("effect.state is not SinkEffectState.FINALIZED or not durable_members", "not durable_members"),
         ("len(token_ids) != len(durable_members) or", "False or"),
+        ("[member.ordinal for member in durable_members] != list(range(len(durable_members)))", "False"),
         (
             'if compute_pipeline_membership_hash(members) != effect.membership_or_manifest_hash:\n            raise LandscapeRecordError("sink routing context does not bind the original effect membership")',
             'if False:\n            raise LandscapeRecordError("sink routing context does not bind the original effect membership")',
         ),
         ("hydrated = self._hydrate_member(durable)", "foreign(self._factory)\n                hydrated = self._hydrate_member(durable)"),
     ),
-    ids=("foreign-reserve", "foreign-fence", "nonfinalized", "duplicate-members", "membership-hash", "factory-escape"),
+    ids=("foreign-reserve", "foreign-fence", "nonfinalized", "duplicate-members", "sparse-ordinals", "membership-hash", "factory-escape"),
 )
 def test_sink_receipt_refuses_changed_authority_or_membership(sink_units: tuple[fencing.SourceUnit, ...], before: str, after: str) -> None:
     changed = _changed_unit(sink_units, COORDINATOR, before, after)
@@ -342,3 +343,32 @@ def test_common_origin_proof_allows_unchanged_read_helper_imports(sink_units: tu
     )
     failures = fencing._reserve_selected_origin_effect_failures((*sink_units, sibling), receipt["read_dependency_origins"])
     assert not any(sibling.path in failure for failure in failures), failures
+
+
+def test_wait_checks_heartbeat_and_revalidates_both_sides_of_renewal(sink_units: tuple[fencing.SourceUnit, ...]) -> None:
+    coordinator = next(unit for unit in sink_units if unit.path == COORDINATOR)
+    commit = fencing._reserve_node_at(coordinator, "SinkEffectCoordinator._commit")
+    [wait] = [node for node in commit.body if isinstance(node, ast.FunctionDef) and node.name == "check_wait"]
+    expected = ast.parse("""
+heartbeat.check_and_raise()
+if acquired:
+    self._guard_external_effect()
+    heartbeat.refresh_and_check(coordination_token=coordination_token)
+    self._guard_external_effect()
+    return
+now = self._clock.monotonic()
+if next_authority_check is None or now >= next_authority_check:
+    self._guard_external_effect()
+    next_authority_check = now + 1.0
+""")
+    assert isinstance(wait.body[0], ast.Nonlocal)
+    assert [ast.dump(node) for node in wait.body[1:5]] == [ast.dump(node) for node in expected.body]
+    [guard] = [
+        node
+        for node in ast.walk(commit)
+        if isinstance(node, ast.With) and any(ast.unparse(i) == "guard_publication_wait(check_wait)" for i in node.items)
+    ]
+    assert [ast.unparse(stmt) for stmt in guard.body] == ["result = sink.commit_effect(plan, ctx)"]
+    parent = next(fencing._ancestors(guard))
+    assert isinstance(parent, ast.Try)
+    assert ast.unparse(parent.body[-1]) == "heartbeat.refresh_and_check(coordination_token=coordination_token)"
