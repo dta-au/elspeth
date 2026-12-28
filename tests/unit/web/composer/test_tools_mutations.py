@@ -1747,7 +1747,7 @@ class TestUpsertEdge:
         return catalog
 
     def test_adds_edge(self) -> None:
-        state = _empty_state()
+        state = _empty_state().with_source(SourceSpec("csv", "t1", {"schema": {"mode": "observed"}}, "discard"))
         catalog = _mock_catalog()
         result = execute_tool(
             "upsert_edge",
@@ -2307,7 +2307,7 @@ class TestRemoveNode:
 
 class TestRemoveEdge:
     def test_removes_edge(self) -> None:
-        state = _empty_state()
+        state = _empty_state().with_source(SourceSpec("csv", "t1", {"schema": {"mode": "observed"}}, "discard"))
         catalog = _mock_catalog()
         r1 = execute_tool(
             "upsert_edge",
@@ -2321,6 +2321,7 @@ class TestRemoveEdge:
             state,
             catalog,
         )
+        assert r1.success and len(r1.updated_state.edges) == 1
         r2 = execute_tool("remove_edge", {"id": "e1"}, r1.updated_state, catalog)
         assert r2.success is True
         assert len(r2.updated_state.edges) == 0
