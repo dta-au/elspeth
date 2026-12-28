@@ -1800,7 +1800,8 @@ class Determinism(StrEnum):
 
 **Implications:**
 - `DETERMINISTIC`: Safe to replay; verify can recompute and compare.
-  **Not yet met in 0.8.21:** verify reruns the computation and compares calls and source evidence, not every output row.
+  **Not yet met in 0.8.21:** verify reruns the computation and compares calls, source evidence and the rows that
+  reach the outputs. It does not compare the results of the steps in between.
 - `SEEDED`: Capture and replay with same seed
 - `IO_READ`: Capture what was read (inputs/metadata) for replay/verify
 - `IO_WRITE`: Side effects; replay requires care and idempotency. An item-lease
