@@ -1,4 +1,4 @@
-"""Project payload uses and check one owner's evidence with no store access.
+"""Project, persist and verify payload uses on the owner's connection.
 
 Callers supply the durable owner, the reclassified envelope and the decisions
 loaded for one namespace and run. A settled image never acquires a new role.
@@ -6,16 +6,21 @@ loaded for one namespace and run. A settled image never acquires a new role.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set
+from collections.abc import Collection, Iterable, Mapping, Sequence, Set
 from typing import TYPE_CHECKING, Literal, NamedTuple
+
+from sqlalchemy import Connection, func, select, tuple_
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.payload_dependencies import ROW_READ_KINDS, DependencyFailure, DependencyManifest, DependencyRejection
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
+from elspeth.core.landscape.database import WRITE_INTENT_OPTION
+from elspeth.core.landscape.schema import payload_uses_table as uses
+from elspeth.core.landscape.schema import run_attributions_table as attributions
 
 if TYPE_CHECKING:
-    from elspeth.contracts.audit import Token
     from elspeth.contracts.payload_policy import RunPayloadPolicy
     from elspeth.core.payload_ledger.rejections import RefusedReference
 
@@ -32,15 +37,62 @@ class PayloadUse(NamedTuple):
     digest: str
 
 
+def recorded_on(conn: Connection, wanted: Collection[PayloadUse]) -> set[PayloadUse]:
+    return {
+        PayloadUse(*row)
+        for page in bind_budget_chunks(sorted(wanted), binds_per_item=len(PayloadUse._fields))
+        for row in conn.execute(select(uses).where(tuple_(*uses.c).in_(page)))
+    }
+
+
+def write_uses_on(conn: Connection, facts: Iterable[PayloadUse]) -> None:
+    """Write under the caller's fence. Only exact duplicates may be skipped."""
+    options = conn.get_execution_options()
+    if not conn.in_transaction() or conn.invalidated or WRITE_INTENT_OPTION not in options or options[WRITE_INTENT_OPTION] is not True:
+        raise AuditIntegrityError("Payload uses require the owner's write transaction")
+    wanted = set(facts)
+    if not wanted:
+        return
+    if conn.dialect.name == "postgresql":
+        stmt = pg_insert(uses).on_conflict_do_nothing(index_elements=list(uses.primary_key.columns))
+        conn.execute(stmt, [fact._asdict() for fact in sorted(wanted)])
+    else:
+        # BEGIN IMMEDIATE serializes this difference. The SQLite insert
+        # guard also refuses REPLACE on a conflicting owner/site.
+        missing = wanted - recorded_on(conn, wanted)
+        if missing:
+            conn.execute(uses.insert(), [fact._asdict() for fact in sorted(missing)])
+
+
+def sites_on(conn: Connection, *, namespace: str, run_id: str, prefixes: Collection[str]) -> set[PayloadUse]:
+    if any(not is_lower_sha256_hex(prefix) for prefix in prefixes):
+        raise AuditIntegrityError("Invalid payload site prefix")
+    u = uses.c
+    base = select(uses).where(u.namespace == namespace, u.owner_kind == "RUN", u.owner_id == run_id, u.purpose == "CONTENT")
+    return {
+        PayloadUse(*row)
+        for page in bind_budget_chunks(sorted(set(prefixes)))
+        for row in conn.execute(base.where(func.substr(u.site, 1, 64).in_(page)))
+    }
+
+
+def registered_on(conn: Connection, namespace: str, requested: Collection[str], *, run_id: str | None = None) -> frozenset[str]:
+    u = uses.c
+    query = select(u.digest).distinct().where(u.namespace == namespace, u.owner_kind == "RUN", u.purpose == "CONTENT")
+    if run_id is not None:
+        query = query.where(u.owner_id == run_id)
+    return frozenset(d for page in bind_budget_chunks(sorted(requested)) for d in conn.scalars(query.where(u.digest.in_(page))))
+
+
 def membership_uses(
     *,
     namespace: str,
     owner_kind: OwnerKind,
     owner_id: str,
     content: Iterable[str],
-    snapshot: str | None,
-    supplied: Iterable[str],
-    web_run: bool,
+    snapshot: str | None = None,
+    supplied: Iterable[str] = (),
+    web_run: bool = False,
 ) -> tuple[PayloadUse, ...]:
     """Project empty-site facts independently. Supply can precede registration.
 
@@ -128,15 +180,10 @@ def reader_refusal(
     """
     for row_id in row_ids:
         if step is not None and (row_id, digest, step) in decisions:
-            explicit = decisions[row_id, digest, step]
-            if explicit.sha256 != digest or step not in explicit.steps:
-                raise AuditIntegrityError("Step refusal disagrees with its decision key")
-            return explicit
+            return decisions[row_id, digest, step]
         if (row_id, digest) not in decisions:
             continue
         decision = decisions[row_id, digest]
-        if decision.sha256 != digest:
-            raise AuditIntegrityError("Row refusal disagrees with its decision key")
         if step is None or step in decision.steps:
             return decision
         if decision.failure is DependencyFailure.NOT_YET_VISIBLE:
@@ -145,31 +192,6 @@ def reader_refusal(
             continue
         return decision
     return None
-
-
-def inherited_refusals(
-    *,
-    row_id: str,
-    member_rows: Collection[str],
-    manifest: DependencyManifest,
-    decisions: Mapping[tuple[str, ...], RefusedReference],
-) -> dict[str, DependencyFailure]:
-    """Decisions to save under a NEW batch output's row before its first lookup."""
-    manifest.require_row_reads()
-    inherited: dict[str, DependencyFailure] = {}
-    digests = manifest.digests
-    produced = {entry.sha256 for entry in manifest.entries if entry.kind not in ROW_READ_KINDS}
-    for member in sorted(set(member_rows) - {row_id}):
-        for digest in digests:
-            if (row_id, digest) in decisions or (member, digest) not in decisions:
-                continue
-            if digest in produced:
-                raise AuditIntegrityError("Cannot refuse a producer's payload as a row input")
-            decision = decisions[member, digest]
-            if decision.sha256 != digest:
-                raise AuditIntegrityError("Member refusal disagrees with its decision key")
-            inherited[digest] = decision.failure
-    return inherited
 
 
 def settled_dependencies(
@@ -218,88 +240,42 @@ def settled_dependencies(
     return DependencyManifest(tuple(accepted))
 
 
-class CoalesceEffect(NamedTuple):
-    """Fields read from the completed effect independently of its result token."""
-
-    run_id: str
-    coalesce_node_id: str
-    result_token_id: str
-    row_id: str
-    result_join_group_id: str
-    expected_token_data_ref: str
-    parent_set_hash: str
-    effect_hash: str
-
-
-def require_coalesce_effect(*, token: Token, node_id: str, ordered_parent_ids: tuple[str, ...], effect: CoalesceEffect | None) -> None:
-    """Compare a completed effect with its independently loaded result and ordered membership."""
-    if effect is None:
-        raise AuditIntegrityError("Missing completed coalesce effect")
-    if (
-        token.run_id != effect.run_id
-        or effect.coalesce_node_id != node_id
-        or token.token_id != effect.result_token_id
-        or token.row_id != effect.row_id
-        or not effect.result_join_group_id
-        or token.join_group_id != effect.result_join_group_id
-        or token.token_data_ref != effect.expected_token_data_ref
-        or not is_lower_sha256_hex(effect.expected_token_data_ref)
-        or token.step_in_pipeline is None
-        or not ordered_parent_ids
-        or len(set(ordered_parent_ids)) != len(ordered_parent_ids)
-    ):
-        raise AuditIntegrityError("Coalesce effect differs from its result token or parents")
-    expected = stable_hash(
-        {
-            "ordered_parent_ids": ordered_parent_ids,
-            "step_in_pipeline": token.step_in_pipeline,
-            "token_data_ref": token.token_data_ref,
-        }
-    )
-    if effect.parent_set_hash != stable_hash(tuple(sorted(ordered_parent_ids))) or effect.effect_hash != expected:
+def require_coalesce_hashes(member_ids: tuple[str, ...], step: int, digest: str, parent_set_hash: str, effect_hash: str) -> None:
+    """Check the ordered effect and its independent unordered parent identity."""
+    if not member_ids or len(set(member_ids)) != len(member_ids) or type(step) is not int or not is_lower_sha256_hex(digest):
+        raise AuditIntegrityError("Incomplete coalesce parent membership or token identity")
+    expected = stable_hash({"ordered_parent_ids": member_ids, "step_in_pipeline": step, "token_data_ref": digest})
+    if parent_set_hash != stable_hash(tuple(sorted(member_ids))) or effect_hash != expected:
         raise AuditIntegrityError("Coalesce effect has divergent identity hashes")
 
 
 def web_eligible(
-    *,
+    conn: Connection,
     namespace: str,
     policy: RunPayloadPolicy,
-    requested: Collection[str],
     registered: Set[str],
-    verified_supply: Set[str],
     positive_hits: set[tuple[str, str, str, str]],
-    lookup: Callable[[str, str, str, Sequence[str]], Iterable[tuple[PayloadUse, str, str, str]]],
 ) -> frozenset[str]:
-    """Return readable Web digests before file access, using the current Sessions policy.
-
-    Registration is committed CONTENT in this namespace. Only bytes verified
-    by this operation can precede it. Each lookup page returns SUPPLIED uses
-    joined to (run ID, initiating user, provider). Cache only attributed hits.
-    """
+    """Filter committed CONTENT by current Sessions visibility or independently attributed byte supply."""
     user, provider = policy.read_user_id, policy.read_auth_provider_type
     if user is None or provider is None or not namespace:
         raise AuditIntegrityError("Web eligibility requires an attributed user and namespace")
-    wanted = frozenset(requested)
-    if any(not is_lower_sha256_hex(digest) for digest in wanted):
-        raise AuditIntegrityError("Invalid Web payload digest")
-    eligible = wanted.intersection(verified_supply)
-    candidates = wanted.intersection(registered) - eligible
     scope = namespace, user, provider
-    pending = sorted(d for d in candidates if d not in policy.read_content_hashes and (*scope, d) not in positive_hits)
-    found: set[str] = set()
-    for page in bind_budget_chunks(pending):
-        keys = frozenset(page)
-        for use, run_id, initiated_by_user_id, auth_provider_type in lookup(*scope, page):
-            if (
-                use.namespace == namespace
-                and use.owner_kind == "RUN"
-                and use.owner_id == run_id
-                and use.purpose == "SUPPLIED"
-                and use.site == ""
-                and use.digest in keys
-                and initiated_by_user_id == user
-                and auth_provider_type == provider
-            ):
-                found.add(use.digest)
+    pending = sorted(d for d in registered if d not in policy.read_content_hashes and (*scope, d) not in positive_hits)
+    u, a = uses.c, attributions.c
+    query = (
+        select(u.digest)
+        .distinct()
+        .join(attributions, a.run_id == u.owner_id)
+        .where(
+            u.namespace == namespace,
+            u.owner_kind == "RUN",
+            u.purpose == "SUPPLIED",
+            u.site == "",
+            a.initiated_by_user_id == user,
+            a.auth_provider_type == provider,
+        )
+    )
+    found = {d for page in bind_budget_chunks(pending) for d in conn.scalars(query.where(u.digest.in_(page)))}
     positive_hits.update((*scope, digest) for digest in found)
-    return eligible | candidates.difference(pending) | found
+    return frozenset(registered).difference(pending) | found

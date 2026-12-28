@@ -15,6 +15,7 @@ from elspeth.contracts.pending_decision import PendingDecisionKind, pending_deci
 from elspeth.contracts.scheduler import SchedulerEvent, SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.core.landscape.model_loaders import SchedulerEventLoader
 from elspeth.core.landscape.scheduler.events import scheduler_event_id
+from elspeth.core.landscape.scheduler.payloads import _Envelope
 from elspeth.core.landscape.scheduler.pending_routing import validate_pending_routes
 from elspeth.core.landscape.scheduler.pending_transform import validate_pending_transforms
 from elspeth.core.landscape.schema import scheduler_events_table
@@ -44,6 +45,17 @@ def _park_events(conn: Connection, run_id: str, items: Sequence[TokenWorkItem]) 
 
 def _check_park(event: SchedulerEvent, item: TokenWorkItem) -> str | None:
     """Even a purported success must still agree with the original journal."""
+    image = _Envelope(
+        item.run_id,
+        item.token_id,
+        item.row_id,
+        item.node_id,
+        item.step_index,
+        item.row_payload_json,
+        item.attempt,
+        item.on_success_sink,
+        item.pending_sink_name,
+    )
     if (
         event.run_id != item.run_id
         or event.token_id != item.token_id
@@ -51,7 +63,7 @@ def _check_park(event: SchedulerEvent, item: TokenWorkItem) -> str | None:
         or event.to_status is not TokenWorkStatus.PENDING_SINK
         or event.to_attempt != item.attempt
         or type(event.context_json) is not str
-        or event.event_id != scheduler_event_id(event, event.context_json)
+        or event.event_id != scheduler_event_id(event, event.context_json, image.prefix)
     ):
         raise AuditIntegrityError("Original pending sink event differs from its work item or identity")
     try:

@@ -80,7 +80,7 @@ class FilesystemPayloadStore:
         """
         from elspeth.contracts.payload_identity import PayloadBinding
         from elspeth.core.payload_ledger.binding import PayloadBindingError
-        from elspeth.core.payload_ledger.liveness import _verify_identity
+        from elspeth.core.payload_ledger.files import _verify_identity
 
         if not isinstance(binding, PayloadBinding) or not isinstance(binding.root, Path) or not binding.root.is_absolute():
             raise PayloadBindingError("Expected an existing payload root binding")
@@ -267,10 +267,7 @@ class FilesystemPayloadStore:
         content_hash = hashlib.sha256(content).hexdigest()
         path = self._path_for_hash(content_hash)
 
-        # Try to verify existing file first (EAFP, not LBYL).
-        # Using try/read_bytes instead of exists()+read_bytes avoids a TOCTOU
-        # race where a concurrent purge deletes the file between the check and
-        # the read. If the file disappears, we fall through to the write path.
+        # Verify any existing file without a separate existence check.
         dir_fd = self._open_payload_parent(path.parent, create=False)
         if dir_fd is not None:
             try:
@@ -284,7 +281,7 @@ class FilesystemPayloadStore:
                     )
                 return content_hash
             except FileNotFoundError:
-                pass  # File doesn't exist or was purged — fall through to write
+                pass  # No existing file to verify.
             finally:
                 os.close(dir_fd)
 

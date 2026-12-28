@@ -81,6 +81,6 @@ def require_no_active_transaction(engine: Engine) -> None:
         # dialect and pool. Separately constructed engines do not alias.
         if connection.engine.pool is engine.pool and connection.engine.dialect is engine.dialect and _active(connection):
             # The ledger's binding checks import the Landscape database module.
-            from elspeth.core.payload_ledger.liveness import NestedAcquisitionError
+            from elspeth.core.payload_ledger.arbitration import NestedAcquisitionError
 
             raise NestedAcquisitionError("payload admission inside a Landscape transaction")

@@ -52,7 +52,6 @@ from elspeth.contracts.enums import (
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, pop_fork_frame
 from elspeth.contracts.scheduler import GROUP_FAILED_REASON, CollectorGroupAwaitingVerdict, TokenWorkItem, TokenWorkStatus
-from elspeth.core.canonical import stable_hash
 from elspeth.core.index_use import checked_only
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.batch_lineage import batch_retry_lineage_ids, recorded_failure_verdict_condition
@@ -95,6 +94,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
     transform_errors_table,
 )
+from elspeth.core.payload_ledger.uses import require_coalesce_hashes
 
 _TOKEN_ID_CHUNK_SIZE = 500
 _FAILURE_CANDIDATE_PAGE_SIZE = 1000
@@ -1886,6 +1886,23 @@ class BarrierRestoreReadModel:
             .order_by(coalesce_effects_table.c.effect_id)
         )
         if not effect_rows:
+            outcomes = token_outcomes_table.c
+            for offset in range(0, len(blocked_token_ids), _TOKEN_ID_CHUNK_SIZE):
+                chunk = blocked_token_ids[offset : offset + _TOKEN_ID_CHUNK_SIZE]
+                if (
+                    self._ops.execute_fetchone(
+                        select(outcomes.token_id)
+                        .where(
+                            outcomes.run_id == run_id,
+                            outcomes.token_id.in_(chunk),
+                            outcomes.completed == 1,
+                            outcomes.path == TerminalPath.COALESCED.value,
+                        )
+                        .limit(1)
+                    )
+                    is not None
+                ):
+                    raise AuditIntegrityError("Coalesced parent lacks a completed effect receipt")
             return None
         if len(effect_rows) != 1:
             raise AuditIntegrityError(f"Coalesce residual {coalesce_name!r}/{group_id!r} has {len(effect_rows)} completed effect receipts")
@@ -1957,22 +1974,15 @@ class BarrierRestoreReadModel:
         if (
             token is None
             or token.row_id != effect.row_id
+            or not token.join_group_id
             or token.join_group_id != effect.result_join_group_id
             or token.token_data_ref != effect.expected_token_data_ref
+            or token.step_in_pipeline != effect.step_in_pipeline
             or type(token.token_data_ref) is not str
             or type(token.step_in_pipeline) is not int
         ):
             raise AuditIntegrityError(f"Coalesce residual effect {effect.effect_id!r} has divergent result-token identity")
-        expected_parent_set_hash = stable_hash(tuple(sorted(member_ids)))
-        expected_effect_hash = stable_hash(
-            {
-                "ordered_parent_ids": member_ids,
-                "step_in_pipeline": token.step_in_pipeline,
-                "token_data_ref": token.token_data_ref,
-            }
-        )
-        if effect.parent_set_hash != expected_parent_set_hash or effect.effect_hash != expected_effect_hash:
-            raise AuditIntegrityError(f"Coalesce residual effect {effect.effect_id!r} has divergent identity hashes")
+        require_coalesce_hashes(member_ids, token.step_in_pipeline, token.token_data_ref, effect.parent_set_hash, effect.effect_hash)
         has_result_outcome = self._ops.execute_fetchone(
             select(token_outcomes_table.c.outcome_id)
             .where(token_outcomes_table.c.run_id == run_id)

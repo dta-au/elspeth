@@ -8,119 +8,20 @@ resumed run all find the same one.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Collection, Mapping, Set
 from dataclasses import dataclass
-from functools import partial
-from time import monotonic
 
 from sqlalchemy import Connection, select
 
 from elspeth.contracts.errors import AuditIntegrityError, PayloadNotYetVisibleError
-from elspeth.contracts.payload_dependencies import DependencyFailure, DependencyManifest, DependencyRejection
-from elspeth.contracts.payload_identity import HolderKey, _check_digest, _validate_id
-from elspeth.contracts.payload_policy import OperationDeadline
+from elspeth.contracts.payload_dependencies import ROW_READ_KINDS, DependencyFailure, DependencyKind, DependencyRejection
+from elspeth.contracts.payload_identity import _check_digest, _validate_id
 from elspeth.contracts.payload_store import PayloadNotFoundError
-from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
-from elspeth.core.landscape.journal import defer_journal_delivery
-from elspeth.core.landscape.schema import PayloadAuditEventKind
-from elspeth.core.landscape.schema import payload_audit_events_table as events
-from elspeth.core.payload_ledger.arbitration import _transaction
-from elspeth.core.payload_ledger.discrepancy import _Event, _insert_event_on
-from elspeth.core.payload_ledger.durability import durable_phase
+from elspeth.core.landscape.schema import payload_refusals_table as refusals
 from elspeth.core.payload_ledger.store import LedgerStore
-
-
-def _matches_on(conn: Connection, *, namespace: str, event_id: str, expected: _Event) -> bool:
-    row = conn.execute(select(events).where(events.c.event_id == event_id)).one_or_none()
-    if row is None:
-        return False
-    if (
-        row.namespace != namespace
-        or row.event_kind != expected.kind
-        or row.sha256 != expected.sha256
-        or row.operation_id != expected.operation_id
-        or row.actor_id != expected.actor_id
-        or row.evidence_json != expected.evidence_json
-    ):
-        raise AuditIntegrityError("Payload dependency refusal differs from the earlier decision")
-    return True
-
-
-def record_rejection(
-    ledger: LedgerStore,
-    manifest: DependencyManifest,
-    *,
-    owner_table: str,
-    owner_key: str,
-    envelope_sha256: str,
-) -> None:
-    """Commit an idempotent refusal under the caller's current worker fence.
-
-    The digest identifies the rejected envelope. It neither identifies a
-    missing child nor grants permission to store or read any of its bytes.
-    Only the configured consumer's coordinates and typed reasons are retained.
-    """
-    if not ledger.authority.active_run or not manifest.rejections:
-        raise AuditIntegrityError("Expected a rejected dependency manifest for an active run")
-    _check_digest(envelope_sha256)
-    _validate_id(owner_table, 64)
-    _validate_id(owner_key, 128)
-    holder = ledger.authority.holder
-    namespace = ledger.binding.namespace
-    identity = (namespace, holder.holder_id, str(holder.generation), owner_table, owner_key, envelope_sha256)
-    operation_id = f"reject:{stable_hash(identity)}"
-    actor = ledger.authority.worker_id
-    event_id = stable_hash((operation_id, actor))
-    evidence = canonical_json(
-        {
-            "action": "payload_dependency_rejected",
-            "run_id": holder.holder_id,
-            "generation": str(holder.generation),
-            "owner_table": owner_table,
-            "owner_key": owner_key,
-            "rejections": [
-                {
-                    "node_id": rejection.node_id,
-                    "field": rejection.field,
-                    "kind": rejection.kind.value,
-                    "failure": rejection.failure.value,
-                    "index": rejection.index,
-                    "limit": rejection.limit,
-                }
-                for rejection in manifest.rejections
-            ],
-        }
-    )
-    event = _Event(envelope_sha256, PayloadAuditEventKind.DECISION, operation_id, actor, evidence)
-    with defer_journal_delivery(ledger.db.engine):
-        _save_rejection(ledger, _deadline(ledger), event_id, event)
-
-
-def _deadline(ledger: LedgerStore) -> OperationDeadline:
-    return OperationDeadline(monotonic() + ledger.limits.statement_timeout_ms / 1000)
-
-
-# Like every step of the ledger, the two saves below are repeated in a new
-# transaction after a wait that came before their COMMIT.
-def _save_rejection(ledger: LedgerStore, deadline: OperationDeadline, event_id: str, event: _Event) -> None:
-    def save(conn: Connection) -> None:
-        ledger._authorize(conn)
-        if not _matches_on(conn, namespace=ledger.binding.namespace, event_id=event_id, expected=event):
-            _insert_event_on(conn, ledger.binding, event_id, event)
-
-    def saved(conn: Connection, _done: None) -> bool:
-        return _matches_on(conn, namespace=ledger.binding.namespace, event_id=event_id, expected=event)
-
-    durable_phase(
-        ledger.db,
-        deadline,
-        "settle",
-        transaction=partial(_transaction, ledger.db, ledger.limits, deadline),
-        body=save,
-        confirm=saved,
-    )
-
+from elspeth.core.payload_ledger.uses import reader_refusal, refusal_key
 
 _REFUSED = "payload_reference_refused"
 
@@ -146,38 +47,66 @@ class RefusedReference:
         return PayloadNotFoundError(self.sha256)
 
 
-def _refused_reference(sha256: str, evidence_json: str) -> RefusedReference:
-    evidence = json.loads(evidence_json)
-    if evidence["action"] != _REFUSED or evidence["failure"] not in _REFUSED_DIGEST:
-        raise AuditIntegrityError("Payload reference refusal carries another decision")
-    fields = tuple(sorted({reference["field"] for reference in evidence["references"]}))
-    steps = tuple(sorted({reference["node_id"] for reference in evidence["references"]}))
+def _load_on(conn: Connection, namespace: str, run_id: str, keys: Collection[str]) -> dict[str, tuple[str, str | None, str, str]]:
+    f = refusals.c
+    query = select(refusals).where(f.namespace == namespace, f.run_id == run_id)
+    return {
+        row.decision_key: (row.row_id, row.digest, row.worker_id, row.evidence_json)
+        for page in bind_budget_chunks(sorted(keys))
+        for row in conn.execute(query.where(f.decision_key.in_(page)))
+    }
+
+
+def _decode(key: str, row_id: str, digest: str | None, actor: str, encoded: str) -> RefusedReference | None:
+    evidence = json.loads(encoded)
+    if set(evidence) != {"action", "step", "owner_table", "owner_key", "envelope_sha256", "failure", "references"} or any(
+        set(ref) != {"node_id", "field", "kind", "index", "limit"} for ref in evidence["references"]
+    ):
+        raise AuditIntegrityError("Unexpected payload refusal fields")
+    _validate_id(row_id, 64)
+    _validate_id(actor, 128)
+    _validate_id(evidence["owner_table"], 64)
+    _validate_id(evidence["owner_key"], 128)
+    _check_digest(evidence["envelope_sha256"])
+    if evidence["action"] != _REFUSED or canonical_json(evidence) != encoded:
+        raise AuditIntegrityError("Payload refusal has invalid evidence")
+    failure = DependencyFailure(evidence["failure"])
+    step = evidence["step"]
+    refs = tuple(
+        DependencyRejection(r["node_id"], r["field"], DependencyKind(r["kind"]), failure, r["index"], r["limit"])
+        for r in evidence["references"]
+    )
+    if not refs or any(r.kind not in ROW_READ_KINDS for r in refs):
+        raise AuditIntegrityError("Only row inputs can be refused")
+    if digest is None:
+        if len(refs) != 1 or step is not None or key != refusal_key(row_id=row_id, reference=refs[0]):
+            raise AuditIntegrityError("Malformed input refusal differs from its key")
+        return None
+    if (
+        failure.value not in _REFUSED_DIGEST
+        or key != refusal_key(row_id=row_id, reference=digest, step=step)
+        or (step is not None and (failure is not DependencyFailure.NOT_YET_VISIBLE or any(r.node_id != step for r in refs)))
+    ):
+        raise AuditIntegrityError("Payload refusal differs from its row, digest or step")
     return RefusedReference(
-        sha256, DependencyFailure(evidence["failure"]), fields, steps, evidence["owner_table"] == "aggregation_result_outputs"
+        digest,
+        failure,
+        tuple(sorted({r.field for r in refs})),
+        tuple(sorted({r.node_id for r in refs})),
+        evidence["owner_table"] == "aggregation_result_outputs",
     )
 
 
-def _refused_digest_event(namespace: str, holder: HolderKey, reference: tuple[str, ...]) -> str:
-    return stable_hash((_REFUSED, namespace, holder.holder_id, str(holder.generation), *reference))
-
-
 def refused_references_on(
-    conn: Connection, *, namespace: str, holder: HolderKey, references: Collection[tuple[str, ...]]
+    conn: Connection, *, namespace: str, run_id: str, references: Collection[tuple[str, ...]]
 ) -> dict[tuple[str, ...], RefusedReference]:
-    """Return the decision for each (row ID, digest) that this RUN has refused, or for each (row ID, digest, step) named later."""
-    expected = {_refused_digest_event(namespace, holder, reference): reference for reference in references}
-    found: dict[tuple[str, ...], RefusedReference] = {}
-    for chunk in bind_budget_chunks(tuple(expected)):
-        rows = conn.execute(
-            select(events.c.event_id, events.c.namespace, events.c.sha256, events.c.event_kind, events.c.evidence_json).where(
-                events.c.event_id.in_(chunk)
-            )
-        )
-        for row in rows:
-            reference = expected[row.event_id]
-            if row.namespace != namespace or row.sha256 != reference[1] or row.event_kind != PayloadAuditEventKind.DECISION:
-                raise AuditIntegrityError("Payload reference refusal differs from its row and digest")
-            found[reference] = _refused_reference(reference[1], row.evidence_json)
+    expected = {refusal_key(row_id=ref[0], reference=ref[1], step=ref[2] if len(ref) == 3 else None): ref for ref in references}
+    found = {}
+    for key, record in _load_on(conn, namespace, run_id, expected).items():
+        decision = _decode(key, *record)
+        if decision is None or record[:2] != expected[key][:2]:
+            raise AuditIntegrityError("Missing digest in row decision")
+        found[expected[key]] = decision
     return found
 
 
@@ -185,11 +114,11 @@ def refusal_for_step_on(
     conn: Connection,
     *,
     namespace: str,
-    holder: HolderKey,
+    run_id: str,
     row_ids: tuple[str, ...],
     sha256: str,
     step: str | None,
-    accepted_before_batch: Callable[[str, str], bool] | None = None,
+    accepted_before_batch: Set[tuple[str, str, str]] = frozenset(),
 ) -> RefusedReference | None:
     """Return the refusal that one step gets when it reads a digest for these rows.
 
@@ -200,34 +129,8 @@ def refusal_for_step_on(
     """
     named = () if step is None else ((row_id, sha256, step) for row_id in row_ids)
     references = [*((row_id, sha256) for row_id in row_ids), *named]
-    found = refused_references_on(conn, namespace=namespace, holder=holder, references=references)
-    for row_id in row_ids:
-        if step is not None and (row_id, sha256, step) in found:
-            return found[row_id, sha256, step]
-        if (row_id, sha256) in found:
-            decision = found[row_id, sha256]
-            if step is None or step in decision.steps:
-                return decision
-            if decision.failure is DependencyFailure.NOT_YET_VISIBLE:
-                continue
-            # A batch may pass a sibling's refusal to a row whose own
-            # earlier reader had already accepted this digest.
-            if decision.batch_output and accepted_before_batch is not None and accepted_before_batch(row_id, step):
-                continue
-            return decision
-    return None
-
-
-def _present_on(conn: Connection, event_ids: Iterable[str]) -> frozenset[str]:
-    return frozenset(
-        event_id
-        for chunk in bind_budget_chunks(tuple(event_ids))
-        for event_id in conn.scalars(select(events.c.event_id).where(events.c.event_id.in_(chunk)))
-    )
-
-
-def _all_present_on(conn: Connection, *, event_ids: frozenset[str]) -> bool:
-    return _present_on(conn, event_ids) == event_ids
+    found = refused_references_on(conn, namespace=namespace, run_id=run_id, references=references)
+    return reader_refusal(row_ids=row_ids, digest=sha256, step=step, decisions=found, accepted_before_batch=accepted_before_batch)
 
 
 def record_refused_references(
@@ -255,16 +158,15 @@ def record_refused_references(
     _validate_id(owner_table, 64)
     _validate_id(owner_key, 128)
     _validate_id(row_id, 64)
-    holder = ledger.authority.holder
-    namespace = ledger.binding.namespace
-    actor = ledger.authority.worker_id
+    namespace, run_id, actor = ledger.binding.namespace, ledger.authority.run_id, ledger.authority.worker_id
+    planned: dict[str, tuple[str, str | None, str, str]] = {}
 
-    def event(event_id: str, sha256: str, failure: DependencyFailure, refused: tuple[DependencyRejection, ...]) -> _Event:
+    def plan(digest: str | None, refused: tuple[DependencyRejection, ...], step: str | None = None) -> None:
+        (failure,) = {r.failure for r in refused}
+        key = refusal_key(row_id=row_id, reference=refused[0] if digest is None else digest, step=step)
         evidence = {
             "action": _REFUSED,
-            "run_id": holder.holder_id,
-            "generation": str(holder.generation),
-            "row_id": row_id,
+            "step": step,
             "owner_table": owner_table,
             "owner_key": owner_key,
             "envelope_sha256": envelope_sha256,
@@ -273,49 +175,41 @@ def record_refused_references(
                 {"node_id": r.node_id, "field": r.field, "kind": r.kind.value, "index": r.index, "limit": r.limit} for r in refused
             ],
         }
-        return _Event(sha256, PayloadAuditEventKind.DECISION, f"refuse:{event_id}", actor, canonical_json(evidence))
+        planned[key] = (row_id, digest, actor, canonical_json(evidence))
+        _decode(key, *planned[key])
 
-    planned: dict[str, _Event] = {}
     for digest, refused in unreadable.items():
-        _check_digest(digest)
-        (failure,) = {r.failure for r in refused}
-        if failure.value not in _REFUSED_DIGEST:
-            raise AuditIntegrityError("Expected a reference that no step can read")
-        event_id = _refused_digest_event(namespace, holder, (row_id, digest))
-        planned[event_id] = event(event_id, digest, failure, refused)
+        plan(digest, refused)
     for digest, refused in further_steps.items():
         for step in dict.fromkeys(r.node_id for r in refused):
-            event_id = _refused_digest_event(namespace, holder, (row_id, digest, step))
-            planned[event_id] = event(event_id, digest, DependencyFailure.NOT_YET_VISIBLE, tuple(r for r in refused if r.node_id == step))
-    for r in malformed:
-        identity = (_REFUSED, namespace, holder.holder_id, str(holder.generation), row_id, r.node_id, r.kind, r.field, r.index, r.failure)
-        event_id = stable_hash(identity)
-        planned[event_id] = event(event_id, envelope_sha256, r.failure, (r,))
-    with ledger.db.read_only_connection() as conn:
-        # A row carries the same malformed value through each of its envelopes.
-        if _all_present_on(conn, event_ids=frozenset(planned)):
-            return
-    with defer_journal_delivery(ledger.db.engine):
-        _save_refused(ledger, _deadline(ledger), planned)
+            plan(digest, tuple(r for r in refused if r.node_id == step), step)
+    for rejection in malformed:
+        plan(None, (rejection,))
 
+    def save(conn: Connection) -> dict[str, tuple[str, str | None, str, str]]:
+        existing = _load_on(conn, namespace, run_id, planned)
+        missing = [
+            {
+                "namespace": namespace,
+                "run_id": run_id,
+                "decision_key": key,
+                "row_id": row_id,
+                "digest": planned[key][1],
+                "worker_id": actor,
+                "evidence_json": planned[key][3],
+            }
+            for key in sorted(planned.keys() - existing.keys())
+        ]
+        if missing:
+            conn.execute(refusals.insert(), missing)
+        winners = _load_on(conn, namespace, run_id, planned)
+        if winners != planned | existing:
+            raise AuditIntegrityError("Payload refusal was not retained")
+        for key, record in winners.items():
+            _decode(key, *record)
+        return winners
 
-def _save_refused(ledger: LedgerStore, deadline: OperationDeadline, planned: Mapping[str, _Event]) -> None:
-    def save(conn: Connection) -> None:
-        # This locks the RUN's holder, so two workers cannot both insert one decision.
-        ledger._authorize(conn)
-        present = _present_on(conn, planned)
-        for event_id, decision in planned.items():
-            if event_id not in present:
-                _insert_event_on(conn, ledger.binding, event_id, decision)
+    def saved(conn: Connection, winners: dict[str, tuple[str, str | None, str, str]]) -> bool:
+        return _load_on(conn, namespace, run_id, planned) == winners
 
-    def saved(conn: Connection, _done: None) -> bool:
-        return _all_present_on(conn, event_ids=frozenset(planned))
-
-    durable_phase(
-        ledger.db,
-        deadline,
-        "settle",
-        transaction=partial(_transaction, ledger.db, ledger.limits, deadline),
-        body=save,
-        confirm=saved,
-    )
+    ledger.settle(save, saved)

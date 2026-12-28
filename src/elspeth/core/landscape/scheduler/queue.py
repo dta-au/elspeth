@@ -46,7 +46,7 @@ if TYPE_CHECKING:
     from elspeth.core.landscape.data_flow_repository import DataFlowRepository
     from elspeth.core.landscape.execution.node_payloads import PreparedRoutingEvent
     from elspeth.core.landscape.execution_repository import ExecutionRepository
-    from elspeth.core.payload_ledger.runtime import RunPayloadPublication
+    from elspeth.core.landscape.scheduler.payloads import PreparedImage
 
 
 class SchedulerQueueRepository:
@@ -142,10 +142,13 @@ class SchedulerQueueRepository:
                 coalesce_node_id=coalesce_node_id,
             )
             inserted = insert_work_item_idempotent(conn, values=values, operation="enqueue READY scheduler work")
+            row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id)).mappings().one()
+            image_hash = self._payloads.publish_on(conn, prepared, work_item=row, replay=not inserted)
             if inserted:
                 self._events.record(
                     conn,
                     event_type=SchedulerEventType.ENQUEUE,
+                    image_hash=image_hash,
                     run_id=run_id,
                     token_id=token_id,
                     work_item_id=work_item_id,
@@ -158,8 +161,6 @@ class SchedulerQueueRepository:
                     to_attempt=attempt,
                     recorded_at=available_at,
                 )
-            row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id)).mappings().one()
-            self._payloads.publish_on(conn, prepared, work_item=row, replay=not inserted)
         return item_from_mapping(row)
 
     def enqueue_ready_claimed(
@@ -282,7 +283,7 @@ class SchedulerQueueRepository:
         self,
         conn: Connection,
         *,
-        prepared_scheduler: RunPayloadPublication | None,
+        prepared_scheduler: PreparedImage | None,
         run_id: str,
         token_id: str,
         row_id: str,
@@ -357,10 +358,13 @@ class SchedulerQueueRepository:
             coalesce_node_id=coalesce_node_id,
         )
         inserted = insert_work_item_idempotent(conn, values=values, operation="enqueue and claim READY scheduler work")
+        row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id)).mappings().one()
+        image_hash = self._payloads.publish_on(conn, prepared_scheduler, work_item=row, replay=not inserted)
         if inserted:
             self._events.record(
                 conn,
                 event_type=SchedulerEventType.ENQUEUE,
+                image_hash=image_hash,
                 run_id=run_id,
                 token_id=token_id,
                 work_item_id=work_item_id,
@@ -373,7 +377,6 @@ class SchedulerQueueRepository:
                 to_attempt=attempt,
                 recorded_at=available_at,
             )
-        row = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == work_item_id)).mappings().one()
         if row["status"] == TokenWorkStatus.READY.value:
             claimed = self._leases.claim_ready_row(
                 conn,
@@ -385,7 +388,6 @@ class SchedulerQueueRepository:
             )
             if claimed is not None:
                 row = claimed
-        self._payloads.publish_on(conn, prepared_scheduler, work_item=row, replay=not inserted)
         return row
 
     def ingest_row_with_initial_claim(
@@ -450,6 +452,7 @@ class SchedulerQueueRepository:
         with leader_payload_preparation(self._engine, coordination_token=coordination_token, verb="ingest_row_with_initial_claim"):
             prepared = data_flow.prepare_source_row(coordination_token=coordination_token, source=source)
             prepared_scheduler = self._payloads.prepare(
+                initial=prepared if data_flow.tokens._payload_store is self._payloads.store else None,
                 run_id=run_id,
                 token_id=source.token_id,
                 row_id=source.row_id,

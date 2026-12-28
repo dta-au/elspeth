@@ -6,7 +6,7 @@ the lock is given back, the run loses its authority, or somebody asks it to
 stop. That includes the start of the run, before its record exists. Once rows
 are read, a stop leaves the lock the time that an ordinary write has, so that
 the finished rows are written if it is released by then. An engine without a
-registered run keeps each caller's own limit: a web request, a purge.
+registered run keeps the caller's own limit, for example on a web request.
 """
 
 from __future__ import annotations

@@ -26,11 +26,7 @@ class IntegrityError(Exception):
 
 
 class PayloadNotFoundError(Exception):
-    """Raised when a payload blob is not found (purged, stale reference).
-
-    This is a normal operational condition — retention policies purge old
-    payloads. Callers decide whether to degrade gracefully or propagate.
-    """
+    """Raised when the requested content cannot be found."""
 
     def __init__(self, content_hash: str) -> None:
         if not content_hash:

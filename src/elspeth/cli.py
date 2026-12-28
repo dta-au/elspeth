@@ -29,7 +29,7 @@ from elspeth.cli_payload import check_live_destination, check_source, open_run_s
 from elspeth.config_loading import load_settings, load_store_settings
 from elspeth.contracts import ExecutionResult, SecretResolutionInput
 from elspeth.contracts.auth import AuthProviderType
-from elspeth.contracts.checkpoint import ResumeCheck, ResumeRefusalCause
+from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.database_url import InvalidDatabaseURL, database_url_location, parse_database_url
 from elspeth.contracts.enums import RunMode, RunStatus
@@ -866,7 +866,6 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
 
     from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
-    from elspeth.core.payload_ledger.inspection import run_is_marked
     from elspeth.engine.orchestrator.run_modes import refuse_nonlive_resume
 
     raw_config = _load_raw_yaml(settings_path)
@@ -901,8 +900,6 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     try:
         try:
             refuse_nonlive_resume(db, run_id)
-            if run_is_marked(db, run_id):
-                raise NonResumableRunError(run_id, "Run payloads were purged. Start a new run.", cause=ResumeRefusalCause.PAYLOADS_PURGED)
         except (ValueError, SQLAlchemyError, SchemaCompatibilityError):
             return  # Corrupt/foreign audit state is classified by resume.
     finally:
@@ -4335,12 +4332,9 @@ def export_resume(
             raise typer.Exit(1)
 
         from elspeth.core.landscape.factory import RecorderFactory
-        from elspeth.core.payload_ledger.inspection import run_is_marked
 
         run = RecorderFactory.read_only(db).run_lifecycle.get_run(run_id)
         refusal = audit_export_resume_refusal(run, run_id)
-        if refusal.can_resume and run_is_marked(db, run_id):
-            refusal = ResumeCheck(False, "Run payloads were purged. Export cannot resume.", ResumeRefusalCause.PAYLOADS_PURGED)
 
         export_info: dict[str, Any] = {
             "run_id": run_id,

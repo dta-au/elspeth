@@ -5,15 +5,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from elspeth.contracts import NodeType, RoutingMode
+from elspeth.contracts import NodeType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.payload_dependencies import DependencyKind, DependencyManifest
-from elspeth.contracts.payload_identity import PayloadAssociation, PayloadRunMode
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.payload_store import EphemeralPayloadStore
-from elspeth.core.canonical import stable_hash
 from elspeth.core.payload_ledger.member import for_claim, for_member
-from elspeth.core.payload_ledger.published import hold_published
-from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
+from elspeth.core.payload_ledger.row_references import Uses, prepare_uses, settle_on
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.uses import site_prefix, site_uses
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection
@@ -23,7 +23,6 @@ if TYPE_CHECKING:
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.scheduler import TokenWorkItem
     from elspeth.core.landscape.database import LandscapeDB
-    from elspeth.core.landscape.journal_payloads import JournalHold
 
 
 def node_writer(
@@ -52,23 +51,21 @@ def node_writer(
     return for_member(store, member_token=member_token)
 
 
-def _routing_identity(run_id: str, event_id: str) -> tuple[str, str]:
-    key = stable_hash((run_id, "routing_events", event_id))
-    return key, f"routing_events:{key}"
-
-
 def hold_routing_reason(store: RunPayloadStore, event: RoutingEvent) -> None:
     """Hold a recorded decision's reason before a later step or a resumed leader reads it."""
     if event.reason_ref is None or event.reason_ref != event.reason_hash:
         raise AuditIntegrityError("Routing event has no exact durable reason")
-    hold_published(
-        store,
-        owner_table="routing_events",
-        owner_key=event.event_id,
-        field_name="reason_ref",
-        ref=event.reason_ref,
-        identities=(_routing_identity(store.run_id, event.event_id),),
+    key = site_prefix(run_id=store.run_id, table="routing_events", durable_key=event.event_id)
+    facts = site_uses(
+        namespace=store.binding.namespace,
+        run_id=store.run_id,
+        prefix=key,
+        direct=(("reason_ref", event.reason_ref),),
+        manifest=DependencyManifest(),
     )
+    with store.db.read_only_connection() as conn:
+        store.require_read_authority_on(conn)
+        settle_on(conn, store, {key: facts}, prior=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,33 +74,27 @@ class RoutingPayload:
 
     store: RunPayloadStore
     node_id: str
-    hold: JournalHold
+    ref: str
+    supplied: Uses
 
     @classmethod
     def acquire(cls, store: RunPayloadStore, *, node_id: str, ref: str, reason: bytes, supplied_ref: bool) -> RoutingPayload:
         DependencyManifest.routing(ref, node_id=node_id, reason_bytes=reason)
-        hold = store.journal_hold(refs=(ref,), supplied=() if supplied_ref else (reason,))
-        if store.retrieve(ref) != reason:
-            raise AuditIntegrityError("Payload store readback did not match the canonical routing reason bytes")
-        return cls(store, node_id, hold)
+        return cls(store, node_id, ref, store.verify((ref,), content=None if supplied_ref else {ref: reason}))
 
-    def publish_on(self, conn: Connection, event: RoutingEvent, *, critical: bool, prior: bool) -> None:
-        """Bind the exact durable event ID, which may differ from a retry's default."""
-        if event.reason_ref is None or event.reason_ref != event.reason_hash:
+    def publish_on(self, conn: Connection, event: RoutingEvent, *, prior: bool) -> None:
+        """Bind the durable event ID, which may differ from a retry's default."""
+        if event.reason_ref != self.ref or event.reason_hash != self.ref:
             raise AuditIntegrityError("Routing event differs from its prepared reason")
-        publication_id, operation_id = _routing_identity(self.store.run_id, event.event_id)
-        prepared = self.store.prepare(
-            (PayloadAssociation("reason_ref", event.reason_ref, critical),),
-            operation_id=operation_id,
-            publication_id=publication_id,
-            owner_table="routing_events",
-            owner_key=event.event_id,
-            hold=self.hold,
+        prefix = site_prefix(run_id=self.store.run_id, table="routing_events", durable_key=event.event_id)
+        facts = site_uses(
+            namespace=self.store.binding.namespace,
+            run_id=self.store.run_id,
+            prefix=prefix,
+            direct=(("reason_ref", self.ref),),
+            manifest=DependencyManifest(),
         )
-        if prior:
-            prepared.require_prior_on(conn)
-        else:
-            prepared.publish_on(conn)
+        settle_on(conn, self.store, {prefix: facts + self.supplied}, prior=prior)
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,17 +110,13 @@ def check_route(
     run_id: str,
     mode: str,
     node_id: str,
-    node_type: str,
-    edge_source: str,
-    edge_label: str,
-) -> bool:
-    """Return criticality from the same source-quarantine route used during replay."""
+) -> None:
     if event.reason_hash is None:
         if event.reason_ref is not None or payload is not None:
             raise AuditIntegrityError("Unexpected payload on a routing event without a reason")
-        return False
+        return
     if mode == PayloadRunMode.AUDIT_ONLY and payload is None:
-        return False
+        return
     if (
         mode != PayloadRunMode.RUNNABLE
         or payload is None
@@ -138,7 +125,6 @@ def check_route(
         or event.reason_ref != event.reason_hash
     ):
         raise AuditIntegrityError("Routing decision lacks its exact prepared reason")
-    return node_type == NodeType.SOURCE and node_id == edge_source and edge_label == "__quarantine__" and event.mode is RoutingMode.DIVERT
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,7 +134,9 @@ class FetchPublication:
     node_id: str
     plugin_name: str
     reason_json: str
-    publication: RunPayloadPublication
+    store: RunPayloadStore
+    prefix: str
+    uses: Uses
 
     @classmethod
     def prepare(
@@ -161,15 +149,8 @@ class FetchPublication:
         expected = DependencyKind.FETCH if plugin_name == "blob_fetch" else DependencyKind.PROCESSED
         if reason_json is None or len(manifest.entries) != 1 or manifest.entries[0].kind is not expected:
             raise AuditIntegrityError("Fetch dependency plan differs from the registered producer")
-        key = stable_hash((writer.run_id, "node_states", state_id))
-        publication = writer.prepare(
-            tuple(PayloadAssociation(entry.location, entry.sha256, True) for entry in manifest.entries),
-            operation_id=f"node_states:{key}",
-            publication_id=key,
-            owner_table="node_states",
-            owner_key=state_id,
-        )
-        return cls(node_id, plugin_name, reason_json, publication)
+        key = site_prefix(run_id=writer.run_id, table="node_states", durable_key=state_id)
+        return cls(node_id, plugin_name, reason_json, writer, key, prepare_uses(writer, key, manifest=manifest))
 
 
 FETCH_PLUGINS = ("blob_fetch", "web_scrape")
@@ -203,7 +184,14 @@ def publish_fetch_on(
         or prepared.node_id != node_id
         or prepared.plugin_name != plugin_name
         or prepared.reason_json != reason_json
-        or prepared.publication.receipt.publication_id != stable_hash((run_id, "node_states", state_id))
+        or prepared.prefix != site_prefix(run_id=run_id, table="node_states", durable_key=state_id)
     ):
         raise AuditIntegrityError("Node completion lacks its exact prepared fetch evidence")
-    prepared.publication.publish_on(conn)
+    plan = prepared.store.dependencies
+    if plan is None:
+        raise AuditIntegrityError("Missing fetch producer plan")
+    manifest = plan.fetch_dependencies_from_json(node_id, reason_json).require_runnable()
+    expected = site_uses(namespace=prepared.store.binding.namespace, run_id=run_id, prefix=prepared.prefix, direct=(), manifest=manifest)
+    if len(expected) != 1 or tuple(use for use in prepared.uses if use.site) != expected:
+        raise AuditIntegrityError("Fetch metadata differs from its prepared sites")
+    settle_on(conn, prepared.store, {prepared.prefix: prepared.uses}, prior=False)

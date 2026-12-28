@@ -36,7 +36,6 @@ from elspeth.core.replay_payload_store import (
     SOURCE_PAGE,
     published_call_refs,
     require_call_payload,
-    require_published_calls,
     require_published_ref,
     source_page,
 )
@@ -206,12 +205,8 @@ class AuditedCallModeSession:
         return self._source_run_id
 
     def _require_call_payload(self, call: Call, *, response: bool) -> None:
-        """Check that the source run published this archive, once for each call record.
-
-        The preflight has proved it for all of its calls, and publications of
-        a source run do not change. That proof does not keep the content in
-        place. The claims of this run do so from its admission to its end, and
-        every read checks them again: without them it is refused.
+        """Reuse the exact archived fields proven at preflight. Each read still
+        checks the run's registration, current policy and file integrity.
         """
         store = self._factory.payload_store
         if isinstance(store, RunPayloadStore) and not (
@@ -336,8 +331,6 @@ class AuditedCallModeSession:
         calls = self._factory.query.get_all_calls_for_run(self._source_run_id)
         calls.extend(self._factory.execution.get_all_operation_calls_for_run(self._source_run_id))
         store = self._factory.payload_store
-        if isinstance(store, RunPayloadStore):
-            require_published_calls(store, self._source_run_id, {call.call_id for call in calls})
         # Only the last claim at a node, and the last start's check of a service, did the work that this run repeats.
         superseded = self._factory.execution.superseded_call_ids(run_id=self._source_run_id)
         required: list[Call] = []

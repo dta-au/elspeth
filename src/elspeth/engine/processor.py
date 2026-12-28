@@ -182,7 +182,6 @@ from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import (
     TokenSchedulerRepository,
 )
-from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.admission import (
     OwedWork,
@@ -4703,7 +4702,7 @@ class RowProcessor:
                     node_id=residual.collector_node_id,
                     receipt_name=receipt_name,
                 )
-            except PayloadPublicationDiscrepancy as exc:
+            except AuditIntegrityError as exc:
                 raise AuditIntegrityError(f"Committed {receipt_name} has conflicting payload evidence for {child.token_id!r}") from exc
             released_tokens.append(
                 TokenInfo(row_id=residual.row_id, token_id=child.token_id, lineage_path=child.lineage_path, row_data=row)

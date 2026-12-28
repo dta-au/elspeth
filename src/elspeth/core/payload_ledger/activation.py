@@ -19,21 +19,13 @@ from typing import Annotated, Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError
 from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
-from elspeth.core.landscape.schema import (
-    PayloadEpochState,
-    PayloadPermitState,
-    PayloadProvisioningState,
-    payload_epochs_table,
-    payload_permits_table,
-)
-from elspeth.core.payload_ledger import effects
-from elspeth.core.payload_ledger.binding import PayloadBindingError
+from elspeth.core.landscape.schema import PayloadProvisioningState
 from elspeth.core.payload_ledger.durability import _require_local
 from elspeth.core.payload_ledger.provisioning import (
     PARENT_NAMESPACE,
@@ -58,13 +50,27 @@ class ActivationError(PayloadLedgerError):
     """The deployment cannot currently admit access to these stores."""
 
 
-def _require_local_mount(fd: int) -> None:
+def _mount_id(fd: int) -> int:
+    """Require positive mount evidence. A bind mount may share st_dev."""
     try:
-        mount = effects._observe_mount(fd)
-    except PayloadBindingError as exc:
+        with Path(f"/proc/self/fdinfo/{fd}").open(encoding="ascii") as info:
+            for line in info:
+                if line.startswith("mnt_id:"):
+                    return int(line.removeprefix("mnt_id:"))
+    except (OSError, ValueError) as exc:
+        raise ActivationError("Activation requires a verified directory mount") from exc
+    raise ActivationError("Payload directory mount identity unavailable")
+
+
+def _require_local_mount(fd: int) -> None:
+    mount_id = _mount_id(fd)
+    try:
+        with Path("/proc/self/mountinfo").open(encoding="utf-8", errors="surrogateescape") as mounts:
+            filesystem = next(line.partition(" - ")[2].partition(" ")[0] for line in mounts if line.partition(" ")[0] == str(mount_id))
+    except (OSError, StopIteration) as exc:
         raise ActivationError("Cannot verify deployment mount") from exc
-    if mount.filesystem not in {"ext4", "xfs", "btrfs"}:
-        found = ascii(mount.filesystem)[1:-1][:32]
+    if filesystem not in {"ext4", "xfs", "btrfs"}:
+        found = ascii(filesystem)[1:-1][:32]
         raise ActivationError(f"A managed store needs local ext4, XFS or Btrfs storage. The mount that was checked is {found}")
 
 
@@ -562,7 +568,7 @@ class ActiveDeployment:
             raise ActivationError("Cold enrollment is incomplete")
         if landscape_url is not None:
             self.require_landscape(landscape_url)
-        if _inspect(self._record.stores, url=landscape_url, passphrase=passphrase, require_drained=False) != self._record.identity:
+        if _inspect(self._record.stores, url=landscape_url, passphrase=passphrase) != self._record.identity:
             raise ActivationError("Deployment bindings have changed")
 
     def require_payload_root(self, root: Path) -> None:
@@ -618,17 +624,14 @@ class ActiveDeployment:
         return active
 
 
-def _inspect(stores: _Stores, *, url: str | None = None, passphrase: str | None, require_drained: bool) -> _Identity:
+def _inspect(stores: _Stores, *, url: str | None = None, passphrase: str | None) -> _Identity:
     if url is None:
         if stores.landscape.startswith("postgresql://"):
             raise ActivationError("PostgreSQL verification requires the configured connection")
         url = f"sqlite:///{stores.landscape}"
     try:
         with LandscapeDB.from_url(url, create_tables=False, read_only=True, passphrase=passphrase) as db:
-            identity = _existing_identity(db, stores)
-            if require_drained:
-                _require_drained(db)
-            return identity
+            return _existing_identity(db, stores)
     except ActivationError:
         raise
     except (SchemaCompatibilityError, SQLAlchemyError, PayloadLedgerError, OSError, ValueError) as exc:
@@ -639,7 +642,7 @@ def _inspect_restore(stores: _Stores, *, passphrase: str | None) -> _Identity:
     """Inspect only Landscape under the exclusive restore lock, preserving a retryable installation."""
     try:
         with inspect_locked_files((Path(stores.landscape),), restore=True):
-            return _inspect(stores, passphrase=passphrase, require_drained=True)
+            return _inspect(stores, passphrase=passphrase)
     except (OSError, ValueError) as exc:
         raise ActivationError("Cannot inspect the restore Landscape") from exc
 
@@ -655,18 +658,6 @@ def _existing_identity(db: LandscapeDB, stores: _Stores) -> _Identity:
             raise ActivationError("Dedicated grant binding is not ready")
         _verify_bound_files(root / SHARE_NAMESPACE, shares.identity, pending=False, read_only=True)
     return _Identity(store_id=parent.store_id, parent=parent.root_id, shares=None if shares is None else shares.identity.root_id)
-
-
-def _require_drained(db: LandscapeDB) -> None:
-    """The exclusive deployment lock excludes launchers. Independently exclude outstanding storage requests."""
-    with db.connection() as conn:
-        epochs = payload_epochs_table.c
-        permits = payload_permits_table.c
-        if (
-            conn.scalar(select(permits.issuance_id).where(permits.state == PayloadPermitState.ISSUING).limit(1)) is not None
-            or conn.scalar(select(epochs.epoch_id).where(epochs.state != PayloadEpochState.CLOSED).limit(1)) is not None
-        ):
-            raise ActivationError("Cannot prove executor and request drain")
 
 
 def component_digest(path: Path) -> str:

@@ -202,7 +202,7 @@ class RunContextFactory:
                 source_refs=refs.input_refs,
                 output_refs=refs.output_refs,
                 existence_refs=refs.existence_refs,
-                refusals=source_refusals(payload_store, source_run_id),
+                refusals=source_refusals(payload_store, source_run_id, refs.accepted_readers),
             )
             if self._call_mode_session_factory is None:
                 if coordination_token is None:

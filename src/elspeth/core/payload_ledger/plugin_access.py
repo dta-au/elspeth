@@ -1,13 +1,6 @@
 """The payload port that plugins receive for a live run.
 
-A plugin reads digests that arrive in row data. This worker may have no
-receipt for such a digest, because a queued row was published by its claimed
-item's writer, by a follower, or by the process that ran before a resume. The
-engine's own evidence reads must name the publication that they rely on, so
-the RUN store refuses an unheld digest. A plugin cannot name one. This port
-acquires a verified hold first, and reports an unregistered digest as the
-documented miss. A registered file that shared storage has not shown yet is
-the failure of the one row that needs it.
+Successful reads register the digest under the consuming run before returning bytes.
 
 A reference that the RUN refused for a row stays refused, for the same reason,
 while a step works on that row, even after the bytes appear. A retry or a
@@ -30,7 +23,7 @@ from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
 
 class PluginPayloadStore:
-    """Read any registered payload under this RUN's own hold, and store new ones."""
+    """Read eligible registered payloads and store new ones."""
 
     __slots__ = ("_node_id", "_row_ids", "_run", "_state")
 
@@ -70,7 +63,7 @@ class PluginPayloadStore:
             return refusal_for_step_on(
                 conn,
                 namespace=run.binding.namespace,
-                holder=run.authority.holder,
+                run_id=run.run_id,
                 row_ids=self._row_ids,
                 sha256=content_hash,
                 step=step,
@@ -86,7 +79,7 @@ class PluginPayloadStore:
         try:
             yield
         except PayloadUnavailableError as exc:
-            if exc.observation is None:
+            if exc.unseen_digest != content_hash:
                 raise
             raise self._late(content_hash) from exc
 
@@ -110,7 +103,8 @@ class PluginPayloadStore:
             )
         return PayloadNotYetVisibleError(content_hash, fields=tuple(sorted({r.field for r in own})))
 
-    def _hold(self, content_hash: str) -> None:
+    def _check(self, content_hash: str) -> bool:
+        """Check the saved refusal first. Only an exact declared reader may reuse its run membership."""
         if type(content_hash) is not str:
             raise TypeError("Expected a payload reference as text")
         if not is_lower_sha256_hex(content_hash):
@@ -119,30 +113,38 @@ class PluginPayloadStore:
         refused = self._refused(content_hash)
         if refused is not None:
             raise refused.error()
-        self._run.hold_registered(content_hash)
+        plan = self._run.dependencies
+        if plan is None or self._state is None or self._node_id is None:
+            return False
+        manifest = plan.classify(self._state[1], node_id=self._node_id)
+        return any(entry.node_id == self._node_id and entry.sha256 == content_hash for entry in manifest.entries)
 
     def store(self, content: bytes) -> str:
         return self._run.store(content)
 
     def retrieve(self, content_hash: str) -> bytes:
         with self._row_error(content_hash):
-            self._hold(content_hash)
-            return self._run.retrieve(content_hash)
+            declared = self._check(content_hash)
+            data = self._run.read_registered(content_hash, declared=declared)
+            if data is None:
+                raise RuntimeError("An unbounded read returned no bytes")
+            return data
 
     def retrieve_bounded(self, content_hash: str, *, max_bytes: int) -> bytes | None:
         with self._row_error(content_hash):
-            self._hold(content_hash)
-            return self._run.retrieve_bounded(content_hash, max_bytes=max_bytes)
+            declared = self._check(content_hash)
+            return self._run.read_registered(content_hash, declared=declared, max_bytes=max_bytes)
 
     def exists(self, content_hash: str) -> bool:
-        with self._row_error(content_hash):
-            try:
-                self._hold(content_hash)
-            except PayloadNotFoundError:
-                return False
-            return self._run.exists(content_hash)
+        try:
+            with self._row_error(content_hash):
+                declared = self._check(content_hash)
+                self._run.read_registered(content_hash, declared=declared, collect=False)
+        except PayloadNotFoundError:
+            return False
+        return True
 
 
 def plugin_payload_port(store: PayloadStore) -> PayloadStore:
-    """Give plugins the port over a RUN store. An audit-only store has no holds to acquire."""
+    """Give plugins the port over a RUN store. An audit-only store uses its own port."""
     return PluginPayloadStore(store) if isinstance(store, RunPayloadStore) else store

@@ -13,8 +13,8 @@ explicit write-transaction boundary.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from functools import partial
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any
@@ -30,7 +30,7 @@ from elspeth.contracts.enums import FrameKind, NodeStateStatus, TerminalOutcome,
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, RunLeadershipLostError
 from elspeth.contracts.identity import LineageFrame, innermost_own_frame, pop_fork_frame, truncate_at_closer_frame
 from elspeth.contracts.payload_dependencies import DependencyManifest
-from elspeth.contracts.payload_identity import PayloadAssociation, PayloadRunMode
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.payload_store import EphemeralPayloadStore, PayloadNotFoundError
 from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -39,6 +39,7 @@ from elspeth.core.checkpoint.serialization import checkpoint_dumps, checkpoint_l
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape._helpers import now
+from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.collector_success import (
     checked_arrival_refs,
     complete_collector_on,
@@ -54,7 +55,6 @@ from elspeth.core.landscape.item_fencing import fenced_item_transaction
 from elspeth.core.landscape.lineage_frames import load_lineage_frame
 from elspeth.core.landscape.payload_fencing import leader_payload_preparation
 from elspeth.core.landscape.ports import LandscapeConnectionProvider
-from elspeth.core.landscape.reproducibility import _REPLAY_ONLY_DETERMINISM, _validate_node_determinism_values
 from elspeth.core.landscape.run_coordination_repository import (
     fenced_leader_transaction,
     fenced_member_transaction,
@@ -68,7 +68,6 @@ from elspeth.core.landscape.schema import (
     group_losses_table,
     group_records_table,
     node_states_table,
-    nodes_table,
     rows_table,
     runs_table,
     token_lineage_frames_table,
@@ -77,9 +76,9 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
-from elspeth.core.payload_ledger.published import hold_published
-from elspeth.core.payload_ledger.row_references import RowReferences
-from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
+from elspeth.core.payload_ledger.row_references import RowReferences, Uses, settle_on, settled_on, settled_page_on
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.uses import site_prefix, site_uses, sites_on
 
 if TYPE_CHECKING:
     from elspeth.contracts.payload_store import PayloadStore
@@ -91,12 +90,13 @@ __all__ = ["PreparedSourceRow", "RowTokenRepository"]
 
 @dataclass(frozen=True, slots=True)
 class PreparedSourceRow:
-    """Exact source identity and sealed evidence ready for a fenced insert."""
+    """Exact source identity and verified payload uses ready for a fenced insert."""
 
     row: Row
     token_id: str
-    associations: tuple[PayloadAssociation, ...]
-    publication: RunPayloadPublication | None
+    uses: Uses
+    manifest: DependencyManifest
+    source_hash: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,27 +130,50 @@ class _TokenEnvelope:
 @dataclass(frozen=True, slots=True)
 class _PreparedChild:
     token_id: str
-    publication: RunPayloadPublication | None
-
-    def publish_child_on(self, conn: Connection) -> None:
-        if self.publication is not None:
-            self.publication.publish_on(conn)
+    store: RunPayloadStore | None
+    uses: Uses
 
 
-def _require_prior_on(conn: Connection, prepared: RunPayloadPublication | None, *, owner_key: str) -> None:
-    """Only the winning transaction knows the actual child/effect ID.
-
-    Compare the proposed roles, digests and incarnations with that durable
-    owner's exact receipt. Never publish new evidence on a retry.
-    """
-    if prepared is None:
+def _settle_children_on(conn: Connection, prepared: Sequence[_PreparedChild], *, winners: Sequence[str] | None = None) -> None:
+    """Under the parent fence only durable child IDs can authorize a retry."""
+    if not prepared:
         return
-    receipt = prepared.receipt
-    table = receipt.owner_table
-    publication_id = stable_hash((receipt.holder.holder_id, table, owner_key))
-    expected = replace(receipt, owner_key=owner_key, publication_id=publication_id, operation_id=f"{table}:{publication_id}")
-    rebound = replace(prepared, receipt=expected)
-    rebound.require_prior_on(conn)
+    store = prepared[0].store
+    if any(child.store is not store for child in prepared):
+        raise AuditIntegrityError("Prepared children have different writers")
+    if store is None:
+        return
+    ids = [child.token_id for child in prepared] if winners is None else winners
+    page = {}
+    for child, token_id in zip(prepared, ids, strict=True):
+        prefix = site_prefix(run_id=store.run_id, table="tokens", durable_key=token_id)
+        if token_id == child.token_id:
+            page[prefix] = child.uses
+        else:
+            proposed = site_prefix(run_id=store.run_id, table="tokens", durable_key=child.token_id)
+            if any(use.site and not use.site.startswith(proposed) for use in child.uses):
+                raise AuditIntegrityError("Prepared token sites differ from the proposed child")
+            page[prefix] = tuple(use._replace(site=prefix + use.site[64:]) if use.site else use for use in child.uses)
+    if len(page) != len(prepared):
+        raise AuditIntegrityError("Duplicate child token identity")
+    # RETURNING alone cannot see a subsequent change by an AFTER trigger.
+    tokens = tokens_table.c
+    stored = {
+        token_id: digest
+        for chunk in bind_budget_chunks(ids)
+        for token_id, digest in conn.execute(
+            select(tokens.token_id, tokens.token_data_ref).where(tokens.run_id == store.run_id, tokens.token_id.in_(chunk))
+        )
+    }
+    if set(stored) != set(ids):
+        raise AuditIntegrityError("Missing child token during payload publication")
+    direct_role = stable_hash("token_data_ref")
+    for token_id, digest in stored.items():
+        prefix = site_prefix(run_id=store.run_id, table="tokens", durable_key=token_id)
+        actual = [use.digest for use in page[prefix] if use.site == prefix + direct_role]
+        if actual != ([] if digest is None else [digest]):
+            raise AuditIntegrityError("Stored child reference differs from its prepared site")
+    settle_on(conn, store, page, prior=winners is not None)
 
 
 def _row_dependencies(
@@ -165,27 +188,6 @@ def _row_dependencies(
     return store.dependencies.classify(data, node_id=node_id, route_label=route_label, after_node=route_label is None)
 
 
-def _prepare_row_publication(
-    store: RunPayloadStore,
-    table: str,
-    key: str,
-    *fields: PayloadAssociation,
-    references: RowReferences,
-    dependencies: DependencyManifest,
-    refused: Callable[[], tuple[str, str]],
-) -> RunPayloadPublication:
-    publication_id = stable_hash((store.run_id, table, key))
-    return references.prepare(
-        dependencies,
-        fields=fields,
-        operation_id=f"{table}:{publication_id}",
-        publication_id=publication_id,
-        owner_table=table,
-        owner_key=key,
-        refused=refused,
-    )
-
-
 def _refused_envelope(identity: tuple[str | int | None, ...], digest: str) -> tuple[str, str]:
     """Name an envelope that has no committed ID yet. Its parent and position identify it across retries."""
     return stable_hash(identity), digest
@@ -193,22 +195,6 @@ def _refused_envelope(identity: tuple[str | int | None, ...], digest: str) -> tu
 
 def _refused_branch(node_id: str, parent_token_id: str, branch: str, row: PipelineRow) -> tuple[str, str]:
     return stable_hash(("fork_token", node_id, parent_token_id, branch)), _TokenEnvelope.encode(row.to_dict(), row.contract).digest
-
-
-def _prepare_publication(
-    store: RunPayloadStore,
-    table: str,
-    key: str,
-    fields: tuple[PayloadAssociation, ...],
-) -> RunPayloadPublication:
-    publication_id = stable_hash((store.run_id, table, key))
-    return store.prepare(
-        fields,
-        operation_id=f"{table}:{publication_id}",
-        publication_id=publication_id,
-        owner_table=table,
-        owner_key=key,
-    )
 
 
 def _expected_child_frames(
@@ -298,7 +284,6 @@ class RowTokenRepository:
         self._outcomes = outcomes
         self._node_states = node_states
         # The run whose source nodes were last asked for, and whether each needs its row payloads for a replay.
-        self._critical_sources: tuple[str, dict[str, bool]] = ("", {})
 
     def _load_lineage_frames(self, conn: Connection, *, token_id: str, run_id: str) -> tuple[LineageFrame, ...]:
         """Verify the token's durable mint path inside the current transaction."""
@@ -471,35 +456,6 @@ class RowTokenRepository:
             raise AuditIntegrityError("Row payload store belongs to a different leader")
         return store
 
-    def _critical_for_source(self, run_id: str, *, row_id: str, source_node_id: str | None = None) -> bool:
-        """Apply the same source-node determinism rule as the reproducibility grade.
-
-        A node's determinism is written at its registration and never changed,
-        so one read for a named source node serves all its rows.
-        """
-        known_run, known = self._critical_sources
-        if known_run != run_id:
-            known = {}
-            self._critical_sources = (run_id, known)
-        if source_node_id is not None and source_node_id in known:
-            return known[source_node_id]
-        query = select(nodes_table.c.determinism).where(nodes_table.c.run_id == run_id)
-        if source_node_id is None:
-            query = query.join_from(
-                nodes_table,
-                rows_table,
-                and_(nodes_table.c.run_id == rows_table.c.run_id, nodes_table.c.node_id == rows_table.c.source_node_id),
-            ).where(rows_table.c.row_id == row_id)
-        else:
-            query = query.where(nodes_table.c.node_id == source_node_id)
-        node = self._ops.execute_fetchone(query)
-        if node is None:
-            raise AuditIntegrityError(f"Missing source node for row {row_id!r} in run {run_id!r}")
-        critical = _validate_node_determinism_values((node.determinism,), run_id=run_id)[0] in _REPLAY_ONLY_DETERMINISM
-        if source_node_id is not None:
-            known[source_node_id] = critical
-        return critical
-
     def _prepare_outputs(
         self,
         store: RunPayloadStore | None,
@@ -510,33 +466,28 @@ class RowTokenRepository:
         verb: str,
         envelopes: Sequence[_TokenEnvelope],
         replay: bool,
+        winners: Sequence[str],
     ) -> list[_PreparedChild]:
-        """Seal each output before the fence. A prior claim forbids rewriting its bytes."""
+        """Verify each output before the fence. A prior claim forbids rewriting its bytes."""
         if not envelopes:
             return []
         assert self._payload_store is not None
         payload_store = self._payload_store if store is None else store
-        critical = False
         manifests = []
         if store is not None:
             if node_id is None:
                 raise AuditIntegrityError(f"{verb}: a RUNNABLE output requires the current node")
-            critical = self._critical_for_source(store.run_id, row_id=row_id)
             # Classify the entire batch before acquiring even its first member.
-            for ordinal, envelope in enumerate(envelopes):
+            for envelope in envelopes:
                 manifest = _row_dependencies(store, envelope.row, node_id=node_id)
-                store.require_row_reads(
-                    manifest,
-                    owner_table="tokens",
-                    refused=partial(_refused_envelope, (verb, node_id, parent_key, ordinal), envelope.digest),
-                )
+                manifest.require_row_reads()
                 manifests.append(manifest)
             references = RowReferences(store, row_id=row_id, settled=replay)
             references.load(manifests)
         prepared = []
         for ordinal, envelope in enumerate(envelopes):
-            token_id = generate_id()
-            if not replay:
+            token_id = winners[ordinal] if winners else generate_id()
+            if not replay and store is None:
                 stored_ref = payload_store.store(envelope.content)
                 if stored_ref != envelope.digest:
                     if verb == "coalesce_tokens":
@@ -544,24 +495,23 @@ class RowTokenRepository:
                             f"coalesce_tokens payload store violated its content-addressed contract: expected {envelope.digest}, got {stored_ref}"
                         )
                     raise AuditIntegrityError(f"{verb}: payload store returned an identity other than the required SHA-256 content address")
-            publication = None
+            uses: Uses = ()
             if store is not None:
-                publication = _prepare_row_publication(
-                    store,
-                    "tokens",
-                    token_id,
-                    PayloadAssociation("token_data_ref", envelope.digest, critical),
-                    references=references,
-                    dependencies=manifests[ordinal],
+                uses = references.prepare(
+                    manifests[ordinal],
+                    direct=(("token_data_ref", envelope.digest),),
+                    content=None if replay else {envelope.digest: envelope.content},
+                    prefix=site_prefix(run_id=store.run_id, table="tokens", durable_key=token_id),
+                    owner_table="tokens",
                     refused=partial(_refused_envelope, (verb, node_id, parent_key, ordinal), envelope.digest),
                 )
-            prepared.append(_PreparedChild(token_id, publication))
+            prepared.append(_PreparedChild(token_id, store, uses))
         return prepared
 
-    def _prior_outputs_match(self, parent: TokenRef, refs: Sequence[str]) -> bool:
+    def _prior_outputs(self, parent: TokenRef, refs: Sequence[str | None]) -> list[str]:
         """Do not try to adopt uncommitted bytes from a divergent replay request."""
         rows = self._ops.execute_fetchall(
-            select(tokens_table.c.token_data_ref)
+            select(tokens_table.c.token_id, tokens_table.c.token_data_ref)
             .join_from(
                 token_parents_table,
                 tokens_table,
@@ -571,7 +521,7 @@ class RowTokenRepository:
             .order_by(token_parents_table.c.ordinal)
             .limit(len(refs) + 1)
         )
-        return [row.token_data_ref for row in rows] == list(refs)
+        return [row.token_id for row in rows] if [row.token_data_ref for row in rows] == list(refs) else []
 
     def prepare_source_row(
         self,
@@ -617,8 +567,8 @@ class RowTokenRepository:
 
         timestamp = now()
         store = self._run_store(run_id, leader=coordination_token)
-        publication = None
-        associations: tuple[PayloadAssociation, ...] = ()
+        facts: Uses = ()
+        dependencies = DependencyManifest()
 
         # Landscape owns payload persistence - serialize and store if configured
         final_payload_ref: str | None = None
@@ -633,21 +583,16 @@ class RowTokenRepository:
             if store is not None:
                 dependencies = DependencyManifest() if quarantined else _row_dependencies(store, data, node_id=source_node_id)
                 refused = partial(_refused_envelope, (source_node_id, source_row_index, ingest_sequence), data_hash)
-                store.require_row_reads(dependencies, owner_table="rows", refused=refused)
-                critical = self._critical_for_source(run_id, row_id=row_id, source_node_id=source_node_id)
-                final_payload_ref = store.store(payload_bytes)
-                if final_payload_ref != sha256(payload_bytes).hexdigest():
-                    raise AuditIntegrityError("Stored source payload does not match the source bytes")
-                publication = _prepare_row_publication(
-                    store,
-                    "rows",
-                    row_id,
-                    PayloadAssociation("source_data_ref", final_payload_ref, critical),
-                    references=RowReferences(store, row_id=row_id),
-                    dependencies=dependencies,
+                dependencies.require_row_reads()
+                final_payload_ref = sha256(payload_bytes).hexdigest()
+                facts = RowReferences(store, row_id=row_id).prepare(
+                    dependencies,
+                    direct=(("source_data_ref", final_payload_ref),),
+                    content={final_payload_ref: payload_bytes},
+                    owner_table="rows",
+                    prefix=site_prefix(run_id=run_id, table="rows", durable_key=row_id),
                     refused=refused,
                 )
-                associations = publication.receipt.associations
             else:
                 final_payload_ref = self._payload_store.store(payload_bytes)
 
@@ -663,7 +608,7 @@ class RowTokenRepository:
             source_contract_json=source_contract_json,
             created_at=timestamp,
         )
-        return PreparedSourceRow(row, token_id or generate_id(), associations, publication)
+        return PreparedSourceRow(row, token_id or generate_id(), facts, dependencies, data_hash)
 
     @staticmethod
     def _row_insert_values(row: Row) -> dict[str, object]:
@@ -743,29 +688,31 @@ class RowTokenRepository:
         run_id = coordination_token.run_id
         if type(prepared) is not PreparedSourceRow:
             raise TypeError("insert_row_with_token_on requires a PreparedSourceRow")
-        row, publication = prepared.row, prepared.publication
+        row = prepared.row
         if row.run_id != run_id:
             raise AuditIntegrityError("Prepared source row belongs to a different run")
         store = self._payload_store
         if isinstance(store, RunPayloadStore):
-            if not isinstance(publication, RunPayloadPublication):
-                raise AuditIntegrityError("Prepared source row lacks its required payload publication")
-            receipt = publication.receipt
-            publication_id = stable_hash((run_id, "rows", row.row_id))
             if (
                 store.authority.token != coordination_token
-                or receipt.holder != store.authority.holder
-                or receipt.owner_table != "rows"
-                or receipt.owner_key != row.row_id
-                or receipt.publication_id != publication_id
-                or receipt.operation_id != f"rows:{publication_id}"
-                or receipt.associations != prepared.associations
-                or not any(a.field_name == "source_data_ref" and a.sha256 == row.source_data_ref for a in receipt.associations)
+                or store.db.engine is not conn.engine
+                or row.source_data_ref is None
+                or prepared.source_hash != row.source_data_hash
             ):
-                raise AuditIntegrityError("Prepared source publication does not match the row")
+                raise AuditIntegrityError("Prepared source payload does not match the row")
+            prefix = site_prefix(run_id=run_id, table="rows", durable_key=row.row_id)
+            settled_on(
+                conn,
+                store,
+                row_id=row.row_id,
+                prefix=prefix,
+                direct=(("source_data_ref", row.source_data_ref),),
+                manifest=prepared.manifest,
+                recorded=prepared.uses,
+            )
         else:
             mode = conn.execute(select(runs_table.c.payload_mode).where(runs_table.c.run_id == run_id)).scalar_one()
-            if publication is not None or prepared.associations or mode == PayloadRunMode.RUNNABLE:
+            if prepared.uses or mode == PayloadRunMode.RUNNABLE:
                 raise AuditIntegrityError("A prepared source publication requires a bound payload store")
         token = Token(
             token_id=prepared.token_id,
@@ -788,8 +735,22 @@ class RowTokenRepository:
         )
         if result.rowcount == 0:
             raise AuditIntegrityError(f"create_row_with_token: token INSERT affected zero rows (token_id={token.token_id})")
-        if publication is not None:
-            publication.publish_on(conn)
+        if isinstance(store, RunPayloadStore):
+            source = rows_table.c
+            if (
+                conn.scalar(
+                    select(source.row_id).where(
+                        source.run_id == run_id,
+                        source.row_id == row.row_id,
+                        source.source_node_id == row.source_node_id,
+                        source.source_data_ref == row.source_data_ref,
+                        source.source_data_hash == prepared.source_hash,
+                    )
+                )
+                is None
+            ):
+                raise AuditIntegrityError("Stored source differs from its prepared identity")
+            settle_on(conn, store, {prefix: prepared.uses}, prior=False)
         # Root tokens have an empty lineage_path — no frames rows needed
         # (_insert_lineage_frames no-ops on an empty frame sequence).
 
@@ -919,6 +880,7 @@ class RowTokenRepository:
         if parent_ref.run_id != member_token.run_id or parent_ref.token_id != work_item.token_id:
             raise AuditIntegrityError("fork_token: parent does not belong to the claimed work item")
         store = self._run_store(member_token.run_id)
+        winners = self._prior_outputs(parent_ref, [None] * len(branches)) if store is not None else []
         prepared: list[_PreparedChild] = []
         manifests = []
         if store is not None:
@@ -930,24 +892,22 @@ class RowTokenRepository:
             for branch in branches:
                 manifest = _row_dependencies(store, row_data, node_id=node_id, route_label=branch)
                 refused = partial(_refused_branch, node_id, parent_ref.token_id, branch, row_data)
-                store.require_row_reads(manifest, owner_table="tokens", refused=refused)
+                manifest.require_row_reads()
                 manifests.append((manifest, refused))
-            references = RowReferences(store, row_id=row_id)
+            references = RowReferences(store, row_id=row_id, settled=bool(winners))
             references.load(manifest for manifest, _ in manifests)
         for ordinal in range(len(branches)):
-            token_id = generate_id()
-            publication = None
+            token_id = winners[ordinal] if winners else generate_id()
+            uses: Uses = ()
             if store is not None:
                 manifest, refused = manifests[ordinal]
-                publication = _prepare_row_publication(
-                    store,
-                    "tokens",
-                    token_id,
-                    references=references,
-                    dependencies=manifest,
+                uses = references.prepare(
+                    manifest,
+                    owner_table="tokens",
+                    prefix=site_prefix(run_id=store.run_id, table="tokens", durable_key=token_id),
                     refused=refused,
                 )
-            prepared.append(_PreparedChild(token_id, publication))
+            prepared.append(_PreparedChild(token_id, store, uses))
         with fenced_item_transaction(self._db.engine, member_token=member_token, work_item=work_item, verb="fork_token") as conn:
             self._outcomes.lock_token_outcome_dependencies((parent_ref,), conn=conn)
             existing_terminal = (
@@ -972,10 +932,11 @@ class RowTokenRepository:
                     step_in_pipeline=step_in_pipeline,
                     outcome=existing_terminal,
                 )
-                for child, proposed in zip(prior_children, prepared, strict=True):
-                    _require_prior_on(conn, proposed.publication, owner_key=child.token_id)
+                _settle_children_on(conn, prepared, winners=[child.token_id for child in prior_children])
                 return prior_children, prior_group
 
+            if winners:
+                raise AuditIntegrityError("Committed fork disappeared before the fence")
             fork_group_id = generate_id()
             if parent_lineage_path is None:
                 parent_frames = self._load_lineage_frames(conn, token_id=parent_ref.token_id, run_id=member_token.run_id)
@@ -1000,8 +961,7 @@ class RowTokenRepository:
             self._insert_child_tokens_on(
                 conn, run_id=member_token.run_id, children=children, parent_token_id=parent_ref.token_id, verb="fork_token"
             )
-            for proposed in prepared:
-                proposed.publish_child_on(conn)
+            _settle_children_on(conn, prepared)
 
             # Mint the durable group record for the fork opener (spec §4.3
             # canon: group_records mints for BOTH FORK and EXPAND openers).
@@ -1073,6 +1033,7 @@ class RowTokenRepository:
                 child.row_id == row_id
                 and child.run_id == parent_ref.run_id
                 and child.join_group_id is None
+                and child.token_data_ref is None
                 and child.step_in_pipeline == step_in_pipeline
                 and ordinal == expected_ordinal
                 and child_paths[child.token_id]
@@ -1104,7 +1065,22 @@ class RowTokenRepository:
         if self._payload_store is None:
             raise AuditIntegrityError("read_committed_expansion requires a payload store")
         with self._db.read_only_connection() as conn:
-            children = [child for child, _ordinal in self._load_children_for_parent(conn, parent_ref=parent_ref)]
+            loaded = self._load_children_for_parent(conn, parent_ref=parent_ref)
+            if any(ordinal != index or child.row_id != work_item.row_id for index, (child, ordinal) in enumerate(loaded)):
+                raise AuditIntegrityError("Expansion has divergent child order or source row")
+            children = [child for child, _ in loaded]
+            parent_path = self._load_lineage_frames(conn, run_id=parent_ref.run_id, token_id=parent_ref.token_id)
+            groups = {child.lineage_path[-1].group_id for child in children if child.lineage_path}
+            if len(groups) != 1:
+                raise AuditIntegrityError("Expansion lacks a single child lineage group")
+            group_id = groups.pop()
+            if any(
+                child.join_group_id is not None
+                or child.lineage_path
+                != _expected_child_frames(parent_path, kind=FrameKind.EXPAND, group_id=group_id, member_key=child.token_id)
+                for child in children
+            ):
+                raise AuditIntegrityError("Expansion child has divergent lineage")
         steps = {child.step_in_pipeline for child in children}
         step = steps.pop() if len(steps) == 1 else None
         if step is None:
@@ -1115,26 +1091,47 @@ class RowTokenRepository:
             from elspeth.core.payload_ledger.member import for_claim
 
             reader = store = for_claim(store, member_token=member_token, work_item=work_item)
-        rows = []
+        direct = {}
         for child in children:
-            ref = child.token_data_ref
-            if ref is None:
+            if child.token_data_ref is None:
                 raise AuditIntegrityError(f"Expanded token {child.token_id!r} has no payload reference")
-            if store is not None:
-                publication_id = stable_hash((store.run_id, "tokens", child.token_id))
-                hold_published(
-                    store,
-                    owner_table="tokens",
-                    owner_key=child.token_id,
-                    field_name="token_data_ref",
-                    ref=ref,
-                    identities=((publication_id, f"tokens:{publication_id}"),),
+            prefix = site_prefix(run_id=parent_ref.run_id, table="tokens", durable_key=child.token_id)
+            direct[prefix] = (child.token_id, child.token_data_ref)
+        if len(direct) != len(children):
+            raise AuditIntegrityError("Repeated expansion child")
+        if store is not None:
+            if store.dependencies is None:
+                raise AuditIntegrityError("Expansion recovery requires a payload dependency plan")
+            producer = store.dependencies.producer_at(step)
+            with self._db.read_only_connection() as conn:
+                store.require_read_authority_on(conn)
+                recorded = sites_on(conn, namespace=store.binding.namespace, run_id=store.run_id, prefixes=direct.keys())
+            for prefix, (_, ref) in direct.items():
+                required = site_uses(
+                    namespace=store.binding.namespace,
+                    run_id=store.run_id,
+                    prefix=prefix,
+                    direct=(("token_data_ref", ref),),
+                    manifest=DependencyManifest(),
                 )
+                if not recorded.issuperset(required):
+                    raise AuditIntegrityError("Missing or changed expansion child payload site")
+        rows = []
+        declarations = {}
+        for prefix, (token_id, ref) in direct.items():
             try:
                 content = reader.retrieve(ref)
             except PayloadNotFoundError as exc:
-                raise AuditIntegrityError(f"Payload {ref!r} of expanded token {child.token_id!r} is unavailable") from exc
-            rows.append(_TokenEnvelope.decode(content, digest=ref, token_id=child.token_id).row)
+                raise AuditIntegrityError(f"Payload {ref!r} of expanded token {token_id!r} is unavailable") from exc
+            row = _TokenEnvelope.decode(content, digest=ref, token_id=token_id).row
+            if store is not None:
+                manifest = _row_dependencies(store, row, node_id=producer)
+                declarations[prefix] = (work_item.row_id, (("token_data_ref", ref),), manifest)
+            rows.append(row)
+        if store is not None:
+            with self._db.read_only_connection() as conn:
+                accepted = settled_page_on(conn, store, declarations, recorded=tuple(recorded))
+            store.verify({digest for manifest in accepted.values() for digest in manifest.digests})
         return rows, step
 
     def _load_children_for_parent(self, conn: Connection, *, parent_ref: TokenRef) -> list[tuple[Token, int]]:
@@ -1317,7 +1314,6 @@ class RowTokenRepository:
         prior = self._ops.execute_fetchone(effect_query)
         proposed = None
         effect_id = generate_id()
-        effect_publication = None
         if prior is None or prior.expected_token_data_ref == expected_token_data_ref:
             with leader_payload_preparation(self._db.engine, coordination_token=coordination_token, verb="coalesce_tokens"):
                 (proposed,) = self._prepare_outputs(
@@ -1328,14 +1324,8 @@ class RowTokenRepository:
                     verb="coalesce_tokens",
                     envelopes=(envelope,),
                     replay=prior is not None,
+                    winners=() if prior is None else (prior.result_token_id,),
                 )
-                if store is not None:
-                    effect_publication = _prepare_publication(
-                        store,
-                        "coalesce_effects",
-                        effect_id,
-                        (PayloadAssociation("expected_token_data_ref", expected_token_data_ref, False),),
-                    )
         with fenced_leader_transaction(
             self._db.engine, token=coordination_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="coalesce_tokens"
         ) as conn:
@@ -1364,8 +1354,7 @@ class RowTokenRepository:
                 )
                 if proposed is None:
                     raise AuditIntegrityError("coalesce_tokens: committed output changed before the fence")
-                _require_prior_on(conn, proposed.publication, owner_key=committed.token_id)
-                _require_prior_on(conn, effect_publication, owner_key=existing["effect_id"])
+                _settle_children_on(conn, (proposed,), winners=(committed.token_id,))
                 return committed
             if prior is not None or proposed is None:
                 raise AuditIntegrityError("coalesce_tokens: committed effect disappeared before the fence")
@@ -1493,9 +1482,7 @@ class RowTokenRepository:
                 raise AuditIntegrityError(
                     f"coalesce_tokens: normalized effect member INSERT affected zero rows or an incomplete batch (effect_id={effect_id})"
                 )
-            proposed.publish_child_on(conn)
-            if effect_publication is not None:
-                effect_publication.publish_on(conn)
+            _settle_children_on(conn, (proposed,))
 
             return Token(
                 token_id=token_id,
@@ -1957,7 +1944,8 @@ class RowTokenRepository:
                 else for_member(store, member_token=member_token)
             )
         prepared = []
-        if not replay or store is None or self._prior_outputs_match(parent_ref, child_data_refs):
+        winners = self._prior_outputs(parent_ref, child_data_refs) if replay and store is not None else []
+        if not replay or store is None or winners:
             prepared = self._prepare_outputs(
                 store,
                 row_id=row_id,
@@ -1966,6 +1954,7 @@ class RowTokenRepository:
                 verb="expand_token",
                 envelopes=envelopes,
                 replay=replay,
+                winners=winners,
             )
         with (
             fenced_item_transaction(self._db.engine, member_token=member_token, work_item=work_item, verb="expand_token")
@@ -2099,8 +2088,7 @@ class RowTokenRepository:
             self._insert_child_tokens_on(
                 conn, run_id=member_token.run_id, children=children, parent_token_id=parent_ref.token_id, verb="expand_token"
             )
-            for proposed in prepared:
-                proposed.publish_child_on(conn)
+            _settle_children_on(conn, prepared)
 
             # Mint the durable group record for the expand opener (spec §4.3
             # canon: BATCH_CONSUMED flushes included — one row per aggregation
@@ -2267,7 +2255,8 @@ class RowTokenRepository:
         store = self._run_store(run_id, leader=coordination_token)
         replay = self._ops.execute_fetchone(release) is not None
         prepared = []
-        if not replay or store is None or self._prior_outputs_match(representative, output_data_refs):
+        winners = self._prior_outputs(representative, output_data_refs) if replay and store is not None else []
+        if not replay or store is None or winners:
             with leader_payload_preparation(self._db.engine, coordination_token=coordination_token, verb="collect_tokens"):
                 prepared = self._prepare_outputs(
                     store,
@@ -2277,6 +2266,7 @@ class RowTokenRepository:
                     verb="collect_tokens",
                     envelopes=output_envelopes,
                     replay=replay,
+                    winners=winners,
                 )
         with fenced_leader_transaction(
             self._db.engine, token=coordination_token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="collect_tokens"
@@ -2359,8 +2349,7 @@ class RowTokenRepository:
             if prior is not None:
                 if len(prepared) != len(prior.children):
                     raise AuditIntegrityError("collect_tokens: committed children changed before the fence")
-                for child, proposed in zip(prior.children, prepared, strict=True):
-                    _require_prior_on(conn, proposed.publication, owner_key=child.token_id)
+                _settle_children_on(conn, prepared, winners=[child.token_id for child in prior.children])
                 return prior
             if replay:
                 raise AuditIntegrityError("collect_tokens: committed release disappeared before the fence")
@@ -2393,8 +2382,7 @@ class RowTokenRepository:
                 parent_token_id=representative.token_id,
                 verb="collect_tokens",
             )
-            for proposed in prepared:
-                proposed.publish_child_on(conn)
+            _settle_children_on(conn, prepared)
 
             result = conn.execute(
                 group_records_table.insert().values(
@@ -2675,6 +2663,5 @@ class RowTokenRepository:
             raise AuditIntegrityError(f"expand_token: exact replay for parent token {parent_ref.token_id!r} lost its expand_group_id")
         if len(prepared) != len(children):
             raise AuditIntegrityError("expand_token: committed children changed before the fence")
-        for (child, _ordinal), proposed in zip(children, prepared, strict=True):
-            _require_prior_on(conn, proposed.publication, owner_key=child.token_id)
+        _settle_children_on(conn, prepared, winners=[child.token_id for child, _ in children])
         return [child for child, _ordinal in children], expand_group_id

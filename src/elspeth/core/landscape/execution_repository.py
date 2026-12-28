@@ -118,7 +118,9 @@ from elspeth.core.landscape.schema import (
     token_parents_table,
     tokens_table,
 )
-from elspeth.core.payload_ledger.publication import PayloadPublicationDiscrepancy, require_prior_publication_on
+from elspeth.core.payload_ledger.row_references import settle_on
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.uses import recorded_on
 
 if TYPE_CHECKING:
     from elspeth.contracts.errors import TransformSuccessReason
@@ -1039,7 +1041,7 @@ class ExecutionRepository:
             checkpoint_dumps({"data": row.to_dict(), "contract": row.contract.to_checkpoint_format()}).encode("utf-8") for row in rows
         )
         expected_refs = tuple(sha256(payload).hexdigest() for payload in payload_bytes)
-        publications = prepare_aggregation(
+        sites = prepare_aggregation(
             self._db,
             self._payload_store,
             coordination_token,
@@ -1059,9 +1061,9 @@ class ExecutionRepository:
             success_reason_json=success_reason_json, context_after_json=canonical_json(context_after.to_dict())
         )
 
-        wrote_publications = False
+        wrote_uses = False
 
-        def existing_receipt_is_exact(conn: Connection, *, state: Any, batch: Any, locked: bool = False) -> bool:
+        def existing_receipt_is_exact(conn: Connection, *, state: Any, batch: Any) -> bool:
             header = conn.execute(select(aggregation_results_table).where(aggregation_results_table.c.batch_id == batch_id)).one_or_none()
             if header is None:
                 return False
@@ -1104,15 +1106,13 @@ class ExecutionRepository:
                 exact_header and exact_completion and output_rows == tuple(enumerate(expected_refs)) and member_rows == expected_member_rows
             ):
                 raise AuditIntegrityError(f"aggregation result receipt retry diverges for batch_id={batch_id}")
-            if locked:
-                # The fenced caller validates each publication on its own transaction.
-                return True
-            for publication in publications:
-                if wrote_publications:
-                    if not publication.matches_on(conn):
-                        raise PayloadPublicationDiscrepancy("Unconfirmed aggregation result payload publication")
-                else:
-                    require_prior_publication_on(conn, publication.receipt)
+            if sites:
+                assert isinstance(self._payload_store, RunPayloadStore)
+                settle_on(conn, self._payload_store, sites, prior=True)
+                if wrote_uses:
+                    facts = {fact for uses in sites.values() for fact in uses}
+                    if recorded_on(conn, facts) != facts:
+                        raise AuditIntegrityError("Unconfirmed aggregation result payload uses")
             return True
 
         receipt = AggregationResultReceipt(
@@ -1175,10 +1175,7 @@ class ExecutionRepository:
                 member_ids = tuple(str(row.token_id) for row in batch_member_rows)
                 if member_ids != member_token_ids:
                     raise AuditIntegrityError("aggregation result receipt members do not match exact ordered batch membership")
-                exact = existing_receipt_is_exact(conn, state=state, batch=batch, locked=True)
-                if exact:
-                    for publication in publications:
-                        publication.require_prior_on(conn)
+                exact = existing_receipt_is_exact(conn, state=state, batch=batch)
                 if not exact:
                     if (
                         state.status != NodeStateStatus.OPEN.value
@@ -1259,9 +1256,10 @@ class ExecutionRepository:
                             (run_id, ordinal, digest) for ordinal, digest in enumerate(expected_refs)
                         ):
                             raise AuditIntegrityError("Stored aggregation result payload differs from its intended role")
-                        for publication in publications:
-                            publication.publish_on(conn)
-                        wrote_publications = True
+                        if sites:
+                            assert isinstance(self._payload_store, RunPayloadStore)
+                            settle_on(conn, self._payload_store, sites, prior=False)
+                        wrote_uses = True
                     if receipt_members:
                         inserted_ordinals = (
                             conn.execute(
@@ -1301,7 +1299,7 @@ class ExecutionRepository:
         try:
             if not self._aggregation_receipt_is_recorded(state_id=state_id, batch_id=batch_id, receipt_is_exact=existing_receipt_is_exact):
                 raise AuditIntegrityError("aggregation result receipt could not be read after commit")
-        except (SQLAlchemyError, AuditIntegrityError, PayloadPublicationDiscrepancy) as exc:
+        except (SQLAlchemyError, AuditIntegrityError) as exc:
             raise LandscapePostCommitError(f"aggregation result receipt {batch_id!r} failed exact post-commit readback") from exc
         return receipt
 

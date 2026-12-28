@@ -8,14 +8,14 @@ Row data states:
     AVAILABLE: Data was found and returned
     REPR_FALLBACK: Data was quarantined and stored as lossy repr snapshot
         (original contained non-canonical values like NaN/Infinity)
-    PURGED: Data existed but was deleted (retention policy)
+    MISSING: The referenced file is missing
     NEVER_STORED: Row exists but source_data_ref was never set
     STORE_NOT_CONFIGURED: No payload store configured
     ROW_NOT_FOUND: Row ID doesn't exist in the database
 
 Call data states:
     AVAILABLE: Response data was found and returned
-    PURGED: Response existed but was deleted (retention policy)
+    MISSING: The referenced file is missing
     HASH_ONLY: Response was recorded (hash exists) but payload was never persisted
     NEVER_STORED: Call exists but no response was ever recorded (hash and ref both NULL)
     STORE_NOT_CONFIGURED: No payload store configured
@@ -39,7 +39,7 @@ class RowDataState(StrEnum):
 
     AVAILABLE = "available"
     REPR_FALLBACK = "repr_fallback"
-    PURGED = "purged"
+    MISSING = "missing"
     NEVER_STORED = "never_stored"
     STORE_NOT_CONFIGURED = "store_not_configured"
     ROW_NOT_FOUND = "row_not_found"
@@ -60,8 +60,8 @@ class RowDataResult:
                 process(result.data)  # Safe - guaranteed non-None
             case RowDataState.REPR_FALLBACK:
                 log.warning("Data is lossy repr snapshot", data=result.data)
-            case RowDataState.PURGED:
-                log.info("Data was purged per retention policy")
+            case RowDataState.MISSING:
+                log.info("Recorded row payload is missing")
             case RowDataState.ROW_NOT_FOUND:
                 raise KeyError(f"Unknown row: {row_id}")
     """
@@ -97,7 +97,7 @@ class CallDataState(StrEnum):
     """
 
     AVAILABLE = "available"
-    PURGED = "purged"
+    MISSING = "missing"
     HASH_ONLY = "hash_only"
     NEVER_STORED = "never_stored"
     STORE_NOT_CONFIGURED = "store_not_configured"
@@ -117,8 +117,8 @@ class CallDataResult:
         match result.state:
             case CallDataState.AVAILABLE:
                 process(result.data)  # Safe - guaranteed non-None
-            case CallDataState.PURGED:
-                log.info("Response purged per retention policy")
+            case CallDataState.MISSING:
+                log.info("Recorded call payload is missing")
             case CallDataState.NEVER_STORED:
                 log.info("Call had no response body")
             case CallDataState.STORE_NOT_CONFIGURED:

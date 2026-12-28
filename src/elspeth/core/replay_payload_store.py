@@ -8,37 +8,33 @@ an arbitrary hash as authority to read an unrelated payload in the store.
 from __future__ import annotations
 
 import hashlib
-import json
 import re
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import batched
 from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import Connection, and_, select
+from sqlalchemy import and_, select
 
 from elspeth.contracts.audit import NodeStateCompleted, NodeStateFailed
 from elspeth.contracts.enums import CallStatus, CallType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_dependencies import ROW_READ_KINDS, DependencyKind, DependencyManifest, PublishedRef
-from elspeth.contracts.payload_identity import HolderKey, PayloadHolderKind, PayloadRunMode
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError, PayloadStore
 from elspeth.contracts.pdf_render import PDF_RENDER_FORMAT, PDF_RENDER_RETIRED_FORMATS
 from elspeth.contracts.row_data import CallDataState, RowDataState
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.checkpoint.serialization import checkpoint_loads
 from elspeth.core.landscape.bind_budget import bind_budget_chunks
-from elspeth.core.landscape.schema import payload_associations_table as associations
-from elspeth.core.landscape.schema import payload_obligations_table as obligations
-from elspeth.core.landscape.schema import payload_publications_table as publications
-from elspeth.core.landscape.schema import rows_table, tokens_table
-from elspeth.core.landscape.schema import runs_table as runs
+from elspeth.core.landscape.execution.operation_payloads import _source_output_child
+from elspeth.core.landscape.schema import rows_table
 from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
-from elspeth.core.payload_ledger.rejections import RefusedReference, refusal_for_step_on, refused_references_on
+from elspeth.core.payload_ledger.rejections import RefusedReference, refusal_for_step_on
+from elspeth.core.payload_ledger.row_references import Uses, require_direct_on, settled_page_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.uses import site_prefix, site_uses
 
 if TYPE_CHECKING:
     from elspeth.contracts.audit import Call
@@ -58,6 +54,7 @@ class SourcePayloadRefs:
     input_refs: frozenset[str]
     output_refs: frozenset[str]
     existence_refs: frozenset[str]
+    accepted_readers: frozenset[tuple[str, str, str]]
 
 
 def _audited_ref(value: object, *, location: str) -> str:
@@ -66,112 +63,48 @@ def _audited_ref(value: object, *, location: str) -> str:
     return value
 
 
-def _publications(source_run_id: str, owner_table: str, owner_key: str) -> dict[str, str]:
-    """The publications that can name this owner's payloads, each with its operation."""
-    if owner_table == "calls":
-        return {stable_hash(("calls", phase, owner_key)): f"call:{phase}:{owner_key}" for phase in ("insert", "attach", "pdf")}
-    if owner_table == "operations":
-        return {stable_hash(("operations", owner_key, "begin")): f"begin:{owner_key}"}
-    publication_id = stable_hash((source_run_id, owner_table, owner_key))
-    return {publication_id: f"{owner_table}:{publication_id}"}
-
-
-def _source_fields(
-    store: RunPayloadStore, source_run_id: str, owner_table: str, owner_keys: Collection[str], *, connection: Connection | None = None
-) -> dict[str, frozenset[tuple[str, str]]]:
-    """Read each original owner's exact immutable roles, never a digest-wide allowlist. The owners are one bounded page."""
-    r, p, o, a = runs.c, publications.c, obligations.c, associations.c
-    expected = {
-        publication_id: (owner_key, operation_id)
-        for owner_key in owner_keys
-        for publication_id, operation_id in _publications(source_run_id, owner_table, owner_key).items()
-    }
-    evidence = (
-        select(p.publication_id, p.owner_key, a.field_name, a.sha256, p.operation_id)
-        .join_from(runs, publications, and_(p.kind == r.payload_holder_kind, p.holder_id == r.run_id, p.generation == r.payload_generation))
-        .join(obligations, o.publication_id == p.publication_id)
-        .join(associations, and_(a.publication_id == o.publication_id, a.sha256 == o.sha256, a.incarnation == o.incarnation))
-        .where(
-            r.run_id == source_run_id,
-            r.payload_mode == PayloadRunMode.RUNNABLE,
-            p.namespace == store.binding.namespace,
-            p.kind == PayloadHolderKind.RUN,
-            p.owner_table == owner_table,
-            p.publication_id.in_(sorted(expected)),
-            a.namespace == p.namespace,
-            o.namespace == p.namespace,
-        )
-    )
-    # After promotion the target's own live publication protects the copy.
-    # Original coordinates remain evidence even after source retirement.
-    if store.authority.token is None:
-        evidence = evidence.where(r.payloads_purged_at.is_(None), o.retirement_id.is_(None), a.retirement_id.is_(None))
-    fields: dict[str, dict[str, str]] = {owner_key: {} for owner_key in owner_keys}
-    with (
-        store.db.read_only_connection() if connection is None else nullcontext(connection) as conn,
-        conn.execute(evidence.execution_options(yield_per=100)) as rows,
-    ):
-        for row in rows:
-            if expected[row.publication_id] != (row.owner_key, row.operation_id):
-                continue
-            named = fields[row.owner_key]
-            if row.field_name in named:
-                raise AuditIntegrityError(f"Duplicate {owner_table}.{row.field_name} publication for {row.owner_key}")
-            if owner_table == "calls":
-                # An archive field is introduced exactly once, at insert or attach.
-                # PDF page entries are published independently with the response.
-                direct = row.field_name in ("request_ref", "response_ref")
-                direct_writer = row.operation_id != f"call:pdf:{row.owner_key}"
-                if direct != direct_writer:
-                    raise AuditIntegrityError(f"Unexpected calls publication phase for {row.owner_key}")
-            named[row.field_name] = row.sha256
-    return {owner_key: frozenset(named.items()) for owner_key, named in fields.items()}
-
-
-type SourceFields = Mapping[str, frozenset[tuple[str, str]]]
-
-
-def require_published_refs(
-    store: RunPayloadStore, *, source_run_id: str, owner_table: str, refs: Sequence[PublishedRef], owner_keys: Collection[str] = ()
-) -> SourceFields:
-    """Validate audited owners and the independent target holds before hydration, once for one bounded page.
-
-    Return the published fields of each owner, also of those that only ``owner_keys`` names.
-    """
-    digests = [_audited_ref(item.ref, location=f"{owner_table}.{item.field_name}") for item in refs]
-    owners = {*owner_keys, *(item.owner_key for item in refs)}
-    fields = _source_fields(store, source_run_id, owner_table, owners) if owners else {}
-    for item, digest in zip(refs, digests, strict=True):
-        if {value for name, value in fields[item.owner_key] if name == item.field_name} != {digest}:
-            raise AuditIntegrityError(f"Missing or inconsistent {owner_table}.{item.field_name} publication for {item.owner_key}")
-    store.require_inherited_roles(
-        {(digest, item.field_name) for item, digest in zip(refs, digests, strict=True)}, source_run_id=source_run_id
-    )
-    return fields
+type SourcePage = dict[str, tuple[str | None, tuple[tuple[str, str], ...], DependencyManifest]]
 
 
 def require_published_ref(
     store: RunPayloadStore, *, source_run_id: str, owner_table: str, owner_key: str, field_name: str, ref: str | None
 ) -> None:
-    """Validate the audited owner and the independent target hold before hydration."""
-    require_published_refs(store, source_run_id=source_run_id, owner_table=owner_table, refs=(PublishedRef(owner_key, field_name, ref),))
+    """Validate the audited owner and its direct site before hydration."""
+    if store.source_run_id != source_run_id:
+        raise AuditIntegrityError("Unexpected replay parent")
+    prefix = site_prefix(run_id=source_run_id, table=owner_table, durable_key=owner_key)
+    digest = _audited_ref(ref, location=f"{owner_table}.{field_name}")
+    with store.db.read_only_connection() as conn:
+        require_direct_on(conn, store, prefix, field_name, digest, owner_id=source_run_id)
 
 
 @contextmanager
 def source_page(
     store: PayloadStore | None, *, source_run_id: str, owner_table: str, refs: Sequence[PublishedRef], owner_keys: Collection[str] = ()
-) -> Iterator[SourceFields]:
-    """Validate one bounded page of references, and check the holds of what is read inside once, at the end.
-
-    Nothing that was read inside may be acted on before the block has ended.
-    An audit-only store has no publications and no holds.
-    """
+) -> Iterator[Uses]:
+    """Match the original owners' direct sites before hydration, then fence the result."""
     if not isinstance(store, RunPayloadStore):
-        yield {}
+        yield ()
         return
-    fields = require_published_refs(store, source_run_id=source_run_id, owner_table=owner_table, refs=refs, owner_keys=owner_keys)
-    with store.reading_page():
-        yield fields
+    if store.source_run_id != source_run_id:
+        raise AuditIntegrityError("Unexpected replay parent")
+    prefixes = {
+        key: site_prefix(run_id=source_run_id, table=owner_table, durable_key=key)
+        for key in {*owner_keys, *(item.owner_key for item in refs)}
+    }
+    with store.reading_page(prefixes=prefixes.values()) as recorded:
+        for item in refs:
+            digest = _audited_ref(item.ref, location=f"{owner_table}.{item.field_name}")
+            required = site_uses(
+                namespace=store.binding.namespace,
+                run_id=source_run_id,
+                prefix=prefixes[item.owner_key],
+                direct=((item.field_name, digest),),
+                manifest=DependencyManifest(),
+            )
+            if not recorded.issuperset(required):
+                raise AuditIntegrityError(f"Missing or inconsistent {owner_table}.{item.field_name} site for {item.owner_key}")
+        yield tuple(recorded)
 
 
 def published_call_refs(call: Call, *, request: bool, response: bool) -> tuple[PublishedRef, ...]:
@@ -192,112 +125,23 @@ def published_call_refs(call: Call, *, request: bool, response: bool) -> tuple[P
 def require_call_payload(store: RunPayloadStore, source_run_id: str, call: Call, *, response: bool) -> None:
     """Check the exact archived request or response before the data repository reads it."""
     refs = published_call_refs(call, request=not response, response=response)
-    if refs:
-        require_published_refs(store, source_run_id=source_run_id, owner_table="calls", refs=refs)
-
-
-def require_published_calls(store: RunPayloadStore, source_run_id: str, call_ids: Collection[str]) -> None:
-    """Require that each call whose payloads the source run published is still recorded.
-
-    The run writes a call and its publication together, and never removes a publication.
-    """
-    p = publications.c
-    owners = (
-        select(p.owner_key)
-        .where(
-            p.namespace == store.binding.namespace, p.kind == PayloadHolderKind.RUN, p.holder_id == source_run_id, p.owner_table == "calls"
+    for ref in refs:
+        require_published_ref(
+            store, source_run_id=source_run_id, owner_table="calls", owner_key=ref.owner_key, field_name=ref.field_name, ref=ref.ref
         )
-        .distinct()
-    )
-    with store.db.read_only_connection() as conn, conn.execute(owners.execution_options(yield_per=1000)) as rows:
-        missing = sum(1 for owner in rows.scalars() if owner not in call_ids)
-    if missing:
-        raise AuditIntegrityError(f"The source run published payloads for {missing} calls which it does not record")
-
-
-def _refused_by_source(
-    store: RunPayloadStore,
-    source_run_id: str,
-    table: str,
-    key: str,
-    manifest: DependencyManifest,
-    *,
-    direct: frozenset[str],
-    row_id: str | None,
-    published: SourceFields,
-) -> frozenset[str]:
-    """Match every semantic coordinate and digest to this specific original publication.
-
-    Return the digests that the source run refused for this row. Only a row or
-    token envelope, which names its ``row_id``, can have refused references.
-    """
-    recorded = {(name, digest) for name, digest in published[key] if name not in direct}
-    expected = {(entry.location, entry.sha256) for entry in manifest.entries}
-    refused = frozenset(digest for _, digest in expected - recorded)
-    if row_id is None:
-        consistent = not manifest.rejections and not refused
-    else:
-        manifest.require_row_reads()
-        consistent = not refused or _source_refusals(store, source_run_id, (row_id,), refused) == refused
-    if not consistent or not recorded <= expected:
-        raise AuditIntegrityError(f"Source payload dependencies disagree with {table} publication {key}")
-    return refused
 
 
 def _require_declaration(
-    store: PayloadStore, source_run_id: str, table: str, key: str, manifest: DependencyManifest, *, direct: frozenset[str]
+    store: PayloadStore, source_run_id: str, table: str, key: str, manifest: DependencyManifest, *, direct: Sequence[PublishedRef]
 ) -> None:
-    """Match one owner's declaration and check that this run holds everything that it names."""
     if isinstance(store, RunPayloadStore):
-        published = _source_fields(store, source_run_id, table, (key,))
-        _refused_by_source(store, source_run_id, table, key, manifest, direct=direct, row_id=None, published=published)
-        store.require_inherited_roles({(entry.sha256, entry.location) for entry in manifest.entries}, source_run_id=source_run_id)
-
-
-class _Declarations:
-    """Match the declarations of one page of owners, then check in one step that this run holds everything they name."""
-
-    def __init__(self, store: PayloadStore, source_run_id: str, table: str, published: SourceFields) -> None:
-        self._store = store
-        self._source_run_id = source_run_id
-        self._table = table
-        self._published = published
-        self._roles: set[tuple[str, str]] = set()
-
-    def match(
-        self, key: str, manifest: DependencyManifest, *, direct: frozenset[str] = frozenset(), row_id: str | None = None
-    ) -> frozenset[str]:
-        """Return the digests that the source run refused for this row."""
-        if not isinstance(self._store, RunPayloadStore):
-            return frozenset()
-        refused = _refused_by_source(
-            self._store, self._source_run_id, self._table, key, manifest, direct=direct, row_id=row_id, published=self._published
-        )
-        self._roles.update((entry.sha256, entry.location) for entry in manifest.entries if entry.sha256 not in refused)
-        return refused
-
-    def require_held(self) -> None:
-        if isinstance(self._store, RunPayloadStore):
-            self._store.require_inherited_roles(self._roles, source_run_id=self._source_run_id)
-
-
-def _source_holder_on(conn: Connection, source_run_id: str) -> HolderKey:
-    generation = conn.scalar(select(runs.c.payload_generation).where(runs.c.run_id == source_run_id))
-    if generation is None:
-        raise AuditIntegrityError(f"Source run {source_run_id} has no payload generation")
-    return HolderKey(PayloadHolderKind.RUN, source_run_id, generation)
-
-
-def _source_refusals(store: RunPayloadStore, source_run_id: str, row_ids: Collection[str], refs: Collection[str]) -> frozenset[str]:
-    """Return the digests that the source RUN refused for any of its own rows."""
-    with store.db.read_only_connection() as conn:
-        found = refused_references_on(
-            conn,
-            namespace=store.binding.namespace,
-            holder=_source_holder_on(conn, source_run_id),
-            references=[(row_id, ref) for row_id in row_ids for ref in sorted(refs)],
-        )
-    return frozenset(ref for _, ref in found)
+        prefix = site_prefix(run_id=source_run_id, table=table, durable_key=key)
+        fields = tuple((item.field_name, _audited_ref(item.ref, location=table)) for item in direct)
+        with (
+            source_page(store, source_run_id=source_run_id, owner_table=table, refs=direct, owner_keys=(key,)) as recorded,
+            store.db.read_only_connection() as conn,
+        ):
+            settled_page_on(conn, store, {prefix: (None, fields, manifest)}, recorded=recorded, source_run_id=source_run_id)
 
 
 class SourceRefusals:
@@ -307,31 +151,11 @@ class SourceRefusals:
     position in that source are the same in both.
     """
 
-    def __init__(self, store: RunPayloadStore, source_run_id: str) -> None:
+    def __init__(self, store: RunPayloadStore, source_run_id: str, accepted_readers: frozenset[tuple[str, str, str]]) -> None:
         self._store = store
         self._source_run_id = source_run_id
 
-    def _accepted(self, conn: Connection, row_id: str, step: str, digest: str) -> bool:
-        """Check the same immutable coordinates admitted by collect_source_payload_refs."""
-
-        def accepted(table: str, owners: Collection[str]) -> bool:
-            fields = _source_fields(self._store, self._source_run_id, table, owners, connection=conn)
-            for roles in fields.values():
-                for name, ref in roles:
-                    if ref != digest or name in {"source_data_ref", "token_data_ref"}:
-                        continue
-                    kind, node, _, _ = json.loads(name)
-                    if node == step and kind in ROW_READ_KINDS:
-                        return True
-            return False
-
-        if accepted("rows", (row_id,)):
-            return True
-        tokens = tokens_table.c
-        query = select(tokens.token_id).where(
-            tokens.run_id == self._source_run_id, tokens.row_id == row_id, tokens.token_data_ref.is_not(None)
-        )
-        return any(accepted("tokens", page) for page in batched(conn.scalars(query), SOURCE_PAGE, strict=False))
+        self._accepted_readers = accepted_readers
 
     def refused(self, row_ids: tuple[str, ...], content_hash: str, *, node_id: str | None) -> RefusedReference | None:
         """The refusal that this step got in the source run. A node has the same ID in both runs."""
@@ -359,17 +183,17 @@ class SourceRefusals:
             return refusal_for_step_on(
                 conn,
                 namespace=self._store.binding.namespace,
-                holder=_source_holder_on(conn, self._source_run_id),
+                run_id=self._source_run_id,
                 row_ids=tuple(source_rows),
                 sha256=content_hash,
                 step=None if plan is None else plan.reading_step(node_id),
-                accepted_before_batch=lambda row_id, step: self._accepted(conn, row_id, step, content_hash),
+                accepted_before_batch=self._accepted_readers,
             )
 
 
-def source_refusals(store: PayloadStore, source_run_id: str) -> SourceRefusals | None:
+def source_refusals(store: PayloadStore, source_run_id: str, accepted_readers: frozenset[tuple[str, str, str]]) -> SourceRefusals | None:
     """An audit-only store records no refusals."""
-    return SourceRefusals(store, source_run_id) if isinstance(store, RunPayloadStore) else None
+    return SourceRefusals(store, source_run_id, accepted_readers) if isinstance(store, RunPayloadStore) else None
 
 
 def _pdf_outputs(
@@ -412,7 +236,9 @@ def _pdf_outputs(
         manifest = plan.pdf_dependencies(state.node_id, receipt)
         if (type(state) is NodeStateCompleted) != (receipt["result_status"] == "success"):
             raise AuditIntegrityError(f"Source run {source_run_id}: PDF call {call.call_id} result contradicts node state")
-        _require_declaration(store, source_run_id, "calls", call.call_id, manifest, direct=frozenset({"request_ref", "response_ref"}))
+        _require_declaration(
+            store, source_run_id, "calls", call.call_id, manifest, direct=published_call_refs(call, request=True, response=True)
+        )
         outputs.update(manifest.digests)
     missing = {key for key, state in pdf_states.items() if type(state) is NodeStateCompleted and key not in observed}
     if missing:
@@ -439,7 +265,28 @@ def _descriptor_refs(
         loads = [op for op in operations if op.node_id == node and op.operation_type == "source_load"]
         if len(loads) != 1 or loads[0].status != "completed":
             raise AuditIntegrityError(f"Source run {source_run_id}: missing unique completed source load for {node}")
-        _require_declaration(store, source_run_id, "operations", loads[0].operation_id, manifest, direct=frozenset({"input_data_ref"}))
+        load = loads[0]
+        direct = [
+            PublishedRef(load.operation_id, name, digest)
+            for name, digest in (("input_data_ref", load.input_data_ref), ("output_data_ref", load.output_data_ref))
+            if digest is not None
+        ]
+        if isinstance(store, RunPayloadStore) and load.output_data_ref is not None:
+            require_published_ref(
+                store,
+                source_run_id=source_run_id,
+                owner_table="operations",
+                owner_key=load.operation_id,
+                field_name="output_data_ref",
+                ref=load.output_data_ref,
+            )
+            metadata = store.retrieve_bounded(load.output_data_ref, max_bytes=1024)
+            if metadata is None or load.output_data_ref != load.output_data_hash:
+                raise AuditIntegrityError("Source load metadata exceeds its bound or differs from its hash")
+            child = _source_output_child(metadata, load.output_data_hash)
+            if child is not None:
+                direct.append(PublishedRef(load.operation_id, "source_snapshot_ref", child))
+        _require_declaration(store, source_run_id, "operations", load.operation_id, manifest, direct=direct)
         refs.update(manifest.digests)
     return frozenset(refs)
 
@@ -459,21 +306,33 @@ def collect_source_payload_refs(
     multipart: set[str] = set()
     outputs: set[str] = set()
 
-    def record_inputs(declared: _Declarations, key: str, direct: str, row_id: str, manifest: DependencyManifest) -> None:
-        absent = declared.match(key, manifest, direct=frozenset({direct}), row_id=row_id)
-        for entry in manifest.entries:
-            if entry.sha256 in absent:
-                continue
-            # Multipart content is read lazily under the request byte bound.
-            if entry.kind is DependencyKind.MULTIPART:
-                multipart.add(entry.sha256)
-            elif entry.kind in (DependencyKind.SCALAR, DependencyKind.IMAGE):
-                inputs.add(entry.sha256)
+    accepted_readers: set[tuple[str, str, str]] = set()
+
+    def record_inputs(page: SourcePage, published: Uses) -> None:
+        if isinstance(source_store, RunPayloadStore):
+            with source_store.db.read_only_connection() as conn:
+                accepted = settled_page_on(conn, source_store, page, recorded=published, source_run_id=source_run_id)
+        else:
+            accepted = {prefix: manifest for prefix, (_, _, manifest) in page.items()}
+        for prefix, manifest in accepted.items():
+            row_id = page[prefix][0]
+            for entry in manifest.entries:
+                if row_id is None:
+                    outputs.add(entry.sha256)
+                    if entry.kind is DependencyKind.FETCH:
+                        inputs.add(entry.sha256)
+                elif entry.kind in ROW_READ_KINDS:
+                    accepted_readers.add((row_id, entry.node_id, entry.sha256))
+                    # Read multipart content lazily under the request byte bound.
+                    if entry.kind is DependencyKind.MULTIPART:
+                        multipart.add(entry.sha256)
+                    else:
+                        inputs.add(entry.sha256)
 
     for batch in (page for rows in factory.query.iter_rows_for_run(source_run_id) for page in batched(rows, SOURCE_PAGE, strict=False)):
         row_refs = [PublishedRef(row.row_id, "source_data_ref", row.source_data_ref) for row in batch]
         with source_page(source_store, source_run_id=source_run_id, owner_table="rows", refs=row_refs) as published:
-            declared = _Declarations(source_store, source_run_id, "rows", published)
+            page: SourcePage = {}
             for row in batch:
                 data = factory.query.get_row_data(row.row_id)
                 if data.state is not RowDataState.AVAILABLE or data.data is None:
@@ -483,8 +342,13 @@ def collect_source_payload_refs(
                     if (row.source_node_id, row.source_row_index) in quarantined_rows
                     else plan.classify(data.data, node_id=row.source_node_id, after_node=True)
                 )
-                record_inputs(declared, row.row_id, "source_data_ref", row.row_id, manifest)
-            declared.require_held()
+                prefix = site_prefix(run_id=source_run_id, table="rows", durable_key=row.row_id)
+                page[prefix] = (
+                    row.row_id,
+                    (("source_data_ref", _audited_ref(row.source_data_ref, location="rows.source_data_ref")),),
+                    manifest,
+                )
+            record_inputs(page, published)
 
     steps: dict[int, list[str]] = {}
     for node_id, step in graph.get_node_step_map().items():
@@ -499,7 +363,7 @@ def collect_source_payload_refs(
     for token_page in batched(tokens, SOURCE_PAGE, strict=False):
         token_refs = [PublishedRef(token.token_id, "token_data_ref", token.token_data_ref) for token in token_page]
         with source_page(source_store, source_run_id=source_run_id, owner_table="tokens", refs=token_refs) as published:
-            declared = _Declarations(source_store, source_run_id, "tokens", published)
+            page = {}
             for token in token_page:
                 token_data = source_store.retrieve(_audited_ref(token.token_data_ref, location="tokens.token_data_ref"))
                 if hashlib.sha256(token_data).hexdigest() != token.token_data_ref:
@@ -519,8 +383,13 @@ def collect_source_payload_refs(
                     raise AuditIntegrityError(f"Source run {source_run_id}: token {token.token_id} has no data/contract envelope")
                 envelope = PipelineRow(decoded["data"], SchemaContract.from_checkpoint(decoded["contract"]))
                 manifest = plan.classify(envelope, node_id=producers[token.token_id], after_node=True)
-                record_inputs(declared, token.token_id, "token_data_ref", token.row_id, manifest)
-            declared.require_held()
+                prefix = site_prefix(run_id=source_run_id, table="tokens", durable_key=token.token_id)
+                page[prefix] = (
+                    token.row_id,
+                    (("token_data_ref", _audited_ref(token.token_data_ref, location="tokens.token_data_ref")),),
+                    manifest,
+                )
+            record_inputs(page, published)
 
     pdf_nodes = {node.node_id for node in factory.data_flow.get_nodes(source_run_id) if node.plugin_name == "pdf_rasterize"}
     pdf_states: dict[str, NodeStateCompleted | NodeStateFailed] = {}
@@ -538,26 +407,25 @@ def collect_source_payload_refs(
     for state_page in batched(completed, SOURCE_PAGE, strict=False):
         state_keys = [state.state_id for state in state_page]
         with source_page(source_store, source_run_id=source_run_id, owner_table="node_states", refs=(), owner_keys=state_keys) as published:
-            declared = _Declarations(source_store, source_run_id, "node_states", published)
+            page = {}
             for state in state_page:
                 manifest = plan.fetch_dependencies_from_json(state.node_id, state.success_reason_json)
-                declared.match(state.state_id, manifest)
-                for entry in manifest.entries:
-                    outputs.add(entry.sha256)
-                    if entry.kind is DependencyKind.FETCH:
-                        inputs.add(entry.sha256)
-            declared.require_held()
+                prefix = site_prefix(run_id=source_run_id, table="node_states", durable_key=state.state_id)
+                page[prefix] = (None, (), manifest)
+            record_inputs(page, published)
 
     outputs.update(_pdf_outputs(factory, source_run_id, source_store, plan, pdf_states, pdf_state_ids))
-    with source_store.reading_page() if isinstance(source_store, RunPayloadStore) else nullcontext():
-        for ref in inputs | outputs:
-            content = source_store.retrieve(ref)
-            if hashlib.sha256(content).hexdigest() != ref:
-                raise AuditIntegrityError(f"Source run {source_run_id}: blob {ref} failed integrity check")
+    for batch_refs in batched(sorted(inputs | outputs), SOURCE_PAGE, strict=False):
+        with source_store.reading_page(batch_refs) if isinstance(source_store, RunPayloadStore) else nullcontext():
+            for ref in batch_refs:
+                content = source_store.retrieve(ref)
+                if hashlib.sha256(content).hexdigest() != ref:
+                    raise AuditIntegrityError(f"Source run {source_run_id}: blob {ref} failed integrity check")
     return SourcePayloadRefs(
         input_refs=frozenset(inputs | multipart),
         output_refs=frozenset(outputs),
         existence_refs=existence_refs,
+        accepted_readers=frozenset(accepted_readers),
     )
 
 
@@ -646,6 +514,8 @@ class SourceBoundPayloadStore:
         if self._mode is not RunMode.REPLAY:
             raise ValueError("restore_output is replay-only")
         original = self.read_output(content_hash)
+        if self._current_store is self._source_store and isinstance(self._current_store, RunPayloadStore):
+            return content_hash
         stored_ref = self._current_store.store(original)
         if stored_ref != content_hash:
             raise IntegrityError("New-run audit store returned a different output hash")
@@ -666,6 +536,8 @@ class SourceBoundPayloadStore:
                 raise IntegrityError("Replay output has no source-run payload evidence")
             if self.read_output(content_hash) != content:
                 raise IntegrityError("Replay output bytes differ from source-run evidence")
+            if self._current_store is self._source_store and isinstance(self._current_store, RunPayloadStore):
+                return content_hash
             stored_ref = self._current_store.store(content)
             if stored_ref != content_hash:
                 raise IntegrityError("New-run audit store returned a different output hash")
@@ -675,9 +547,6 @@ class SourceBoundPayloadStore:
     def exists(self, content_hash: str) -> bool:
         known = content_hash in self._source_refs or content_hash in self._existence_refs
         return known and not self._refused(content_hash) and self._source_store.exists(content_hash)
-
-    def delete(self, content_hash: str) -> bool:
-        raise IntegrityError("A replay/verify run cannot delete payload evidence")
 
     @staticmethod
     def _check_hash(content_hash: str, content: bytes) -> None:

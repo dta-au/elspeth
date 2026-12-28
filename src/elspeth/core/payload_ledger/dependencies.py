@@ -255,9 +255,10 @@ class PayloadDependencyPlan:
     _nodes: Mapping[str, _Projection]
     _barriers: Mapping[str, str]
     _collectors: Mapping[CollectorName, NodeID]
+    _steps: Mapping[NodeID, int]
 
     def __post_init__(self) -> None:
-        freeze_fields(self, "_nodes", "_barriers", "_collectors")
+        freeze_fields(self, "_nodes", "_barriers", "_collectors", "_steps")
 
     @classmethod
     def from_graph(cls, graph: ExecutionGraph) -> PayloadDependencyPlan:
@@ -299,7 +300,13 @@ class PayloadDependencyPlan:
             if name in barriers or target not in nodes:
                 raise AuditIntegrityError("Ambiguous or missing payload barrier node")
             barriers[name] = target
-        return cls(nodes, barriers, graph.get_collector_id_map())
+        return cls(nodes, barriers, graph.get_collector_id_map(), graph.get_node_step_map())
+
+    def producer_at(self, step: int) -> str:
+        producers = [node for node, position in self._steps.items() if position == step]
+        if type(step) is not int or step < 1 or len(producers) != 1:
+            raise AuditIntegrityError("Token lacks an unambiguous producer step")
+        return producers[0]
 
     def _node(self, node_id: str) -> _Projection:
         if type(node_id) is not str or node_id not in self._nodes:

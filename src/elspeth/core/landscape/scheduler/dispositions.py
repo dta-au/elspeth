@@ -56,7 +56,7 @@ from elspeth.core.landscape.schema import (
 )
 
 if TYPE_CHECKING:
-    from elspeth.core.payload_ledger.runtime import RunPayloadPublication
+    from elspeth.core.landscape.scheduler.payloads import PreparedImage
 
 
 class _PendingSinkTerminalMiss(Exception):
@@ -416,6 +416,7 @@ class SchedulerDispositionRepository:
                 )
                 if not rows:
                     raise _PendingSinkTerminalMiss
+                self._payloads.existing_on(conn, rows)
                 terminalized = 0
                 if rows:
                     changed_ids = frozenset(
@@ -537,6 +538,7 @@ class SchedulerDispositionRepository:
                 ),
                 key=lambda row: (row["ingest_sequence"], row["step_index"], row["work_item_id"]),
             )
+            self._payloads.existing_on(conn, rows)
             rows_by_token_id: dict[str, list[RowMapping]] = {}
             for row in rows:
                 row_token_id = row["token_id"]
@@ -681,6 +683,7 @@ class SchedulerDispositionRepository:
             )
             terminalized = 0
             if rows:
+                self._payloads.existing_on(conn, rows)
                 validate_pending_decisions(conn, [item_from_mapping(row) for row in rows], sink_ids=sink_ids, edge_ids=edge_ids)
                 # A crash between sink durability and the handoff mark can leave
                 # a whole sink write's rows here, so the repair is one
@@ -775,7 +778,7 @@ class SchedulerDispositionRepository:
 
     def _prepare_claim(
         self, member_token: WorkerMembershipToken, work_item_id: str, image: DispositionImage
-    ) -> tuple[SchedulerPayloads, RunPayloadPublication | None]:
+    ) -> tuple[SchedulerPayloads, PreparedImage | None]:
         return self._payloads.prepare_claim(
             member_token=member_token,
             item_id=work_item_id,
@@ -805,12 +808,9 @@ class SchedulerDispositionRepository:
             if isinstance(image, BlockedImage | PendingSinkImage):
                 _, prepared = self._prepare_claim(member_token, work_item_id, image)
             with fenced_member_transaction(self._engine, member_token=member_token, verb="_transition", one_try=one_try) as conn:
-                if prepared is not None:
-                    # Publish while the item authority still owns the lease. A
-                    # failed disposition CAS or readback rolls this back too.
-                    prepared.publish_on(conn)
                 after = self._transition_on(
                     conn,
+                    prepared=prepared,
                     work_item_id=work_item_id,
                     status=status,
                     image=image,
@@ -820,8 +820,6 @@ class SchedulerDispositionRepository:
                     member_token=member_token,
                     require_complete_pending_sink_bundle=require_complete_pending_sink_bundle,
                 )
-                if isinstance(image, BlockedImage | PendingSinkImage):
-                    self._payloads.check_on(conn, prepared, work_item=after)
             return item_from_mapping(after)
 
     def _transition_with_ready_children(
@@ -859,7 +857,6 @@ class SchedulerDispositionRepository:
                     operation=f"atomic child enqueue for parent work_item_id={work_item_id!r}",
                 )
                 events_by_id = {event.work_item_id: event for _values, event in children}
-                self._events.record_many(conn, records=[event for identity, event in events_by_id.items() if identity in inserted_ids])
                 persisted_children = [
                     row
                     for chunk in bind_budget_chunks(tuple(events_by_id))
@@ -876,10 +873,10 @@ class SchedulerDispositionRepository:
                 child_rows = tuple(rows_by_id[event.work_item_id] for _values, event in children)
                 for prepared, child in zip(prepared_children, child_rows, strict=True):
                     scoped.publish_on(conn, prepared, work_item=child, replay=child["work_item_id"] not in inserted_ids)
-                if parent is not None:
-                    parent.publish_on(conn)
+                self._events.record_many(conn, records=[event for identity, event in events_by_id.items() if identity in inserted_ids])
                 parent_row = self._transition_on(
                     conn,
+                    prepared=parent,
                     work_item_id=work_item_id,
                     status=status,
                     image=image,
@@ -888,8 +885,6 @@ class SchedulerDispositionRepository:
                     member_token=member_token,
                     require_complete_pending_sink_bundle=require_complete_pending_sink_bundle,
                 )
-                if isinstance(image, BlockedImage | PendingSinkImage):
-                    scoped.check_on(conn, parent, work_item=parent_row)
             return item_from_mapping(parent_row), tuple(item_from_mapping(row) for row in child_rows)
 
     def _prepare_ready_emission_on(
@@ -959,6 +954,7 @@ class SchedulerDispositionRepository:
         self,
         conn: Connection,
         *,
+        prepared: PreparedImage | None,
         work_item_id: str,
         status: TokenWorkStatus,
         image: DispositionImage,
@@ -1002,7 +998,13 @@ class SchedulerDispositionRepository:
                 .where(workers.run_id == member_token.run_id, workers.worker_id == member_token.worker_id, workers.role == "follower")
                 .exists()
             )
-        before = conn.execute(select(token_work_items_table).where(*predicates)).mappings().one_or_none()
+        before = (
+            conn.execute(select(token_work_items_table).where(*predicates).with_for_update(of=token_work_items_table))
+            .mappings()
+            .one_or_none()
+        )
+        if before is not None:
+            self._payloads.existing_on(conn, (before,))
         context: PendingParkContext | dict[str, str] | None = fact.event_context() if fact is not None else None
         next_lease_owner: str | None
         if isinstance(image, BlockedImage):
@@ -1144,8 +1146,12 @@ class SchedulerDispositionRepository:
                 f"Scheduler transition to {status.name!r} for work_item_id={work_item_id!r} "
                 f"produced invalid attempt type {type(next_attempt).__name__}; audit transition history cannot be proven."
             )
+        image_hash = None
+        if isinstance(image, BlockedImage | PendingSinkImage):
+            image_hash = self._payloads.publish_on(conn, prepared, work_item=after)
         self._events.record(
             conn,
+            image_hash=image_hash,
             event_type=self._TRANSITION_EVENT_TYPES[status],
             run_id=before["run_id"],
             token_id=before["token_id"],

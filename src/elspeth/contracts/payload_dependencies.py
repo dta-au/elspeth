@@ -1,7 +1,7 @@
 """Typed payload references and refusal evidence for a single runtime envelope.
 
 These describe what a consumer can read. They confer no authority to read it.
-The publisher still acquires each digest and binds each location to that seal.
+The publisher verifies each file and records its use at each accepted location.
 """
 
 from __future__ import annotations

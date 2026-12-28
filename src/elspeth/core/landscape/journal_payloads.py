@@ -12,28 +12,12 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 
 if TYPE_CHECKING:
-    from elspeth.contracts.payload_admission import SealedAttempt
-    from elspeth.core.payload_ledger.store import LedgerStore
+    from elspeth.core.payload_ledger.runtime import RunPayloadStore
     from elspeth.core.payload_store import FilesystemPayloadStore
 
 logger = structlog.get_logger(__name__)
 
 JOURNAL_CALLS = "elspeth_journal_calls"
-
-
-@dataclass(frozen=True, slots=True)
-class JournalHold:
-    """A caller's sealed attempt, rechecked when reading its existing refs."""
-
-    store: LedgerStore
-    sealed: SealedAttempt
-
-    def __post_init__(self) -> None:
-        from elspeth.contracts.payload_admission import SealedAttempt
-        from elspeth.core.payload_ledger.store import LedgerStore
-
-        if not isinstance(self.store, LedgerStore) or not isinstance(self.sealed, SealedAttempt):
-            raise TypeError("Expected a ledger store and a sealed attempt")
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,20 +80,22 @@ class JournalBinding:
 
 
 def prepare_field(
-    reader: FilesystemPayloadStore, ref: str | None, *, supplied: bytes | None, hold: JournalHold | None, max_bytes: int
+    reader: FilesystemPayloadStore, ref: str | None, *, supplied: bytes | None, max_bytes: int, source: RunPayloadStore | None = None
 ) -> PreparedField | None:
     """Read from the configured destination or consume its verified same-root bytes."""
     if ref is None:
         return None
-    from elspeth.core.payload_ledger.files import PayloadUnavailableError
+    from elspeth.core.payload_ledger.files import PayloadUnavailableError, read
 
     try:
         if supplied is not None:
             if type(supplied) is not bytes or sha256(supplied).hexdigest() != ref:
                 raise IntegrityError("Supplied call bytes differ from their declared reference")
             content = supplied if len(supplied) <= max_bytes else None
-        elif hold is not None:
-            content = hold.store.read_held(hold.sealed, ref, max_bytes=max_bytes)
+        elif source is not None:
+            # The call writer has checked the exact refs under the current
+            # policy. The new owner sites commit only after this copy.
+            content = read(source.binding, ref, policy=source.policy.reopen_policy, max_bytes=max_bytes)
         else:
             content = reader.retrieve_bounded(ref, max_bytes=max_bytes)
         if content is None:
@@ -122,7 +108,7 @@ def prepare_field(
     except OSError as exc:
         return PreparedField(ref, _Failure("io", str(exc)))
     except PayloadUnavailableError as exc:
-        if exc.observation is None:
+        if exc.unseen_digest is None:
             raise
         return PreparedField(ref, _Failure("io", str(exc)))
     except UnicodeDecodeError as exc:

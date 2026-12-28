@@ -24,11 +24,9 @@ from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.payload_identity import (
-    HolderKey,
     ImportAcceptance,
-    PayloadHolderKind,
+    PayloadGrantError,
     PayloadLedgerError,
-    PayloadPinError,
     ShareGrant,
 )
 from elspeth.core.payload_ledger.grants import ImportPending, ShareGrants
@@ -146,8 +144,7 @@ class CopyManifest:
                 self.import_id,
                 str(self.destination_id),
                 self.grant.namespace,
-                self.grant.holder.holder_id,
-                str(self.grant.holder.generation),
+                self.grant.grant_id,
                 self.grant.scope,
                 self.grant.grant_hash,
                 self.grant.expires_at.astimezone(UTC).isoformat(),
@@ -204,7 +201,7 @@ class ImportRecord:
         if self.receipt is not None and (
             not isinstance(self.receipt, ImportAcceptance)
             or self.receipt.import_id != self.manifest.import_id
-            or self.receipt.pin_id != self.manifest.import_id
+            or self.receipt.grant_id != self.manifest.grant.grant_id
             or self.receipt.destination_id != str(self.manifest.destination_id)
             or self.receipt.manifest_hash != self.manifest.manifest_hash
             or self.receipt.accepted_at >= self.manifest.grant.expires_at
@@ -250,7 +247,7 @@ def _parse_record(row: RowMapping) -> ImportRecord:
         _stored_uuid(row["destination_id"]),
         ShareGrant(
             row["namespace"],
-            HolderKey(PayloadHolderKind.SHARE, row["grant_id"], row["generation"]),
+            row["grant_id"],
             "import",
             row["grant_hash"],
             restore_utc(row["grant_expires_at"]).astimezone(UTC),
@@ -267,7 +264,7 @@ def _parse_record(row: RowMapping) -> ImportRecord:
         if row["accepted_at"] is None
         else ImportAcceptance(
             manifest.import_id,
-            manifest.import_id,
+            manifest.grant.grant_id,
             str(manifest.destination_id),
             row["manifest_hash"],
             restore_utc(row["accepted_at"]).astimezone(UTC),
@@ -533,8 +530,7 @@ class SessionImportRepository:
                     keyed=m.request.keyed,
                     token_hash=m.request.token_hash,
                     namespace=m.grant.namespace,
-                    grant_id=m.grant.holder.holder_id,
-                    generation=m.grant.holder.generation,
+                    grant_id=m.grant.grant_id,
                     grant_hash=m.grant.grant_hash,
                     grant_expires_at=m.grant.expires_at.astimezone(UTC),
                     source_session_id=str(m.source_session_id),
@@ -601,7 +597,7 @@ class SessionImportRepository:
             return current
 
     def resolve(self, manifest: CopyManifest, grants: ShareGrants) -> ImportRecord | None:
-        """The pin owner resolves uncertainty before this repository can discard anything."""
+        """Landscape resolves uncertainty before this repository can discard anything."""
         if not isinstance(grants, ShareGrants):
             raise AuditIntegrityError("Expected the registered share grant authority")
         try:
@@ -613,11 +609,11 @@ class SessionImportRepository:
             )
         except ImportPending:
             raise
-        except PayloadPinError as exc:
+        except PayloadGrantError as exc:
             raise AuditIntegrityError("Stored shared import disagrees with its Landscape evidence") from exc
         if receipt is not None:
             return self.accept(manifest, receipt)
-        # None proves an irrevocably released pin and no receipt. No subsequent
+        # None proves irrevocable release without acceptance. No subsequent
         # decision can accept this import ID or reclaim this destination UUID.
         with self.engine.begin() as conn:
             current = _locked_record(conn, manifest)

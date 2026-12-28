@@ -63,7 +63,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import Enum
-from typing import Literal, Never, TypeIs, get_args
+from typing import Literal, TypeIs, get_args
 
 from sqlalchemy import ColumnElement, and_, case, insert, select, update
 from sqlalchemy.engine import Connection
@@ -90,7 +90,7 @@ from elspeth.contracts.errors import (
     WriteLockHeldError,
 )
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadBinding, PayloadRunMode
+from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadBinding, PayloadLedgerError, PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.core.canonical import canonical_json
@@ -122,16 +122,12 @@ from elspeth.core.landscape.schema import (
     runs_table,
 )
 from elspeth.core.payload_ledger.arbitration import (
-    ArbitrationScope,
     PayloadContentionError,
     PayloadDeadlineError,
     start_statement_limit,
     transient_reason,
 )
-from elspeth.core.payload_ledger.authority import require_joinable_run_on
-from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.durability import durable_engine_transaction
-from elspeth.core.payload_ledger.seat import invalidate_displaced_on
 
 __all__ = [
     "RefusedCallRecord",
@@ -230,10 +226,17 @@ _TAKEOVER_ENTRY_POINTS: frozenset[str] = frozenset(get_args(TakeoverEntryPoint))
 _REVIVING_ENTRY_POINTS: frozenset[TakeoverEntryPoint] = frozenset({"resume", "prepared-restart"})
 
 
-def _refuse_purged_run(run_id: str) -> Never:
-    from elspeth.core.checkpoint.recovery import NonResumableRunError
+def _check_run_payloads(conn: Connection, binding: PayloadBinding, run_id: str) -> None:
+    from elspeth.core.payload_ledger.admission import load_admission_on
+    from elspeth.core.payload_ledger.binding import recheck_payload_binding
+    from elspeth.core.payload_ledger.inheritance import inherit_on
 
-    raise NonResumableRunError(run_id, "run payloads have been purged", cause=ResumeRefusalCause.PAYLOADS_PURGED)
+    recheck_payload_binding(conn, binding)
+    admission = load_admission_on(conn, binding, run_id)
+    if admission.mode is not PayloadRunMode.RUNNABLE:
+        raise PayloadAuthorityError("Expected a runnable payload admission")
+    if admission.source_run_id is not None:
+        inherit_on(conn, binding, run_id, admission.source_run_id, existing=True)
 
 
 def _utc(value: datetime) -> datetime:
@@ -541,7 +544,6 @@ def _record_best_effort_event(
     leader_epoch: int | None,
     recorded_at: datetime,
     context: Mapping[str, object] | None = None,
-    arbitration: ArbitrationScope | None = None,
 ) -> BestEffortEventOutcome:
     """Write a ledger row on a FRESH connection; best-effort, never raises.
 
@@ -568,11 +570,8 @@ def _record_best_effort_event(
     try:
         # Best effort: keep the standing lock wait, never the patient default.
         standing = sqlite_standing_wait(engine)
-        with (
-            begin_write(engine, sqlite_busy_timeout_ms=standing) if arbitration is None else arbitration.coordination_transaction(engine)
-        ) as conn:
-            if arbitration is None:
-                _bound_heartbeat_statement_waits(conn)
+        with begin_write(engine, sqlite_busy_timeout_ms=standing) as conn:
+            _bound_heartbeat_statement_waits(conn)
             record_coordination_event(
                 conn,
                 run_id=run_id,
@@ -623,7 +622,6 @@ def _live_export(token: CoordinationToken, now: datetime) -> ColumnElement[bool]
             worker.role == "leader",
             worker.heartbeat_expires_at == run_coordination_table.c.leader_heartbeat_expires_at,
             run.status.in_(_EXPORT_SEAT_RUN_STATUSES),
-            run.payloads_purged_at.is_(None),
         )
         .exists(),
     )
@@ -757,7 +755,6 @@ def fenced_leader_transaction(
     token: CoordinationToken,
     window_seconds: float,
     verb: str,
-    arbitration: ArbitrationScope | None = None,
 ) -> Iterator[Connection]:
     """One leader-fenced ``BEGIN IMMEDIATE`` transaction, refusal-evented.
 
@@ -771,15 +768,11 @@ def fenced_leader_transaction(
     """
     if not isinstance(token, CoordinationToken):
         raise TypeError("leader fencing requires a CoordinationToken")
-    if arbitration is not None and type(arbitration) is not ArbitrationScope:
-        raise PayloadBindingError("Expected a coordination arbitration scope")
     try:
-        with begin_write(engine) if arbitration is None else arbitration.coordination_transaction(engine) as conn:
+        with begin_write(engine) as conn:
             verify_and_extend_leader_fence(conn, token=token, window_seconds=window_seconds, verb=verb)
             open_fenced_proofs(conn)[_leader_deadline_key(token)] = True
             yield conn
-            if arbitration is not None:
-                arbitration.recheck_on(conn)
             if has_issued_deadline(conn, key=_leader_deadline_key(token)):
                 _renew_leader_deadline_on(conn, token=token, window_seconds=window_seconds, verb=verb)
     except RunLeadershipLostError:
@@ -795,7 +788,6 @@ def fenced_leader_transaction(
             leader_epoch=token.leader_epoch,
             recorded_at=datetime.now(UTC),
             context={"verb": verb},
-            arbitration=arbitration,
         )
         raise
 
@@ -1200,7 +1192,6 @@ class RunCoordinationRepository:
                 run.payload_mode == PayloadRunMode.CANCELLED,
                 run.status == RunStatus.INTERRUPTED,
                 run.completed_at.is_not(None),
-                run.payloads_purged_at.is_(None),
                 permit.state == "prepared",
             )
         )
@@ -1278,7 +1269,7 @@ class RunCoordinationRepository:
             raise AuditIntegrityError(f"Unknown run-leadership takeover entry point {entry_point!r}")
 
         def confirm(conn: Connection) -> bool:
-            return _confirmed_seat(conn, token, expires, export=False) and (invalidated is None or invalidated.matches_on(conn))
+            return _confirmed_seat(conn, token, expires, export=False)
 
         try:
             with durable_engine_transaction(self._engine, confirm=confirm) as conn:
@@ -1291,7 +1282,8 @@ class RunCoordinationRepository:
                     entry_point=entry_point,
                     resumed_by_admitting_service=resumed_by_admitting_service,
                 )
-                invalidated = invalidate_displaced_on(conn, token=token, binding=payload_binding)
+                if payload_binding is not None:
+                    _check_run_payloads(conn, payload_binding, run_id)
                 expires = self._finalize_leader_registration_on(conn, token=token, window_seconds=window_seconds)
             return token
         except OperationalError as exc:
@@ -1341,9 +1333,7 @@ class RunCoordinationRepository:
         # the arbiter transaction, with zero mutation — a vacant seat on a
         # terminally-successful run is NOT an admissible takeover target.
         header = conn.execute(
-            select(runs_table.c.status, runs_table.c.payload_mode, runs_table.c.payloads_purged_at)
-            .where(runs_table.c.run_id == run_id)
-            .with_for_update()
+            select(runs_table.c.status, runs_table.c.payload_mode).where(runs_table.c.run_id == run_id).with_for_update()
         ).one()
         run_status = header.status
         if entry_point not in _REVIVING_ENTRY_POINTS and run_status != RunStatus.RUNNING.value:
@@ -1356,8 +1346,6 @@ class RunCoordinationRepository:
                 f"run is no longer running (status {run_status!r})",
                 cause=ResumeRefusalCause.RUN_NOT_RUNNING,
             )
-        if header.payloads_purged_at is not None:
-            _refuse_purged_run(run_id)
         if header.payload_mode == PayloadRunMode.CANCELLED:
             from elspeth.core.checkpoint.recovery import NonResumableRunError
 
@@ -1431,14 +1419,11 @@ class RunCoordinationRepository:
             update(runs_table)
             .where(
                 runs_table.c.run_id == run_id,
-                runs_table.c.payloads_purged_at.is_(None),
                 runs_table.c.status.in_((*_TAKEOVER_FLIPPABLE_RUN_STATUSES, RunStatus.RUNNING.value)),
             )
             .values(status=RunStatus.RUNNING.value, completed_at=None, reproducibility_grade=None)
         )
         if revived.rowcount != 1:
-            if conn.scalar(select(runs_table.c.payloads_purged_at).where(runs_table.c.run_id == run_id)) is not None:
-                _refuse_purged_run(run_id)
             raise AuditIntegrityError("Run status changed while acquiring leadership")
 
         if prior_worker is not None and prior_worker != worker_id:
@@ -1556,7 +1541,7 @@ class RunCoordinationRepository:
         """
 
         def confirm(conn: Connection) -> bool:
-            return _confirmed_seat(conn, token, expires, export=True) and (invalidated is None or invalidated.matches_on(conn))
+            return _confirmed_seat(conn, token, expires, export=True)
 
         try:
             with durable_engine_transaction(self._engine, confirm=confirm) as conn:
@@ -1567,7 +1552,8 @@ class RunCoordinationRepository:
                     window_seconds=window_seconds,
                     purpose="export",
                 )
-                invalidated = invalidate_displaced_on(conn, token=token, binding=payload_binding)
+                if payload_binding is not None:
+                    _check_run_payloads(conn, payload_binding, run_id)
                 expires = self._finalize_leader_registration_on(conn, token=token, window_seconds=window_seconds)
             return token
         except OperationalError as exc:
@@ -1583,7 +1569,6 @@ class RunCoordinationRepository:
         window_seconds: float,
         expected_status: RunStatus,
         payload_binding: PayloadBinding | None = None,
-        arbitration: ArbitrationScope | None = None,
     ) -> CoordinationToken:
         """Own a terminal projection without changing the engine's status.
 
@@ -1594,14 +1579,12 @@ class RunCoordinationRepository:
         """
         if type(expected_status) is not RunStatus or expected_status.value not in _EXPORT_SEAT_RUN_STATUSES:
             raise ValueError("Reconciliation requires an exact terminal RunStatus")
-        if arbitration is not None and (type(arbitration) is not ArbitrationScope or arbitration.binding != payload_binding):
-            raise PayloadBindingError("Reconciliation requires the exact arbitration binding")
 
         def confirm(conn: Connection) -> bool:
-            return _confirmed_seat(conn, token, expires, export=False) and (invalidated is None or invalidated.matches_on(conn))
+            return _confirmed_seat(conn, token, expires, export=False)
 
         try:
-            with durable_engine_transaction(self._engine, confirm=confirm, arbitration=arbitration) as conn:
+            with durable_engine_transaction(self._engine, confirm=confirm) as conn:
                 token = self._acquire_terminal_leadership_on(
                     conn,
                     run_id=run_id,
@@ -1610,9 +1593,8 @@ class RunCoordinationRepository:
                     purpose="reconciliation",
                     expected_status=expected_status,
                 )
-                invalidated = invalidate_displaced_on(conn, token=token, binding=payload_binding)
-                if arbitration is not None:
-                    arbitration.recheck_on(conn)
+                if payload_binding is not None:
+                    _check_run_payloads(conn, payload_binding, run_id)
                 expires = self._finalize_leader_registration_on(conn, token=token, window_seconds=window_seconds)
             return token
         except OperationalError as exc:
@@ -1646,12 +1628,8 @@ class RunCoordinationRepository:
                 "or was written by incompatible code."
             )
         database_now = read_landscape_decision_time(conn)
-        header = conn.execute(
-            select(runs_table.c.status, runs_table.c.payloads_purged_at).where(runs_table.c.run_id == run_id).with_for_update()
-        ).one()
+        header = conn.execute(select(runs_table.c.status).where(runs_table.c.run_id == run_id).with_for_update()).one()
         run_status = header.status
-        if purpose == "export" and header.payloads_purged_at is not None:
-            _refuse_purged_run(run_id)
         if expected_status is not None and run_status != expected_status.value:
             from elspeth.core.checkpoint.recovery import NonResumableRunError
 
@@ -1674,8 +1652,6 @@ class RunCoordinationRepository:
         prior_worker: str | None = seat.leader_worker_id
         expires = database_now + timedelta(seconds=window_seconds)
         eligible = select(runs_table.c.run_id).where(runs_table.c.run_id == run_id, runs_table.c.status == run_status)
-        if purpose == "export":
-            eligible = eligible.where(runs_table.c.payloads_purged_at.is_(None))
         cas = conn.execute(
             update(run_coordination_table)
             .where(
@@ -1694,11 +1670,6 @@ class RunCoordinationRepository:
         if cas.rowcount != 1:
             from elspeth.core.checkpoint.recovery import NonResumableRunError
 
-            if (
-                purpose == "export"
-                and conn.scalar(select(runs_table.c.payloads_purged_at).where(runs_table.c.run_id == run_id)) is not None
-            ):
-                _refuse_purged_run(run_id)
             held_expiry = seat.leader_heartbeat_expires_at
             expiry_text = "unknown" if held_expiry is None else _utc(held_expiry).isoformat()
             raise NonResumableRunError(
@@ -1757,7 +1728,7 @@ class RunCoordinationRepository:
         )
         return token
 
-    def release_seat(self, *, token: CoordinationToken, arbitration: ArbitrationScope | None = None) -> SeatReleaseOutcome:
+    def release_seat(self, *, token: CoordinationToken) -> SeatReleaseOutcome:
         """Graceful leader shutdown: vacate the seat + depart own row, leader-fenced. Idempotent.
 
         The seat is a run-scoped row, so vacating it is a LEADER write
@@ -1788,7 +1759,7 @@ class RunCoordinationRepository:
         """
         try:
             with fenced_leader_transaction(
-                self._engine, token=token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="release_seat", arbitration=arbitration
+                self._engine, token=token, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="release_seat"
             ) as conn:
                 database_now = read_landscape_decision_time(conn)
                 released = conn.execute(
@@ -2161,7 +2132,6 @@ class RunCoordinationRepository:
                     runs_table.c.config_hash,
                     runs_table.c.rate_limit_policy_json,
                     runs_table.c.payload_mode,
-                    runs_table.c.payloads_purged_at,
                     runs_table.c.completed_at,
                 ).where(runs_table.c.run_id == run_id)
             ).one_or_none()
@@ -2195,15 +2165,22 @@ class RunCoordinationRepository:
                     run_id,
                     f"no live leader — the dry run `elspeth resume {run_id}` says who continues the run and how to take it over",
                 )
-            if run.payloads_purged_at is not None or run.completed_at is not None:
-                raise JoinRefusedError(run_id, "a marked or completed run cannot admit followers")
+            if run.completed_at is not None:
+                raise JoinRefusedError(run_id, "a completed run cannot admit followers")
             if payload_binding is None:
                 if run.payload_mode != PayloadRunMode.AUDIT_ONLY:
                     raise JoinRefusedError(run_id, "joining this run requires a verified payload binding")
             else:
                 try:
-                    require_joinable_run_on(conn, payload_binding, run_id=run_id)
-                except (PayloadAuthorityError, PayloadBindingError) as exc:
+                    from elspeth.core.landscape.run_start_admission import RunStartAdmissionState
+
+                    permit = run_start_admissions_table.c
+                    if run.payload_mode != PayloadRunMode.RUNNABLE or conn.scalar(
+                        select(permit.state).where(permit.run_id == run_id)
+                    ) not in (None, RunStartAdmissionState.EXECUTING):
+                        raise PayloadAuthorityError("Expected an executing RUN")
+                    _check_run_payloads(conn, payload_binding, run_id)
+                except PayloadLedgerError as exc:
                     raise JoinRefusedError(run_id, "the execution and its payload store do not match") from exc
             self._insert_worker_row(
                 conn,

@@ -1,11 +1,4 @@
-"""Private byte effects for the payload ledger.
-
-The caller checks ownership and commits PENDING before byte work, then
-rechecks authority, receipt and discrepancy version at seal. Held reads
-require a current verified hold. Nothing here opens a database or grants a
-usable reference. Failed writes leave the exact registered temp for cleanup
-only after a committed invalidation or terminal disposition.
-"""
+"""Verify private payload files outside the caller's database transactions."""
 
 from __future__ import annotations
 
@@ -15,20 +8,24 @@ import os
 import stat
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from time import sleep
 from uuid import uuid4
 
 from elspeth.contracts.errors import PayloadNotYetVisibleError
-from elspeth.contracts.payload_admission import AcquiredMember, PendingAttempt, VerifiedMember
-from elspeth.contracts.payload_identity import PayloadAttemptError, PayloadBinding, PayloadLedgerError
+from elspeth.contracts.payload_identity import PayloadBinding, PayloadLedgerError, _check_digest
 from elspeth.contracts.payload_policy import ReopenPolicy
 from elspeth.contracts.payload_store import IntegrityError
 from elspeth.core.payload_ledger.binding import PayloadBindingError
-from elspeth.core.payload_ledger.liveness import _verify_identity
-from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError, _open_root, _owned_fd
+from elspeth.core.payload_ledger.provisioning import (
+    IDENTITY_RECORD_NAME,
+    PayloadProvisioningError,
+    _matches_record,
+    _open_root,
+    _owned_fd,
+    _RootIdentity,
+)
 
 _READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 _CHUNK_BYTES = 64 * 1024
@@ -39,35 +36,27 @@ class MissKind(Enum):
     VISIBILITY = "visibility"
 
 
-@dataclass(frozen=True, slots=True, kw_only=True)
-class PayloadObservation:
-    """Proposed discrepancy identity. Only the caller can durably record it."""
-
-    binding: PayloadBinding
-    sha256: str
-    incarnation: int
-    byte_receipt: str
-    attempt_id: str
-    temp_id: str | None
-    quarantine_ids: tuple[str, ...]
-    kind: MissKind
-    event_id: str = field(default_factory=lambda: uuid4().hex, init=False)
-
-
 class MissingPayloadError(IntegrityError):
-    """A cache-independent receipt lookup exhausted its reopens on ENOENT."""
-
-    def __init__(self, observation: PayloadObservation) -> None:
-        self.observation = observation
-        super().__init__("Receipted payload absent from the local store")
+    """A registered local file was absent after bounded reopens."""
 
 
 class PayloadUnavailableError(PayloadLedgerError):
-    """A visibility observation or an operational failure without absence evidence."""
+    """An operational failure or temporary visibility delay."""
 
-    def __init__(self, message: str, observation: PayloadObservation | None = None) -> None:
-        self.observation = observation
+    def __init__(self, message: str, *, unseen_digest: str | None = None) -> None:
+        self.unseen_digest = unseen_digest
         super().__init__(message)
+
+
+def _verify_identity(root_fd: int, binding: PayloadBinding) -> None:
+    expected = _RootIdentity(binding.store_id, binding.namespace, binding.root_id).record_bytes()
+    try:
+        fd = os.open(IDENTITY_RECORD_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=root_fd)
+        with _owned_fd(fd):
+            if not _matches_record(fd, expected):
+                raise PayloadBindingError("payload root identity differs from the binding")
+    except OSError as exc:
+        raise PayloadBindingError("cannot verify payload root identity") from exc
 
 
 def _check_directory(fd: int) -> None:
@@ -267,62 +256,25 @@ def _canonical(
         budget.retry(failure)
 
 
-def _read_receipted(
-    root_fd: int,
-    binding: PayloadBinding,
-    member: AcquiredMember | VerifiedMember,
-    *,
-    attempt_id: str,
-    policy: ReopenPolicy,
-    collect: bool = False,
-    max_bytes: int | None = None,
-) -> bytes | None:
-    if member.byte_receipt is None:
-        raise PayloadAttemptError("Payload lookup requires a current receipt")
-    try:
-        return _canonical(root_fd, member.sha256, _ReopenBudget(policy), collect=collect, max_bytes=max_bytes)
-    except _LookupMiss as exc:
-        observation = PayloadObservation(
-            binding=binding,
-            sha256=member.sha256,
-            incarnation=member.incarnation,
-            byte_receipt=member.byte_receipt,
-            attempt_id=attempt_id,
-            temp_id=member.temp_id if isinstance(member, AcquiredMember) else None,
-            quarantine_ids=member.quarantine_ids,
-            kind=exc.kind,
-        )
-        if exc.kind is MissKind.MISSING:
-            raise MissingPayloadError(observation) from exc
-        raise PayloadUnavailableError(PayloadNotYetVisibleError.message, observation) from exc
-
-
-def read_held(binding: PayloadBinding, member: VerifiedMember, *, policy: ReopenPolicy, max_bytes: int | None = None) -> bytes | None:
-    """Read under the caller's live hold, preserving the bounded oversize outcome."""
-    if not isinstance(member, VerifiedMember):
-        raise PayloadAttemptError("Expected verified payload evidence")
-    if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0):
+def read(binding: PayloadBinding, key: str, *, policy: ReopenPolicy, max_bytes: int | None = None, collect: bool = True) -> bytes | None:
+    _check_digest(key)
+    if max_bytes is not None and (type(max_bytes) is not int or max_bytes < 0 or not collect):
         raise ValueError("Expected a nonnegative integer payload bound")
     with _bound_root(binding, policy) as root_fd:
-        return _read_receipted(root_fd, binding, member, attempt_id=member.attempt_id, policy=policy, collect=True, max_bytes=max_bytes)
+        try:
+            return _canonical(root_fd, key, _ReopenBudget(policy), collect=collect, max_bytes=max_bytes)
+        except _LookupMiss as exc:
+            if exc.kind is MissKind.MISSING:
+                raise MissingPayloadError("Registered payload absent from the local store") from exc
+            raise PayloadUnavailableError(PayloadNotYetVisibleError.message, unseen_digest=key) from exc
 
 
-def content_bytes(binding: PayloadBinding, sha256: str) -> int:
-    """The size of a stored payload, to plan the work. It proves nothing. A file that cannot be seen counts as empty."""
-    try:
-        return os.stat(binding.root / sha256[:2] / sha256, follow_symlinks=False).st_size
-    except OSError:
-        return 0
-
-
-def _check_acquisition(pending: PendingAttempt, member: AcquiredMember, content: bytes | None) -> None:
-    if not isinstance(pending, PendingAttempt):
-        raise PayloadAttemptError("Expected a pending payload attempt")
-    pending.require_member(member)
-    if (member.temp_id is None) != (content is None) or (content is not None and type(content) is not bytes):
-        raise PayloadAttemptError("Supplied bytes must match a registered temporary file")
-    if content is not None and hashlib.sha256(content).hexdigest() != member.sha256:
-        raise IntegrityError("Supplied payload differs from the acquired digest")
+def install(binding: PayloadBinding, key: str, content: bytes, *, policy: ReopenPolicy) -> None:
+    _check_digest(key)
+    if type(content) is not bytes or hashlib.sha256(content).hexdigest() != key:
+        raise IntegrityError("Supplied payload differs from its digest")
+    with _bound_root(binding, policy) as root_fd:
+        _install(root_fd, binding, key, content, policy)
 
 
 def _write_temp(shard_fd: int, name: str, content: bytes) -> os.stat_result:
@@ -339,21 +291,30 @@ def _write_temp(shard_fd: int, name: str, content: bytes) -> os.stat_result:
         return _regular_file(fd)
 
 
-def _install(root_fd: int, binding: PayloadBinding, member: AcquiredMember, content: bytes, policy: ReopenPolicy) -> None:
-    key = member.sha256
+def _install(root_fd: int, binding: PayloadBinding, key: str, content: bytes, policy: ReopenPolicy) -> None:
     with suppress(FileExistsError):
         os.mkdir(key[:2], 0o700, dir_fd=root_fd)
     shard_fd = _open_entry(root_fd, key[:2], directory=True)
     with _owned_fd(shard_fd):
         _check_directory(shard_fd)
-        temp_name = f".{key}.{member.temp_id}.tmp"
+        budget = _ReopenBudget(policy)
+        try:
+            os.stat(key, dir_fd=shard_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                _canonical(root_fd, key, budget, durable=True)
+            except _LookupMiss as exc:
+                raise PayloadUnavailableError("Cannot verify the existing payload") from exc
+            return
+        temp_name = f".{key}.{uuid4().hex}.tmp"
         written = _write_temp(shard_fd, temp_name, content)
         temp_fd = _open_entry(shard_fd, temp_name)
         with _owned_fd(temp_fd):
             if not os.path.samestat(written, _regular_file(temp_fd)):
                 raise IntegrityError("Payload temp changed after writing")
             _verify_bytes(temp_fd, key)
-            budget = _ReopenBudget(policy)
             try:
                 _canonical(root_fd, key, budget, preinstall_shard=shard_fd)
             except _LookupMiss as exc:
@@ -368,110 +329,3 @@ def _install(root_fd: int, binding: PayloadBinding, member: AcquiredMember, cont
         _canonical(root_fd, key, budget, durable=True)
     except _LookupMiss as exc:
         raise PayloadUnavailableError("Cannot verify the installed payload") from exc
-
-
-def verify_member(
-    binding: PayloadBinding,
-    pending: PendingAttempt,
-    member: AcquiredMember,
-    *,
-    policy: ReopenPolicy,
-    content: bytes | None = None,
-) -> VerifiedMember:
-    """Install supplied bytes without a receipt, or verify the current receipt's bytes."""
-    _check_acquisition(pending, member, content)
-    receipt = member.byte_receipt
-    with _bound_root(binding, policy) as root_fd:
-        if receipt is None:
-            if content is None or member.temp_id is None:
-                raise PayloadAttemptError("Payload installation requires an exact temporary file and bytes")
-            _install(root_fd, binding, member, content, policy)
-            # A first install is named by its digest on every route, so that writers of the same new bytes agree.
-            receipt = member.sha256 if member.incarnation == 1 else member.temp_id
-        else:
-            _read_receipted(root_fd, binding, member, attempt_id=pending.attempt_id, policy=policy)
-    return VerifiedMember.for_attempt(pending, member, byte_receipt=receipt)
-
-
-@dataclass(frozen=True, slots=True)
-class VerifiedRepair:
-    """The reinstalled member and its exact discrepancy and installation IDs."""
-
-    verified: VerifiedMember
-    original_event_id: str
-    temp_id: str
-
-
-def _check_reinstall(
-    binding: PayloadBinding,
-    pending: PendingAttempt,
-    member: AcquiredMember,
-    content: bytes,
-    observation: PayloadObservation,
-    kind: MissKind,
-) -> str:
-    """Match a fresh acquisition with bytes at hand to the recorded miss, and return the receipt that both name."""
-    _check_acquisition(pending, member, content)
-    if (
-        not isinstance(observation, PayloadObservation)
-        or observation.kind is not kind
-        or observation.binding != binding
-        or observation.sha256 != member.sha256
-        or observation.incarnation != member.incarnation
-        or member.byte_receipt is None
-        or observation.byte_receipt != member.byte_receipt
-        or observation.attempt_id == pending.attempt_id
-        or member.temp_id is None
-        or observation.temp_id == member.temp_id
-    ):
-        raise PayloadAttemptError("Payload reinstall requires a fresh acquisition for the exact recorded miss")
-    return member.byte_receipt
-
-
-def install_again(
-    binding: PayloadBinding,
-    pending: PendingAttempt,
-    member: AcquiredMember,
-    *,
-    content: bytes,
-    observation: PayloadObservation,
-    policy: ReopenPolicy,
-) -> VerifiedMember:
-    """Store bytes at hand for a payload that storage has not shown yet.
-
-    Nothing was contradicted, so there is no quarantine to link and no repair
-    to record. The current receipt stays.
-    """
-    receipt = _check_reinstall(binding, pending, member, content, observation, MissKind.VISIBILITY)
-    with _bound_root(binding, policy) as root_fd:
-        _install(root_fd, binding, member, content, policy)
-    return VerifiedMember.for_attempt(pending, member, byte_receipt=receipt)
-
-
-def repair_member(
-    binding: PayloadBinding,
-    pending: PendingAttempt,
-    member: AcquiredMember,
-    *,
-    content: bytes,
-    observation: PayloadObservation,
-    event_id: str,
-    policy: ReopenPolicy,
-) -> VerifiedRepair:
-    """Reinstall only after a fresh admission links the committed discrepancy.
-
-    The caller records and later links the repair evidence. Repair preserves
-    the current receipt and never clears a quarantine.
-    """
-    receipt = _check_reinstall(binding, pending, member, content, observation, MissKind.MISSING)
-    if (
-        type(event_id) is not str
-        or event_id != observation.event_id
-        or member.temp_id is None
-        or member.quarantine_ids != tuple(sorted((*observation.quarantine_ids, event_id)))
-    ):
-        raise PayloadAttemptError("Payload repair requires a fresh acquisition for the exact recorded discrepancy")
-    with _bound_root(binding, policy) as root_fd:
-        _install(root_fd, binding, member, content, policy)
-    verified = VerifiedMember.for_attempt(pending, member, byte_receipt=receipt)
-    return VerifiedRepair(verified, event_id, member.temp_id)

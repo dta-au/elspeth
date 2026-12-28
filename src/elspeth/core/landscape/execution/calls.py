@@ -30,7 +30,8 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, 
 from elspeth.contracts.enums import NodeType, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.hashing import canonical_json_loads
-from elspeth.contracts.payload_identity import PayloadAssociation, PayloadAuthorityError, PayloadLedgerError, PayloadRunMode
+from elspeth.contracts.payload_dependencies import DependencyManifest
+from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadLedgerError, PayloadRunMode
 from elspeth.contracts.payload_store import EphemeralPayloadStore, PayloadNotFoundError
 from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
 from elspeth.contracts.row_data import CallDataResult, CallDataState
@@ -43,11 +44,9 @@ from elspeth.core.landscape._helpers import now
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.landscape.execution.sink_effect_identity import MAX_LINEAGE_DEPTH, MAX_LINEAGE_NODES_PER_MEMBER, MAX_LINEAGE_PARENTS
 from elspeth.core.landscape.item_fencing import fenced_item_transaction
-from elspeth.core.landscape.journal_payloads import JournalHold, PreparedJournalCall
+from elspeth.core.landscape.journal_payloads import PreparedJournalCall
 from elspeth.core.landscape.model_loaders import CallLoader
 from elspeth.core.landscape.reproducibility import (
-    _REPLAY_ONLY_DETERMINISM,
-    _replay_critical_response_query,
     _validate_node_determinism_values,
 )
 from elspeth.core.landscape.run_coordination_repository import (
@@ -77,9 +76,11 @@ from elspeth.core.landscape.verification_reads import (
     iter_verification_decisions_for_run,
 )
 from elspeth.core.payload_ledger.files import PayloadUnavailableError
+from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.core.payload_ledger.member import for_claim
-from elspeth.core.payload_ledger.published import published_incarnation_on
-from elspeth.core.payload_ledger.runtime import RunPayloadPublication, RunPayloadStore
+from elspeth.core.payload_ledger.row_references import Uses, require_direct_on, require_sites_on, settle_on
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.uses import site_prefix, site_uses
 
 if TYPE_CHECKING:
     from elspeth.contracts.payload_store import PayloadStore
@@ -94,18 +95,7 @@ class _CallPages(NamedTuple):
     """Typed page roles belong to the response, even when it is attached later."""
 
     call_id: str
-    fields: tuple[PayloadAssociation, ...]
-
-    def prepare(self, store: RunPayloadStore) -> RunPayloadPublication:
-        # The manifest can exceed the journal's small call-field attempt.
-        # prepare() acquires the distinct page digests in bounded groups.
-        return store.prepare(
-            self.fields,
-            operation_id=f"call:pdf:{self.call_id}",
-            publication_id=stable_hash(("calls", "pdf", self.call_id)),
-            owner_table="calls",
-            owner_key=self.call_id,
-        )
+    manifest: DependencyManifest
 
 
 class _StateCall(NamedTuple):
@@ -137,44 +127,34 @@ class _CallPublication(NamedTuple):
     """Exact fields introduced by one INSERT or subsequent materialization."""
 
     store: RunPayloadStore
-    hold: JournalHold
+    supplied: Uses
     request_ref: str | None
     response_ref: str | None
-    pages: RunPayloadPublication | None
+    pages: _CallPages | None
 
-    def publish_on(self, conn: Connection, *, call_id: str, phase: Literal["insert", "attach"]) -> None:
-        # The owning row and final call ID now exist on this exact connection.
-        # Use the retirement query's node joins, hash and determinism predicates.
-        fields: list[PayloadAssociation] = []
-        if self.request_ref is not None:
-            fields.append(PayloadAssociation("request_ref", self.request_ref, False))
-        if self.response_ref is not None:
-            critical = (
-                conn.scalar(
-                    _replay_critical_response_query(
-                        run_id=self.store.run_id,
-                        non_reproducible_values=_REPLAY_ONLY_DETERMINISM,
-                        response_ref_condition=(calls_table.c.call_id == call_id) & (calls_table.c.response_ref == self.response_ref),
-                    )
-                )
-                is not None
+    def publish_on(self, conn: Connection, *, call_id: str, prior: tuple[str | None, str | None] | None = None) -> None:
+        prefix = site_prefix(run_id=self.store.run_id, table="calls", durable_key=call_id)
+        if self.pages is not None and self.pages.call_id != call_id:
+            raise AuditIntegrityError("PDF page declaration does not match the final call")
+
+        def uses(request: str | None, response: str | None) -> Uses:
+            fields = tuple((name, ref) for name, ref in (("request_ref", request), ("response_ref", response)) if ref is not None)
+            manifest = self.pages.manifest if self.pages is not None and response is not None else DependencyManifest()
+            return site_uses(
+                namespace=self.store.binding.namespace, run_id=self.store.run_id, prefix=prefix, direct=fields, manifest=manifest
             )
-            fields.append(PayloadAssociation("response_ref", self.response_ref, critical))
-            if self.pages is not None and (
-                self.pages.receipt.owner_key != call_id or any(field.critical != critical for field in self.pages.receipt.associations)
-            ):
-                raise AuditIntegrityError("PDF page declaration does not match the final call")
-        publication = self.store.prepare(
-            tuple(fields),
-            operation_id=f"call:{phase}:{call_id}",
-            publication_id=stable_hash(("calls", phase, call_id)),
-            owner_table="calls",
-            owner_key=call_id,
-            hold=self.hold,
-        )
-        publication.publish_on(conn)
-        if self.pages is not None:
-            self.pages.publish_on(conn)
+
+        if prior is not None:
+            settle_on(conn, self.store, {prefix: uses(*prior)}, prior=True)
+        c = calls_table.c
+        row = conn.execute(select(c.request_ref, c.request_hash, c.response_ref, c.response_hash).where(c.call_id == call_id)).one()
+        if (
+            (row.request_ref, row.response_ref) != (self.request_ref, self.response_ref)
+            or (row.request_ref is not None and row.request_hash != row.request_ref)
+            or (row.response_ref is not None and row.response_hash != row.response_ref)
+        ):
+            raise AuditIntegrityError("Call payload differs from its recorded hash")
+        settle_on(conn, self.store, {prefix: uses(self.request_ref, self.response_ref) + self.supplied}, prior=False)
 
 
 class _MaterializedCall(NamedTuple):
@@ -483,7 +463,7 @@ class CallAuditRepository:
             if inserted is None or tuple(inserted) != (call_id, candidate_values["request_ref"], candidate_values["response_ref"]):
                 raise AuditIntegrityError("Expected an exact call insert before payload publication")
             if publication is not None:
-                publication.publish_on(conn, call_id=call_id, phase="insert")
+                publication.publish_on(conn, call_id=call_id)
             return candidate_values
         except PayloadLedgerError as exc:
             raise LandscapeRecordError("Call payload publication failed") from exc
@@ -531,7 +511,8 @@ class CallAuditRepository:
     def _pdf_pages(
         self,
         store: RunPayloadStore,
-        state: _StateCall,
+        state_id: str,
+        call_id: str,
         response: object,
         *,
         response_ref: str | None,
@@ -545,7 +526,7 @@ class CallAuditRepository:
                 node_states_table,
                 (nodes_table.c.node_id == node_states_table.c.node_id) & (nodes_table.c.run_id == node_states_table.c.run_id),
             )
-            .where(node_states_table.c.state_id == state.state_id, node_states_table.c.run_id == store.run_id)
+            .where(node_states_table.c.state_id == state_id, node_states_table.c.run_id == store.run_id)
         )
         if parent is None:
             raise AuditIntegrityError("Missing filesystem call parent")
@@ -559,9 +540,8 @@ class CallAuditRepository:
         if response_hash is None or (response_ref is not None and response_ref != response_hash):
             raise AuditIntegrityError("PDF receipt does not match the supplied response")
         manifest = plan.pdf_dependencies(parent.node_id, cast("PDFRenderReceiptData", response))
-        (determinism,) = _validate_node_determinism_values([parent.determinism], run_id=store.run_id)
-        critical = determinism in _REPLAY_ONLY_DETERMINISM
-        return _CallPages(state.call_id, tuple(PayloadAssociation(entry.location, entry.sha256, critical) for entry in manifest.entries))
+        _validate_node_determinism_values([parent.determinism], run_id=store.run_id)
+        return _CallPages(call_id, manifest.require_runnable())
 
     def _prepare_call_payloads(
         self,
@@ -611,7 +591,9 @@ class CallAuditRepository:
             except PayloadAuthorityError as exc:
                 raise AuditIntegrityError("Call payload store does not match the claimed worker") from exc
             if call_type is CallType.FILESYSTEM and status is CallStatus.SUCCESS:
-                pages = self._pdf_pages(store, state, response_dict, response_ref=response_ref, response_hash=response_hash)
+                pages = self._pdf_pages(
+                    store, state.state_id, state.call_id, response_dict, response_ref=response_ref, response_hash=response_hash
+                )
 
         request_bytes = None
         response_bytes = None
@@ -632,64 +614,42 @@ class CallAuditRepository:
             pages=pages,
         )
 
-    def _adopt_call_refs(
-        self, prepared: _PreparedCallData, *, run_id: str, token: CoordinationToken | None, journal_hold: JournalHold | None
-    ) -> _CallPublication | None:
+    def _adopt_call_refs(self, prepared: _PreparedCallData, *, run_id: str, token: CoordinationToken | None) -> _CallPublication | None:
         store = prepared.store
         refs = tuple(ref for ref in (prepared.request_ref, prepared.response_ref) if ref is not None)
         if store is None:
             raw = self._payload_store
-            if journal_hold is not None or (raw is None and refs) or (raw is not None and not isinstance(raw, EphemeralPayloadStore)):
+            if (raw is None and refs) or (raw is not None and not isinstance(raw, EphemeralPayloadStore)):
                 raise AuditIntegrityError("Call payloads require a bound store")
             return None
         if store.db.engine is not self._db.engine or store.run_id != run_id or not store.authority.active_run:
             raise AuditIntegrityError("Call payload store does not match the active run")
         if token is not None and token != store.authority.token:
             raise AuditIntegrityError("Call payload store does not match the operation leader")
-        if journal_hold is not None and (
-            not isinstance(journal_hold, JournalHold)
-            or journal_hold.store.authority != store.authority
-            or journal_hold.store.db.engine is not self._db.engine
-            or {m.sha256 for m in journal_hold.sealed.members} != set(refs)
+        if (prepared.request_ref is not None and prepared.request_ref != prepared.request_hash) or (
+            prepared.response_ref is not None and prepared.response_ref != prepared.response_hash
         ):
-            raise AuditIntegrityError("Journal hold does not match the call run and refs")
+            raise AuditIntegrityError("Supplied call payload differs from its hash")
         if not refs:
             return None
+        pages = prepared.pages if prepared.response_ref is not None else None
         try:
-            hold = store.journal_hold(refs=refs)
-            pages = prepared.pages.prepare(store) if prepared.pages is not None and prepared.response_ref is not None else None
+            supplied = store.verify((*refs, *(() if pages is None else pages.manifest.digests)))
         except (PayloadLedgerError, PayloadIntegrityError, PayloadNotFoundError, OSError, SQLAlchemyError) as exc:
             raise LandscapeRecordError("Call payload adoption failed before insert") from exc
-        if journal_hold is not None and (journal_hold.store is not hold.store or journal_hold.sealed != hold.sealed):
-            raise AuditIntegrityError("Journal hold does not match the call run and seal")
-        return _CallPublication(store, hold, prepared.request_ref, prepared.response_ref, pages)
+        return _CallPublication(store, supplied, prepared.request_ref, prepared.response_ref, pages)
 
-    def _prepare_journal_call(
-        self, request_ref: str | None, response_ref: str | None, hold: JournalHold | None
-    ) -> PreparedJournalCall | None:
+    def _prepare_journal_call(self, prepared: _PreparedCallData, attached: _MaterializedCall | None = None) -> PreparedJournalCall | None:
         journal = self._db.journal
         if journal is None:
             return None
-        return journal.prepare_call(request_ref=request_ref, response_ref=response_ref, hold=hold)
-
-    def _prepare_attached_journal(
-        self,
-        prepared: _PreparedCallData,
-        materialized: _MaterializedCall,
-        existing_hold: JournalHold | None,
-    ) -> PreparedJournalCall | None:
-        """The UPDATE records the complete pair, including previously adopted fields."""
-        request_ref, response_ref, publication = materialized
-        if publication is None or existing_hold is None:
-            hold = existing_hold if publication is None else publication.hold
-            return self._prepare_journal_call(request_ref, response_ref, hold)
-        request = self._prepare_journal_call(request_ref, None, existing_hold if prepared.request_ref is not None else publication.hold)
-        response = self._prepare_journal_call(None, response_ref, existing_hold if prepared.response_ref is not None else publication.hold)
-        if request is None and response is None:
-            return None
-        if request is None or response is None or request.owner is not response.owner:
-            raise AuditIntegrityError("Call payloads have mismatched journal destinations")
-        return PreparedJournalCall(request.owner, request.request, response.response)
+        return journal.prepare_call(
+            request_ref=prepared.request_ref if attached is None else attached.request_ref,
+            response_ref=prepared.response_ref if attached is None else attached.response_ref,
+            source=prepared.store,
+            request_bytes=None if attached is None else prepared.request_bytes,
+            response_bytes=None if attached is None else prepared.response_bytes,
+        )
 
     def _materialize_call_ref_after_insert(
         self,
@@ -718,21 +678,26 @@ class CallAuditRepository:
         response_ref = prepared.response_ref
         store = prepared.store
         if store is not None:
-            supplied = tuple(value for value in (prepared.request_bytes, prepared.response_bytes) if value is not None)
-            if not supplied:
+            fresh: dict[str, bytes] = {}
+            request, response = request_ref, response_ref
+            if prepared.request_bytes is not None:
+                request = prepared.request_hash
+                fresh[request] = prepared.request_bytes
+            if prepared.response_bytes is not None:
+                response = prepared.response_hash
+                if response is None:
+                    raise AuditIntegrityError("Missing hash for generated call response")
+                fresh[response] = prepared.response_bytes
+            if not fresh:
                 return _MaterializedCall(request_ref, response_ref, None)
             try:
-                hold = store.journal_hold(refs=(), supplied=supplied)
-                pages = prepared.pages.prepare(store) if prepared.pages is not None and prepared.response_bytes is not None else None
+                refs = {ref for ref in (request, response) if ref is not None}
+                if prepared.pages is not None:
+                    refs.update(prepared.pages.manifest.digests)
+                facts = store.verify(refs, content=fresh)
             except (PayloadLedgerError, PayloadIntegrityError, PayloadNotFoundError, OSError, SQLAlchemyError) as exc:
                 raise LandscapePostCommitError(f"Call {call_id} was recorded, but payload materialization failed") from exc
-            request = hashlib.sha256(prepared.request_bytes).hexdigest() if prepared.request_bytes is not None else None
-            response = hashlib.sha256(prepared.response_bytes).hexdigest() if prepared.response_bytes is not None else None
-            return _MaterializedCall(
-                request if request is not None else request_ref,
-                response if response is not None else response_ref,
-                _CallPublication(store, hold, request, response, pages),
-            )
+            return _MaterializedCall(request, response, _CallPublication(store, facts, request, response, prepared.pages))
 
         materialized_request_ref = self._materialize_call_ref_after_insert(
             call_id=call_id,
@@ -818,6 +783,17 @@ class CallAuditRepository:
     def _update_call_refs_on(
         conn: Connection, *, call_id: str, materialized: _MaterializedCall, journal_call: PreparedJournalCall | None
     ) -> None:
+        c = calls_table.c
+        prior = conn.execute(
+            select(c.request_ref, c.response_ref, c.request_hash, c.response_hash).where(c.call_id == call_id).with_for_update()
+        ).one()
+        if (
+            (prior.request_ref is not None and prior.request_ref != materialized.request_ref)
+            or (prior.response_ref is not None and prior.response_ref != materialized.response_ref)
+            or (materialized.request_ref is not None and prior.request_hash != materialized.request_ref)
+            or (materialized.response_ref is not None and prior.response_hash != materialized.response_ref)
+        ):
+            raise AuditIntegrityError("Call changed before payload attachment")
         result = conn.execute(
             calls_table.update()
             .where(calls_table.c.call_id == bindparam("journal_call_id", call_id))
@@ -827,7 +803,7 @@ class CallAuditRepository:
         if result.rowcount != 1:
             raise AuditIntegrityError("call disappeared before payload materialization")
         if materialized.publication is not None:
-            materialized.publication.publish_on(conn, call_id=call_id, phase="attach")
+            materialized.publication.publish_on(conn, call_id=call_id, prior=(prior.request_ref, prior.response_ref))
 
     def _record_call_payload_refs(
         self,
@@ -1013,9 +989,8 @@ class CallAuditRepository:
                 operation=False,
             )
             try:
-                publication = self._adopt_call_refs(prepared, run_id=member_token.run_id, token=None, journal_hold=None)
-                journal_hold = publication.hold if publication is not None else None
-                journal_call = self._prepare_journal_call(prepared.request_ref, prepared.response_ref, journal_hold)
+                publication = self._adopt_call_refs(prepared, run_id=member_token.run_id, token=None)
+                journal_call = self._prepare_journal_call(prepared)
                 with fenced_item_transaction(
                     self._db.engine,
                     member_token=member_token,
@@ -1064,7 +1039,7 @@ class CallAuditRepository:
                     state_id=state_id,
                     call_id=call_id,
                     materialized=materialized,
-                    journal_call=self._prepare_attached_journal(prepared, materialized, journal_hold),
+                    journal_call=self._prepare_journal_call(prepared, materialized),
                 )
             except (SQLAlchemyError, AuditIntegrityError, PayloadLedgerError, PayloadNotFoundError, OSError, UnicodeDecodeError) as exc:
                 raise LandscapePostCommitError(f"Call {call_id} was recorded, but payload reference update failed") from exc
@@ -1132,7 +1107,6 @@ class CallAuditRepository:
         source_call_id: str | None = None,
         call_id: str | None = None,
         created_at: datetime | None = None,
-        journal_hold: JournalHold | None = None,
     ) -> Call:
         """Record an external call made during an operation.
 
@@ -1191,6 +1165,8 @@ class CallAuditRepository:
                 limiter_wait_ms=limiter_wait_ms,
                 token_usage=token_usage,
             )
+            if prepared.store is not None:
+                prepared = prepared._replace(store=prepared.store.for_operation(operation_id))
             # Built before the index allocation and the fence: a value the refused
             # record cannot hold fails here, where no refusal exists yet to be
             # replaced. Until an index is allocated the record carries the index
@@ -1208,12 +1184,8 @@ class CallAuditRepository:
                 limiter_wait_ms=limiter_wait_ms,
             )
             try:
-                publication = self._adopt_call_refs(
-                    prepared, run_id=coordination_token.run_id, token=coordination_token, journal_hold=journal_hold
-                )
-                if publication is not None:
-                    journal_hold = publication.hold
-                journal_call = self._prepare_journal_call(prepared.request_ref, prepared.response_ref, journal_hold)
+                publication = self._adopt_call_refs(prepared, run_id=coordination_token.run_id, token=coordination_token)
+                journal_call = self._prepare_journal_call(prepared)
                 if call_index is None:
                     call_index = self.allocate_operation_call_index(reservation_parent, coordination_token=coordination_token)
                     reservation_index = call_index
@@ -1326,7 +1298,7 @@ class CallAuditRepository:
                     operation_id=operation_id,
                     call_id=call_id,
                     materialized=materialized,
-                    journal_call=self._prepare_attached_journal(prepared, materialized, journal_hold),
+                    journal_call=self._prepare_journal_call(prepared, materialized),
                 )
             except (SQLAlchemyError, AuditIntegrityError, PayloadLedgerError, PayloadNotFoundError, OSError, UnicodeDecodeError) as exc:
                 raise LandscapePostCommitError(f"Call {call_id} was recorded, but payload reference update failed") from exc
@@ -1947,11 +1919,11 @@ class CallAuditRepository:
             raise AuditIntegrityError("ambiguous source call for exact parent-local occurrence")
         return candidates[0] if candidates else None
 
-    def _require_call_role(self, call_id: str, ref: str, field: Literal["request_ref", "response_ref"]) -> None:
-        """Only a live publication for this call can authorize a fresh same-run hold."""
+    def _require_call_role(self, call_id: str, ref: str, field: Literal["request_ref", "response_ref"]) -> str | None:
+        """Check the exact owner and field before reading the file."""
         store = self._payload_store
-        if not isinstance(store, RunPayloadStore) or not store.authority.active_run:
-            return
+        if not isinstance(store, RunPayloadStore | DiagnosticPayloadStore):
+            return None
         if store.db.engine is not self._db.engine:
             raise AuditIntegrityError("Call payload store does not match this database")
         require_no_active_transaction(self._db.engine)
@@ -1959,20 +1931,9 @@ class CallAuditRepository:
             source = self._call_run_on(conn, call_id)
             if source is None:
                 raise AuditIntegrityError("Missing call during publication check")
-            if source[0] != store.run_id:
-                # A replay source requires its own independently verified inheritance.
-                # Never acquire a new hold here for another run's reference.
-                return
-            incarnation = published_incarnation_on(
-                conn,
-                store,
-                owner_table="calls",
-                owner_key=call_id,
-                field_name=field,
-                ref=ref,
-                identities=tuple((stable_hash(("calls", phase, call_id)), f"call:{phase}:{call_id}") for phase in ("insert", "attach")),
-            )
-        store.require_current(ref, incarnation=incarnation)
+            prefix = site_prefix(run_id=source[0], table="calls", durable_key=call_id)
+            require_direct_on(conn, store, prefix, field, ref, owner_id=source[0])
+            return source[0]
 
     def get_call_request_data(self, call_id: str) -> CallDataResult:
         """Retrieve an archived request object and prove it matches its hash."""
@@ -1984,12 +1945,14 @@ class CallAuditRepository:
         if self._payload_store is None:
             return CallDataResult(state=CallDataState.STORE_NOT_CONFIGURED, data=None)
         try:
+            if row.request_ref != row.request_hash:
+                raise AuditIntegrityError("Call request ref differs from its hash")
             self._require_call_role(call_id, row.request_ref, "request_ref")
             payload_bytes = self._payload_store.retrieve(row.request_ref)
         except PayloadNotFoundError:
-            return CallDataResult(state=CallDataState.PURGED, data=None)
+            return CallDataResult(state=CallDataState.MISSING, data=None)
         except (PayloadIntegrityError, PayloadLedgerError, OSError) as exc:
-            if isinstance(exc, PayloadUnavailableError) and exc.observation is not None:
+            if isinstance(exc, PayloadUnavailableError) and exc.unseen_digest is not None:
                 # Storage has not shown the file yet. That is no statement about the recorded bytes.
                 raise
             raise AuditIntegrityError(f"Call request payload retrieval failed for call_id={call_id}") from exc
@@ -2031,19 +1994,16 @@ class CallAuditRepository:
         if self._payload_store is None:
             return CallDataResult(state=CallDataState.STORE_NOT_CONFIGURED, data=None)
 
-        # Retrieve from payload store — PayloadNotFoundError means purged by
-        # retention policy, PayloadIntegrityError means hash mismatch
-        # (corruption/tampering), OSError means storage backend failure
-        # (permissions, disk, etc.). All non-purge paths translate to
-        # AuditIntegrityError with context, matching
-        # query_repository._retrieve_and_parse_payload().
+        # Report absence separately from temporary visibility and integrity failures.
         try:
-            self._require_call_role(call_id, row.response_ref, "response_ref")
+            if row.response_ref != row.response_hash:
+                raise AuditIntegrityError("Call response ref differs from its hash")
+            owner = self._require_call_role(call_id, row.response_ref, "response_ref")
             payload_bytes = self._payload_store.retrieve(row.response_ref)
         except PayloadNotFoundError:
-            return CallDataResult(state=CallDataState.PURGED, data=None)
+            return CallDataResult(state=CallDataState.MISSING, data=None)
         except (PayloadIntegrityError, PayloadLedgerError) as e:
-            if isinstance(e, PayloadUnavailableError) and e.observation is not None:
+            if isinstance(e, PayloadUnavailableError) and e.unseen_digest is not None:
                 raise
             raise AuditIntegrityError(f"Payload integrity check failed for call_id={call_id} (ref={row.response_ref}): {e}") from e
         except OSError as e:
@@ -2072,4 +2032,26 @@ class CallAuditRepository:
         decoded_hash = hashlib.sha256(payload_bytes).hexdigest()
         if decoded_hash != response_hash:
             raise AuditIntegrityError(f"Call response payload hash mismatch for call_id={call_id} (ref={row.response_ref})")
+        store = self._payload_store
+        if isinstance(store, RunPayloadStore) and owner == store.run_id:
+            pages = None
+            if row.state_id is not None and row.call_type == CallType.FILESYSTEM.value and row.status == CallStatus.SUCCESS.value:
+                pages = self._pdf_pages(store, row.state_id, call_id, decoded, response_ref=row.response_ref, response_hash=response_hash)
+            if row.request_ref is not None and row.request_ref != row.request_hash:
+                raise AuditIntegrityError("Call request ref differs from its hash")
+            prefix = site_prefix(run_id=owner, table="calls", durable_key=call_id)
+            fields = tuple(
+                (name, ref) for name, ref in (("request_ref", row.request_ref), ("response_ref", row.response_ref)) if ref is not None
+            )
+            facts = site_uses(
+                namespace=store.binding.namespace,
+                run_id=owner,
+                prefix=prefix,
+                direct=fields,
+                manifest=DependencyManifest() if pages is None else pages.manifest,
+            )
+            with self._db.read_only_connection() as conn:
+                require_sites_on(conn, namespace=store.binding.namespace, run_id=owner, prefixes=(prefix,), facts=facts)
+            if pages is not None:
+                store.verify(pages.manifest.digests)
         return CallDataResult(state=CallDataState.AVAILABLE, data=decoded)

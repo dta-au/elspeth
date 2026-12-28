@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.config.runtime import RuntimeCheckpointConfig, RuntimeConcurrencyConfig
     from elspeth.contracts.coordination import CoordinationToken, StopCause, WorkerMembershipToken
     from elspeth.contracts.payload_admission import AuditOnlyAdmission, RunPayloadAdmission
-    from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding
+    from elspeth.contracts.payload_identity import PayloadBinding
     from elspeth.contracts.payload_policy import RunPayloadPolicy
     from elspeth.contracts.payload_store import PayloadStore
     from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
@@ -229,7 +229,6 @@ class Orchestrator:
         run_prompt_inputs: tuple[RunPromptInputEvidence, ...] = (),
         run_start_permit: RunStartPermitBinding | None = None,
         payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
-        payload_associations: tuple[PayloadAssociation, ...] = (),
         payload_context: RunPayloadContext | None = None,
         payload_dependencies: PayloadDependencyPlan | None = None,
         pre_effect_guard: Callable[[], None] | None = None,
@@ -249,7 +248,6 @@ class Orchestrator:
             run_prompt_inputs=run_prompt_inputs,
             run_start_permit=run_start_permit,
             payload_admission=payload_admission,
-            payload_associations=payload_associations,
             payload_context=payload_context,
             payload_dependencies=payload_dependencies,
             pre_effect_guard=pre_effect_guard,
@@ -282,7 +280,6 @@ class Orchestrator:
         pre_effect_guard: Callable[[], None] | None = None,
         run_start_permit: RunStartPermitBinding | None = None,
         payload_admission: RunPayloadAdmission | AuditOnlyAdmission | None = None,
-        payload_associations: tuple[PayloadAssociation, ...] = (),
         payload_context: RunPayloadContext | None = None,
         store_unanswered: StoreUnansweredPolicy = StoreUnansweredPolicy.FAIL,
     ) -> RunResult:
@@ -313,7 +310,6 @@ class Orchestrator:
             run_id: Optional caller-supplied Landscape run ID. Resolve the
                 reserved ID or allocate one once before any run preflight.
             payload_admission: A staged RUN request or explicit zero-obligation admission.
-            payload_associations: Header fields covered by the staged receipts.
             payload_context: A caller-prepared staging context owning payload_store.
             initiated_by_user_id: Optional authenticated web user that initiated the run.
             auth_provider_type: Optional auth provider namespace for the initiating user.
@@ -390,7 +386,6 @@ class Orchestrator:
             pre_effect_guard=pre_effect_guard,
             run_start_permit=run_start_permit,
             payload_admission=payload_admission,
-            payload_associations=payload_associations,
             payload_context=payload_context,
             store_unanswered=store_unanswered,
             # Bound AT CALL TIME (not construction) so monkeypatch.setattr on
