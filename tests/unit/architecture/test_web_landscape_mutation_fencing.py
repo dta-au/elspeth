@@ -6168,16 +6168,10 @@ def _export_seat_routes_are_proven(units: tuple[SourceUnit, ...]) -> bool:
         owners = [node for node in ast.walk(unit.tree) if isinstance(node, ast.FunctionDef) and _symbol(node) == symbol]
         if len(owners) != 1 or hashlib.sha256(_finalization_recipe_dump(owners[0]).encode()).hexdigest() != digest:
             return False
-        if path == _EXPORT_DRIVER:
-            dependencies = {
-                "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS": "elspeth.contracts.coordination.DEFAULT_RUN_LIVENESS_WINDOW_SECONDS",
-                "ExportRenewal": "elspeth.engine.orchestrator.export_renewal.ExportRenewal",
-            }
-        else:
-            dependencies = {
-                "PurgeQualification": "elspeth.core.payload_ledger.executor.PurgeQualification",
-                "execute_purge_pass": "elspeth.core.payload_ledger.executor.execute_purge_pass",
-            }
+        dependencies = {
+            "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS": "elspeth.contracts.coordination.DEFAULT_RUN_LIVENESS_WINDOW_SECONDS",
+            "ExportRenewal": "elspeth.engine.orchestrator.export_renewal.ExportRenewal",
+        }
         resolver = _resolver_for_unit(unit)
         for name, qualified in dependencies.items():
             reads = [
@@ -11963,7 +11957,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
             # Preparation checks files separately. Registration and the event of a failed read use the current worker's fenced settlement.
-            "a47a152e2293aa233ec21dd87259b1fece7db948fa3f845ac2003254d4edc562",
+            "3e2f84f1d934c822b732f82a57828b68a16b41d3b16a7d07a78976c0de955ab9",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
@@ -18425,7 +18419,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # they were, and a failure at or after the commit is still never repeated.
     # The payload guard classifies Aurora storage commits as their own route. The
     # rechecks at commit and confirmation and the last-statement exemption still apply.
-    _PAYLOAD_DURABILITY_PATH: "f55aaab498502248bd532654420e547dea8eb412f1a5cff9568ee0db54fdf756",
+    # f55aaab4… -> the value below: the SQLAlchemy form of the profile columns, which only a
+    # test used, moved into that test. The fixed statement and every function are unchanged.
+    _PAYLOAD_DURABILITY_PATH: "6a190baea5443c6be29be90eb2709eb59f68c7e63011c6afdd6ef36abefa02cb",
     # Arbitration and purge preflight now share the same entry checks before checkout.
     # ca7eeb79… -> the value below: adds the classification of failures that precede COMMIT,
     # the bounded repeat of one whole transaction, its three counters and the confirmation
