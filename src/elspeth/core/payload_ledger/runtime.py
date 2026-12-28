@@ -218,7 +218,7 @@ class RunPayloadStore:
                 if not current:
                     if preparing:
                         return None
-                    raise PayloadAuthorityError("Worker no longer owns this RUN")
+                    raise self._ledger.lost_run_on(conn)
                 owner = self.run_id if owned else None
             else:
                 require_ready_registration_on(conn, self.binding)
@@ -404,8 +404,10 @@ class RunPayloadStore:
     def require_read_authority_on(self, conn: Connection) -> None:
         """Check the current RUN for a read-only snapshot, including zero-member declarations."""
         self._active_only()
-        if conn.engine is not self.db.engine or not self._ledger._current_on(conn):
+        if conn.engine is not self.db.engine:
             raise PayloadAuthorityError("Expected the current RUN authority for payload readback")
+        if not self._ledger._current_on(conn):
+            raise self._ledger.lost_run_on(conn)
 
     def for_operation(self, operation_id: str) -> RunPayloadStore:
         """Require an open operation on the same worker."""

@@ -142,10 +142,15 @@ class LedgerStore:
                 raise PayloadAuthorityError("Worker no longer owns this RUN")
             recheck_payload_binding(conn, self.binding)
         if not self._current_on(conn, binding_locked=locked):
-            epoch = conn.scalar(select(seats.c.leader_epoch).where(seats.c.run_id == self.authority.run_id))
-            if member is not None and self.authority.seat_epoch is not None and epoch is not None and epoch > self.authority.seat_epoch:
-                raise RunTakenOverError
-            raise PayloadAuthorityError("Worker no longer owns this RUN")
+            raise self.lost_run_on(conn)
+
+    def lost_run_on(self, conn: Connection) -> PayloadAuthorityError:
+        """The error of a worker that no longer owns the run, which tells a member about a new leader."""
+        auth = self.authority
+        epoch = conn.scalar(select(seats.c.leader_epoch).where(seats.c.run_id == auth.run_id))
+        if auth.member_token is not None and auth.seat_epoch is not None and epoch is not None and epoch > auth.seat_epoch:
+            return RunTakenOverError()
+        return PayloadAuthorityError("Worker no longer owns this RUN")
 
     def _locked_worker_run(self) -> Select[tuple[str]]:
         # The run lock depends on this result, so PostgreSQL takes the
@@ -249,7 +254,7 @@ class LedgerStore:
             own = own.where(u.site == "")
         row = conn.execute(self._current_query(conn).add_columns(content.exists(), own.exists())).one_or_none()
         if row is None:
-            raise PayloadAuthorityError("Worker no longer owns this RUN")
+            raise self.lost_run_on(conn)
         return row[1], row[2]
 
     def register(self, facts: Collection[PayloadUse]) -> None:
