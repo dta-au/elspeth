@@ -63,7 +63,7 @@ Each JSON Lines output record contains the original columns plus:
 
 Edit `settings.yaml` and change the `model` field. Popular options:
 - `openai/gpt-4o-mini` - Fast, cheap, good for demos
-- `anthropic/claude-3-haiku` - Fast, cheap Anthropic option
+- `anthropic/claude-haiku-4.5` - Fast, cheap Anthropic option
 - `anthropic/claude-3-sonnet` - Better quality, moderate cost
 - `openai/gpt-4o` - High quality, higher cost
 

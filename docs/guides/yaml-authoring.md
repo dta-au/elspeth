@@ -693,7 +693,7 @@ transforms:
     on_error: quarantine
     options:
       provider: openrouter
-      model: openai/gpt-4.1-mini
+      model: openai/gpt-4o-mini
       api_key: ${OPENROUTER_API_KEY}
       schema: {mode: observed}
       required_input_fields: [text]

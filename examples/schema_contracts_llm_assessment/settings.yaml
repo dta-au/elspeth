@@ -15,7 +15,7 @@ transforms:
   on_error: quarantine
   options:
     provider: openrouter
-    model: anthropic/claude-sonnet-4
+    model: anthropic/claude-sonnet-4.6
     api_key: ${OPENROUTER_API_KEY}
     system_prompt: 'You are a medical assessment AI. For each case study and criterion,
 

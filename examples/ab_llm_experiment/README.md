@@ -176,8 +176,8 @@ Point both arms at a real endpoint and drop the mock:
 options:
   provider: openrouter
   api_key: ${OPENROUTER_API_KEY}
-  model: openai/gpt-4.1-mini      # arm A
-  # model: anthropic/claude-3-haiku   # arm B
+  model: openai/gpt-4o-mini      # arm A
+  # model: anthropic/claude-haiku-4.5   # arm B
 ```
 
 Remove `base_url`, and expect a real provider's variance: with a live model the

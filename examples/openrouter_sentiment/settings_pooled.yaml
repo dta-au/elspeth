@@ -19,7 +19,7 @@ transforms:
   options:
     provider: openrouter
     api_key: ${OPENROUTER_API_KEY}
-    model: openai/gpt-4.1-mini
+    model: openai/gpt-4o-mini
     prompt_template: 'Analyze the sentiment of the following text and respond with ONLY a JSON object.
 
 
