@@ -2254,7 +2254,8 @@ def test_planner_reply_after_retry_requires_known_cost(
                 raise le.MidStreamFallbackError("interrupted", model=model, llm_provider="test", original_exception=cause) from cause
             status = {"size": 400, "rate": 429, "policy": 400, "503": 503}[failure]
             request = httpx.Request("POST", "https://example.invalid")
-            http_error = httpx.HTTPStatusError("rejected", request=request, response=httpx.Response(status, request=request))
+            body = {"error": {"code": "context_length_exceeded"}} if failure == "size" else {}
+            http_error = httpx.HTTPStatusError("rejected", request=request, response=httpx.Response(status, json=body, request=request))
             if failure == "size":
                 raise le.ContextWindowExceededError("too large", model=model, llm_provider="test") from http_error
             if failure == "rate":
@@ -2302,6 +2303,82 @@ def test_planner_reply_after_retry_requires_known_cost(
         assert content == _DECLINE_TEXT
         assert failed["provider_cost"] == 0.0
     assert failed["provider_cost_source"] == source
+
+
+@pytest.mark.parametrize(
+    ("model", "answers", "costs"),
+    [
+        # The answer was generated, and the text in it reads like a size refusal.
+        (
+            "groq/llama-3.3-70b-versatile",
+            [(400, {"code": "tool_use_failed", "message": "Failed.", "failed_generation": "this model's maximum context length is 8192"})],
+            [None],
+        ),
+        # The second call has its own answer and never the first one's.
+        (
+            "openrouter/openai/gpt-4o",
+            [(413, {"message": "Request too large"}), (200, {"code": 400, "message": "This model's maximum context length is 8192"})],
+            [0.0, None],
+        ),
+        ("openrouter/openai/gpt-4o", [(413, {"message": "Request too large"})], [0.0]),
+    ],
+    ids=["generated-text", "second-call", "refused"],
+)
+def test_planner_cost_follows_each_calls_own_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, answers: list[tuple[int, dict[str, object]]], costs: list[float | None]
+) -> None:
+    left = list(answers)
+    reviews = 0
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        status, error = left.pop(0)
+        return httpx.Response(status, json={"error": error})
+
+    # Transports of its own: no request leaves the process.
+    transport = httpx.MockTransport(serve)
+    routed = httpx.AsyncClient._transport_for_url
+    monkeypatch.setattr(
+        httpx.AsyncClient, "_transport_for_url", lambda self, url: transport if url.host == "example.invalid" else routed(self, url)
+    )
+    send = litellm.acompletion
+
+    async def completion(**kwargs: Any) -> Any:
+        nonlocal reviews
+        if "response_format" in kwargs:
+            reviews += 1
+            verdict = {"verdict": "CLEAN", "category": "other", "steps": [], "findings": "", "note": None, "publication_verdict": "ADMIT"}
+            return _Response(
+                choices=[_Choice(message=_Message(content=json.dumps(verdict)))],
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
+                model=kwargs["model"],
+            )
+        if left:
+            message = {"role": "user", "content": "hello"}
+            return await send(
+                model=model, messages=[message], api_key="test-key", api_base="https://example.invalid", num_retries=0, max_retries=0
+            )
+        return await _natural_decline_completion()(**kwargs)
+
+    client, engine, sessions = _build_app(tmp_path, monkeypatch, completion)
+    session_id = client.post("/api/sessions", json={"title": "planner retry"}).json()["id"]
+    with fenced_operation_context(engine, session_id) as context:
+        asyncio.run(
+            sessions.add_message(
+                UUID(session_id), "user", "Use the uploaded file.", writer_principal="route_user_message", session_operation_context=context
+            )
+        )
+    settled = settle_sync(
+        client,
+        client.app,
+        path=f"/api/sessions/{session_id}/messages",
+        body={"content": _EMPTY_INTENT, "operation_id": str(uuid4()), "state_id": None},
+    )
+    failed = [call for call in _llm_call_records(engine) if call["status"] != "success"]
+    assert left == []
+    assert [call["provider_cost"] for call in failed] == costs
+    published = costs == [0.0]
+    assert reviews == int(published)
+    assert (_DECLINE_TEXT in settled.final.text) is published
 
 
 @pytest.mark.parametrize(

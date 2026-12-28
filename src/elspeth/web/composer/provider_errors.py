@@ -53,7 +53,11 @@ PROVIDER_REQUEST_FAILURES = (
 
 
 def refusal_cost_source(status: ComposerLLMCallStatus, failure: BaseException, *, size_rejected: bool) -> ComposerRefusalCostSource | None:
-    """Use the first HTTP answer, unless it followed an unaccounted attempt."""
+    """Use the first HTTP answer, unless it followed an unaccounted attempt.
+
+    Relies on callers that set the SDK's own retries to 0: those would drop
+    the lost attempt from the exception chain.
+    """
     seen: set[int] = set()
     current: BaseException | None = failure
     response: httpx.Response | None = None

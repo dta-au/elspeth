@@ -855,7 +855,9 @@ def build_llm_call_record(
         )
         if response is None and failure is not None:
             # Wording alone can trigger a smaller retry, but cannot prove that generation never started.
-            refusal = refusal_cost_source(status, failure, size_rejected=rejection_reason_source not in (None, "message_pattern"))
+            # LiteLLM also picks its exception class from wording.
+            size_rejected = rejection_reason_source not in (None, "message_pattern", "sdk_class")
+            refusal = refusal_cost_source(status, failure, size_rejected=size_rejected)
             if refusal is not None:
                 # No model work was done. Keep token measurements absent.
                 provider_cost, provider_cost_source = 0.0, refusal
