@@ -3498,6 +3498,17 @@ reasons:
   - reason: Every level of an admitted call, down into plugin options, whose keys the plugin decides. Only the paths are named.
     sites:
       - {file: src/elspeth/web/composer/tools/admitted_arguments.py, context: '_supplied_paths', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: >-
+      Reads the response held by a caught provider exception, which third-party code
+      can set to anything. Only an httpx.Response with a buffered body of at most
+      65,536 bytes is parsed, and only an owned _ReasonObservation is returned.
+    sites:
+      - {file: src/elspeth/web/composer/provider_errors.py, context: '_response_reason', position: 'param:response', form: 'erasure:object', boundary: false, count: 1}
+  - reason: >-
+      Holds the response attached to a caught provider exception until the next
+      statement has checked that it is an httpx.Response. Anything else ends the reading.
+    sites:
+      - {file: src/elspeth/web/composer/provider_errors.py, context: 'refusal_cost_source', position: 'annassign:candidate', form: 'erasure:object', boundary: false, count: 1}
 unsorted:
   wait_for: The typing of the web services outside the Composer.
   files: {}
