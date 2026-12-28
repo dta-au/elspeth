@@ -13,10 +13,11 @@ variables, not hardcoded in configuration files.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal, Self, cast
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_validator, model_validator
 
 from elspeth.contracts.azure_storage import storage_endpoint
 from elspeth.core.url_validation import validate_credential_safe_https_url
@@ -25,6 +26,18 @@ if TYPE_CHECKING:
     from azure.storage.blob import BlobServiceClient
 
 AzureAuthMethod = Literal["connection_string", "sas_token", "managed_identity", "service_principal"]
+_AZURE_BOOL = TypeAdapter(bool)
+
+
+def azure_blob_managed_identity_requested(options: Mapping[str, object]) -> bool:
+    """Identify every authored shape that requests managed identity."""
+    if options.get("auth_mode") == "managed_identity":
+        return True
+    value = options.get("use_managed_identity")
+    try:
+        return value is not None and _AZURE_BOOL.validate_python(value)
+    except ValidationError:
+        return value is not None
 
 
 class AzureAuthConfig(BaseModel):
@@ -206,7 +219,7 @@ class AzureAuthConfig(BaseModel):
             # Ensure SAS token starts with '?' for URL concatenation
             sas = sas_token if sas_token.startswith("?") else f"?{sas_token}"
             sas_url = f"{account_url.rstrip('/')}{sas}"
-            return BlobServiceClient(sas_url)
+            return BlobServiceClient(sas_url, permit_redirects=False)
 
         elif self.use_managed_identity:
             try:
@@ -219,7 +232,7 @@ class AzureAuthConfig(BaseModel):
             # model_validator guarantees account_url is non-None when use_managed_identity is True
             account_url = cast(str, self.account_url)
             credential = DefaultAzureCredential()
-            return BlobServiceClient(account_url, credential=credential)
+            return BlobServiceClient(account_url, credential=credential, permit_redirects=False)
 
         else:
             # Service principal auth
@@ -240,7 +253,7 @@ class AzureAuthConfig(BaseModel):
                 client_id=client_id,
                 client_secret=client_secret,
             )
-            return BlobServiceClient(account_url, credential=sp_credential)
+            return BlobServiceClient(account_url, credential=sp_credential, permit_redirects=False)
 
     def storage_endpoint(self) -> str | None:
         """Host and path of the storage account, without scheme or credential.

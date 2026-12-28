@@ -1394,6 +1394,7 @@ export async function listFilesMissingFromImport(sessionId: string, yamlText: st
 export interface ImportedCompositionState {
   id: string;
   version: number;
+  nodes: CompositionState["nodes"];
   is_valid: boolean;
   validation_errors: CompositionState["validation_errors"];
   plugin_policy_findings?: PluginPolicyFinding[];

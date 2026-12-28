@@ -706,6 +706,11 @@ secrets:
 | `vault_url` | string | When `source: keyvault` | - | Azure Key Vault URL (must be literal HTTPS URL) |
 | `mapping` | object | When `source: keyvault` | - | Env var name → Key Vault secret name |
 
+Web deployments authorize Composer secret destinations with `secret_wiring_allowlist`. Azure Blob SAS and service-principal rules
+name the secret, destination and exact HTTPS origin; managed-identity rules name `use_managed_identity` and the origin but omit
+`secret`. Host case, port 443, a DNS trailing dot and one trailing slash normalize; other ports are preserved. User information,
+wildcards, longer paths, queries and fragments are refused, Blob clients do not redirect, and `connection_string` omits the origin.
+
 ### Source Options
 
 | Source | Behavior |

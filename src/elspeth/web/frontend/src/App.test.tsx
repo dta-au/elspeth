@@ -1142,11 +1142,12 @@ describe("App banner roles", () => {
           summary: "This run uses 2 stored secrets.",
           wirings: [
             {
-              secret_name: "OPENROUTER_API_KEY",
-              component_id: "classify_line",
-              component_type: "transform",
-              plugin: "llm_transform",
-              option_key: "api_key",
+              secret_name: "BLOB_KEY",
+              component_id: "source",
+              component_type: "source",
+              plugin: "azure_blob",
+              option_key: "sas_token",
+              address: "https://teamstore.blob.core.windows.net",
             },
             {
               secret_name: "PG_PASSWORD",
@@ -1154,6 +1155,7 @@ describe("App banner roles", () => {
               component_type: "source",
               plugin: "postgres",
               option_key: "password",
+              address: null,
             },
           ],
         },
@@ -1166,7 +1168,9 @@ describe("App banner roles", () => {
       screen.getByText("This run uses 2 stored secrets."),
     ).toBeInTheDocument();
     expect(
-      screen.getByText("OPENROUTER_API_KEY → classify_line (llm_transform) api_key"),
+      screen.getByText(
+        "BLOB_KEY → source (azure_blob) sas_token → https://teamstore.blob.core.windows.net",
+      ),
     ).toBeInTheDocument();
     expect(
       screen.getByText("PG_PASSWORD → load_rows (postgres) password"),

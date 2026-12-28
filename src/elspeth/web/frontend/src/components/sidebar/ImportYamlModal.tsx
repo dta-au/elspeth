@@ -19,6 +19,7 @@ import type { ImportMissingFiles, ImportMissingOutput, ImportMissingSource } fro
 import type { BlobMetadata } from "@/types/api";
 import type { ApiError, PluginPolicyFinding } from "@/types/index";
 import { isPromptTextMimeType } from "@/lib/blobBindings";
+import { missingPromptMessage } from "@/lib/validationHumaniser";
 import {
   COMMON_PROMPT_ANSWER,
   lacksNothing,
@@ -156,6 +157,7 @@ function describeImportError(apiErr: ApiError): ImportErrorInfo {
 interface ImportSuccessInfo {
   version: number;
   isValid: boolean;
+  needsReview: boolean;
   validationErrors: string[];
   pluginPolicyFindings: PluginPolicyFinding[];
 }
@@ -988,10 +990,13 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
           ? await api.importCompositionYaml(activeSessionId, yamlText, sourceIds)
           : await api.importCompositionYaml(activeSessionId, yamlText);
       if (!isCurrent()) return setPhase("draft");
+      const findings = result.validation_errors ?? [];
       setSuccessInfo({
         version: result.version,
         isValid: result.is_valid,
-        validationErrors: result.validation_errors?.map((error) => error.message) ?? [],
+        needsReview: findings.some((error) => error.error_code === "interpretation_review_pending"),
+        validationErrors: findings.filter((error) => error.error_code !== "interpretation_review_pending")
+          .map((error) => missingPromptMessage(error, result.nodes) ?? error.message),
         pluginPolicyFindings: result.plugin_policy_findings ?? [],
       });
       setPhase("success");
@@ -1250,8 +1255,9 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
             <div className="import-yaml-body">
               <div className="validation-banner validation-banner-pass" role="status">
                 {buildImportSuccessMessage(successInfo.version)}
+                {successInfo.needsReview && <p>Review this pipeline before running it.</p>}
               </div>
-              {!successInfo.isValid && (
+              {!successInfo.isValid && (!successInfo.needsReview || successInfo.validationErrors.length > 0) && (
                 <div className="validation-banner validation-banner-fail" role="alert">
                   <div className="validation-banner-fail-title">
                     {successInfo.validationErrors.length > 0

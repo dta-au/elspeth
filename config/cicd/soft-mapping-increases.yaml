@@ -666,6 +666,15 @@ reasons:
       it only compares the held value with the exact admitted reference text and raises
       EnvironmentReferenceEnvelopeRefused when they differ; it then returns admitted_env_reference_as_marker's
       result, the marker mapping or None.
+  - file: src/elspeth/web/execution/secret_guard.py
+    context: evaluate_execution_secret_guard.address
+    position: param:options
+    form: Mapping[str, object]
+    boundary: false
+    count: 1
+    reason: >-
+      The authored options of any source, step or output. Each plugin declares its own names, so no single owned type
+      covers them. The function reads the one address option and accepts only an exact string.
   - file: src/elspeth/web/execution/secret_sites.py
     context: _outside_option_refusals.collect
     position: param:tree

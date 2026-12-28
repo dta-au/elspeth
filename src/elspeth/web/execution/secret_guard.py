@@ -17,7 +17,7 @@ annotate-accepted-guard-into-the-run's-YAML-launch-record shape.
 
 from __future__ import annotations
 
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TypedDict
 
@@ -25,6 +25,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.secrets import collect_secret_ref_marker_sites
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.secrets.wiring_policy import secret_wiring_address_option
 
 SECRET_GUARD_ERROR_TYPE = "execution_secret_approval_required"
 SECRET_GUARD_AUDIT_COMMENT = "elspeth_execution_secret_approval"
@@ -38,6 +39,7 @@ class ExecutionSecretWiringPayload(TypedDict):
     component_type: str
     plugin: str
     option_key: str
+    address: str | None
 
 
 class ExecutionSecretApprovalGuardPayload(TypedDict):
@@ -57,6 +59,7 @@ class ExecutionSecretWiring:
     component_type: str
     plugin: str
     option_key: str
+    address: str | None
 
     def to_dict(self) -> ExecutionSecretWiringPayload:
         return {
@@ -65,6 +68,7 @@ class ExecutionSecretWiring:
             "component_type": self.component_type,
             "plugin": self.plugin,
             "option_key": self.option_key,
+            "address": self.address,
         }
 
 
@@ -111,6 +115,14 @@ def evaluate_execution_secret_guard(
     the resolution set must be the same set.
     """
     wirings: list[ExecutionSecretWiring] = []
+
+    def address(component_type: str, plugin: str, option_key: str, options: Mapping[str, object]) -> str | None:
+        address_option = secret_wiring_address_option(component_type, plugin, option_key)
+        if address_option is None or address_option not in options:
+            return None
+        value = options[address_option]
+        return value if type(value) is str else None
+
     for source_name, source in state.sources.items():
         component_id = "source" if source_name == "source" else f"source:{source_name}"
         wirings.extend(
@@ -120,6 +132,7 @@ def evaluate_execution_secret_guard(
                 component_type="source",
                 plugin=source.plugin,
                 option_key=site.field_path,
+                address=address("source", source.plugin, site.field_path, source.options),
             )
             for site in collect_secret_ref_marker_sites(source.options, env_ref_names)
         )
@@ -131,6 +144,7 @@ def evaluate_execution_secret_guard(
                 component_type="transform",
                 plugin=node.plugin or "<unset>",
                 option_key=site.field_path,
+                address=address("transform", node.plugin or "<unset>", site.field_path, node.options),
             )
             for site in collect_secret_ref_marker_sites(node.options, env_ref_names)
         )
@@ -142,6 +156,7 @@ def evaluate_execution_secret_guard(
                 component_type="sink",
                 plugin=output.plugin,
                 option_key=site.field_path,
+                address=address("sink", output.plugin, site.field_path, output.options),
             )
             for site in collect_secret_ref_marker_sites(output.options, env_ref_names)
         )

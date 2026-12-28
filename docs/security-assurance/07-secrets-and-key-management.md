@@ -243,7 +243,8 @@ Further controls on this path:
   permitted `(secret, component type, plugin, option)` destination exactly.
   With no rules, no secret can be wired anywhere, and nothing the model
   writes can extend the list (`src/elspeth/web/secrets/wiring_policy.py`)
-  [EV-214].
+  [EV-214]. Azure Blob SAS and service-principal rules name the exact HTTPS origin; managed-identity rules omit `secret` and name it.
+  Validation and launch enforce it, clients do not redirect, and the approval of a named secret binds its address. Give the server's AWS role only the S3 buckets it needs, because an author of an S3 output chooses the bucket.
 - **Placement is checked.** A marker may sit only in a credential-bearing
   field. `is_secret_field` in `src/elspeth/core/secrets.py` recognises a
   closed set of exact names and suffixes, and the database sink additionally

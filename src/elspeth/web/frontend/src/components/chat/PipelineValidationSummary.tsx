@@ -27,7 +27,6 @@ import { type JSX, useMemo } from "react";
 import { Icon, type IconName } from "@/components/ui";
 import { useExecutionStore } from "@/stores/executionStore";
 import { useSessionStore } from "@/stores/sessionStore";
-import { stepLabelForNodeId } from "./interpretationStepLabel";
 import {
   formatFindingBody,
   humaniseExecutionError,
@@ -72,15 +71,6 @@ export function PipelineValidationSummary({
     );
   }
 
-  // Step labels for the pending-review headline reuse the SAME resolver the
-  // acknowledgement cards use (stepLabelForNodeId — the node's own name when
-  // it has one, else the plugin verb: "Summarise" / "Output" / …) so the
-  // problems strip names the step exactly as the card it points at (R2-F8b).
-  // Null when the component id cannot be resolved — the humaniser then uses a
-  // generic phrase instead of echoing the internal id.
-  const stepLabelFor = (componentId: string): string | null =>
-    stepLabelForNodeId(compositionState, componentId);
-
   const errors = validationResult.errors ?? [];
   const warnings = validationResult.warnings ?? [];
 
@@ -96,7 +86,7 @@ export function PipelineValidationSummary({
     tone = "error";
     icon = "status-error";
     const label = errors.length === 1 ? "problem to fix" : "problems to fix";
-    const finding = humaniseExecutionError(first, phraseFor, stepLabelFor);
+    const finding = humaniseExecutionError(first, phraseFor, compositionState);
     rawDetail = finding.raw;
     body = formatFindingBody(errors.length, label, finding, first.component_id, first.component_type, phraseFor);
     suggestion = first.suggestion;
