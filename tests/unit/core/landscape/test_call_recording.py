@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from contextlib import closing
 from functools import partial
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import select
@@ -13,7 +14,6 @@ from elspeth.contracts.call_data import HTTPCallError, LLMCallError, RawCallPayl
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, SchedulerLeaseLostError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
-from elspeth.contracts.payload_store import EphemeralPayloadStore
 from elspeth.contracts.payload_store import IntegrityError as PayloadIntegrityError
 from elspeth.contracts.row_data import CallDataResult, CallDataState
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -47,26 +47,6 @@ def _claim_state(factory: RecorderFactory, state_id: str, *, member_token: Worke
         node_id=state.node_id,
         step_index=state.step_index,
     )
-
-
-class _IntegrityFailingPayloadStore(EphemeralPayloadStore):
-    def __init__(self, content_ref: str, retrieve_error: Exception) -> None:
-        self.content_ref = content_ref
-        self.retrieve_error = retrieve_error
-        self.stored_payloads: list[bytes] = []
-
-    def store(self, content: bytes) -> str:
-        self.stored_payloads.append(content)
-        return self.content_ref
-
-    def retrieve(self, content_hash: str) -> bytes:
-        raise self.retrieve_error
-
-    def exists(self, content_hash: str) -> bool:
-        return content_hash == self.content_ref
-
-    def delete(self, content_hash: str) -> bool:
-        return False
 
 
 def _setup(*, run_id: str = "run-1") -> tuple[LandscapeDB, RecorderFactory, str]:
@@ -1820,35 +1800,9 @@ class TestGetCallResponseData:
         assert result.data is not None
         assert result.data["text"] == "world"
 
-    def test_payload_integrity_error_raises_audit_integrity(self):
+    def test_payload_integrity_error_raises_audit_integrity(self, stored_call_parent):
         """PayloadIntegrityError (hash mismatch) must translate to AuditIntegrityError with context."""
-        db = make_landscape_db()
-        payload_store = _IntegrityFailingPayloadStore(
-            "sha256-abc123",
-            PayloadIntegrityError("hash mismatch: expected abc, got def"),
-        )
-        factory = RecorderFactory(db, payload_store=payload_store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-        register_test_node(factory.data_flow, "run-1", "transform-1", plugin_name="transform")
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"name": "test"},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-            token_id="tok-1",
-        )
-        state = factory.execution.begin_node_state(
-            "tok-1",
-            "transform-1",
-            0,
-            {"name": "test"},
-            state_id="state-1",
-            member_token=leader_coordination_token(factory, "run-1").membership,
-        )
+        factory, store, state = stored_call_parent
 
         idx = factory.execution.allocate_call_index(
             state.state_id,
@@ -1866,37 +1820,17 @@ class TestGetCallResponseData:
             work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
         )
 
-        with pytest.raises(AuditIntegrityError, match="Payload integrity check failed for call_id="):
+        failure = PayloadIntegrityError("hash mismatch: expected abc, got def")
+        with (
+            patch.object(RunPayloadStore, "retrieve", autospec=True, side_effect=failure) as read,
+            pytest.raises(AuditIntegrityError, match="Payload integrity check failed for call_id=") as exc_info,
+        ):
             factory.execution.get_call_response_data(call.call_id)
+        read.assert_called_once_with(store, call.response_ref)
+        assert exc_info.value.__cause__ is failure
 
-    def test_payload_os_error_message_does_not_expose_backend_details(self):
-        db = make_landscape_db()
-        payload_store = _IntegrityFailingPayloadStore(
-            "sha256-abc123",
-            OSError(13, "Permission denied", "/srv/private/payloads/sha256-abc123"),
-        )
-        factory = RecorderFactory(db, payload_store=payload_store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-        register_test_node(factory.data_flow, "run-1", "transform-1", plugin_name="transform")
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"name": "test"},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-            token_id="tok-1",
-        )
-        state = factory.execution.begin_node_state(
-            "tok-1",
-            "transform-1",
-            0,
-            {"name": "test"},
-            state_id="state-1",
-            member_token=leader_coordination_token(factory, "run-1").membership,
-        )
+    def test_payload_os_error_message_does_not_expose_backend_details(self, stored_call_parent):
+        factory, store, state = stored_call_parent
 
         idx = factory.execution.allocate_call_index(
             state.state_id,
@@ -1914,11 +1848,18 @@ class TestGetCallResponseData:
             work_item=_claim_state(factory, state.state_id, member_token=leader_coordination_token(factory, "run-1").membership),
         )
 
-        with pytest.raises(AuditIntegrityError) as exc_info:
+        failure = OSError(13, "Permission denied", "/srv/private/payloads/sha256-abc123")
+        with (
+            patch.object(RunPayloadStore, "retrieve", autospec=True, side_effect=failure) as read,
+            pytest.raises(AuditIntegrityError) as exc_info,
+        ):
             factory.execution.get_call_response_data(call.call_id)
+        read.assert_called_once_with(store, call.response_ref)
+        assert exc_info.value.__cause__ is failure
 
         message = str(exc_info.value)
         assert message == f"Payload retrieval failed for call_id={call.call_id}: reason=payload_store_os_error"
+        assert call.response_ref is not None and call.response_ref not in message
         assert "ref=sha256-abc123" not in message
         assert "reason=payload_store_os_error" in message
         assert "Permission denied" not in message

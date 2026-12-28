@@ -14,8 +14,9 @@ from sqlalchemy import event as sql_event
 from sqlalchemy import select
 
 from elspeth.contracts import Determinism, NodeStateStatus, NodeType, RoutingMode, RoutingSpec
-from elspeth.contracts.audit import NodeAttempt
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, ConfigGateReason, TransformSuccessReason
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -281,6 +282,13 @@ class NodePublicationCases:
                     duration_ms=1.0,
                     success_reason={"action": "enriched", "metadata": {"fetch_payload_hash": ref, "fetch_request_hash": "0" * 64}},
                 )
+            )
+            run.factory.data_flow.record_token_outcome_leader(
+                TokenRef(token_id=token.token_id, run_id=run.leader.run_id),
+                TerminalOutcome.SUCCESS,
+                TerminalPath.DEFAULT_FLOW,
+                sink_name="sink_bad",
+                coordination_token=run.leader,
             )
         origin = run.store.run_id
         finish_run(run.store)

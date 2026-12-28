@@ -14,6 +14,7 @@ from sqlalchemy import select
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping
 from elspeth.core.landscape.schema import payload_uses_table, token_work_items_table
 from elspeth.core.payload_ledger import files
+from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator
 from elspeth.plugins.transforms.blob_text_expand import BlobTextExpand
 from tests.integration.engine.test_follower_retry_and_reclaim import _ready_site
@@ -35,13 +36,30 @@ def _fan_out(root: Path) -> PayloadPipeline:
 def test_resumed_leader_reads_every_queued_blob_like_the_first_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, on_call: int
 ) -> None:
+    retrieved: list[str] = []
+    retrieve = PluginPayloadStore.retrieve_bounded
+
+    def observe_read(store: PluginPayloadStore, content_hash: str, *, max_bytes: int) -> bytes | None:
+        body = retrieve(store, content_hash, max_bytes=max_bytes)
+        assert body is not None and sha256(body).hexdigest() == content_hash
+        retrieved.append(content_hash)
+        return body
+
+    monkeypatch.setattr(PluginPayloadStore, "retrieve_bounded", observe_read)
+    expected = {sha256(f"text {name}\n".encode()).hexdigest() for name in "abc"}
     whole = _fan_out(tmp_path / "whole")
     result = whole.run()
     assert result.exit_code == 0, (result.output, result.exception)
+    assert sorted(retrieved) == sorted(expected)
     assert [row["line"] for row in whole.rows()] == ["text a", "text b", "text c"]
 
+    retrieved.clear()
     stopped = _fan_out(tmp_path / "stopped")
     run_id = stopped.crash_in(monkeypatch, BlobTextExpand, on_call=on_call)
+    # Siblings can tie on creation time and be claimed in work-item ID order.
+    assert len(retrieved) == on_call - 1
+    assert set(retrieved) <= expected
+    pending = expected.difference(retrieved)
     with stopped.database() as db, db.read_only_connection() as conn:
         table = token_work_items_table
         queued = [
@@ -50,15 +68,15 @@ def test_resumed_leader_reads_every_queued_blob_like_the_first_process(
         ]
     assert queued
     uses = stopped.uses()
-    pending = {sha256(f"text {name}\n".encode()).hexdigest() for name in "abc"[on_call - 1 :]}
     assert {
         digest for item in queued for _, _, _, _, site, digest in uses if item.node_id and site == _ready_site(item, item.node_id)
     } == pending
+    retrieved.clear()
     with patch.object(files, "read", wraps=files.read) as reads:
         result = stopped.resume(run_id)
-    assert pending <= {call.args[1] for call in reads.call_args_list}
-
     assert result.exit_code == 0, (result.output, result.exception)
+    assert sorted(retrieved) == sorted(pending)
+    assert pending <= {call.args[1] for call in reads.call_args_list}
     assert sorted(row["line"] for row in stopped.rows()) == ["text a", "text b", "text c"]
     assert stopped.outcomes() == whole.outcomes()
 
@@ -69,12 +87,14 @@ def test_missing_sibling_site_stops_resume_before_consumption(tmp_path: Path, mo
     digest = sha256(b"text c\n").hexdigest()
     with pipeline.database() as db, db.write_connection() as conn:
         queue = token_work_items_table
-        ready = conn.execute(select(queue).where(queue.c.run_id == run_id, queue.c.status == "ready")).mappings()
-        sites = [_ready_site(item, item.node_id) for row in ready if (item := item_from_mapping(row)).node_id]
+        pending = conn.execute(select(queue).where(queue.c.run_id == run_id, queue.c.status.in_(("ready", "leased")))).mappings()
+        sites = [_ready_site(item, item.node_id) for row in pending if (item := item_from_mapping(row)).node_id]
         u = payload_uses_table
+        sibling = u.c.owner_kind == "RUN", u.c.owner_id == run_id, u.c.purpose == "CONTENT", u.c.digest == digest
+        site = conn.execute(select(u.c.site).where(*sibling, u.c.site.in_(sites))).scalar_one()
         restore = conn.exec_driver_sql("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_payload_uses_delete'").scalar_one()
         conn.exec_driver_sql("DROP TRIGGER trg_payload_uses_delete")
-        assert conn.execute(u.delete().where(u.c.site.in_(sites), u.c.digest == digest)).rowcount == 1
+        assert conn.execute(u.delete().where(*sibling, u.c.site == site)).rowcount == 1
         conn.exec_driver_sql(restore)
     assert pipeline.resume(run_id).exit_code != 0
     assert not any(row["line"] == "text c" for row in pipeline.rows())

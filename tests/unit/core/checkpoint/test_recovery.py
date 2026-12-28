@@ -22,6 +22,7 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.contract_records import ContractAuditRecord
 from elspeth.contracts.errors import EmptyResumeStateError, OrchestrationInvariantError
 from elspeth.contracts.hashing import CANONICAL_VERSION, canonical_json, canonical_json_loads
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
@@ -143,6 +144,7 @@ def _insert_run(
             started_at=datetime.now(UTC),
             config_hash=fake_sha256("cfg"),
             settings_json="{}",
+            payload_mode=PayloadRunMode.AUDIT_ONLY,
             rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version=CANONICAL_VERSION,
             runtime_val_manifest_json=current_run_manifest_json(),

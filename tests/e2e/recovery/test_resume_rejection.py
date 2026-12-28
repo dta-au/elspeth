@@ -30,6 +30,7 @@ from elspeth.contracts import (
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.contract_records import ContractAuditRecord
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
@@ -187,6 +188,7 @@ class TestResumeRejection:
                     started_at=now,
                     config_hash=fake_sha256("test"),
                     settings_json="{}",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
                     rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
                     runtime_val_manifest_json=current_run_manifest_json(),

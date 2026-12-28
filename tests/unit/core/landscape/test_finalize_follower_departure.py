@@ -24,6 +24,7 @@ from sqlalchemy import insert, select, update
 from elspeth.contracts import NodeType, RunStatus
 from elspeth.contracts.coordination import WorkerMembershipToken, mint_worker_id
 from elspeth.contracts.errors import AuditIntegrityError, RunMembershipLostError
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape._database_ops import DatabaseOps
@@ -67,6 +68,7 @@ def _seed_running_run(db: LandscapeDB, *, run_id: str = RUN_ID) -> str:
                 started_at=NOW,
                 config_hash=fake_sha256("cfg-hash"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=RunStatus.RUNNING.value,

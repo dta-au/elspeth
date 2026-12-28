@@ -130,6 +130,7 @@ def test_checkpoint_resume_requires_an_executing_permit(tmp_path: Path, executin
                 RunPayloadPolicy.for_storage(shared=True),
                 read_user_id=WEB_POLICY.read_user_id,
                 read_auth_provider_type=WEB_POLICY.read_auth_provider_type,
+                continuation_run_id=permit.run_id,
             )
             assert active.retrieve(digest) == b"original Web input"
         finally:

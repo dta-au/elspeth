@@ -45,6 +45,7 @@ from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.core.checkpoint.manager import CheckpointCorruptionError
 from elspeth.core.checkpoint.recovery import NonResumableRunError, RecoveryManager, check_run_status_resumable
@@ -75,6 +76,7 @@ def _insert_run(db: LandscapeDB, run_id: str, *, status: RunStatus | str, policy
                 started_at=datetime.now(UTC),
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=policy.to_json(),
                 canonical_version=CANONICAL_VERSION,
                 runtime_val_manifest_json=current_run_manifest_json(),

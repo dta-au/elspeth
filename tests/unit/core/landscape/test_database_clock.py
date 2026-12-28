@@ -31,6 +31,7 @@ from elspeth.contracts.coordination import (
     CoordinationToken,
 )
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import LandscapeDB, begin_write
 from elspeth.core.landscape.database_clock import landscape_clock_resolution, read_landscape_decision_time, read_landscape_transaction_time
@@ -190,6 +191,7 @@ class TestFirstFenceDatabaseDeadline:
                     started_at=datetime(2026, 6, 12, 12, 0, 0, tzinfo=UTC),
                     config_hash=fake_sha256("cfg"),
                     settings_json="{}",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
                     rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status=RunStatus.RUNNING.value,

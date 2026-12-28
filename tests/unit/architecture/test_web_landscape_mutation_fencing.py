@@ -3876,7 +3876,10 @@ def test_startup_payload_scope_preserves_the_exact_token_and_both_release_routes
     for before, after in (
         ("with ExitStack() as startup_failure:", "with other() as startup_failure:"),
         ("from contextlib import ExitStack,", "from foreign import ExitStack\nfrom contextlib import"),
-        ("context = context.inherit(pin)", "pass"),
+        ("lambda: self._payload_context(", "lambda: other("),
+        ("payload_context = staged", "payload_context = other"),
+        ("replace(staged.store, source_run_id=source_run_id)", "replace(staged.store, source_run_id=other)"),
+        ("lambda: check_source_payloads(self._db, binding=admission.binding, source_run_id=source_run_id)", "lambda: None"),
         ("startup_failure.callback(self._release_startup_seat, factory, coordination_token)", "pass"),
         ("self._release_startup_seat(header_factory, coordination_token)", "self._release_startup_seat(header_factory, other)"),
         ("with self._seat_kept_during_activation(header_factory, coordination_token, answered_beats):", "if True:"),
@@ -3885,6 +3888,7 @@ def test_startup_payload_scope_preserves_the_exact_token_and_both_release_routes
         ("startup_failure.pop_all()", "pass"),
         ("factory.run_coordination.release_seat(token=token)", "factory.run_coordination.release_seat(token=other)"),
         ("nonlocal factory, payload_store", "nonlocal factory, payload_store, coordination_token"),
+        ("token=coordination_token, prepared_permit=run_start_permit", "token=other, prepared_permit=run_start_permit"),
         (
             "mark_executing(run_start_permit, coordination_token=coordination_token)",
             "mark_executing(run_start_permit, coordination_token=other)",
@@ -23435,24 +23439,23 @@ def test_start_transaction_is_opened_only_by_the_durable_write_on_the_same_datab
         _parse_source(path, (_repo_root() / path).read_text(encoding="utf-8"))
         for path in (_PAYLOAD_ARBITRATION_PATH, f"{_LANDSCAPE_PREFIX}database.py")
     )
-    for name in ("inheritance", "admission_check"):
-        path = f"{_PAYLOAD_LEDGER_PREFIX}{name}.py"
-        source = (_repo_root() / path).read_text(encoding="utf-8")
-        assert not _deadline_dependency_mutation_violations((*owners, _parse_source(path, source)), _DEADLINE_REGISTRY_NAMESPACES)
-        for before, after in (
-            ("partial(start_transaction, db)", "partial(start_transaction, other)"),
-            ("partial(start_transaction, db)", "partial(start_transaction, db, db)"),
-            ("from functools import", "from foreign import"),
-            ("durable_transaction(db,", "other(db,"),
-            ("durable_transaction(db,", "durable_transaction(other,"),
-        ):
-            assert before in source
-            changed = _parse_source(path, source.replace(before, after))
-            opened = sum(
-                "opaque callback escape" in item
-                for item in _deadline_dependency_mutation_violations((*owners, changed), _DEADLINE_REGISTRY_NAMESPACES)
-            )
-            assert opened == source.count("partial(start_transaction, db)"), (name, before, after)
+    path = _RUN_LIFECYCLE_PATH
+    source = (_repo_root() / path).read_text(encoding="utf-8")
+    assert not _deadline_dependency_mutation_violations((*owners, _parse_source(path, source)), _DEADLINE_REGISTRY_NAMESPACES)
+    for before, after in (
+        ("partial(start_transaction, self._db)", "partial(start_transaction, other)"),
+        ("partial(start_transaction, self._db)", "partial(start_transaction, self._db, self._db)"),
+        ("from functools import partial", "from foreign import partial"),
+        ("durable_transaction(self._db,", "other(self._db,"),
+        ("durable_transaction(self._db,", "durable_transaction(other,"),
+    ):
+        assert source.count(before) == 1, before
+        changed = _parse_source(path, source.replace(before, after))
+        opened = sum(
+            "opaque callback escape" in item
+            for item in _deadline_dependency_mutation_violations((*owners, changed), _DEADLINE_REGISTRY_NAMESPACES)
+        )
+        assert opened == 1, (path, before, after)
 
 
 @pytest.mark.parametrize(

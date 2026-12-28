@@ -21,6 +21,7 @@ from elspeth.contracts import Determinism, NodeType, RunStatus
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import EmptyResumeStateError, GracefulShutdownError
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.dag import ExecutionGraph
@@ -43,6 +44,7 @@ def _insert_interrupted_run(conn: Connection, run_id: str, *, lifecycle_state: s
             started_at=datetime.now(UTC),
             config_hash=fake_sha256("cfg"),
             settings_json="{}",
+            payload_mode=PayloadRunMode.AUDIT_ONLY,
             rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version=CANONICAL_VERSION,
             runtime_val_manifest_json=current_run_manifest_json(),

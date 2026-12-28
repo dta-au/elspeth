@@ -68,15 +68,18 @@ def test_inconsistent_grant_envelope_is_refused(defect: str) -> None:
     original = _make_payload()
     if defect in ("scope", "grant_id"):
         object.__setattr__(original.grant, defect, "unknown" if defect == "scope" else "")
-    malformed = {
-        "scope": original,
-        "grant_id": original,
-        "namespace": replace(original, grant=replace(original.grant, namespace="parent")),
-        "digest": replace(original, payload_digest="sha256:" + "01" * 32),
-        "extension": replace(original, expires_at=original.grant.expires_at + timedelta(seconds=1)),
-        "interval": replace(original, created_at=original.expires_at),
-        "naive": replace(original, expires_at=original.expires_at.replace(tzinfo=None)),
-    }[defect]
+        malformed = original
+    elif defect == "namespace":
+        malformed = replace(original, grant=replace(original.grant, namespace="parent"))
+    elif defect == "digest":
+        malformed = replace(original, payload_digest="sha256:" + "01" * 32)
+    elif defect == "extension":
+        malformed = replace(original, expires_at=original.grant.expires_at + timedelta(seconds=1))
+    elif defect == "interval":
+        malformed = replace(original, created_at=original.expires_at)
+    else:
+        assert defect == "naive"
+        malformed = replace(original, expires_at=original.expires_at.replace(tzinfo=None))
     with pytest.raises(InvalidToken):
         signer.verify(signer.sign(malformed))
 

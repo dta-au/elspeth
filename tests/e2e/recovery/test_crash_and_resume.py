@@ -38,6 +38,7 @@ from elspeth.contracts.contract_records import ContractAuditRecord
 from elspeth.contracts.diversion import SinkWriteResult
 from elspeth.contracts.errors import GracefulShutdownError, IncompleteSourceResumeError
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.contracts.types import NodeID, SinkName
@@ -842,6 +843,7 @@ class TestCheckpointRecovery:
                     started_at=now,
                     config_hash=fake_sha256("test"),
                     settings_json="{}",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
                     rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
                     runtime_val_manifest_json=current_run_manifest_json(),

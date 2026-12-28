@@ -19,6 +19,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import payload_uses_table
 from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.engine.orchestrator import prepare_for_run
 from tests.fixtures.run_payload_admission import promoted, staged
 
 
@@ -62,6 +63,7 @@ def at_owner_commit(db: LandscapeDB, action: Callable[[], None], *, after: bool 
 
 
 def _stage_and_publish(url: str, parent: Path, run_id: str, data: bytes, gate: Any) -> None:
+    prepare_for_run()
     with LandscapeDB.from_url(url, create_tables=False) as db:
         context = staged(db, parent, run_id=run_id)
         store = context.activate(token=promoted(context))

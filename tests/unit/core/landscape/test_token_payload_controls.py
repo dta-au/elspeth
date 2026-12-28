@@ -12,6 +12,7 @@ import pytest
 from sqlalchemy import Connection, Insert, event, select
 
 from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.engine import CoalesceParentCompletion
 from elspeth.contracts.errors import AuditIntegrityError, SchedulerLeaseLostError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.scheduler import SourceIngestSpec
@@ -69,7 +70,7 @@ class _Drive:
     other: str
 
 
-def _prepare(db: LandscapeDB, tmp_path: Path, path: _Path) -> _Drive:
+def _prepare(db: LandscapeDB, tmp_path: Path, path: _Path, *, finalize_coalesce: bool = False) -> _Drive:
     factory, store, leader = _factory(db, tmp_path)
 
     def resume() -> RecorderFactory:
@@ -126,6 +127,14 @@ def _prepare(db: LandscapeDB, tmp_path: Path, path: _Path) -> _Drive:
 
     opened = fork(factory, original) if path == _Path.COALESCE else expand(factory, original)
     parents = [TokenRef(token_id=key, run_id=leader.run_id) for key in opened.token_ids]
+    completions: list[CoalesceParentCompletion] = []
+    if finalize_coalesce:
+        assert path is _Path.COALESCE
+        for parent_ref in parents:
+            state = factory.execution.begin_node_state(parent_ref.token_id, "coalesce", 3, data, member_token=leader.membership)
+            completions.append(
+                CoalesceParentCompletion(parent_ref=parent_ref, state_id=state.state_id, duration_ms=1.0, context_after=None)
+            )
 
     def join(recorder: RecorderFactory, ref: str) -> _Result:
         if path == _Path.COALESCE:
@@ -135,9 +144,12 @@ def _prepare(db: LandscapeDB, tmp_path: Path, path: _Path) -> _Drive:
                 {"blob_ref": ref},
                 coordination_token=leader,
                 coalesce_node_id="coalesce",
+                parent_state_ids=[completion.state_id for completion in completions] if completions else None,
                 merged_contract=_CONTRACT,
                 step_in_pipeline=3,
             )
+            if finalize_coalesce:
+                recorder.data_flow.finalize_coalesce_effect(coordination_token=leader, merged=merged, parent_completions=completions)
             assert merged.join_group_id is not None
             return _Result(merged.join_group_id, (merged.token_id,))
         assert path == _Path.COLLECT

@@ -10,7 +10,9 @@ from elspeth import __version__
 from elspeth.contracts import NodeType
 from elspeth.contracts.checkpoint import CheckpointDraft, ResumeRefusalCause
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
+from elspeth.contracts.payload_admission import PayloadAdmissionError
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.dag import ExecutionGraph
@@ -19,6 +21,7 @@ from elspeth.core.landscape.run_start_admission import RunStartAdmissionReposito
 from elspeth.core.landscape.schema import checkpoints_table, nodes_table, runs_table
 from elspeth.core.payload_ledger.admission import matches_admission_on
 from elspeth.core.payload_ledger.permit import stage_for_permit
+from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from tests.e2e.recovery.harness import (
@@ -310,7 +313,7 @@ def test_prepared_permit_restarts_after_graph_registration_interrupt(tmp_path: P
         factory: RecorderFactory, run_id: str, config: PipelineConfig, graph: ExecutionGraph, coordination_token: CoordinationToken
     ) -> None:
         register(factory, run_id, config, graph, coordination_token)
-        raise KeyboardInterrupt("process died after graph registration")
+        raise KeyboardInterrupt("interrupted after graph registration")
 
     kwargs = {
         "payload_store": store,
@@ -331,9 +334,15 @@ def test_prepared_permit_restarts_after_graph_registration_interrupt(tmp_path: P
     with db.engine.connect() as conn:
         assert matches_admission_on(conn, run_id=binding.run_id, admission=payload, permit=binding)
     assert sink.results == []
-    assert RecorderFactory(db, payload_store=store).run_coordination.seat_holder(run_id=binding.run_id) is None
+    factory = RecorderFactory(db, payload_store=store)
+    assert factory.run_coordination.seat_holder(run_id=binding.run_id) is None
+    failed = factory.run_lifecycle.get_run(binding.run_id)
+    assert failed is not None and failed.status is RunStatus.FAILED and failed.completed_at is not None
     fresh_config, fresh_graph, fresh_sink, _ = _build_pipeline(_SOURCE_ROWS)
-    retry = stage_for_permit(db, root=payload.binding.root, permit=binding, policy=WEB_POLICY)
+    # Web restaging refuses a failed run. The engine still holds its original admission.
+    with pytest.raises(PayloadAdmissionError, match="Web permit does not authorize restarting this RUN"):
+        stage_for_permit(db, root=payload.binding.root, permit=binding, policy=WEB_POLICY)
+    retry = RunPayloadContext.from_admission(db, admission=payload, permit=binding, policy=WEB_POLICY)
     assert retry.admission == payload
     kwargs.update(payload_context=retry, payload_store=retry.store)
     result = Orchestrator(db).run(fresh_config, fresh_graph, **kwargs)

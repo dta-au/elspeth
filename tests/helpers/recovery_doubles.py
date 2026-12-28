@@ -12,4 +12,6 @@ def execution_service_double() -> Mock:
     execution = Mock(spec=ExecutionServiceImpl)
     execution.get_live_run_ids.return_value = frozenset()
     execution.get_left_open_runs.return_value = frozenset()
+    # Audit-only runs have no payload root. Managed cases supply the verified binding.
+    execution.recovery_payload_binding.return_value = None
     return execution

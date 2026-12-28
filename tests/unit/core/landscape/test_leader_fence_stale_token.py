@@ -50,6 +50,7 @@ from elspeth.contracts.errors import (
     RunLeadershipLostError,
     RunMembershipLostError,
 )
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.preflight import CommencementGateResult, PreflightResult
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.results import ArtifactDescriptor
@@ -142,6 +143,7 @@ def token(db: LandscapeDB) -> CoordinationToken:
                 started_at=NOW,
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=RunStatus.RUNNING.value,
@@ -456,6 +458,7 @@ def _seed_other_run_expired_lease(db: LandscapeDB, repo: TokenSchedulerRepositor
                 started_at=NOW,
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=RunStatus.RUNNING.value,

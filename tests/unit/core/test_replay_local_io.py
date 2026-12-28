@@ -12,7 +12,7 @@ import pytest
 import yaml
 
 from elspeth.config_loading import load_settings
-from elspeth.contracts.audit import NodeStateCompleted, NodeStateFailed
+from elspeth.contracts.audit import Call, NodeStateCompleted, NodeStateFailed
 from elspeth.contracts.enums import CallStatus, CallType, NodeStateStatus, NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, stable_hash
@@ -29,6 +29,7 @@ from elspeth.core.template_materialization import TemplateFileError, TemplateOpt
 from elspeth.plugins.transforms.blob_csv_expand import BlobCSVExpand
 from elspeth.plugins.transforms.blob_json_expand import BlobJSONExpand
 from elspeth.plugins.transforms.blob_text_expand import BlobTextExpand
+from elspeth.plugins.transforms.pdf_rasterize import PDFRasterize
 from elspeth.testing import make_pipeline_row
 from tests.fixtures.factories import make_context
 
@@ -270,6 +271,22 @@ def _replay_graph(plugin: str, **options: object) -> ExecutionGraph:
     return graph
 
 
+def _pdf_call(store: _MemoryStore, state_id: str, source_ref: str, receipt: dict[str, object]) -> Call:
+    request = PDFRasterize({"schema": {"mode": "observed"}})._render_request(source_ref)
+    return Call(
+        call_id="pdf-call",
+        call_index=0,
+        call_type=CallType.FILESYSTEM,
+        status=CallStatus.SUCCESS,
+        state_id=state_id,
+        created_at=datetime.now(UTC),
+        request_ref=store.store(canonical_json(request).encode()),
+        request_hash=stable_hash(request),
+        response_ref=store.store(canonical_json(receipt).encode()),
+        response_hash=stable_hash(receipt),
+    )
+
+
 def test_payload_collector_binds_row_token_and_pdf_receipt_refs() -> None:
     graph = _replay_graph("pdf_rasterize")
     source_bytes = b"source blob"
@@ -295,6 +312,19 @@ def test_payload_collector_binds_row_token_and_pdf_receipt_refs() -> None:
         completed_at=datetime.now(UTC),
         duration_ms=1.0,
     )
+    receipt = {
+        "format": "pdf_rasterize/v2",
+        "renderer_identity": "a" * 64,
+        "outcome_kind": "rasterized",
+        "result_status": "success",
+        "rows": [{"page_number": 1, "page_blob_ref": output_ref}],
+        "rendered": [{"page_number": 1, "page_ref": output_ref}],
+        "page_count": 1,
+        "refused": [],
+        "success_reason": {"action": "rasterized"},
+        "error_reason": None,
+    }
+    call = _pdf_call(store, state.state_id, source_ref, receipt)
     query = SimpleNamespace(
         iter_rows_for_run=lambda run_id: [
             [
@@ -317,30 +347,12 @@ def test_payload_collector_binds_row_token_and_pdf_receipt_refs() -> None:
             )
         ],
         get_all_node_states_for_run=lambda run_id: [state],
-        get_all_calls_for_run=lambda run_id: [
-            SimpleNamespace(call_id="pdf-call", call_type=CallType.FILESYSTEM, status=CallStatus.SUCCESS, state_id="pdf-state")
-        ],
+        get_all_calls_for_run=lambda run_id: [call],
     )
     factory = SimpleNamespace(
         query=query,
         data_flow=SimpleNamespace(get_nodes=lambda run_id: [SimpleNamespace(node_id="pdf-node", plugin_name="pdf_rasterize")]),
-        execution=SimpleNamespace(
-            get_call_response_data=lambda call_id: CallDataResult(
-                state=CallDataState.AVAILABLE,
-                data={
-                    "format": "pdf_rasterize/v2",
-                    "renderer_identity": "a" * 64,
-                    "outcome_kind": "rasterized",
-                    "result_status": "success",
-                    "rows": [{"page_number": 1, "page_blob_ref": output_ref}],
-                    "rendered": [{"page_number": 1, "page_ref": output_ref}],
-                    "page_count": 1,
-                    "refused": [],
-                    "success_reason": {"action": "rasterized"},
-                    "error_reason": None,
-                },
-            )
-        ),
+        execution=SimpleNamespace(get_call_response_data=lambda call_id: CallDataResult(state=CallDataState.AVAILABLE, data=receipt)),
     )
 
     refs = collect_source_payload_refs(factory, "source-run", source_store=store, graph=graph)
@@ -482,36 +494,32 @@ def test_payload_collector_accepts_failed_pdf_state_with_refusal_receipt() -> No
         duration_ms=1.0,
         error_json='{"exception":"refused"}',
     )
+    store = _MemoryStore()
+    receipt = {
+        "format": "pdf_rasterize/v2",
+        "renderer_identity": "a" * 64,
+        "outcome_kind": "document_refusal",
+        "result_status": "error",
+        "page_count": None,
+        "refused": [],
+        "success_reason": None,
+        "error_reason": {"reason": "document_refusal"},
+        "rows": [],
+        "rendered": [],
+    }
+    call = _pdf_call(store, state.state_id, store.store(b"refused document"), receipt)
     factory = SimpleNamespace(
         query=SimpleNamespace(
             iter_rows_for_run=lambda _run_id: [],
             get_all_tokens_for_run=lambda _run_id: [],
             get_all_node_states_for_run=lambda _run_id: [state],
-            get_all_calls_for_run=lambda _run_id: [
-                SimpleNamespace(call_id="pdf-call", call_type=CallType.FILESYSTEM, status=CallStatus.SUCCESS, state_id=state.state_id)
-            ],
+            get_all_calls_for_run=lambda _run_id: [call],
         ),
         data_flow=SimpleNamespace(get_nodes=lambda _run_id: [SimpleNamespace(node_id="pdf-node", plugin_name="pdf_rasterize")]),
-        execution=SimpleNamespace(
-            get_call_response_data=lambda _call_id: CallDataResult(
-                state=CallDataState.AVAILABLE,
-                data={
-                    "format": "pdf_rasterize/v2",
-                    "renderer_identity": "a" * 64,
-                    "outcome_kind": "document_refusal",
-                    "result_status": "error",
-                    "page_count": None,
-                    "refused": [],
-                    "success_reason": None,
-                    "error_reason": {"reason": "document_refusal"},
-                    "rows": [],
-                    "rendered": [],
-                },
-            )
-        ),
+        execution=SimpleNamespace(get_call_response_data=lambda _call_id: CallDataResult(state=CallDataState.AVAILABLE, data=receipt)),
     )
 
-    refs = collect_source_payload_refs(factory, "source-run", source_store=_MemoryStore(), graph=_replay_graph("pdf_rasterize"))
+    refs = collect_source_payload_refs(factory, "source-run", source_store=store, graph=_replay_graph("pdf_rasterize"))
 
     assert refs.input_refs == frozenset()
 

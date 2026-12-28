@@ -40,6 +40,7 @@ from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts import NodeType
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import (
@@ -113,6 +114,7 @@ def _run_values(run_id: str = RUN_ID) -> dict[str, Any]:
         "started_at": BASE,
         "config_hash": fake_sha256("config"),
         "settings_json": "{}",
+        "payload_mode": PayloadRunMode.AUDIT_ONLY,
         "rate_limit_policy_json": NO_RATE_LIMIT_REGISTRY.to_json(),
         "canonical_version": "v1",
         "status": "running",

@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import inspect, update
 from sqlalchemy.exc import IntegrityError
 
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import _REQUIRED_CHECK_CONSTRAINTS, _REQUIRED_INDEXES, _REQUIRED_TRIGGERS, LandscapeDB
 from elspeth.core.landscape.schema import audit_export_snapshot_chunks_table, audit_export_snapshots_table, metadata, runs_table
@@ -35,6 +36,7 @@ def _run_values() -> dict[str, object]:
         "completed_at": COMPLETED_AT,
         "config_hash": "0" * 64,
         "settings_json": "{}",
+        "payload_mode": PayloadRunMode.AUDIT_ONLY,
         "rate_limit_policy_json": NO_RATE_LIMIT_REGISTRY.to_json(),
         "canonical_version": "v1",
         "status": "completed",

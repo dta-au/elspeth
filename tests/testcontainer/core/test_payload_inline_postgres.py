@@ -105,8 +105,7 @@ def test_registration_locks_owners_before_namespace(ledger_db: LandscapeDB, tmp_
     locked = {name: rows[name] for name in expected}
     assert _lock_order(ledger_db, store._authorize, locked) == expected
     # Rows the scope reads but does not lock stay free while its locks are held.
-    with ledger_db.engine.connect() as taker, ledger_db.engine.connect() as prober:
-        taker.execution_options(**{WRITE_INTENT_OPTION: True})
+    with ledger_db.write_connection() as taker, ledger_db.engine.connect() as prober:
         store._authorize(taker)
         for name in set(rows) - set(expected):
             assert len(prober.execute(rows[name].with_for_update(nowait=True)).all()) == 1

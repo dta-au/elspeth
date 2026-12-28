@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 import respx
 from click.testing import Result
-from sqlalchemy import Connection, event
+from sqlalchemy import Connection, event, make_url
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import LifecycleContext
@@ -603,7 +603,8 @@ def exercise_fetch_handoff(pipeline: PayloadPipeline, monkeypatch: pytest.Monkey
     ]
     pipeline.transform("render", "pdf_rasterize", source="documents", on_success="out")
     pipeline.transform("keep", "passthrough", source="originals", on_success="raw")
-    with respx.mock(assert_all_mocked=True) as server, _dns({"found.example": _IP}):
+    database_host = make_url(pipeline.config["landscape"]["url"]).host
+    with respx.mock(assert_all_mocked=True) as server, _dns({"found.example": _IP}, database_host=database_host):
         server.get(url__regex=r".*").respond(200, content=pdf, headers={"content-type": "application/pdf"})
         original = pipeline.crash_in(monkeypatch, PDFRasterize)
         assert digest in {u[-1] for u in pipeline.uses() if u[-2]}

@@ -492,6 +492,7 @@ def test_release_and_takeover_share_seat_then_membership_lock_order(postgres_url
                 started_at=NOW,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="failed",

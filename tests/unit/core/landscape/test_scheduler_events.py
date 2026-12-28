@@ -18,6 +18,7 @@ from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, 
 from elspeth.contracts.error_hash import compute_error_hash
 from elspeth.contracts.errors import AuditIntegrityError, RunMembershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import GroupLossSpec, SchedulerEventType, TokenWorkItem, TokenWorkStatus
@@ -176,7 +177,7 @@ def assert_image_event(item: RowMapping, transition: RowMapping, roles: tuple[tu
     fields = {key: value for key, value in transition.items() if key not in ("seq", "recorded_at", "event_id")}
     for key in ("from_lease_expires_at", "to_lease_expires_at"):
         if fields[key] is not None:
-            fields[key] = fields[key].replace(tzinfo=UTC).isoformat()
+            fields[key] = fields[key].isoformat()
     assert (
         transition["run_id"],
         transition["token_id"],
@@ -2383,6 +2384,7 @@ def _insert_scheduler_prerequisites(engine: Tier1Engine, *, now: datetime, leade
                 started_at=now,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
@@ -2475,6 +2477,7 @@ def _insert_foreign_scheduler_prerequisites(engine: Tier1Engine, *, now: datetim
                 started_at=now,
                 config_hash=fake_sha256("config-foreign"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",

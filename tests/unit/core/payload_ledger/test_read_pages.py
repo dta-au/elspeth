@@ -99,7 +99,7 @@ class ReadPageCases:
         statements = []
 
         def record(conn, cursor, statement, *args):
-            if "FROM payload_uses" in statement and "SELECT DISTINCT" in statement:
+            if "FROM payload_uses" in statement and ("SELECT DISTINCT" in statement or ("VALUES" in statement and "EXISTS" in statement)):
                 statements.append("supply" if "JOIN run_attributions" in statement else "registration")
 
         event.listen(ledger_db.engine, "before_cursor_execute", record)

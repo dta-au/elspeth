@@ -892,11 +892,13 @@ def test_postgres_row_cost_pins(shape: str, tmp_path: Path) -> None:
 
 def _assert_flat_row_cost(root: Path, monkeypatch: pytest.MonkeyPatch, *, postgres: bool) -> None:
     """Compare equal windows early and late in a live run."""
+    from elspeth.engine.scheduler_drain import SCHEDULER_MAINTENANCE_INTERVAL, SchedulerDrainCoordinator
     from tests.helpers.postgres_target import postgres_test_target
 
     window, settled_rows = 60, 80
     counts: Counter[str] = Counter()
     marks: list[Counter[str]] = []
+    maintenance: dict[int, Counter[str]] = {}
     main_thread = threading.get_ident()
 
     def before_cursor_execute(
@@ -913,6 +915,19 @@ def _assert_flat_row_cost(root: Path, monkeypatch: pytest.MonkeyPatch, *, postgr
         marks.append(Counter(counts))
         return process(self, row, ctx)
 
+    run_maintenance = SchedulerDrainCoordinator.run_maintenance
+
+    def measured_maintenance(self: SchedulerDrainCoordinator) -> int:
+        start = counts.copy()
+        recovered = run_maintenance(self)
+        if 0 < len(marks) < settled_rows + window + 1:
+            # The drain runs before the next transform, between two marks.
+            row = len(marks) + 1
+            assert row not in maintenance
+            maintenance[row] = counts - start
+        return recovered
+
+    monkeypatch.setattr(SchedulerDrainCoordinator, "run_maintenance", measured_maintenance)
     monkeypatch.setattr(PassTransform, "process", marking)
     # Progress is reported by elapsed time too. Hold that clock, or a loaded host adds an event to a row.
     started = time.perf_counter()
@@ -928,14 +943,22 @@ def _assert_flat_row_cost(root: Path, monkeypatch: pytest.MonkeyPatch, *, postgr
             db.close()
     short, full = range(5, 5 + window), range(settled_rows, settled_rows + window)
     assert len(marks) == settled_rows + window + 1
+    assert list(maintenance) == [SCHEDULER_MAINTENANCE_INTERVAL, 2 * SCHEDULER_MAINTENANCE_INTERVAL]
+    early, late = maintenance.values()
+    assert early == late
     for name in ("statements", "commits"):
+        assert early[name] > 0
         before = [marks[index + 1][name] - marks[index][name] for index in short]
         after = [marks[index + 1][name] - marks[index][name] for index in full]
-        # Only the hundredth row reports progress.
-        usual = max(set(before), key=before.count)
-        assert before == [usual] * len(before), (name, before)
-        assert sum(cost != usual for cost in after) <= 1, (name, usual, after)
-        # Spread over the rows, that is less than half a statement and a tenth of a commit for each.
+        usual = before[0]
+        # A mark at index i starts row i+1. Progress follows row 100 and maintenance precedes row i+2.
+        for index, cost in zip((*short, *full), (*before, *after), strict=True):
+            expected = usual + (maintenance[index + 2][name] if index + 2 in maintenance else 0)
+            if index + 1 == 100:
+                assert cost >= expected
+            else:
+                assert cost == expected, (name, index, cost, expected)
+        # Include maintenance and progress in the per-row budget.
         assert sum(after) - usual * window < window * (0.5 if name == "statements" else 0.1), (name, usual, after)
 
 

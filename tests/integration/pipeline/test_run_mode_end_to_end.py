@@ -19,35 +19,59 @@ from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import call_verifications_table, calls_table, node_states_table, runs_table
+from elspeth.core.landscape.schema import call_verifications_table, calls_table, node_states_table, operations_table, runs_table
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.transforms.passthrough import PassThrough
 
 
-def _assert_call_lineage(connection: Connection, live_run_id: str, replay_id: str, verify_run_id: str) -> None:
+def _assert_call_lineage(connection: Connection, live_run_id: str, replay_id: str, verify_run_id: str, *, call_type: str) -> None:
     r = runs_table.c
     assert set(connection.execute(select(r.run_id, r.run_mode, r.replay_from_run_id).where(r.run_id.in_([replay_id, verify_run_id])))) == {
         (replay_id, "replay", live_run_id),
         (verify_run_id, "verify", live_run_id),
     }
-    v = call_verifications_table.c
-    decisions = connection.execute(select(v.is_match, v.source_run_id, v.source_call_id).where(v.current_run_id == verify_run_id)).all()
-    source_ids = set(
-        connection.scalars(
-            select(calls_table.c.call_id).where(
-                calls_table.c.state_id.in_(select(node_states_table.c.state_id).where(node_states_table.c.run_id == live_run_id))
+
+    # Each CSV has one row. Only Azure also calls the provider during startup.
+    parents = {"state", "runtime_preflight"} if call_type == "llm" else {"state"}
+
+    def calls_by_parent(run_id: str) -> dict[str, tuple[str, str | None]]:
+        c, s, o = calls_table.c, node_states_table.c, operations_table.c
+        rows = connection.execute(
+            select(c.call_id, c.source_call_id, c.call_type, o.operation_type)
+            .select_from(
+                calls_table.outerjoin(node_states_table, c.state_id == s.state_id).outerjoin(
+                    operations_table, c.operation_id == o.operation_id
+                )
             )
+            .where((s.run_id == run_id) | (o.run_id == run_id))
         )
-    )
-    assert source_ids and len(decisions) == len(source_ids)
-    assert set(decisions) == {(True, live_run_id, call_id) for call_id in source_ids}
-    replayed = connection.scalars(
-        select(calls_table.c.source_call_id).where(
-            calls_table.c.state_id.in_(select(node_states_table.c.state_id).where(node_states_table.c.run_id == replay_id))
-        )
+        calls = {}
+        for row in rows:
+            # Live and virtual sinks record their own attempts without source links.
+            if row.operation_type == "sink_write":
+                assert row.source_call_id is None
+                continue
+            parent = row.operation_type or "state"
+            assert row.call_type == call_type
+            assert parent not in calls
+            calls[parent] = (row.call_id, row.source_call_id)
+        assert calls.keys() == parents
+        return calls
+
+    live = calls_by_parent(live_run_id)
+    replay = calls_by_parent(replay_id)
+    verify = calls_by_parent(verify_run_id)
+    for parent in parents:
+        assert live[parent][1] is None
+        assert replay[parent][1] == live[parent][0]
+        assert verify[parent][1] is None
+    v = call_verifications_table.c
+    decisions = connection.execute(
+        select(v.current_call_id, v.is_match, v.source_run_id, v.source_call_id).where(v.current_run_id == verify_run_id)
     ).all()
-    assert len(replayed) == len(source_ids) and set(replayed) == source_ids
+    assert len(decisions) == len(parents)
+    assert set(decisions) == {(verify[parent][0], True, live_run_id, live[parent][0]) for parent in parents}
 
 
 def _settings(tmp_path: Path) -> dict[str, object]:
@@ -296,7 +320,7 @@ def test_cli_http_replay_has_no_network_and_verify_persists_mismatch(tmp_path: P
     verify_run_id = json.loads(verify.output.strip().splitlines()[-1])["run_id"]
     with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db, db.engine.connect() as connection:
         replay_id = json.loads(replay.output.strip().splitlines()[-1])["run_id"]
-        _assert_call_lineage(connection, live_run_id, replay_id, verify_run_id)
+        _assert_call_lineage(connection, live_run_id, replay_id, verify_run_id, call_type="http")
         before = set(connection.execute(select(runs_table.c.run_id)).scalars())
 
     with respx.mock(assert_all_mocked=True) as router, patch("socket.getaddrinfo", side_effect=fixed_dns):
@@ -568,7 +592,7 @@ def test_cli_llm_replay_skips_sdk_and_verify_persists_mismatch(tmp_path: Path) -
     verify_run_id = json.loads(verify.output.strip().splitlines()[-1])["run_id"]
     with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db, db.engine.connect() as connection:
         replay_id = json.loads(replay.output.strip().splitlines()[-1])["run_id"]
-        _assert_call_lineage(connection, live_run_id, replay_id, verify_run_id)
+        _assert_call_lineage(connection, live_run_id, replay_id, verify_run_id, call_type="llm")
         before = set(connection.execute(select(runs_table.c.run_id)).scalars())
 
     client = MagicMock(spec=AzureOpenAI)

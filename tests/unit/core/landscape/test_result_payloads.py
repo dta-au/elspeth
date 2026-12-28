@@ -131,9 +131,9 @@ class ResultPayloadCases:
     def test_sink_group_checks_all_receipts_in_a_bounded_number_of_reads(
         self, writer: _Writer, monkeypatch: pytest.MonkeyPatch, split: bool
     ) -> None:
-        baseline = _uses(writer.db)
         run_id = writer.leader.run_id
         members = writer.sink_members(count=102 if split else 2, same_payload=split)
+        baseline = _uses(writer.db)
         assert (members[0].payload_hash == members[1].payload_hash) is split
         request = _pipeline_request(run_id, "sink", members, replacing_target=True)
         effect = writer.factory.execution.sink_effects.reserve(request, coordination_token=writer.leader).new_effect
@@ -341,7 +341,7 @@ class ResultPayloadCases:
         self, ledger_db: LandscapeDB, tmp_path: Path, omit: str
     ) -> None:
         path = _Path.EXPAND if omit == "expanded" else _Path.COALESCE
-        drive = _prepare(ledger_db, tmp_path, path)
+        drive = _prepare(ledger_db, tmp_path, path, finalize_coalesce=path is _Path.COALESCE)
         child = drive.perform(drive.factory, drive.digest).token_ids[-1]
         with ledger_db.read_only_connection() as conn:
             token, effect = tokens_table.c, coalesce_effects_table.c
@@ -369,7 +369,16 @@ class ResultPayloadCases:
                     if omit == "both":
                         ref = drive.other
                         assert conn.execute(tokens_table.update().where(token.token_id == child).values(token_data_ref=ref)).rowcount == 1
-        with pytest.raises(AuditIntegrityError, match="site" if omit in {"expanded", "coalesced"} else "Coalesce"):
+        expected_error = {
+            "expanded": "site",
+            "coalesced": "site",
+            "effect": "Missing completed coalesce receipt or members",
+            "mismatch": "Coalesce receipt differs from its result token",
+            "both": "Coalesce effect has divergent identity hashes",
+            "parents": "Coalesce effect has divergent identity hashes",
+            "order": "Coalesce effect has divergent identity hashes",
+        }
+        with pytest.raises(AuditIntegrityError, match=expected_error[omit]):
             result_payloads.hold_barrier_output(store, node_id=path.value, digest=ref, token_id=child, coalesce_effect_id=effect_id)
 
     def test_equivalent_values_in_a_different_contract_do_not_replace_a_slot(self, writer: _Writer) -> None:

@@ -133,28 +133,29 @@ def test_split_first_fence_accepts_identity_cas_before_fresh_issuance() -> None:
     assert _first_fence_contract_violations(_split_fence_source()) == ()
 
 
-def test_arbitrated_leader_transaction_preserves_the_first_cas_and_precommit_recheck() -> None:
+def test_leader_transaction_preserves_the_first_cas_and_precommit_renewal() -> None:
     source = (_ROOT / _COORDINATION_SOURCE).read_text(encoding="utf-8")
     assert _first_fence_contract_violations(source) == ()
     for before, after in (
-        ("from elspeth.core.payload_ledger.arbitration import", "from foreign import"),
-        ("type(arbitration) is not ArbitrationScope", "type(arbitration) is ArbitrationScope"),
-        ("arbitration.coordination_transaction(engine)", "arbitration.coordination_transaction(other)"),
+        ("from elspeth.core.landscape.database import (", "from foreign import ("),
+        ("if not isinstance(token, CoordinationToken):", "if isinstance(token, CoordinationToken):"),
+        ("with begin_write(engine) as conn:", "with begin_write(other) as conn:"),
+        ("with begin_write(engine) as conn:", "with other(engine) as conn:"),
+        ("            verify_and_extend_leader_fence(conn, token=token", "            verify_and_extend_leader_fence(other, token=token"),
         (
-            "if arbitration is None else arbitration.coordination_transaction",
-            "if arbitration is not None else arbitration.coordination_transaction",
+            "            verify_and_extend_leader_fence(conn,",
+            "            conn.execute(stmt)\n            verify_and_extend_leader_fence(conn,",
         ),
-        ("verify_and_extend_leader_fence(conn, token=token", "verify_and_extend_leader_fence(other, token=token"),
-        ("yield conn\n            if arbitration", "yield other\n            if arbitration"),
-        ("arbitration.recheck_on(conn)", "arbitration.recheck_on(other)"),
-        ("arbitration.recheck_on(conn)", "pass"),
+        ("yield conn\n            if has_issued_deadline", "yield other\n            if has_issued_deadline"),
+        ("                _renew_leader_deadline_on(conn, token=token", "                _renew_leader_deadline_on(other, token=token"),
+        ("                _renew_leader_deadline_on(conn, token=token, window_seconds=window_seconds, verb=verb)", "                pass"),
         ("open_fenced_proofs(conn)[_leader_deadline_key(token)] = True", "open_fenced_proofs(conn)[_leader_deadline_key(other)] = True"),
         ("from elspeth.core.landscape.fenced_proofs import", "from foreign import"),
         ("if has_issued_deadline(conn, key=_leader_deadline_key(token)):", "if True:"),
-        ('context={"verb": verb},\n            arbitration=arbitration', "context={}, arbitration=None"),
-        ("arbitration: ArbitrationScope | None = None", "arbitration: ArbitrationScope | None = new()"),
+        ('event_type="fence_refusal",\n            worker_id=token.worker_id', 'event_type="fence_refusal",\n            worker_id=other'),
+        ('context={"verb": verb},\n        )\n        raise', "context={},\n        )\n        raise"),
     ):
-        assert before in source
+        assert source.count(before) == 1, before
         assert _first_fence_contract_violations(source.replace(before, after)), before
 
 
@@ -3116,13 +3117,13 @@ def test_connection_context_provenance_requires_the_exact_scoped_fence_and_sched
 
     assert admitted(sources) == {owner, relay}
     for before, after in (
-        ("arbitration.coordination_transaction(engine)", "arbitration.coordination_transaction(other)"),
-        ("from elspeth.core.payload_ledger.arbitration import", "from foreign import"),
-        ("yield conn\n            if arbitration", "yield other\n            if arbitration"),
-        ("arbitration.recheck_on(conn)", "arbitration.recheck_on(other)"),
-        ("verify_and_extend_leader_fence(conn, token=token", "verify_and_extend_leader_fence(other, token=token"),
+        ("with begin_write(engine) as conn:", "with begin_write(other) as conn:"),
+        ("from elspeth.core.landscape.database import (", "from foreign import ("),
+        ("yield conn\n            if has_issued_deadline", "yield other\n            if has_issued_deadline"),
+        ("                _renew_leader_deadline_on(conn, token=token", "                _renew_leader_deadline_on(other, token=token"),
+        ("            verify_and_extend_leader_fence(conn, token=token", "            verify_and_extend_leader_fence(other, token=token"),
     ):
-        assert before in sources[_COORDINATION_SOURCE]
+        assert sources[_COORDINATION_SOURCE].count(before) == 1, before
         assert not admitted(sources | {_COORDINATION_SOURCE: sources[_COORDINATION_SOURCE].replace(before, after)}), before
     assert admitted(sources | {scheduler: sources[scheduler].replace("return fenced_leader_transaction(", "return other(")}) == {owner}
 

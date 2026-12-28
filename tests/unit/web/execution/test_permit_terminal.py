@@ -14,6 +14,7 @@ from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import CANONICAL_VERSION, stable_hash
 from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.core.landscape.database import LandscapeDB
@@ -108,13 +109,15 @@ def test_worker_disposes_only_a_confirmed_unpromoted_start(request: pytest.Fixtu
 
     def promote() -> None:
         with LandscapeDB.from_url(settings.landscape_url) as db:
-            stage = stage_for_permit(db, root=settings.payload_store_path, permit=permit)
+            policy = RunPayloadPolicy(read_user_id="alice", read_auth_provider_type="local")
+            stage = stage_for_permit(db, root=settings.payload_store_path, permit=permit, policy=policy)
             RecorderFactory(db).run_lifecycle.begin_run(
                 config,
                 CANONICAL_VERSION,
                 run_id=run_id,
                 run_start_permit=permit,
                 payload_admission=stage.admission,
+                payload_policy=policy,
                 openrouter_catalog_sha256="b" * 64,
                 openrouter_catalog_source="bundled",
                 initiated_by_user_id="alice",

@@ -43,7 +43,7 @@ def _header(
             openrouter_catalog_source="bundled",
             payload_namespace=result.namespace if result is not None else None,
             payload_inputs_json=result.inputs_json if result is not None else None,
-            payload_mode=result.mode if result is not None else None,
+            payload_mode=result.mode if result is not None else PayloadRunMode.AUDIT_ONLY,
             payload_admission_hash=result.admission_hash if result is not None else None,
         )
     )

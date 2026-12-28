@@ -13,6 +13,7 @@ from elspeth.core.landscape.execution.operation_payloads import hold_operation_i
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import operations_table, payload_uses_table, rows_table
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
+from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig, source_iteration
@@ -131,9 +132,9 @@ def test_local_blob_source_adopts_all_descriptors_before_its_first_existence_che
         config = PipelineConfig(sources={"primary": as_source(source)}, transforms=[], sinks={"output": as_sink(sink)})
         graph = build_production_graph(config)
         checked: list[str] = []
-        exists = RunPayloadStore.exists
+        exists = PluginPayloadStore.exists
 
-        def inspect(self: RunPayloadStore, content_hash: str) -> bool:
+        def inspect(self: PluginPayloadStore, content_hash: str) -> bool:
             if not checked:
                 with db.read_only_connection() as conn:
                     op = conn.execute(select(operations_table).where(operations_table.c.operation_type == "source_load")).one()
@@ -152,7 +153,7 @@ def test_local_blob_source_adopts_all_descriptors_before_its_first_existence_che
             checked.append(content_hash)
             return exists(self, content_hash)
 
-        monkeypatch.setattr(RunPayloadStore, "exists", inspect)
+        monkeypatch.setattr(PluginPayloadStore, "exists", inspect)
         Orchestrator(db).run(config, graph=graph, payload_store=FilesystemPayloadStore(root))
         assert checked == refs
         assert [row["blob_ref"] for row in sink.results] == refs

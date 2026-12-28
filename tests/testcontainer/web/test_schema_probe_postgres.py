@@ -31,6 +31,7 @@ from tests.unit.web.sessions.test_effect_receipt_session_delete import assert_pr
 from elspeth.contracts import Artifact
 from elspeth.contracts.enums import NodeType
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_identity import PayloadRunMode
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import SchemaContract
@@ -174,6 +175,7 @@ def test_postgres_run_prompt_inputs_update_refused(postgres_engine: Engine) -> N
                 started_at=datetime.now(UTC),
                 config_hash="a" * 64,
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
@@ -1209,11 +1211,11 @@ def test_landscape_server_default_is_false(postgres_engine: Engine) -> None:
                 INSERT INTO runs (
                     run_id, started_at, config_hash, settings_json, rate_limit_policy_json,
                     canonical_version, status, openrouter_catalog_sha256,
-                    openrouter_catalog_source
+                    openrouter_catalog_source, payload_mode
                 ) VALUES (
                     :run_id, CURRENT_TIMESTAMP, :config_hash, :settings_json, :rate_limit_policy_json,
                     :canonical_version, :status, :openrouter_catalog_sha256,
-                    :openrouter_catalog_source
+                    :openrouter_catalog_source, 'AUDIT_ONLY'
                 )
                 """
             ),
@@ -1633,10 +1635,10 @@ def test_populated_pre_epoch_23_landscape_missing_policy_table_is_stale_without_
                 INSERT INTO runs (
                     run_id, started_at, config_hash, settings_json, rate_limit_policy_json,
                     canonical_version, status, openrouter_catalog_sha256,
-                    openrouter_catalog_source
+                    openrouter_catalog_source, payload_mode
                 ) VALUES (
                     'pre-epoch-23', CURRENT_TIMESTAMP, :config_hash, '{}', :rate_limit_policy_json,
-                    'v1', 'completed', :catalog_hash, 'bundled'
+                    'v1', 'completed', :catalog_hash, 'bundled', 'AUDIT_ONLY'
                 )
                 """
             ),

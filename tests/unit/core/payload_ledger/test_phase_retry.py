@@ -514,7 +514,7 @@ class TestSQLitePhaseRetry(PhaseRetryCases):
     def test_another_writer_holding_the_database_does_not_end_a_claim(
         self, ledger_db: LandscapeDB, tmp_path: Path, held_seconds: float
     ) -> None:
-        store, policy = shipped_store(ledger_db, tmp_path)
+        store, policy = shipped_store(ledger_db, tmp_path / "payload")
         holding = Event()
 
         def hold() -> None:

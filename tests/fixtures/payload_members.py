@@ -41,14 +41,16 @@ def _claimed_item(leader: RunPayloadStore, member: WorkerMembershipToken) -> Tok
         "source", 0, data, row_id="row", token_id="token", source_row_index=0, ingest_sequence=0, coordination_token=token
     )
     payload = PipelineRow(data, SchemaContract(mode="OBSERVED", fields=(), locked=True))
-    return factory.scheduler.enqueue_ready_claimed(
+    follower = member_payload_store(leader.db, binding=leader.binding, member_token=member, dependencies=leader.dependencies)
+    scheduler = make_factory(leader.db, payload_store=follower).scheduler
+    return scheduler.enqueue_ready_claimed(
         member_token=member,
         token_id=child.token_id,
         row_id=row.row_id,
         node_id="step",
         step_index=1,
         ingest_sequence=0,
-        row_payload_json=factory.scheduler.serialize_row_payload(payload),
+        row_payload_json=scheduler.serialize_row_payload(payload),
         lease_owner=member.worker_id,
         lease_seconds=300,
     )
