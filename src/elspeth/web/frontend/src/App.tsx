@@ -975,7 +975,7 @@ function App() {
                 <li
                   key={`${wiring.component_id}:${wiring.option_key}:${wiring.secret_name}`}
                 >
-                  {`${wiring.secret_name} → ${wiring.component_id} (${wiring.plugin}) ${wiring.option_key}`}
+                  {`${wiring.secret_name} → ${wiring.component_id} (${wiring.plugin}) ${wiring.option_key}${wiring.address === null ? "" : ` → ${wiring.address}`}`}
                 </li>
               ))}
             </ul>

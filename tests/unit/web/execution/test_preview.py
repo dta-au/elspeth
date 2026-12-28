@@ -311,6 +311,26 @@ class TestBuildArtifactPreview:
         assert preview.content_type == "json"
         assert preview.row_count_preview is None
 
+    def test_jsonl_summaries_in_json_file_respect_both_caps(self, tmp_path: Path) -> None:
+        path = tmp_path / "out.json"
+        first = '{"summary":"one"}\n'
+        both = first + '{"summary":"two"}\n'
+        path.write_bytes(both.encode())
+        full = build_artifact_preview(path, artifact_id="full")
+        assert (full.content_type, full.preview_text, full.row_count_preview) == ("jsonl", both, 2)
+        for capped in (
+            build_artifact_preview(path, artifact_id="one", row_cap=1),
+            build_artifact_preview(path, artifact_id="cut", byte_cap=len(first) + 3),
+        ):
+            assert (capped.content_type, capped.preview_text, capped.row_count_preview, capped.truncated) == ("jsonl", first, 1, True)
+
+    @pytest.mark.parametrize("text", ['{"summary":"one"}\n', '[\n{"summary":"one"},\n{"summary":"two"}\n]', '{\n"summary":"one"\n}'])
+    def test_json_document_stays_whole(self, tmp_path: Path, text: str) -> None:
+        path = tmp_path / "out.json"
+        path.write_text(text)
+        preview = build_artifact_preview(path, artifact_id="doc", row_cap=1)
+        assert (preview.content_type, preview.preview_text, preview.truncated) == ("json", text, False)
+
     def test_unknown_extension_with_text_bytes_falls_back_to_text(self, tmp_path: Path) -> None:
         f = tmp_path / "what.xyz"
         f.write_text("hello\n")

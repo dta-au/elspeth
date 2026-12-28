@@ -15,7 +15,7 @@ from elspeth.web.coordination.run_cancellation_authority import RepositoryRunCan
 from elspeth.web.coordination.run_recovery_authority import RepositoryGlobalRunRecoveryAuthority
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.envelope import RunExecutionInput
-from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
+from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY, SecretWiringPolicy, SecretWiringRule
 from elspeth.web.sessions.models import (
     composition_states_table,
     identities_table,
@@ -532,10 +532,17 @@ def test_disabled_owner_does_not_block_existing_cancel_cleanup_binding(engine):
     assert authority.mutate(context, lambda tx: tx.runs.observe_start_permit_for_cleanup(run_id=run.id)) == issued
 
 
-def test_wiring_generation_change_refuses_recovery_with_original_evidence_intact(engine):
+def test_queued_run_refuses_launch_when_the_wiring_origin_changes(engine):
     authority, context, run, _ = _admission(engine)
-    issued = authority.mutate(context, lambda tx: tx.runs.issue_start_permit(run_id=run.id, policy=NO_QUOTA_POLICY))
-    changed = ChargeableAdmissionPolicy(secret_wiring_hash="f" * 64)
+    original = SecretWiringPolicy(
+        rules=(SecretWiringRule("BLOB_KEY", "source", "azure_blob", "sas_token", "https://teamstore.blob.core.windows.net"),)
+    )
+    current = SecretWiringPolicy(
+        rules=(SecretWiringRule("BLOB_KEY", "source", "azure_blob", "sas_token", "https://other.blob.core.windows.net"),)
+    )
+    issued_policy = ChargeableAdmissionPolicy(secret_wiring_hash=original.canonical_hash)
+    issued = authority.mutate(context, lambda tx: tx.runs.issue_start_permit(run_id=run.id, policy=issued_policy))
+    changed = ChargeableAdmissionPolicy(secret_wiring_hash=current.canonical_hash)
     refused = authority.mutate(context, lambda tx: tx.runs.issue_start_permit(run_id=run.id, policy=changed))
     assert refused.subject_hash == issued.subject_hash
     assert refused.admission_decision == issued.admission_decision

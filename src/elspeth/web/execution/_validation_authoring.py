@@ -69,7 +69,12 @@ from elspeth.web.execution.schemas import (
     ValidationCheckName,
     ValidationError,
 )
-from elspeth.web.execution.secret_sites import SecretSiteRefusal, admit_secret_sites
+from elspeth.web.execution.secret_sites import (
+    SecretSiteAdmission,
+    SecretSiteRefusal,
+    admit_secret_sites,
+    unauthorized_wirings_without_service,
+)
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REVIEW_PENDING_CODE,
     InterpretationReviewPending,
@@ -851,7 +856,7 @@ def validate_secret_evidence(
         env_ref_names = frozenset(item.name for item in secret_service.list_refs(user_id))
     else:
         env_ref_names = deferred_secret_names()
-        if not env_ref_names:
+        if not env_ref_names and secret_wiring_policy is None:
             return _secret_evidence_without_service(policy, None)
 
     # Placement is judged on the lowered state; authorization on the
@@ -866,11 +871,12 @@ def validate_secret_evidence(
         inventory_names=env_ref_names,
         secret_wiring_policy=secret_wiring_policy,
     )
-    if secret_service is None or user_id is None:
-        # Deferred validation judges no wiring here, but an exact ``${NAME}``
-        # is a secret only at a position admission accepts. Where admission
-        # refuses, the text is judged as the literal it is.
-        return _secret_evidence_without_service(policy, None if admission.refused else admission.sites)
+    without_service = secret_service is None or user_id is None
+    if without_service:
+        credentialless = unauthorized_wirings_without_service(admission, secret_wiring_policy)
+        if not credentialless:
+            return _secret_evidence_without_service(policy, None if admission.refused else admission.sites)
+        admission = SecretSiteAdmission(sites=admission.sites, disallowed=(), unauthorized=credentialless, refusals=())
 
     for source_name, source in state.sources.items():
         source_component = _source_policy_component_id(source_name)
@@ -895,9 +901,12 @@ def validate_secret_evidence(
         fabricated = collect_credential_field_violations(output.options, env_ref_names)
         if fabricated:
             fabricated_components.append((output.name, "sink", fabricated))
+    if without_service:
+        all_refs.clear()
+        fabricated_components.clear()
 
     disallowed_components = [(item.component_id, item.component_type, item.plugin, list(item.violations)) for item in admission.disallowed]
-    unauthorized_components: list[tuple[str | None, str, str, list[tuple[str, str, str]]]] = []
+    unauthorized_components: list[tuple[str | None, str, str, list[tuple[str | None, str, str]]]] = []
     for item in admission.unauthorized:
         if unauthorized_components and unauthorized_components[-1][:3] == (item.component_id, item.component_type, item.plugin):
             unauthorized_components[-1][3].append((item.secret_name, item.field_path, item.denial))
@@ -906,7 +915,11 @@ def validate_secret_evidence(
                 (item.component_id, item.component_type, item.plugin, [(item.secret_name, item.field_path, item.denial)])
             )
 
-    missing_refs = [ref[0] for ref in all_refs if not _secret_ref_exists(secret_service, user_id, ref)]
+    missing_refs = (
+        []
+        if secret_service is None or user_id is None
+        else [ref[0] for ref in all_refs if not _secret_ref_exists(secret_service, user_id, ref)]
+    )
     if missing_refs or fabricated_components or admission.refused:
         detail_parts: list[str] = []
         errors: list[ValidationError] = []
@@ -978,7 +991,10 @@ def validate_secret_evidence(
                 for violation in violations
             )
         for component_id, component_type, plugin_name, unauthorized_sites in unauthorized_components:
-            site_text = ", ".join(f"{field_path} -> {secret_name}" for secret_name, field_path, _error in unauthorized_sites)
+            site_text = ", ".join(
+                field_path if secret_name is None else f"{field_path} -> {secret_name}"
+                for secret_name, field_path, _error in unauthorized_sites
+            )
             detail_parts.append(f"Unauthorized secret wiring for {plugin_name} {component_id}: {site_text}")
             errors.extend(
                 ValidationError(
@@ -986,9 +1002,8 @@ def validate_secret_evidence(
                     component_type=component_type,
                     message=denial,
                     suggestion=(
-                        "Secret wiring is deny-by-default. Ask the deployment operator to add "
-                        "this exact secret/plugin/option destination to the server-authored "
-                        "secret_wiring_allowlist, or remove the wired secret reference."
+                        "Secret wiring is deny-by-default. Ask the deployment operator to add this exact destination "
+                        "to secret_wiring_allowlist, or remove the unauthorized authentication configuration."
                     ),
                     error_code="unauthorized_secret_ref",
                 )

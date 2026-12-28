@@ -179,6 +179,15 @@ async def test_import_without_the_files_saves_a_draft_that_names_each_query(
     assert len(named) == 1
     assert all(f"'{name}'" in named[0] for name in missing)
     assert not any(f"'{name}'" in named[0] for name in present)
+    # Checks and chat join the saved authoring error to the step after the dialog closes.
+    reloaded = env.client.get(f"/api/sessions/{session_id}/state")
+    assert reloaded.status_code == 200, reloaded.text
+    draft = reloaded.json()
+    assert draft["validation_errors"] == body["validation_errors"]
+    (finding,) = [entry for entry in draft["validation_errors"] if entry["error_code"] == "llm_user_prompt_missing"]
+    assert finding["component"] == f"node:{NODE}"
+    (step,) = [node for node in draft["nodes"] if node["id"] == NODE]
+    assert step["options"]["queries"] == body["nodes"][0]["options"]["queries"]
     assert await _prompt_cards(env, session_id) == []
     # The step still counts as not reviewed, so the run gate stays shut on its own.
     record = await env.service.get_current_state(session_id)
@@ -471,6 +480,35 @@ async def test_import_asks_before_a_lost_file_becomes_the_common_prompt(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listed", "problem"),
+    [
+        ("[1]", "invalid options entry 1"),
+        ('["queries.q02.template",1]', "invalid options entry 2"),
+        ("[broken]", "invalid options list"),
+        ('["queries.q01.template"', "invalid options list"),
+        ("[]", "invalid options list"),
+        ("", "invalid options list"),
+    ],
+)
+async def test_damaged_file_list_is_named_and_asks_like_a_line_without_a_list(tmp_path: Path, listed: str, problem: str) -> None:
+    env = _env(tmp_path)
+    session_id = await env.session()
+    document = _yaml(COMMON + MAPPING, marker=f"{STEP_ONLY.rstrip()} options={listed}\n")
+
+    checked = _missing(env, session_id, document)
+    refused = await _import(env, session_id, document)
+    answered = await _import(env, session_id, document, common_prompt_queries=[_slot("q01"), _slot("q02")])
+
+    assert checked["steps_without_names"] == [f"{NODE} ({problem})"]
+    assert [prompt["name"] for prompt in checked["prompts"]] == ["q01", "q02"]
+    assert refused.status_code == 400
+    message = refused.json()["detail"]["message"]
+    assert f"({NODE}: {problem})" in message and _slot("q01") in message and _slot("q02") in message
+    assert answered.status_code == 200, answered.text
+
+
+@pytest.mark.asyncio
 async def test_import_without_a_marker_line_keeps_the_common_prompt(tmp_path: Path) -> None:
     """Control: a query without a template is the ordinary way to use the common prompt."""
     env = _env(tmp_path)
@@ -508,10 +546,7 @@ async def test_import_refuses_an_answer_that_fits_no_query(tmp_path: Path, node_
         (STEP_ONLY, {NODE: None}),
         (_options_line("queries.q01.template", "tables[2].content"), {NODE: frozenset({"queries.q01.template", "tables.2.content"})}),
         (_options_line("queries.a\nb.template"), {NODE: frozenset({"queries.a\nb.template"})}),
-        (f"# redacted-node: {NODE} stripped=blob-linkage options=[1]\n", {NODE: None}),
-        (f"# redacted-node: {NODE} stripped=blob-linkage options=[broken]\n", {NODE: None}),
         (STEP_ONLY.replace("\n", "\r\n"), {NODE: None}),
-        (_options_line(), {NODE: None}),
         (
             _options_line("queries.q01.template") + _options_line("system_prompt"),
             {NODE: frozenset({"queries.q01.template", "system_prompt"})},
@@ -525,7 +560,9 @@ async def test_import_refuses_an_answer_that_fits_no_query(tmp_path: Path, node_
 def test_marker_line_is_read_whole_or_as_naming_no_option(line: str, expected: dict[str, frozenset[str] | None]) -> None:
     from elspeth.web.sessions.routes.composer.state import _redaction_marker_options
 
-    assert _redaction_marker_options(f"# before\n{line}sources: {{}}\n") == {f"node:{name}": paths for name, paths in expected.items()}
+    marked, damaged = _redaction_marker_options(f"# before\n{line}sources: {{}}\n")
+    assert marked == {f"node:{name}": paths for name, paths in expected.items()}
+    assert damaged == {}
 
 
 def test_queries_without_a_prompt() -> None:
@@ -585,7 +622,9 @@ async def test_export_lists_the_file_and_import_reattaches_it(tmp_path: Path, co
     kind, name = component.split(":")
     assert f'# redacted-{kind}: {name} stripped=blob-linkage options=["{option}"]' in document.splitlines()
     assert marker["blob_ref"] not in document
-    assert public_export_redaction(state)[kind + "s"][name] == ([option, "path"] if option == "delimiter" else [option])
+    redaction = public_export_redaction(state)
+    paths = redaction["nodes"] if kind == "node" else redaction["sources"] if kind == "source" else redaction["outputs"]
+    assert paths[name] == ([option, "path"] if option == "delimiter" else [option])
     missing = _missing(env, session_id, document)
     assert [item["name"] for item in missing["sources"]] == (["source"] if source.plugin == "csv" else [])
     assert missing["outputs"] == [{"name": "main", "option": "path"}]

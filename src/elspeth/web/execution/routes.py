@@ -23,7 +23,6 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from threading import Lock
 from typing import Annotated, Any, cast
 from urllib.parse import quote
 from uuid import UUID, uuid4, uuid5
@@ -155,9 +154,8 @@ from elspeth.web.sessions.routes._helpers import (
 
 slog = structlog.get_logger()
 _ARTIFACT_SNAPSHOT_CHUNK_SIZE = 1024 * 1024
-_MAX_DOWNLOADS_PER_USER = 4
-_download_lock = Lock()
-_downloads: dict[str, list[asyncio.Future[None]]] = {}
+_DOWNLOAD_WAIT_SECONDS = 60
+_downloads: dict[str, _UserDownloads] = {}
 _ARTIFACT_BYTES_CONTENT = {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
 _ARTIFACT_DOWNLOAD_HEADERS = {
     "Content-Disposition": {"schema": {"type": "string"}},
@@ -167,6 +165,12 @@ _ARTIFACT_DOWNLOAD_HEADERS = {
 
 
 # ── Dependency providers (using app.state, matching existing pattern) ──
+
+
+class _UserDownloads:
+    def __init__(self) -> None:
+        self.slots = asyncio.Semaphore(4)
+        self.requests = 0  # Includes waiting requests.
 
 
 async def _download_lifetime() -> AsyncIterator[ExitStack]:
@@ -1954,25 +1958,24 @@ def create_execution_router() -> APIRouter:
 
         data_dir = request.app.state.settings.data_dir
 
-        place: asyncio.Future[None] = asyncio.get_running_loop().create_future()
-        with _download_lock:
-            queue = _downloads.setdefault(user.user_id, [])
-            queue.append(place)
-            waiting = len(queue) > _MAX_DOWNLOADS_PER_USER
+        downloads = _downloads.setdefault(user.user_id, _UserDownloads())
+        downloads.requests += 1
 
         @cleanup.callback
-        def release_place() -> None:
-            with _download_lock:
-                index = queue.index(place)
-                queue.pop(index)
-                if not queue:
-                    del _downloads[user.user_id]
-                elif index < _MAX_DOWNLOADS_PER_USER <= len(queue):
-                    ready = queue[_MAX_DOWNLOADS_PER_USER - 1]
-                    ready.get_loop().call_soon_threadsafe(ready.set_result, None)
+        def finish_request() -> None:
+            downloads.requests -= 1
+            if not downloads.requests:
+                del _downloads[user.user_id]
 
-        if waiting:
-            await asyncio.shield(place)
+        try:
+            async with asyncio.timeout(_DOWNLOAD_WAIT_SECONDS):
+                await downloads.slots.acquire()
+        except TimeoutError:
+            detail = "Four of your downloads are still running. Try again when one has finished."
+            raise HTTPException(status_code=429, detail=detail) from None
+        cleanup.callback(downloads.slots.release)
+        if await request.is_disconnected():
+            return Response(status_code=499)
 
         # Audit-evidence integrity: the artifact row and the on-disk file are
         # read-mutable in principle, so an in-allowlist file can be overwritten

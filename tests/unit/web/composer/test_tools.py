@@ -328,6 +328,8 @@ def _wiring_policy(
     component_type: str,
     plugin: str,
     option_key: str,
+    *,
+    origin: str | None = None,
 ) -> SecretWiringPolicy:
     """Server-authored allowlist authorizing exactly one wiring (elspeth-f3c1aafd25)."""
     return SecretWiringPolicy(
@@ -337,6 +339,7 @@ def _wiring_policy(
                 component_type=cast("SecretWiringComponentType", component_type),
                 plugin=plugin,
                 option_key=option_key,
+                **({"origin": origin} if origin is not None else {}),
             ),
         )
     )
@@ -2275,6 +2278,88 @@ class TestSecretWiringAuthorization:
         # The denial is the authorization denial, not the placement denial.
         assert "secret_wiring_allowlist" in result.validation.errors[0].message
         assert "only credential-bearing fields" not in result.validation.errors[0].message
+
+    @pytest.mark.parametrize("target", ["source", "output"])
+    def test_blob_wiring_checks_an_address_already_in_the_component(self, target: str) -> None:
+        source = SourceSpec(
+            plugin="azure_blob",
+            on_success="rows",
+            options={"account_url": "https://other.blob.core.windows.net", "schema": {"mode": "observed"}},
+            on_validation_failure="discard",
+        )
+        output = OutputSpec(
+            name="main",
+            plugin="azure_blob",
+            options={"account_url": "https://other.blob.core.windows.net", "schema": {"mode": "observed"}},
+            on_write_failure="discard",
+        )
+        state = CompositionState(
+            source=source if target == "source" else None,
+            nodes=(),
+            edges=(),
+            outputs=() if target == "source" else (output,),
+            metadata=PipelineMetadata(),
+            version=1,
+        )
+        component_type = "source" if target == "source" else "sink"
+        arguments = {"name": "BLOB_KEY", "target": target, "option_key": "sas_token"}
+        if target == "output":
+            arguments["target_id"] = "main"
+        result = execute_tool(
+            "wire_secret_ref",
+            arguments,
+            state,
+            _mock_catalog(),
+            secret_service=self._svc(),
+            user_id="test-user",
+            secret_wiring_policy=_wiring_policy(
+                "BLOB_KEY",
+                component_type,
+                "azure_blob",
+                "sas_token",
+                origin="https://teamstore.blob.core.windows.net",
+            ),
+        )
+
+        assert result.success is False
+        assert "option 'account_url'" in result.validation.errors[0].message
+        assert "teamstore.blob.core.windows.net" not in result.validation.errors[0].message
+
+    @pytest.mark.parametrize("target", ["source", "output"])
+    def test_blob_wiring_can_add_the_secret_before_the_address(self, target: str) -> None:
+        source = SourceSpec(
+            plugin="azure_blob", on_success="rows", options={"schema": {"mode": "observed"}}, on_validation_failure="discard"
+        )
+        output = OutputSpec(name="main", plugin="azure_blob", options={"schema": {"mode": "observed"}}, on_write_failure="discard")
+        state = CompositionState(
+            source=source if target == "source" else None,
+            nodes=(),
+            edges=(),
+            outputs=() if target == "source" else (output,),
+            metadata=PipelineMetadata(),
+            version=1,
+        )
+        component_type = "source" if target == "source" else "sink"
+        arguments = {"name": "BLOB_KEY", "target": target, "option_key": "sas_token"}
+        if target == "output":
+            arguments["target_id"] = "main"
+        result = execute_tool(
+            "wire_secret_ref",
+            arguments,
+            state,
+            _mock_catalog(),
+            secret_service=self._svc(),
+            user_id="test-user",
+            secret_wiring_policy=_wiring_policy(
+                "BLOB_KEY",
+                component_type,
+                "azure_blob",
+                "sas_token",
+                origin="https://teamstore.blob.core.windows.net",
+            ),
+        )
+
+        assert result.success is True
 
 
 class TestSecretToolsArgumentValidation:

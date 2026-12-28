@@ -404,6 +404,14 @@ def test_csv_schema_rejections_share_the_gate_verdict(mode: str, field: str, cod
             assert "rejection output" in findings["other"]["message"] and "discard" not in findings["other"]["message"]
 
 
+def test_discard_warning_explains_why_another_source_can_run() -> None:
+    other = _csv("rest")
+    fixed = replace(other, options={**other.options, "schema": {"mode": "fixed", "fields": ["id: str"]}})
+    result = _diagnostics(_LONGER_THAN_THE_SAMPLE, on_success="out", other_sources={"fixed": fixed})
+    (warning,) = [item for item in result if item["code"] == "csv_fixed_schema_omits_observed_columns"]
+    assert warning["severity"] == "warning" and "Another source may still deliver rows" in warning["message"]
+
+
 def test_a_source_that_cannot_start_still_blocks_a_second_source() -> None:
     other = _csv("rest")
     schema = {"mode": "flexible", "fields": ["amount: int"]}
@@ -446,7 +454,8 @@ def test_three_gates_require_complete_checks_of_all_three_sources(records: int, 
         assert ("does not stop the run" in item["message"]) is (severity == "warning")
         assert ("the run cannot succeed" in item["message"]) is (severity == "blocking")
         if severity == "warning":
-            assert "sample" in item["message"] and "only one source" not in item["message"]
+            reason = "sample" if item["evidence_locator"]["source_name"] == "third" else "Another source may still deliver rows"
+            assert reason in item["message"] and "only one source" not in item["message"]
 
 
 @pytest.mark.parametrize("main_last", [False, True])
@@ -474,7 +483,12 @@ def test_a_gate_and_a_typed_step_must_stop_both_sources(main_last: bool, accept_
 
 def test_a_later_work_limit_keeps_the_first_sources_type_finding_advisory(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(generation, "_DeclaredInputTypeProofBudget", partial(generation._DeclaredInputTypeProofBudget, 1))
-    result = _diagnostics(_FILE, _typed(), _typed("other_rows", node_id="second"), other_sources={"other": _csv("other_rows")})
+    fixed = _csv("rest")
+    fixed = replace(fixed, options={**fixed.options, "schema": {"mode": "fixed", "fields": ["id: str"]}})
+    sources = {"fixed": fixed, "other": _csv("other_rows")}
+    result = _diagnostics(_FILE, _typed(), _typed("other_rows", node_id="second"), other_sources=sources)
+    (discard,) = [item for item in result if item["code"] == "csv_fixed_schema_omits_observed_columns"]
+    assert "Another source may still deliver rows" in discard["message"] and "work limit" not in discard["message"]
     (finding,) = [item for item in result if item["code"] in _CODES]
     assert finding["evidence_locator"]["source_name"] == "main"
     assert finding["severity"] == "warning" and "does not stop the run" in finding["message"]

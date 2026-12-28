@@ -31,8 +31,8 @@ REVIEWED_GRAMMARS = {
     # 0.8.21 reports the database URL rejection category during external session engine setup.
     # The audit integrity handler names a damaged run record in its answer.
     # It also makes the reader that says since when a run waits for the audit database.
-    # An error handler logs the route and not the full path.
-    "_create_app": "8b18e7290a029aa541fbf92f18ac32b5eea6ff5b8dacc76a40956ae381462a2e",
+    # An error handler logs the route and the session and run ids, not the full path.
+    "_create_app": "e79dcb26aa0ab2b589dfb444c27ce5e1e0081283cda9951ae7a31ed993751105",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }
 SELECTED = (

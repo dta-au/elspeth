@@ -313,6 +313,8 @@ files:
     dict[str, object]: 1
   src/elspeth/mcp/types.py:
     dict[str, Any]: 21
+  src/elspeth/plugins/infrastructure/azure_auth.py:
+    Mapping[str, object]: 1
   src/elspeth/plugins/infrastructure/base.py:
     Mapping[str, Any]: 1
     Mapping[str, object]: 5
@@ -979,6 +981,8 @@ files:
     Mapping[str, Any]: 2
   src/elspeth/web/execution/routes.py:
     dict[str, Any]: 1
+  src/elspeth/web/execution/secret_guard.py:
+    Mapping[str, object]: 1
   src/elspeth/web/execution/service.py:
     Mapping[str, Any]: 5
     dict[str, Any]: 5
@@ -1005,6 +1009,8 @@ files:
     Mapping[str, object]: 1
   src/elspeth/web/secrets/user_store.py:
     dict[str, Any]: 1
+  src/elspeth/web/secrets/wiring_policy.py:
+    Mapping[str, object]: 1
   src/elspeth/web/sessions/_auto_title.py:
     Mapping[str, Any]: 1
     dict[str, Any]: 1
@@ -1069,9 +1075,9 @@ files:
     dict[str, object]: 1
 totals:
   Mapping[str, Any]: 738
-  Mapping[str, object]: 330
+  Mapping[str, object]: 333
   MutableMapping[str, Any]: 9
   boundary: 68
   dict[str, Any]: 881
   dict[str, object]: 395
-  soft: 2353
+  soft: 2356

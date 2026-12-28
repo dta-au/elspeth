@@ -269,6 +269,29 @@ unnecessary personal data. Use `{secret_ref: NAME}` for authorised Web
 credential options. Check each `secret_wiring_allowlist` path against the
 plugin's permitted destinations, including nested options.
 
+Two changes to `secret_wiring_allowlist` apply only to Azure Blob. Web pipelines
+can use a SAS token, a service principal or the server's managed identity
+only at a storage account address the operator permits.
+
+- For each `azure_blob` source or sink rule with `option_key` set to
+  `sas_token` or `client_secret`, add `origin`. Use the HTTPS address of the
+  storage account, for example `https://name.blob.core.windows.net`.
+  Without it the Web server does not start and names the rule.
+- For managed identity add a rule for each storage account address and
+  component type. Set `component_type` to `source` or `sink`. Include
+  `plugin: azure_blob`, `option_key: use_managed_identity` and `origin`.
+  Omit `secret`. Without a matching rule, validation and launch refuse
+  the pipeline and show an example rule.
+
+Leave all other rules as they are. Omit `origin` for every other option,
+including `connection_string`. These rule changes require no store migration.
+
+A Web pipeline that calls a Power Automate flow with managed identity or
+a service principal needs the flow's current address. If the host is
+`logic.azure.com` or a subdomain, copy the current address from the trigger
+in Power Automate. Update `trigger_url` and `allowed_origin` and permit the
+new origin in `power_automate_allowed_origins`. Signed addresses are unchanged.
+
 For CLI pipelines set overrides under `rate_limit.services.<service>`.
 For Web set `ELSPETH_WEB__EXECUTION_RATE_LIMIT` to JSON such as
 `{"services":{"openrouter":{"requests_per_minute":60,"limiter_wait_seconds":30}}}`.
@@ -304,6 +327,10 @@ Review `fields: all` on `keyword_filter`, `azure_content_safety` and
 The Azure plugins treat each such field as one text. Each text must fit
 10,000 characters. A longer text fails the row before any call for that row.
 Use named text fields to select what to send.
+
+Web validation limits `web_scrape` responses to 10 MiB both before and
+after decoding. Under `http` keep `max_body_bytes`, `max_encoded_body_bytes`
+and `max_decoded_body_bytes` at or below 10,485,760.
 
 Recheck `web_scrape` selectors and pagination against saved pages. The HTML
 parser is now lxml. The switch from html2text to markdownify can change
@@ -453,6 +480,9 @@ version or start empty if no version is editable. Check the restored graph
 before resending. Review every rebuilt gate's condition and routes before
 running. The session retains its history.
 
+Before launch, check the storage account address now shown when you
+approve an Azure Blob SAS token or client secret.
+
 #### Stopping and recovering runs
 
 Keep `checkpoint.enabled` true. A run needs a compatible checkpoint and
@@ -478,7 +508,11 @@ a local output file lock. A second Ctrl-C can end the wait. Web allows
 30 seconds for process recovery. If the final write fails, check again
 after the leader's lease expires. Expiry alone leaves the status unchanged.
 
-**Web recovery.** Keep the runtime, allowed plugins, profiles, credentials,
+**Web recovery.** The new server cannot continue unfinished Web runs
+accepted before the upgrade. Check for writes already made and submit
+the work again.
+
+Keep the runtime, allowed plugins, profiles, credentials,
 fingerprint key, rate limits and settings stable. Changing even an unused
 plugin can end recovery. Web checks eligible runs at startup and every
 `orphan_run_check_interval_seconds` (default 300). Recovery ends after
@@ -815,8 +849,9 @@ requested output to stdout. Read stderr by line. JSON log records have
   omitted columns to their defaults. Unexpected fields can reject one row.
   PostgreSQL writes with psycopg2 can exceed 1,000 rows in one operation.
 - Dataverse reads require a response body. A query stops and names the
-  page if its response omits the `value` array. Stopping a source during
-  a throttle or rate limiter wait interrupts the run.
+  page if its response omits the `value` array. A read stops if Dataverse
+  repeats an `@odata.nextLink` the client has already followed. Stopping
+  a source during a throttle or rate limiter wait interrupts the run.
 - Dataverse sends the first valid row for an alternate key in one write.
   Later duplicates in that write, invalid keys, missing mappings and bad
   lookups take `on_write_failure`. Later writes can update the record.
@@ -835,6 +870,13 @@ requested output to stdout. Read stderr by line. JSON log records have
   storage total is incomplete or temporary upload cleanup was skipped.
   Audit export and Web blob checks close files and directories on an
   initial identity check failure and report the original error.
+- Web uses recorded sizes to check stored files during copying, replacement
+  and deletion, reading up to one extra byte to detect a longer file.
+- Each Web server process allows four simultaneous run output downloads
+  per user. Further requests wait up to 60 seconds for a place, then
+  return HTTP 429 if all four downloads are still running.
+- Web authentication records and several HTTP error logs use the route
+  template or, before routing, at most the first two path segments.
 - SQLite uses indexes to number source and output operations and to find
   a row's tokens in MCP `list_tokens`, regardless of index creation order.
 - Output writes checkpoint at most once, at the first row due. Sequence
@@ -906,6 +948,10 @@ requested output to stdout. Read stderr by line. JSON log records have
   Draft comparisons show these changes and distinguish `1` from `true`.
 - Messages, edits and file requests keep indentation and trailing blank lines.
 - Narrative results flag partial or unavailable previews and keep readable summaries.
+- The results preview recognises JSON Lines summaries in a `.json` file.
+- For run explanations, Composer summarises successful steps and sends the
+  model only the length and line count of each discard error message.
+- Chat counts the review cards on the page without referring to their position.
 - Review cards and headings name authors only when known, leaving mixed file
   and inline prompts unattributed. Forks reopen term reviews on file prompts.
   Optional prompt shield advice names fields to check or the step changing them.
@@ -913,8 +959,16 @@ requested output to stdout. Read stderr by line. JSON log records have
   unchanged prompt parts would overwrite. Saving a prompt file keeps the
   previous validation result and marks the edit for a fresh check.
 - YAML export lists file options by source, step and output. Import restores
-  list positions, shows unnamed missing files alongside prompts, names steps
-  needing prompt text or a file and presents the checked draft for review.
+  list positions and shows unnamed missing files alongside prompts.
+  It flags a damaged options list in a file comment and asks which prompts
+  to supply.
+- After an incomplete import, **Import YAML** names the step and query
+  missing a prompt. **Checks** and chat show them even after a reload.
+  A saved import that needs only review shows a review notice.
+- Before you delete a file, the **Files** panel names up to three pipeline
+  steps that use it and counts any others.
+- When an attachment exceeds the read limit, `get_blob_content` and
+  `read_attachment` report its recorded size in bytes.
 - Composer keeps files named by pending changes. It edits text files only.
   Rebinding a source to the same plugin keeps omitted options. Supplying
   options replaces the set. A mismatch with the new file can return
@@ -926,13 +980,16 @@ requested output to stdout. Read stderr by line. JSON log records have
   no longer implies binary data. JSON can reuse a rejected record's mapped name.
 - CSV preview reads IDNA, recognises a quoted first header after a byte
   order mark and skips duplicate checks on partial headers. It reports
-  when the sample is too short to decode the header.
+  when the sample is too short to decode the header. Composer blocks a
+  CSV delimiter supplied by a file. Write the character in the source options.
 - With an observed CSV schema, preview checks the selected arm of a
   constant conditional and reports gate results without a matching route.
   Gate errors and type mismatches at batch steps, transforms or outputs
   block execution only when no row can get through. Exceeding 256 field
   declarations alone never blocks a run. Preview reports incomplete checks
   and counts omitted type findings.
+- Composer judges all sources together. If one source discards every row
+  but another can still deliver rows, it warns and lets the run proceed.
 - Composer reports duplicate names and unknown endpoints together.
   A change from another tab can return 409 `stale_compose_state`.
   Reload before resubmitting.
@@ -946,6 +1003,8 @@ requested output to stdout. Read stderr by line. JSON log records have
   `session_id` identifies unsaved work. Before reporting success MCP records
   calls in the named session's history or the sessionless file. If it cannot
   confirm the deletion record after deleting a session, the error says so.
+  If releasing the lock fails after deletion, Composer MCP reports the
+  completed deletion and logs a warning.
 
 ### Known limits
 
@@ -978,8 +1037,9 @@ requested output to stdout. Read stderr by line. JSON log records have
   columns and the source discards invalid rows. Set `delimiter` on the
   source and validate again.
 - If readiness finds that a source with `on_validation_failure: discard`
-  would lose every row, it can block the whole pipeline. Correct the
-  header or schema, or send rejected rows to a named output for inspection.
+  would lose every row, it blocks the pipeline only when it can show that
+  no source can deliver a row. Correct the header or schema, or send
+  rejected rows to a named output for inspection.
 
 ### Dependencies and tools
 

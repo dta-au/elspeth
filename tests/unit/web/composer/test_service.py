@@ -8776,6 +8776,14 @@ class TestComposerRuntimePreflightCacheAndTimeout:
 
 
 class TestComposerRuntimePreflightFinalGate:
+    def test_wiring_notice_includes_managed_identity(self) -> None:
+        error = ValidationError(
+            component_id="files", component_type="source", message="Address refused", suggestion=None, error_code="unauthorized_secret_ref"
+        )
+        repair = _compose_preflight_repair_message(ValidationResult(is_valid=False, checks=[], errors=[error]), next_turn=1)
+        assert "wired secret or managed identity" in repair
+        assert "preserve the draft" in repair
+
     def test_literal_credential_preflight_repair_requires_secret_inventory_diagnosis(self) -> None:
         """elspeth-697b7377a7: literal credential failures must drive
         secret inventory diagnosis, not another copy of the validate complaint.

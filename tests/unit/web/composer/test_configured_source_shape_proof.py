@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
 
+from elspeth.contracts import SourceRow
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
@@ -34,16 +36,33 @@ def _proof_and_runtime(
     filename: str | None = None,
     prefix_only: bool = False,
     load_runtime: bool = True,
+    second_mode: str | None = None,
+    second: SourceSpec | None = None,
 ) -> tuple[list[Any], list[Any]]:
     path = tmp_path / (filename or ("source.csv" if plugin == "csv" else "source.json"))
     path.write_bytes(content)
     source_options = {"path": str(path), "blob_ref": _BLOB_ID, "schema": schema, **(options or {})}
     source = SourceSpec(plugin=plugin, on_success="output", options=source_options, on_validation_failure="discard")
     state = CompositionState(source=source, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
+    if second_mode:
+        other_schema = schema if second_mode == "fixed" else {"mode": second_mode}
+        state = state.with_named_source("second", replace(source, on_success="other", options={**source_options, "schema": other_schema}))
+    if second is not None:
+        state = state.with_named_source("second", second)
     digest = hashlib.sha256(content).hexdigest()
     blob = ResolvedProofBlob(
         metadata={
             "id": _BLOB_ID,
+            "session_id": "33333333-3333-4333-8333-333333333333",
+            "created_by": "user",
+            "source_description": None,
+            "creation_modality": "verbatim",
+            "created_from_message_id": None,
+            "creating_model_identifier": None,
+            "creating_model_version": None,
+            "creating_provider": None,
+            "creating_composer_skill_hash": None,
+            "creating_arguments_hash": None,
             "status": "ready",
             "filename": path.name,
             "mime_type": "text/csv" if plugin == "csv" else "application/json",
@@ -58,11 +77,61 @@ def _proof_and_runtime(
     proof = checked_source_proof(state, context=_AuthoritativeProofContext(resolve=lambda _: blob))
     assert isinstance(proof, ProofEvaluated)
     source_type = CSVSource if plugin == "csv" else JSONSource
-    rows = []
+    rows: list[SourceRow] = []
     if load_runtime:
-        instance = source_type({**deep_thaw(_source_options_for_prevalidation(source_options)), "on_validation_failure": "discard"})
-        rows = list(instance.load(Mock(spec=SourceContext)))
+        for spec in state.sources.values():
+            instance = source_type({**deep_thaw(_source_options_for_prevalidation(spec.options)), "on_validation_failure": "discard"})
+            rows.extend(instance.load(Mock(spec=SourceContext)))
     return list(proof.diagnostics), rows
+
+
+def test_csv_file_delimiter_requires_a_character_in_source_options(tmp_path: Path) -> None:
+    marker = {"blob_ref": "22222222-2222-4222-8222-222222222222", "mode": "inline_content", "sha256": hashlib.sha256(b";").hexdigest()}
+    diagnostics, _ = _proof_and_runtime(
+        tmp_path,
+        content=b"x;y\n1;2\n",
+        plugin="csv",
+        schema={"mode": "fixed", "fields": ["x: str", "y: str"]},
+        options={"delimiter": marker},
+        load_runtime=False,
+    )
+    assert [d["severity"] for d in diagnostics] == ["blocking"]
+    assert diagnostics[0]["message"] == "A CSV delimiter cannot come from a file."
+    assert diagnostics[0]["suggested_repair"] == "Write the character into the source options."
+
+
+@pytest.mark.parametrize(
+    ("plugin", "content", "field"),
+    [
+        ("csv", b"id,extra\n1,2\n", "id: str"),
+        ("csv", b"id,extra\n1,2\n", "missing: str"),
+        ("json", b'[{"id":"1","extra":"2"}]', "id: str"),
+    ],
+)
+@pytest.mark.parametrize("second_mode", ["observed", "fixed"])
+def test_discard_proof_counts_both_sources(tmp_path: Path, plugin: str, content: bytes, field: str, second_mode: str) -> None:
+    diagnostics, rows = _proof_and_runtime(
+        tmp_path, content=content, plugin=plugin, schema={"mode": "fixed", "fields": [field]}, second_mode=second_mode
+    )
+    assert [row.row for row in rows] == ([{"id": "1", "extra": "2"}] if second_mode == "observed" else [])
+    assert [(d["evidence_locator"]["source_name"], d["severity"]) for d in diagnostics if d["severity"] != "info"] == (
+        [("source", "warning")] if rows else [("source", "blocking"), ("second", "blocking")]
+    )
+
+
+@pytest.mark.parametrize(("plugin", "content"), [("csv", b"id,extra\n1,2\n"), ("json", b'[{"id":"1","extra":"2"}]')])
+def test_a_source_without_a_file_to_check_may_still_deliver(tmp_path: Path, plugin: str, content: bytes) -> None:
+    second = SourceSpec(plugin="azure_blob", on_success="other", options={"schema": {"mode": "observed"}}, on_validation_failure="discard")
+    fixed = {"mode": "fixed", "fields": ["id: str"]}
+    severities = [
+        [
+            d["severity"]
+            for d in _proof_and_runtime(tmp_path, content=content, plugin=plugin, schema=fixed, second=other, load_runtime=False)[0]
+        ]
+        for other in (None, second)
+    ]
+    assert ["blocking" in found for found in severities] == [True, False]
+    assert "warning" in severities[1]
 
 
 @pytest.mark.parametrize(

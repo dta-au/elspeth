@@ -52,7 +52,7 @@ from elspeth.plugins.transforms.llm.model_catalog import (
 from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.composer._producer_resolver import ProducerResolver, published_success_connection, source_producer_id
-from elspeth.web.composer._validation_probe import prepare_validation_probe_options
+from elspeth.web.composer._validation_probe import is_inline_content_reference, prepare_validation_probe_options
 from elspeth.web.composer.csv_source_sample import CSVSourceSample, sample_csv_source
 from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS as EXACT_VALIDATION_EXPLANATION_FACTS
 from elspeth.web.composer.hint_requirements import validate_hint_requirements
@@ -4288,6 +4288,15 @@ def _compute_proof_diagnostics_for_source(
             total_size_bytes=total_size_bytes,
         )
     elif source.plugin == "csv":
+        if "delimiter" in source.options and is_inline_content_reference(deep_thaw(source.options["delimiter"])):
+            return [
+                _blocking_diagnostic(
+                    code="csv_source_field_resolution_error",
+                    message="A CSV delimiter cannot come from a file.",
+                    suggested_repair="Write the character into the source options.",
+                    evidence_locator={"source": "blob", "blob_id": blob_id},
+                )
+            ]
         # Parse the persisted options inside the same error boundary as the header.
         # Key by the exact options so different readings of one blob stay separate.
         try:
@@ -4485,36 +4494,38 @@ def _compute_proof_diagnostics_for_source(
                     declared_names = {field.name for field in schema_config.fields or ()}
                     extra_rows = [fields for fields in json_inspection.row_fields if fields is not None and set(fields) - declared_names]
                     if extra_rows and source.on_validation_failure == "discard":
-                        universal = json_inspection.all_rows_inspected and len(extra_rows) == len(json_inspection.row_fields)
-                        diagnostics.append(
-                            _blocking_diagnostic(
-                                code="csv_fixed_schema_omits_observed_columns",
-                                message=(
-                                    "Every selected JSON record contains undeclared fields; mode=fixed with "
-                                    "on_validation_failure='discard' will drop every row. All selected records were inspected."
-                                ),
-                                suggested_repair="Declare the carried JSON fields or use schema.mode='flexible', then preview again.",
-                                evidence_locator={
-                                    "source": "blob",
-                                    "blob_id": str(blob_id),
-                                    "selected_record_count": len(extra_rows),
-                                    "all_rows_inspected": True,
-                                },
+                        if json_inspection.all_rows_inspected and len(extra_rows) == len(json_inspection.row_fields):
+                            report_rejection(
+                                _blocking_diagnostic(
+                                    code="csv_fixed_schema_omits_observed_columns",
+                                    message=(
+                                        "Every selected JSON record contains undeclared fields; mode=fixed with "
+                                        "on_validation_failure='discard' will drop every row. All selected records were inspected."
+                                    ),
+                                    suggested_repair="Declare the carried JSON fields or use schema.mode='flexible', then preview again.",
+                                    evidence_locator={
+                                        "source": "blob",
+                                        "blob_id": str(blob_id),
+                                        "selected_record_count": len(extra_rows),
+                                        "all_rows_inspected": True,
+                                    },
+                                )
                             )
-                            if universal
-                            else {
-                                "code": "json_fixed_schema_sample_omits_fields",
-                                "severity": "warning",
-                                "message": "Some sampled JSON records contain undeclared fields and will be discarded; the sample does not prove every row will be lost.",
-                                "suggested_repair": "Inspect the configured record selection and declare its carried fields or use schema.mode='flexible'.",
-                                "evidence_locator": {
-                                    "source": "blob",
-                                    "blob_id": str(blob_id),
-                                    "sample_extra_record_count": len(extra_rows),
-                                    "all_rows_inspected": json_inspection.all_rows_inspected,
-                                },
-                            }
-                        )
+                        else:
+                            diagnostics.append(
+                                {
+                                    "code": "json_fixed_schema_sample_omits_fields",
+                                    "severity": "warning",
+                                    "message": "Some sampled JSON records contain undeclared fields and will be discarded; the sample does not prove every row will be lost.",
+                                    "suggested_repair": "Inspect the configured record selection and declare its carried fields or use schema.mode='flexible'.",
+                                    "evidence_locator": {
+                                        "source": "blob",
+                                        "blob_id": str(blob_id),
+                                        "sample_extra_record_count": len(extra_rows),
+                                        "all_rows_inspected": json_inspection.all_rows_inspected,
+                                    },
+                                }
+                            )
 
     if source.plugin == "csv" and not declared_input_type_budget.exhausted and _source_schema_mode(source) == "observed":
         walks.budget = declared_input_type_budget
@@ -4845,16 +4856,14 @@ def compute_proof_diagnostics(
             blob_resolver=_memoized_resolver,
             declared_input_type_budget=declared_input_type_budget,
         )
-    reason = None
-    if declared_input_type_budget.exhausted:
-        reason = "The CSV check reached its work limit"
-    elif walks.stopped_sources.keys() != state.sources.keys():
-        incomplete = any(not sample.is_every_row for sample in walks.samples.values())
-        reason = _INCOMPLETE_SAMPLE if incomplete else "Another source may still deliver rows"
+    all_stopped = walks.stopped_sources.keys() == state.sources.keys()
     # Restore each deferred group in place before attribution and the diagnostic display limit.
     for source_name, source_diagnostics in by_source.items():
         if source_name in walks.stopped_sources:
             position, findings = walks.stopped_sources[source_name]
+            reason = None if all_stopped else "Another source may still deliver rows"
+            if declared_input_type_budget.exhausted and _source_schema_mode(state.sources[source_name]) == "observed":
+                reason = "The CSV check reached its work limit"
             source_diagnostics[position:position] = _with_run_verdict(findings, reason, scope="any source")
         diagnostics.extend(_attribute_proof_diagnostic_to_source(diagnostic, source_name=source_name) for diagnostic in source_diagnostics)
     diagnostics = _with_listed_type_findings(diagnostics)

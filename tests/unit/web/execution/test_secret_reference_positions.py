@@ -35,8 +35,13 @@ from collections import Counter
 from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from typing import Any, get_type_hints
+from urllib.parse import urlsplit
 
+import azure.identity
+import azure.storage.blob
 import pytest
+from azure.core.credentials import AccessToken
+from azure.core.pipeline.transport import RequestsTransport
 
 from elspeth.contracts.composer_state import CompositionStatePayload
 from elspeth.contracts.errors import PipelineLoweringError
@@ -53,6 +58,7 @@ from elspeth.contracts.secrets import (
     SecretScope,
 )
 from elspeth.core.secrets import AdmittedSecretSiteMismatch, collect_option_secret_references, resolve_secret_refs
+from elspeth.plugins.sources.azure_blob_source import AzureBlobSourceConfig
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.state import (
     CompositionRestoreError,
@@ -66,7 +72,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.yaml_generator import generate_pipeline_dict
 from elspeth.web.execution.envelope import ExecutionEnvelopeRefused, capture_execution_envelope, restore_execution_envelope
 from elspeth.web.execution.protocol import FrozenRunSettings
-from elspeth.web.execution.secret_sites import SecretSiteAdmissionDiverged, admit_secret_sites
+from elspeth.web.execution.secret_sites import SecretSiteAdmissionDiverged, admit_frozen_secret_sites, admit_secret_sites
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.plugin_policy.validation import OperatorProfileSecretReference, _profile_injected_secret_references
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
@@ -75,6 +81,8 @@ SOURCE_KEY = "SRC_KEY"
 NODE_KEY = "NODE_KEY"
 SINK_TOKEN = "SINK_TOKEN"
 PROFILE_KEY = "PROFILE_KEY"
+BLOB_KEY = "BLOB_KEY"
+_NO_ADDRESS = object()
 
 # name -> the scope it is admitted with
 ADMITTED_SCOPES: dict[str, SecretScope | None] = {SOURCE_KEY: None, NODE_KEY: None, SINK_TOKEN: "server", PROFILE_KEY: "server"}
@@ -278,6 +286,74 @@ def _expected_sites(source_name: str) -> AdmittedSecretSites:
     )
 
 
+def _blob_state(component_type: str, option_key: str, address: object = _NO_ADDRESS) -> CompositionState:
+    options: dict[str, object] = {option_key: {"secret_ref": BLOB_KEY}, "schema": {"mode": "observed"}}
+    if address is not _NO_ADDRESS:
+        options["account_url"] = address
+    source = SourceSpec(plugin="azure_blob", on_success="rows", options=options, on_validation_failure="discard")
+    output = OutputSpec(name="out", plugin="azure_blob", options=options, on_write_failure="discard")
+    return CompositionState(
+        source=source if component_type == "source" else None,
+        nodes=(),
+        edges=(),
+        outputs=() if component_type == "source" else (output,),
+        metadata=PipelineMetadata(),
+        version=1,
+    )
+
+
+def _blob_policy(component_type: str, option_key: str) -> SecretWiringPolicy:
+    return SecretWiringPolicy(
+        rules=(
+            SecretWiringRule(
+                secret=BLOB_KEY,
+                component_type=component_type,
+                plugin="azure_blob",
+                option_key=option_key,
+                origin="https://teamstore.blob.core.windows.net",
+            ),
+        )
+    )
+
+
+def _blob_identity_state(component_type: str, address: str) -> CompositionState:
+    options: dict[str, object] = {
+        "auth_mode": "managed_identity",
+        "use_managed_identity": True,
+        "account_url": address,
+        "schema": {"mode": "observed"},
+    }
+    source = SourceSpec(plugin="azure_blob", on_success="rows", options=options, on_validation_failure="discard")
+    output = OutputSpec(name="out", plugin="azure_blob", options=options, on_write_failure="discard")
+    return CompositionState(
+        source=source if component_type == "source" else None,
+        nodes=(),
+        edges=(),
+        outputs=() if component_type == "source" else (output,),
+        metadata=PipelineMetadata(),
+        version=1,
+    )
+
+
+def _blob_identity_policy(component_type: str, address: str) -> SecretWiringPolicy:
+    return SecretWiringPolicy(rules=(SecretWiringRule(None, component_type, "azure_blob", "use_managed_identity", address),))
+
+
+class _NoValueLookup(_Resolver):
+    def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+        return [SecretInventoryItem(BLOB_KEY, "user", True)]
+
+    def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+        raise AssertionError("value lookup")
+
+    def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None:
+        raise AssertionError("value lookup")
+
+
+class _RequestObserved(Exception):
+    """The request reached the recording transport."""
+
+
 def _positions(tree: object, prefix: tuple[str | int, ...] = ()) -> Iterator[tuple[str | int, ...]]:
     """Every position in a plain tree: each mapping value and list item, containers and leaves alike."""
     if isinstance(tree, Mapping):
@@ -421,6 +497,148 @@ def test_baseline_admits_exactly_the_four_sites_and_resolves_each_once() -> None
     assert _resolved_at_sites(resolved, admission.sites, resolver.values)
     assert _leaks(resolved, admission.sites, resolver.values) == []
     assert sorted(resolution.name for resolution in resolutions) == sorted(ADMITTED_SCOPES)
+
+
+@pytest.mark.parametrize("component_type", ["source", "sink"])
+@pytest.mark.parametrize("option_key", ["sas_token", "client_secret"])
+def test_blob_secret_wiring_admits_the_normalized_operator_address(component_type: str, option_key: str) -> None:
+    state = _blob_state(component_type, option_key, "HTTPS://TeamStore.Blob.Core.Windows.Net.:443")
+    admission = admit_secret_sites(
+        authored=state,
+        lowered=state,
+        operator_profile_references=(),
+        inventory_names=frozenset({BLOB_KEY}),
+        secret_wiring_policy=_blob_policy(component_type, option_key),
+    )
+
+    assert not admission.refused
+
+
+@pytest.mark.parametrize("component_type", ["source", "sink"])
+@pytest.mark.parametrize("option_key", ["sas_token", "client_secret"])
+@pytest.mark.parametrize(
+    "address",
+    [
+        "https://other.blob.core.windows.net",
+        "https://child.teamstore.blob.core.windows.net",
+        "https://teamstore.blob.core.windows.net:444",
+        "https://user@teamstore.blob.core.windows.net",
+        "https://teamstore.blob.core.windows.net/path",
+        _NO_ADDRESS,
+    ],
+)
+def test_blob_secret_wiring_refuses_other_addresses_before_value_lookup(component_type: str, option_key: str, address: object) -> None:
+    state = _blob_state(component_type, option_key, address)
+    resolver = _NoValueLookup()
+
+    with pytest.raises(SecretSiteAdmissionDiverged):
+        admit_frozen_secret_sites(
+            authored=state,
+            lowered=state,
+            operator_profile_references=(),
+            secret_service=resolver,
+            user_id="user",
+            secret_wiring_policy=_blob_policy(component_type, option_key),
+        )
+
+    admission = admit_secret_sites(
+        authored=state,
+        lowered=state,
+        operator_profile_references=(),
+        inventory_names=frozenset({BLOB_KEY}),
+        secret_wiring_policy=_blob_policy(component_type, option_key),
+    )
+    (denial,) = admission.unauthorized
+    step = "source" if component_type == "source" else "out"
+    assert f"step '{step}'" in denial.denial
+    assert "option 'account_url'" in denial.denial
+    assert "teamstore.blob.core.windows.net" not in denial.denial
+
+
+@pytest.mark.parametrize("option_key", ["sas_token", "client_secret"])
+def test_blob_request_uses_the_address_admitted_by_wiring(option_key: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    sent: list[Any] = []
+
+    class Recorder(RequestsTransport):
+        def send(self, request: Any, **_kwargs: Any) -> Any:
+            sent.append(request)
+            raise _RequestObserved
+
+    class Principal:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        def get_token(self, *_scopes: str, **_kwargs: Any) -> AccessToken:
+            return AccessToken("test-access-token", 4102444800)
+
+    real_client = azure.storage.blob.BlobServiceClient
+    monkeypatch.setattr(
+        azure.storage.blob,
+        "BlobServiceClient",
+        lambda url, credential=None, **kwargs: real_client(url, credential=credential, transport=Recorder(), **kwargs),
+    )
+    monkeypatch.setattr(azure.identity, "ClientSecretCredential", Principal)
+
+    def dispatch_if_admitted(address: str) -> None:
+        state = _blob_state("source", option_key, address)
+        admission = admit_secret_sites(
+            authored=state,
+            lowered=state,
+            operator_profile_references=(),
+            inventory_names=frozenset({BLOB_KEY}),
+            secret_wiring_policy=_blob_policy("source", option_key),
+        )
+        if admission.refused:
+            return
+        options: dict[str, object] = {
+            "account_url": address,
+            "container": "data",
+            "blob_path": "in.csv",
+            "format": "csv",
+            "schema": {"mode": "observed"},
+            "on_validation_failure": "discard",
+            option_key: "sv=test&sig=test" if option_key == "sas_token" else "test-client-secret",
+        }
+        if option_key == "client_secret":
+            options.update(tenant_id="11111111-1111-1111-1111-111111111111", client_id="application")
+        client = AzureBlobSourceConfig.from_dict(options, plugin_name="azure_blob").get_auth_config().create_blob_service_client()
+        with pytest.raises(_RequestObserved):
+            client.get_blob_client("data", "in.csv").get_blob_properties()
+
+    dispatch_if_admitted("https://other.blob.core.windows.net")
+    assert sent == []
+    dispatch_if_admitted("https://teamstore.blob.core.windows.net")
+    assert len(sent) == 1
+    assert urlsplit(sent[0].url).hostname == "teamstore.blob.core.windows.net"
+
+
+@pytest.mark.parametrize("component_type", ["source", "sink"])
+@pytest.mark.parametrize(
+    ("policy", "refused"),
+    [
+        pytest.param(SecretWiringPolicy(rules=()), True, id="no-rule"),
+        pytest.param(_blob_identity_policy("source", "https://other.blob.core.windows.net"), True, id="other-address"),
+        pytest.param(_blob_identity_policy("source", "https://teamstore.blob.core.windows.net"), False, id="admitted"),
+    ],
+)
+def test_blob_managed_identity_address_requires_an_operator_rule(component_type: str, policy: SecretWiringPolicy, refused: bool) -> None:
+    effective_policy = SecretWiringPolicy(rules=tuple(replace(rule, component_type=component_type) for rule in policy.rules))
+    state = _blob_identity_state(component_type, "https://teamstore.blob.core.windows.net")
+
+    admission = admit_secret_sites(
+        authored=state,
+        lowered=state,
+        operator_profile_references=(),
+        inventory_names=frozenset(),
+        secret_wiring_policy=effective_policy,
+    )
+
+    assert admission.refused is refused
+    if refused:
+        denial = admission.unauthorized[0].denial
+        assert "option 'use_managed_identity'" in denial
+        assert "secret_wiring_allowlist" in denial
+        assert "https://other.blob.core.windows.net" not in denial
 
 
 def test_a_dotted_key_is_never_admitted_as_the_nested_path_a_rule_names() -> None:

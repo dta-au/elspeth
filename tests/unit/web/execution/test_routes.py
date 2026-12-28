@@ -950,25 +950,27 @@ class TestExecuteEndpoint:
 
     @pytest.mark.asyncio
     async def test_execute_returns_428_with_structured_secret_guard(self, execution_fixture: ExecutionTestCustody) -> None:
-        from elspeth.web.execution.secret_guard import (
-            ExecutionSecretApprovalGuard,
-            ExecutionSecretApprovalRequired,
-            ExecutionSecretWiring,
-        )
+        from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec
+        from elspeth.web.execution.secret_guard import ExecutionSecretApprovalRequired, evaluate_execution_secret_guard
 
-        guard = ExecutionSecretApprovalGuard(
-            ack_token="secret-ack-token",
-            summary="Approve secret use before execution: secret 'OPENROUTER_API_KEY' is wired into transform 'classify' (llm) option 'api_key'.",
-            wirings=(
-                ExecutionSecretWiring(
-                    secret_name="OPENROUTER_API_KEY",
-                    component_id="classify",
-                    component_type="transform",
-                    plugin="llm",
-                    option_key="api_key",
-                ),
+        state = CompositionState(
+            source=SourceSpec(
+                plugin="azure_blob",
+                on_success="rows",
+                options={
+                    "account_url": "https://teamstore.blob.core.windows.net",
+                    "sas_token": {"secret_ref": "BLOB_KEY"},
+                },
+                on_validation_failure="discard",
             ),
+            nodes=(),
+            edges=(),
+            outputs=(),
+            metadata=PipelineMetadata(),
+            version=1,
         )
+        guard = evaluate_execution_secret_guard(state)
+        assert guard is not None
         svc = _execution_service()
         svc.execute = AsyncMock(spec=ExecutionService.execute, side_effect=ExecutionSecretApprovalRequired(guard))
         app = _create_test_app(execution_service=svc, execution_fixture=execution_fixture)
@@ -980,10 +982,11 @@ class TestExecuteEndpoint:
         detail = resp.json()["detail"]
         assert detail["error_type"] == "execution_secret_approval_required"
         _assert_ack_matches_openapi(app, resp.json())
-        assert detail["secret_guard"]["ack_token"] == "secret-ack-token"
-        assert detail["secret_guard"]["wirings"][0]["secret_name"] == "OPENROUTER_API_KEY"
-        assert detail["secret_guard"]["wirings"][0]["plugin"] == "llm"
-        assert detail["secret_guard"]["wirings"][0]["option_key"] == "api_key"
+        assert detail["secret_guard"]["ack_token"] == guard.ack_token
+        assert detail["secret_guard"]["wirings"][0]["secret_name"] == "BLOB_KEY"
+        assert detail["secret_guard"]["wirings"][0]["plugin"] == "azure_blob"
+        assert detail["secret_guard"]["wirings"][0]["option_key"] == "sas_token"
+        assert detail["secret_guard"]["wirings"][0]["address"] == "https://teamstore.blob.core.windows.net"
 
     @pytest.mark.asyncio
     async def test_execute_returns_422_with_structured_semantic_payload(self, execution_fixture: ExecutionTestCustody) -> None:

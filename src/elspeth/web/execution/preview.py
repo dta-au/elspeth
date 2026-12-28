@@ -180,13 +180,18 @@ def _classify_text_or_binary(head_bytes: bytes) -> tuple[bool, str]:
         return False, ""
 
 
-def _select_content_type(suffix: str) -> PreviewContentType:
+def _select_content_type(suffix: str, head_text: str) -> PreviewContentType:
     suffix = suffix.lower()
     if suffix in _CSV_EXTENSIONS:
         return "csv"
     if suffix in _JSONL_EXTENSIONS:
         return "jsonl"
     if suffix in _JSON_EXTENSIONS:
+        # The JSON sink can write one object per line regardless of the filename.
+        # A second object may be cut by the byte cap. A JSON array starts with '['.
+        first, _, rest = head_text.partition("\n")
+        if first.startswith("{") and first.rstrip().endswith("}") and rest.lstrip().startswith("{"):
+            return "jsonl"
         return "json"
     if suffix in _PLAIN_TEXT_EXTENSIONS:
         return "text"
@@ -263,7 +268,7 @@ def _build_artifact_preview_from_head(
             row_count_preview=None,
         )
 
-    content_type = _select_content_type(fs_path.suffix)
+    content_type = _select_content_type(fs_path.suffix, head_text)
 
     if content_type == "csv":
         delimiter = "\t" if fs_path.suffix.lower() == ".tsv" else ","

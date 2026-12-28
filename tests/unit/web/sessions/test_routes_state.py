@@ -4688,6 +4688,9 @@ class TestImportRebindsSharedFiles:
         )
         assert resp.status_code == 409
         assert resp.json()["detail"] == "Blob is not ready"
+        app.state.blob_service.get_blobs_sync.assert_called_once()
+        app.state.blob_service.get_blob.assert_awaited_once()
+        assert app.state.blob_service.get_blob.await_args.args == (pending.id,)
 
     @pytest.mark.asyncio
     async def test_import_blob_rows_binding_refuses_non_blob_rows_source(self, tmp_path: Path) -> None:

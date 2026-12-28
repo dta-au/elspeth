@@ -92,6 +92,20 @@ def test_auth_valid_variants(method, auth):
     assert PowerAutomateSourceConfig.model_validate(opts).auth.method == method
 
 
+@pytest.mark.parametrize("config,options", [(PowerAutomateSourceConfig, source_options), (PowerAutomateSinkConfig, sink_options)])
+@pytest.mark.parametrize(
+    "auth",
+    [
+        {"method": "managed_identity", "client_id": "client"},
+        {"method": "service_principal", "tenant_id": "tenant", "client_id": "client", "client_secret": "secret"},
+    ],
+)
+def test_command_line_identity_configuration_keeps_its_address(config, options, auth):
+    origin = "https://logic.azure.com"
+    admitted = config.model_validate(options(auth=auth, trigger_url=f"{origin}/trigger", allowed_origin=origin))
+    assert admitted.trigger_url == f"{origin}/trigger"
+
+
 @pytest.mark.parametrize(
     "auth",
     [

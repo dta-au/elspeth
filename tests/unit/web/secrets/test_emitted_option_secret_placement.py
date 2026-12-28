@@ -107,6 +107,9 @@ def _exact_rules(component_type: str, plugin: str, options: dict[str, Any]) -> S
                 component_type=cast(SecretWiringComponentType, component_type),
                 plugin=plugin,
                 option_key=site.field_path,
+                origin=cast(str, options["account_url"])
+                if plugin == "azure_blob" and site.field_path in ("sas_token", "client_secret")
+                else None,
             )
             for site in sites
         )
@@ -201,7 +204,13 @@ def test_composer_placement_refuses_secret_marker_inside_emitted_option(
 
 def test_credential_sibling_of_an_emitted_option_is_still_admitted() -> None:
     """Control: the same component keeps its real credential field."""
-    options = {"container": "c", "blob_path": "in.csv", "sas_token": _MARKER, "field_mapping": {"external": "internal"}}
+    options = {
+        "account_url": "https://placement.blob.core.windows.net",
+        "container": "c",
+        "blob_path": "in.csv",
+        "sas_token": _MARKER,
+        "field_mapping": {"external": "internal"},
+    }
 
     result = _validate("source", "azure_blob", options)
 
