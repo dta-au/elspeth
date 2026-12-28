@@ -51,6 +51,7 @@ from elspeth.web.composer.source_rebind_fit import (
     FileSample,
     JsonFormatMisfit,
     csv_rebind_fit,
+    first_line_is_a_json_value,
     json_format_misfit,
     json_rebind_fit,
 )
@@ -967,7 +968,10 @@ def _resolve_source_blob(
             else:
                 needed = "not_one_document" if config["format"] == "jsonl" else "one_document"
                 config["format"] = _type_implied_options(plugin, blob["mime_type"]).get("format")
-                keep = config.get("data_key") is None and json_format_misfit(JSONSourceConfig.from_dict(config), data) == needed
+                json_config = JSONSourceConfig.from_dict(config)
+                keep = json_config.data_key is None and json_format_misfit(json_config, data) == needed
+                if needed == "not_one_document":
+                    keep = keep and first_line_is_a_json_value(data, json_config.encoding)
             if not keep:
                 remaining = {k: v for k, v in merged_options.items() if k != file_layout}
                 defaults = _file_implied_options(plugin, mime_type=blob["mime_type"], filename=blob["filename"], caller_options=remaining)

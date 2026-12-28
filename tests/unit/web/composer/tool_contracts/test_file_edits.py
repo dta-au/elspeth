@@ -1003,6 +1003,13 @@ def test_rebind(blob_env: Any, kind: str) -> None:
         pytest.param("format", True, b'{"rows":[{"id":3}]}', "data_key", id="one-line-object"),
         pytest.param("format", True, b"[]", "default", id="empty-list"),
         pytest.param("format", True, b'[\n{"id":3}\n{"id":4}\n]', "would lose rows", id="damaged"),
+        pytest.param(
+            "format",
+            True,
+            b'[{"id":3},\n{"id":4}\n{"id":5},\n{"id":6}]',
+            "If it is meant to be one document",
+            id="damaged-beside-the-bracket",
+        ),
         pytest.param("delimiter", True, b"id,note\there,qty\n3,x,4\n", "default", id="tab-in-header"),
         pytest.param("delimiter", True, b"id,qty\t\n3,4\n5,6\n", "default", id="trailing-tab"),
         pytest.param("delimiter", True, b"id\tqty\n3\n", "default", id="tab-only-in-header"),

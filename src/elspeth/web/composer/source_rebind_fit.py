@@ -253,6 +253,15 @@ def _json_document(content: bytes, codec: str) -> tuple[object, str, int]:
     return None if fault else value, fault, len(text)
 
 
+def first_line_is_a_json_value(content: bytes, encoding: str) -> bool:
+    """Whether the first line that is not blank is one whole JSON value, as every line of JSON Lines is."""
+    try:
+        with io.TextIOWrapper(io.BytesIO(content), encoding=decoding_codec(encoding, content), errors=BYTE_ESCAPE_ERRORS) as text:
+            return next((_json_value(line.strip()) is not None for line in text if line.strip()), False)
+    except (LookupError, UnicodeError):
+        return False
+
+
 def json_format_misfit(config: JSONSourceConfig, content: bytes) -> JsonFormatMisfit | DamagedDocument | None:
     """What the whole file is, when the JSON format its source will use reads no row of it, or only a part.
 

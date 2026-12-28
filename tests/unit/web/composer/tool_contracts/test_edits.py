@@ -260,7 +260,7 @@ async def test_source_edge_to_step_reports_unchanged_route(live: Any, tmp_path: 
     assert result.success and result.validation.is_valid
     assert result.updated_state.sources == state.sources
     assert result.updated_state.edges[0].to_node == "prep"
-    notice = "Source 'orders' still sends rows to 'archive'. Use set_source to change on_success."
+    notice = "Source 'orders' still sends rows to 'archive'. Only its on_success setting changes that."
     assert result.approval_notes == (notice,)
     assert result.to_dict()["post_call_hints"][0]["text"] == notice
     monkeypatch.setattr(routes, "create_catalog_service", lambda: live[1]._full)

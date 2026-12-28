@@ -2091,7 +2091,7 @@ def _execute_upsert_edge(
     if old_edge and from_node == old_edge.from_node and from_node in state.sources and to_kind not in (None, "output"):
         route = new_state.sources[from_node].on_success
         if old_edge.to_node == route and any(output.name == route for output in state.outputs):
-            note = f"Source {from_node!r} still sends rows to {route!r}. Use set_source to change on_success."
+            note = f"Source {from_node!r} still sends rows to {route!r}. Only its on_success setting changes that."
             return replace(result, post_call_hints=(ComposerHint(note),), approval_notes=(note,))
     return result
 
