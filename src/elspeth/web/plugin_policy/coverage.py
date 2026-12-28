@@ -59,6 +59,13 @@ class _ProtectedFields:
 
 
 @dataclass(frozen=True, slots=True)
+class _OutputFieldState:
+    protected: frozenset[str]
+    carriers: frozenset[str]
+    exposed: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
 class ControlCoverageFinding:
     """One uncovered required-control site, with enough detail to explain it.
 
@@ -107,6 +114,7 @@ class ControlCoverageFinding:
     ]
     uncovered_stream: str | None = None
     protected_fields: tuple[str, ...] = ()
+    copied_fields: tuple[str, ...] = ()
     scanned_fields: tuple[str, ...] = ()
     direct_queue_sources: tuple[tuple[str, str], ...] = ()
     open_way: bool = False
@@ -411,7 +419,7 @@ def control_coverage_findings(
             if not source_has_capability(source, PluginCapability.LLM):
                 continue
             protected_fields = _llm_source_output_fields(source)
-            uncovered_fields: set[str] = set()
+            uncovered_fields: dict[str, bool] = {}
             success_stream = _valid_source_stream(source.on_success)
             success_covered = (
                 protected_fields is not None
@@ -421,7 +429,7 @@ def control_coverage_findings(
                     graph,
                     sink_streams=sink_streams,
                     visited=frozenset(),
-                    field_state=(protected_fields, protected_fields, False),
+                    field_states=tuple(_OutputFieldState(*(frozenset({field}),) * 2) for field in protected_fields),
                     uncovered_fields=uncovered_fields,
                 )
             )
@@ -441,6 +449,7 @@ def control_coverage_findings(
                     ),
                     uncovered_stream=validation_failure_destination if validation_failure_only else None,
                     protected_fields=tuple(sorted(uncovered_fields)),
+                    copied_fields=tuple(sorted(field for field, copied in uncovered_fields.items() if copied)),
                 )
             )
     for node in state.nodes:
@@ -475,7 +484,7 @@ def control_coverage_findings(
                 )
         else:
             protected_fields = _llm_output_fields(node)
-            uncovered_fields = set()
+            uncovered_fields = {}
             outputs = _node_output_streams(node, graph.joins - sink_streams)
             # Same predicate as before, evaluated per stream instead of through
             # a short-circuiting all(): ``covered`` is still "every authored
@@ -491,7 +500,7 @@ def control_coverage_findings(
                     graph,
                     sink_streams=sink_streams,
                     visited=frozenset({node.id}),
-                    field_state=(protected_fields, protected_fields, False),
+                    field_states=tuple(_OutputFieldState(*(frozenset({field}),) * 2) for field in protected_fields),
                     uncovered_fields=uncovered_fields,
                 )
             )
@@ -515,6 +524,7 @@ def control_coverage_findings(
                         reason=("output_error_route_not_post_dominated" if names_error_route else "output_not_post_dominated"),
                         uncovered_stream=error_route if names_error_route else None,
                         protected_fields=tuple(sorted(uncovered_fields)),
+                        copied_fields=tuple(sorted(field for field, copied in uncovered_fields.items() if copied)),
                     )
                 )
     return tuple(findings)
@@ -757,7 +767,7 @@ def _translate_protected_fields_through_mapper(
     node: NodeSpec,
     protected_fields: frozenset[str],
     *,
-    direction: Literal["upstream", "downstream"],
+    direction: Literal["upstream", "downstream"] = "downstream",
     allow_dropped: bool = False,
 ) -> frozenset[str] | None:
     """Translate protected field names across an exact field-mapper node.
@@ -867,11 +877,9 @@ def _deterministic_written_fields(node: NodeSpec) -> frozenset[str] | None:
     return frozenset(targets)
 
 
-def _output_field_state_after(
-    node: NodeSpec, state: tuple[frozenset[str], frozenset[str], bool]
-) -> tuple[frozenset[str], frozenset[str], bool] | None:
-    protected, current, rewritten = state
-    carriers = set(current)
+def _output_field_state_after(node: NodeSpec, state: _OutputFieldState) -> _OutputFieldState | None:
+    carriers = set(state.carriers)
+    exposed = set(state.exposed)
     if node.plugin == "value_transform":
         operations = node.options.get("operations")
         if not isinstance(operations, Sequence) or isinstance(operations, (str, bytes)):
@@ -883,17 +891,25 @@ def _output_field_state_after(
                 case _:
                     return None
             try:
-                carries = ExpressionParser(expression).value_may_carry_field(frozenset(carriers))
+                parser = ExpressionParser(expression)
+                carries = parser.value_may_carry_field(frozenset(carriers))
+                carries_exposed = parser.value_may_carry_field(frozenset(exposed))
             except (ExpressionSyntaxError, ExpressionSecurityError):
                 return None
+            if target in state.protected:
+                exposed.update(carriers - state.protected)
+            if carries_exposed and target not in state.protected:
+                exposed.add(target)
+            else:
+                exposed.discard(target)
             carriers.add(target) if carries else carriers.discard(target)
-            rewritten = rewritten or target in protected
     elif node.plugin == "truncate":
-        fields = node.options.get("fields")
+        fields = node.options.get("fields", {})
         if not isinstance(fields, Mapping) or not all(isinstance(field, str) and field.strip() for field in fields):
             return None
-        rewritten = rewritten or not protected.isdisjoint(fields)
-    return protected, frozenset(carriers), rewritten
+        if not state.protected.isdisjoint(fields):
+            exposed.update(carriers - state.protected)
+    return _OutputFieldState(state.protected, frozenset(carriers), frozenset(exposed))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1011,8 +1027,8 @@ def _stream_proves_output_control(
     *,
     sink_streams: frozenset[str],
     visited: frozenset[str],
-    field_state: tuple[frozenset[str], frozenset[str], bool],
-    uncovered_fields: set[str],
+    field_states: tuple[_OutputFieldState, ...],
+    uncovered_fields: dict[str, bool],
 ) -> bool:
     if stream in sink_streams:
         return False
@@ -1025,7 +1041,7 @@ def _stream_proves_output_control(
             graph,
             sink_streams=sink_streams,
             visited=visited,
-            field_state=field_state,
+            field_states=field_states,
             uncovered_fields=uncovered_fields,
         )
         for consumer in consumers
@@ -1038,13 +1054,13 @@ def _consumer_proves_output_control(
     *,
     sink_streams: frozenset[str],
     visited: frozenset[str],
-    field_state: tuple[frozenset[str], frozenset[str], bool],
-    uncovered_fields: set[str],
+    field_states: tuple[_OutputFieldState, ...],
+    uncovered_fields: dict[str, bool],
 ) -> bool:
     if consumer.id in visited:
         return False
     visited = visited | {consumer.id}
-    required_fields = field_state[0] | field_state[1] if field_state[2] else field_state[0]
+    required_fields = frozenset().union(*(state.protected | state.exposed for state in field_states))
     if node_has_blocking_control(
         consumer,
         PluginCapability.CONTENT_SAFETY,
@@ -1053,14 +1069,19 @@ def _consumer_proves_output_control(
     ):
         return True
     if node_has_blocking_control(consumer, PluginCapability.CONTENT_SAFETY, ControlRole.OUTPUT):
-        uncovered_fields.update(required_fields - _declared_scan_scopes(consumer.options))
-    protected = _translate_protected_fields_through_mapper(consumer, field_state[0], direction="downstream")
-    carriers = _translate_protected_fields_through_mapper(consumer, field_state[1], direction="downstream", allow_dropped=True)
-    if protected is None or carriers is None:
-        return False
-    next_state = _output_field_state_after(consumer, (protected, carriers, field_state[2]))
-    if next_state is None:
-        return False
+        all_exposed = frozenset().union(*(state.exposed for state in field_states))
+        for field in required_fields - _declared_scan_scopes(consumer.options):
+            uncovered_fields[field] = uncovered_fields.get(field, False) or field in all_exposed
+    mapped: list[_OutputFieldState] = []
+    for state in field_states:
+        protected = _translate_protected_fields_through_mapper(consumer, state.protected)
+        carriers = _translate_protected_fields_through_mapper(consumer, state.carriers, allow_dropped=True)
+        exposed = _translate_protected_fields_through_mapper(consumer, state.exposed, allow_dropped=True)
+        if protected is None or carriers is None or exposed is None:
+            return False
+        if (next_state := _output_field_state_after(consumer, _OutputFieldState(protected, carriers, exposed))) is None:
+            return False
+        mapped.append(next_state)
     outputs = _node_output_streams(consumer, graph.joins - sink_streams)
     return bool(outputs) and all(
         _gate_route_drops(consumer, stream, graph, sink_streams)
@@ -1069,7 +1090,7 @@ def _consumer_proves_output_control(
             graph,
             sink_streams=sink_streams,
             visited=visited,
-            field_state=next_state,
+            field_states=tuple(mapped),
             uncovered_fields=uncovered_fields,
         )
         for stream in outputs

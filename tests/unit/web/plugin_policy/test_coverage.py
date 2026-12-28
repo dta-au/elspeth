@@ -1177,9 +1177,44 @@ def test_content_safety_output_coverage_preserves_unmapped_fields() -> None:
             ("answer", "full_answer"),
             True,
         ),
+        (
+            [
+                {"target": "answer", "expression": "'short'"},
+                {"target": "later_copy", "expression": "row['answer']"},
+            ],
+            ("answer",),
+            True,
+        ),
+        (
+            [
+                {"target": "full_answer", "expression": "row['answer']"},
+                {"target": "answer", "expression": "'short'"},
+                {"target": "archive", "expression": "row['full_answer']"},
+            ],
+            ("answer", "full_answer"),
+            False,
+        ),
+        (
+            [
+                {"target": "full_answer", "expression": "row['answer']"},
+                {"target": "answer", "expression": "'short'"},
+                {"target": "full_answer", "expression": "len(row['full_answer'])"},
+            ],
+            ("answer",),
+            True,
+        ),
         ([{"target": "answer", "expression": "strip(row['answer'])"}], ("answer",), True),
     ],
-    ids=("copy", "scalar", "uncovered-copy", "covered-copy", "rewrite-in-place"),
+    ids=(
+        "copy",
+        "scalar",
+        "uncovered-copy",
+        "covered-copy",
+        "copy-after-write",
+        "copy-of-earlier-copy",
+        "earlier-copy-overwritten",
+        "rewrite-in-place",
+    ),
 )
 def test_content_safety_requires_copies_only_after_a_protected_field_write(
     operations: list[dict[str, str]], fields: tuple[str, ...], covered: bool
@@ -1193,6 +1228,35 @@ def test_content_safety_requires_copies_only_after_a_protected_field_write(
     assert (control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()) is covered
 
 
+def test_content_safety_keeps_multi_query_copies_separate() -> None:
+    state = _state(
+        _node(
+            "judge",
+            "llm",
+            "llm_in",
+            "rewrite_in",
+            options={
+                "required_input_fields": ["prompt"],
+                "response_field": "answer",
+                "queries": {"first": {"input_fields": {}}, "second": {"input_fields": {}}},
+            },
+        ),
+        _value_transform(
+            "rewrite",
+            "rewrite_in",
+            "safe_in",
+            [
+                {"target": "first_copy", "expression": "row['first_answer']"},
+                {"target": "second_copy", "expression": "row['second_answer']"},
+                {"target": "first_answer", "expression": "'short'"},
+            ],
+        ),
+        _safety("safety", "safe_in", "main", fields=("first_answer", "second_answer", "first_copy")),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
 @pytest.mark.parametrize(
     ("expression", "carries_text"),
     [
@@ -1202,7 +1266,8 @@ def test_content_safety_requires_copies_only_after_a_protected_field_write(
         ("len(row['answer'])", False),
         ("1 if row['answer'] else 2", False),
         ("row['answer'] if row['flag'] else 'fallback'", True),
-        ("row['answer'] and 'fallback'", True),
+        ("row['answer'] and 'fallback'", False),
+        ("'prefix' and row['answer']", True),
         ("lower(row['answer'])", True),
         ("row.get('answer')", True),
         ("[row['answer']]", True),
@@ -1310,6 +1375,16 @@ def test_content_safety_counts_truncate_as_a_protected_field_write() -> None:
     )
 
     assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+
+
+def test_content_safety_treats_truncate_without_fields_as_a_no_op() -> None:
+    state = _state(
+        _llm(on_success="write_in", response_field="answer"),
+        _node("write", "truncate", "write_in", "safe_in", options={"schema": {"mode": "observed"}}),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
 
 
 @pytest.mark.parametrize(

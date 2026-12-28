@@ -544,7 +544,14 @@ async def test_set_pipeline_refuses_an_uncovered_copy_before_start(tmp_path: Pat
         UUID(harness.session_id), trust_mode="auto_commit", density_default="high", actor="user:proposal-prevalidation-user"
     )
 
-    result = await _compose(harness, view, before, "set_pipeline", drafted, expect_refusal=True)
+    result, llm = await _compose_seen_by_model(harness, view, before, "set_pipeline", drafted)
+
+    # The stored copy shortens the text. The model has to receive the field name.
+    (tool_message,) = [m for m in llm.message_snapshots[1] if m["role"] == "tool" and m["tool_call_id"] == "call_control_admission"]
+    message = json.loads(tool_message["content"])["validation"]["errors"][0]["message"]
+    assert "full_summary" in message
+    assert "Use fields: 'all' there" in message
+    assert "Add each control" not in message
 
     await _assert_outcome(
         harness,

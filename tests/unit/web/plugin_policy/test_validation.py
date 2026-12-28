@@ -478,6 +478,28 @@ def test_non_error_route_coverage_keeps_the_general_message() -> None:
     assert message == "Node 'judge' is not covered by the required 'content_safety' output control."
 
 
+def test_output_scope_message_distinguishes_the_original_field_from_copies() -> None:
+    from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
+    from elspeth.web.plugin_policy.coverage import ControlCoverageFinding
+    from elspeth.web.plugin_policy.validation import _control_coverage_finding
+
+    shown = _control_coverage_finding(
+        ControlCoverageFinding(
+            component_id="judge",
+            component_type="transform",
+            capability=PluginCapability.CONTENT_SAFETY,
+            role=ControlRole.OUTPUT,
+            reason="output_not_post_dominated",
+            protected_fields=("answer", "full_answer"),
+            copied_fields=("full_answer",),
+        )
+    )
+
+    assert "does not scan [answer]" in shown.message
+    assert "Copies of a protected field count too; scan [full_answer] as well" in shown.message
+    assert "write the changed value" not in shown.message
+
+
 def test_input_role_coverage_keeps_the_general_message() -> None:
     message = _coverage_message("input_not_dominated", uncovered_stream=None, input_role=True)
 

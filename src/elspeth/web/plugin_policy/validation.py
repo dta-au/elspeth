@@ -466,9 +466,15 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
                 f"upstream control scans {_field_set(coverage.scanned_fields)}."
             )
         elif coverage.role is ControlRole.OUTPUT and coverage.protected_fields:
+            plain = tuple(field for field in coverage.protected_fields if field not in coverage.copied_fields)
+            copies = coverage.copied_fields
+            plain_text = f" The control does not scan {_field_set(plain)}." if plain else ""
+            copy_text = f" Copies of a protected field count too; scan {_field_set(copies)} as well." if copies else ""
+            alternative = "" if plain else ", or write the changed value into a new field"
             message += (
-                f" The control must also cover {_field_set(coverage.protected_fields)} because copies of a protected field count too. "
-                "Cover those fields (or use fields: 'all'), or write the changed value into a new field."
+                plain_text
+                + copy_text
+                + f" Use fields: 'all' there, or add the named fields if they still exist at the control{alternative}."
             )
     message += direct_queue_sources_text(coverage.direct_queue_sources)
     # A way past the control is a matter of wiring, whatever the fields say.

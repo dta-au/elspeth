@@ -1291,7 +1291,9 @@ class ExpressionParser:
         """
         return self._set_reaches_value(self._ast.body)
 
-    def value_may_carry_field(self, fields: frozenset[str], name: str = "row") -> bool:
+    def value_may_carry_field(self, fields: frozenset[str]) -> bool:
+        """Return whether the expression's result can carry text from ``fields``."""
+
         def access(key: ast.expr) -> bool:
             return key.value in fields if isinstance(key, ast.Constant) and isinstance(key.value, str) else bool(fields)
 
@@ -1300,18 +1302,14 @@ class ExpressionParser:
                 return False
             if isinstance(node, ast.IfExp):
                 return carries(node.body) or carries(node.orelse)
+            if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
+                return carries(node.values[-1])
             if isinstance(node, ast.Call):
-                if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-                    return access(node.args[0])
-                if isinstance(node.func, ast.Name) and node.func.id in _ALWAYS_NUMERIC_BUILTINS | _ALWAYS_BOOLEAN_BUILTINS:
-                    return False
-                return bool(node.args) and carries(node.args[0])
+                if isinstance(node.func, ast.Name):
+                    return node.func.id not in _ALWAYS_NUMERIC_BUILTINS | _ALWAYS_BOOLEAN_BUILTINS and carries(node.args[0])
+                return access(node.args[0])
             if isinstance(node, ast.Subscript):
-                if isinstance(node.value, ast.Name) and node.value.id == name:
-                    return access(node.slice)
-                return carries(node.value)
-            if isinstance(node, ast.Name) and node.id == name:
-                return bool(fields)
+                return access(node.slice) if isinstance(node.value, ast.Name) and node.value.id == "row" else carries(node.value)
             return any(carries(child) for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr))
 
         return carries(self._ast.body)
