@@ -128,6 +128,23 @@ def test_quarantine_and_good_rows_use_existing_columns(tmp_path: Path, custom: b
         assert [row["Extra"] for row in rows] == ["keep", "", "", "", ""]
 
 
+def test_sparse_after_encoding_refusal_keeps_named_rows(tmp_path: Path) -> None:
+    settings = _quarantine_settings(tmp_path)
+    config = yaml.safe_load(settings.read_text())
+    config["sinks"]["aux"]["options"]["encoding"] = "ascii"
+    config["sinks"]["out"]["on_write_failure"] = "discard"
+    settings.write_text(yaml.safe_dump(config, sort_keys=False))
+    rows = [
+        {"id": "bad", "dest": "aux", "name": "café"},
+        {"id": 5, "dest": "aux"},
+        {"id": 2, "dest": "aux", "name": "good2"},
+        {"id": 3, "dest": "aux", "name": "good3"},
+    ]
+    (tmp_path / "in.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    _run(settings, expected=1)
+    assert (tmp_path / "aux.csv").read_text(encoding="ascii") == "dest,id,name\naux,5,\naux,2,good2\naux,3,good3\n"
+
+
 def test_two_outputs_share_a_new_file(tmp_path: Path) -> None:
     _run(_quarantine_settings(tmp_path, shared=True), expected=1)
     assert [(row["id"], row["name"], row["__diverted_from"]) for row in _rows(tmp_path)] == [
@@ -191,7 +208,7 @@ def test_identity_mappings_preserve_fallback_names(tmp_path: Path) -> None:
     ]
 
 
-@pytest.mark.parametrize("command", ["run", "validate"])
+@pytest.mark.parametrize("command", ["run", "validate", "resume", "join"])
 def test_collision_names_output_and_column_before_start(tmp_path: Path, command: str) -> None:
     settings = _settings(
         tmp_path,
@@ -201,11 +218,23 @@ def test_collision_names_output_and_column_before_start(tmp_path: Path, command:
         order=("aux", "out"),
         aux_options="headers: {id: x__fallback, name: Name, dest: x}",
     )
-    result = runner.invoke(app, [command, "--settings", str(settings), *(["--execute"] if command == "run" else [])])
+    args = [command, "--settings", str(settings)]
+    if command in {"resume", "join"}:
+        args.append("a" * 32)
+    if command in {"run", "resume"}:
+        args.append("--execute")
+    result = runner.invoke(app, args)
     assert result.exit_code == 1
     assert all(part in result.output for part in ("aux", "id", "x__fallback", "reserved")), result.output
     assert not (tmp_path / "aux.csv").exists()
     assert not (tmp_path / "audit.db").exists()
+    if command in {"run", "validate"}:
+        assert "Change headers['id']" in result.output
+        config = yaml.safe_load(settings.read_text())
+        config["sinks"]["aux"]["options"]["headers"]["id"] = "ID"
+        settings.write_text(yaml.safe_dump(config, sort_keys=False))
+        corrected = runner.invoke(app, args)
+        assert corrected.exit_code == 0, corrected.output
 
 
 @pytest.mark.parametrize("shared", [False, True], ids=["own", "shared"])

@@ -42,6 +42,21 @@ if TYPE_CHECKING:
     from elspeth.plugins.infrastructure.power_automate_nonlive import PowerAutomateNonliveConstruction
 
 
+class OutputConfigError(PluginConfigError):
+    """A plugin settings error attributed to the output that supplied the options."""
+
+    def __init__(self, output_name: str, error: PluginConfigError) -> None:
+        super().__init__(
+            f"Output {output_name!r}: {error}",
+            cause=error.cause,
+            plugin_class=error.plugin_class,
+            plugin_name=error.plugin_name,
+            component_type=error.component_type,
+            field=error.field,
+        )
+        self.output_name = output_name
+
+
 class PluginPlacementError(ValueError):
     """A configured plugin cannot be used at the authored pipeline position."""
 
@@ -335,7 +350,7 @@ def instantiate_plugins_from_config(
                 except PluginConfigError as exc:
                     if sink_config.plugin != "csv":
                         raise
-                    raise PluginPlacementError(f"Output {sink_name!r}: {exc}", component_id=sink_name, component_type="sink") from exc
+                    raise OutputConfigError(sink_name, exc) from exc
             sinks[sink_name] = sink
             sinks[sink_name]._on_write_failure = sink_config.on_write_failure
             resolved_mode = (
@@ -595,7 +610,7 @@ def validate_sink_effect_eligibility_from_raw_config(
             except PluginConfigError as exc:
                 if plugin_name != "csv":
                     raise
-                raise PluginPlacementError(f"Output {sink_name!r}: {exc}", component_id=sink_name, component_type="sink") from exc
+                raise OutputConfigError(sink_name, exc) from exc
             if mode is not None and type(mode) is not ResolvedSinkEffectMode:
                 raise TypeError("Sink _resolve_sink_effect_mode must return ResolvedSinkEffectMode or None")
         validate_sink_effect_type_capability(

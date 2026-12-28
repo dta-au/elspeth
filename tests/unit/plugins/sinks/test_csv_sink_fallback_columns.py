@@ -151,6 +151,52 @@ def test_first_direct_row_after_fallback_sets_flexible_extras(tmp_path: Path, mo
     assert [row["other"] for row in file.rows()] == ["x", "", "", "", ""]
 
 
+@pytest.mark.parametrize("schema", [_OBSERVED, _FLEXIBLE], ids=["observed", "flexible"])
+@pytest.mark.parametrize("fallback", [None, "other", "extra"])
+@pytest.mark.parametrize("custom", [False, True])
+def test_sparse_after_encoding_refusal(tmp_path: Path, schema: dict[str, Any], fallback: str | None, custom: bool) -> None:
+    headers = {"id": "ID", "name": "Name", "extra": "Extra"} if custom else None
+    file = _File(tmp_path / "out.csv", mode="append", schema=schema, encoding="ascii", headers=headers)
+    sparse = {"id": "2", "name": "b"}
+    assert file.write({"id": "1", "name": "a", "extra": "é"}, sparse) == [0]
+    if fallback:
+        assert file.write(_fallback(id="9", **{fallback: "from fallback"})) == []
+    before = file.path.read_bytes()
+    refused = file.write({"id": "3", "name": "c", "extra": "kept"}, {"id": "4", "name": "d"})
+    assert refused == ([0] if fallback == "extra" else [])
+    assert file.path.read_bytes().startswith(before)
+    expected = [("2", "")]
+    if fallback:
+        expected.append(("9", "from fallback" if fallback == "extra" else ""))
+    if fallback != "extra":
+        expected.append(("3", "kept"))
+    expected.append(("4", ""))
+    assert [(row["ID" if custom else "id"], row["Extra" if custom else "extra"]) for row in file.rows()] == expected
+
+
+def test_later_fallback_carries_the_last_unresolved_column(tmp_path: Path) -> None:
+    file = _File(tmp_path / "out.csv", mode="append", encoding="ascii")
+    assert file.write({"id": "1", "extra": "é"}, {"id": "2"}) == [0]
+    assert file.write(_fallback(id="3", other="first")) == []
+    assert file.write(_fallback(id="4", extra="later")) == []
+    assert file.write({"id": "5", "extra": "refused"}, {"id": "6"}) == [0]
+    assert [(row["id"], row["extra"]) for row in file.rows()] == [("2", ""), ("3", ""), ("4", "later"), ("6", "")]
+
+
+@pytest.mark.parametrize("header_exists", [False, True])
+def test_unmapped_first_direct_extra(tmp_path: Path, header_exists: bool) -> None:
+    file = _File(tmp_path / "out.csv", mode="append", schema=_FLEXIBLE, headers={"id": "ID", "name": "Name"})
+    rows = [{"id": "2", "name": "b", "extra": "e"}, {"id": "3", "name": "c"}]
+    if not header_exists:
+        with pytest.raises(ValueError, match="no mapping for field 'extra'"):
+            file.write(*rows)
+        assert not file.path.exists()
+        return
+    assert file.write(_fallback(id="1", other="x")) == []
+    assert file.write(*rows) == [0]
+    assert [(row["ID"], row["Name"], row["other"]) for row in file.rows()] == [("1", "", "x"), ("3", "c", "")]
+
+
 @pytest.mark.parametrize("custom", [False, True])
 def test_a_real_field_ending_in_fallback_keeps_its_values(tmp_path: Path, custom: bool) -> None:
     headers = {"id": "x", "x__fallback": "Real"} if custom else None

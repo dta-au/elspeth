@@ -16,6 +16,7 @@ import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -26,6 +27,7 @@ from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.errors import AuditIntegrityError, SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.header_modes import HeaderMode
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
@@ -142,6 +144,25 @@ def _fallback_headers(display_map: dict[str, str]) -> dict[str, str]:
     """Only an unmapped field hidden by a display name needs a generated label."""
     hidden = {name: name + _FALLBACK_SUFFIX for name in display_map.values() if name not in display_map}
     return hidden | display_map
+
+
+def _without_fallback_fields(candidates: set[str], history: Iterator[SinkEffectMember]) -> set[str]:
+    """Stop once all candidates are accounted for. Proving absence in a mixed file can take the whole prefix."""
+    for member in history:
+        if member.primary_effect_id is None:
+            continue
+        candidates.difference_update(member.row)
+        if not candidates:
+            break
+        if len(candidates) == 1:
+            # For the last column use a key lookup instead of walking every
+            # field of every remaining fallback row.
+            (key,) = candidates
+            for later in history:
+                if later.primary_effect_id is not None and key in later.row:
+                    return set()
+            break
+    return candidates
 
 
 def _header_in_file(target: Path, *, encoding: str, delimiter: str) -> list[str]:
@@ -404,7 +425,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ae9533a36fa8586d"
+    source_file_hash: str | None = "sha256:0e7daeab43fcc785"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -579,8 +600,6 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
 
         # When display headers are configured, the file contains display names
         # Map expected fields to their display equivalents for comparison
-        from elspeth.contracts.header_modes import HeaderMode
-
         display_map = get_effective_display_headers(self)
         if display_map is not None:
             # Map normalized -> display for comparison against file headers
@@ -934,18 +953,21 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         display_map = get_effective_display_headers(self) or {}
         fallback_map = _fallback_headers(display_map)
         by_header = {header: field for field, header in fallback_map.items()}
+        first = None
         if preexisting and existing and self._schema_config.mode != "fixed":
             # This stream did not establish the header. Even an unmapped
             # column or one empty in every earlier record remains usable.
             labels = [header for header in existing if header]
             direct = [display_name_for(by_header, header) for header in labels]
         else:
-            # Fallback-only batches need no direct-row permissions. Don't
-            # walk an ever longer fallback prefix looking for a direct row.
-            first = None
+            # Fallback-only batches need no direct permissions or history scan.
             if any(member.primary_effect_id is None for member in emitted):
                 first = next(member for member in snapshot if member.primary_effect_id is None)
-            direct, labels = self._get_field_names_and_display(dict(first.row) if first is not None else {})
+            row = dict(first.row) if first is not None else {}
+            if existing and self._schema_config.mode == "flexible" and self._headers_mode is HeaderMode.CUSTOM:
+                # Leave unmapped extras to the per-row check against direct_fields.
+                row = {key: value for key, value in row.items() if key in display_map}
+            direct, labels = self._get_field_names_and_display(row)
 
         # Resolve known keys forwards. A literal x__fallback is a real key,
         # never an instruction to strip a suffix from a header.
@@ -973,7 +995,18 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         keys = tuple(fields[header] if header in fields else display_name_for(by_header, header) for header in ordered)
         if len(set(keys)) != len(positions | fields.keys()):
             raise ValueError("Existing CSV header maps multiple columns to the same field. Choose a new output file.")
-        return _Columns(keys, ordered, frozenset(direct))
+        allowed = frozenset(direct)
+        if first is not None and existing and self._schema_config.mode != "fixed":
+            # The row that set the header can fail encoding, leaving a sparse
+            # first accepted row. Keep its missing columns unless an accepted
+            # fallback carried them. Every fallback carries all three markers.
+            undecided = set(keys[: len(existing)]) - allowed
+            if undecided and all(field in keys for field in FALLBACK_ROW_FIELDS):
+                # Only earlier members are known to have been accepted.
+                undecided = _without_fallback_fields(undecided, islice(snapshot, len(snapshot) - len(emitted)))
+            if undecided:
+                allowed = allowed.union(undecided)
+        return _Columns(keys, ordered, allowed)
 
     def _get_field_names_and_display(self, row: dict[str, Any]) -> tuple[list[str], list[str]]:
         """Get data field names and display names for CSV output.
@@ -1013,8 +1046,6 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         display_map = get_effective_display_headers(self)
         if display_map is None:
             return data_fields, data_fields
-
-        from elspeth.contracts.header_modes import HeaderMode
 
         if self._headers_mode == HeaderMode.CUSTOM:
             for field in data_fields:
