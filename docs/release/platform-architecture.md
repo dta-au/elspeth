@@ -147,8 +147,8 @@ twice.
 - Authentication supports local accounts, OpenID Connect (including AWS
   Cognito), Microsoft Entra ID, Google Workspace (restricted to one hosted
   domain), and VANguard (the Australian Government's identity exchange).
-- Shareable review links use signed capability tokens and read-only inspect
-  views.
+- Version 3 review links use signed grants for inspection or import. The
+  inspection view is read-only.
 
 These choices do not remove the need for agency-specific assessment. They make
 the system's behaviour inspectable enough for that assessment to begin.

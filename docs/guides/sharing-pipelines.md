@@ -73,18 +73,14 @@ if the operator lowers it. It cannot extend the recorded expiry. The signer's
 signature. Operators may lower or raise this to match their review cadence;
 values must be `> 0`.
 
-New snapshots and frozen files live under `<web payload store base>/shares` on
-the deployment's payload volume. Nothing in the web application deletes them after
-the link expires (`payload_store_retention_days` does not apply). Identical
-share bytes are stored once. Reclamation is tracked in
-[#356](https://github.com/dta-au/elspeth/issues/356). Payload purge is not
-available in this release.
+Review snapshots and frozen files live under `<web payload store base>/shares`.
+See [payload storage and capacity](../runbooks/database-maintenance.md#payload-retention).
 
 ## First-deploy operator action
 
 Since 0.8.1, shareable-review state is part of the broader web session
 database contract. The 0.8.21 candidate expects `SESSION_SCHEMA_EPOCH=85`
-and `SQLITE_SCHEMA_EPOCH=56`. Confirm both against the deployed service's
+and `SQLITE_SCHEMA_EPOCH=57`. Confirm both against the deployed service's
 live schema constants before a fresh installation.
 
 Sessions epoch 85 records the version of the credential check as 3 and stores
@@ -94,16 +90,13 @@ by each post-call hint and omits hints from source and sink inventories.
 Epoch 82 records shared pipeline
 imports, their files and publication attempts. It retains the Composer tool
 effect receipts from epoch 80 and the private replay indexes from epoch 81.
-ELSPETH refuses Sessions stores from earlier releases and epoch-80,
-epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds. Preserve
-those stores and their compatible applications. Provision a new epoch-85
-Sessions store.
-There is no migration. Preserve epoch-51 to epoch-55 Landscape stores with
-their original payload stores and compatible applications. Use a separate
-epoch-56 Landscape target and a new, empty payload directory for the candidate.
-Old share links stop working at upgrade and library entries do not carry
-over. Export pipelines you need before upgrading and issue new links from
-the new deployment.
+Finish imports and export pipelines with the original application.
+Preserve its stores together. Provision a fresh epoch-85 Sessions store,
+epoch-57 Landscape database and empty payload directory, including when
+upgrading from epoch 56 or an earlier epoch-85 Sessions build. The
+`shared_imports` layout changed. There is no migration.
+Only version 3 review links work. Discard older links, share again from
+the new deployment and republish any library entries you need.
 Drain and isolate old and new workers. They must never share these stores.
 Compatibility keys do not automatically evict old replicas.
 
@@ -204,7 +197,7 @@ The backend:
    Its ID identifies this share grant.
 6. **Stores the snapshot and files** in the dedicated `shares` directory
    and commits the active grant in Landscape with all its dependencies.
-7. **Signs the link** for that grant ID, generation, namespace, permission,
+7. **Signs a version 3 link** for that grant ID, namespace, permission,
    snapshot digest and expiry. The token also identifies the originating
    session, composition state and owner.
 8. Returns `{token, share_url, expires_at, payload_digest}` to the UI.
@@ -225,9 +218,9 @@ link and the owner must share again.
 
 `GET /api/sessions/{session_id}/shareable-link` mints a fresh token for
 the current composition state's existing mark-time snapshot. It checks the
-event against the active grant and reads the snapshot under a temporary
-pin. A fresh nonce distinguishes each token. The original grant and expiry
-stay fixed. A lower deployment maximum can shorten the new link's lifetime.
+event against the active grant and verifies the snapshot. A fresh nonce
+distinguishes each token. The original grant and expiry stay fixed.
+A lower deployment maximum can shorten the new link's lifetime.
 Re-minting creates no new completion event or snapshot and leaves the
 mark-time readiness results unchanged.
 
@@ -257,10 +250,10 @@ hash route `#/shared/{token}` and makes a backend call to
    Any tampering, signature mismatch, malformed envelope, or expired
    `expires_at` returns 401 with a generic "invalid or expired" message
    (the failure mode is deliberately not disclosed).
-3. **Checks the active grant** and holds a temporary read pin while it
-   reads and presents the snapshot. A closed grant returns 401. A missing
-   local snapshot returns 404. The server uses only the grant's dedicated
-   store, even if the same bytes exist in the run payload directory.
+3. **Checks the active grant** before and after reading the snapshot.
+   A closed grant returns 401. A missing local snapshot returns 404.
+   The server uses only the grant's dedicated store, even if the same
+   bytes exist in the run payload directory.
 4. **Returns the frozen snapshot** including the mark-time readiness
    panel, as a redacted public projection of what the owner saw. All
    six readiness rows are present, but the `secrets` row's `detail` is
@@ -287,7 +280,7 @@ backend:
    expired), the import opt-in (403 for a view-only link), the snapshot and
    every frozen file (404 "ask the sender for a fresh link" if one is gone).
 2. **Prepares a private copy** in Sessions and records its acceptance in
-   Landscape while the grant and read pin are valid. The recipient now has
+   Landscape while the grant and link are valid. The recipient now has
    an independent copy. The new session stays hidden until publication.
 3. **Copies each frozen file** into it as an ordinary upload, under the
    recipient's storage quotas (413 when over quota).
@@ -358,12 +351,11 @@ a fresh link."
 2. The owner performs **Save for review** again by clicking **Share inspect
    link**. Resolve any validation, completion or readiness blockers first.
    This records a new mark-time audit event and stores a new snapshot;
-   re-minting alone cannot restore a deleted blob.
+   re-minting alone cannot restore a missing file.
 3. The owner sends the new URL to the reviewer.
 
-The new snapshot describes the current composition and newly computed
-readiness, not a recovery of the deleted historical snapshot. Send the URL
-returned by this new mark; the audit trail records both mark events.
+The new snapshot shows the current composition and readiness. The audit
+trail records both events.
 
 ### The sessions database is lost
 

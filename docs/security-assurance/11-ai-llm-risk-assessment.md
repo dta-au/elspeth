@@ -309,9 +309,9 @@ can be physically deleted [EV-519]. See
 
 | Store or copy | Product behaviour | Deployment decision |
 |---|---|---|
-| Payload-store prompts, responses and retrieved content | Operators can purge eligible payloads on enrolled local deployments (default cutoff 90 days). Landscape hashes and metadata remain. Protected bytes can remain stored | Payload storage capacity, exceptions and records authority |
+| Payload-store prompts, responses and retrieved content | [Stored payload files](../runbooks/database-maintenance.md#payload-retention) cannot currently be removed | Payload storage capacity, exceptions and records authority |
 | Composer session and transcript | Rows are immutable while the session exists. Durable-history sessions are soft-archived; sessions without durable history can be physically deleted | Session/archive schedule, authorised readers and request handling |
-| Landscape metadata and hashes | Audit metadata and hashes remain after payload purge | Retention, export and disposal authority |
+| Landscape metadata and hashes | Audit metadata and hashes remain if a file is missing | Retention, export and disposal authority |
 | Application logs and telemetry | Content depends on configured logging and telemetry granularity | Retention, access and redaction |
 | Provider, search, safety and tracing copies | Governed by the selected external service and contract | Provider retention, deletion, training/reuse and legal decision |
 | Backups and exports | Deployment-managed copies can outlive the live store | Backup/export retention and deletion propagation |

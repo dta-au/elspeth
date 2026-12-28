@@ -225,7 +225,9 @@ new built-in plugins.
 
 ### Source
 
-**Purpose:** Load data into the pipeline. Exactly one source per run.
+**Purpose:** Load data into the pipeline. A pipeline has one or more named sources.
+A [preparation run](../../examples/prepare_payloads.py) that registers files
+for a later CLI run processes no rows.
 
 **Data Flow:** Produces rows on its own schedule.
 

@@ -104,17 +104,10 @@ This is not optional. This is not best-effort. This is the reason ELSPETH exists
 
 ### 1.4 Payload Retention
 
-**Promise:** Hashes survive payload deletion.
+**Promise:** A missing file leaves its recorded hash available.
 
-[Manual purge](../runbooks/database-maintenance.md#payload-retention) requires
-an enrolled local deployment. Marking a run prevents resume, copying payloads
-for replay or verification, and restarting its audit export. Other holders
-can still protect the same bytes.
-When a payload is no longer in the payload store:
-- Metadata remains (who, what, when)
-- Hashes remain (integrity verification)
-- `explain()` reports "payload no longer available"
-- Audit trail integrity preserved
+Row and call readers report `missing` when a referenced file is absent.
+Replay requires the original content. See [payload storage and capacity](../runbooks/database-maintenance.md#payload-retention).
 
 ---
 
@@ -202,12 +195,13 @@ When a row forks to parallel paths:
 
 ### 4.1 Call Recording
 
-**Promise:** External calls are fully recorded.
+**Promise:** Landscape records call evidence. A missing file, a hash-only
+record and a call with no recorded response have distinct states.
 
 | Recorded | Details |
 |----------|---------|
-| Request | Full payload, hash, timestamp |
-| Response | Full payload, hash, timestamp |
+| Request | Request hash and a reference when the body is stored |
+| Response | Response hash when recorded and a reference when the body is stored |
 | Latency | Provider time in milliseconds, null when unmeasured |
 | Limiter wait | Time acquiring capacity in milliseconds, null when unmeasured |
 | Status | HTTP status code or error type |
