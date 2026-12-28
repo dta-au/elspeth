@@ -11962,8 +11962,8 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_ledger/runtime.py",
             "RunPayloadStore",
-            # Preparation checks files separately. Registration uses the current worker's fenced settlement.
-            "88b3d624008cfd948a2b762e3fc02adb66b32811b8d8a952d9b6d96f3e29ef9e",
+            # Preparation checks files separately. Registration and the event of a failed read use the current worker's fenced settlement.
+            "4dd670814ef454b3505e0a776cfa40a98c1865ddfd2958fe1ae9950008d2b3d1",
         ),
         (
             "src/elspeth/core/payload_ledger/runtime.py",
