@@ -1428,12 +1428,14 @@ describe("App composer recovery panel", () => {
     ).toBeInTheDocument();
   });
 
-  it("applies and discards recovery locally without compose retries", async () => {
+  it("restores an unfinished version through the server and discards a later recovery without compose retries", async () => {
     const user = userEvent.setup();
     const recovered = makeState(3);
     const original = makeState(1);
     vi.mocked(api.fetchMessages).mockResolvedValue([]);
-    vi.mocked(api.fetchCompositionState).mockResolvedValue(recovered);
+    const restored = makeState(4);
+    vi.mocked(api.fetchCompositionState).mockResolvedValue(original);
+    vi.spyOn(api, "revertToVersion").mockResolvedValue(restored);
     vi.mocked(api.fetchCompositionProposals).mockResolvedValue([]);
     vi.spyOn(api, "sendMessage").mockRejectedValue({
       status: 500,
@@ -1455,18 +1457,21 @@ describe("App composer recovery panel", () => {
     render(<App />);
     await user.click(screen.getByRole("button", { name: "Send compose" }));
     await screen.findByRole("dialog", { name: "Recover partial composer draft" });
-    await user.click(screen.getByRole("button", { name: "Apply partial draft" }));
+    expect(useSessionStore.getState().compositionState).toEqual(original);
+    await user.click(screen.getByRole("button", { name: "Restore version 3" }));
 
-    expect(useSessionStore.getState().compositionState).toEqual(recovered);
+    expect(api.revertToVersion).toHaveBeenCalledExactlyOnceWith(original.session_id, recovered.id, expect.any(String), original.id);
+    await waitFor(() => expect(useSessionStore.getState().compositionState).toEqual(restored));
     expect(api.sendMessage).toHaveBeenCalledTimes(1);
     expect(api.recompose).not.toHaveBeenCalled();
     expect(api.fetchMessages).toHaveBeenCalled();
 
+    vi.mocked(api.fetchCompositionState).mockResolvedValue(restored);
     vi.mocked(api.sendMessage).mockRejectedValueOnce({
       status: 500,
       detail: "compose failed again",
       error_type: "composer_plugin_crash",
-      partial_state: makeState(4),
+      partial_state: makeState(5),
       failed_turn: {
         ...recoveryProducerFixtures.recovery[1],
         tool_calls_attempted: 1,
@@ -1478,7 +1483,8 @@ describe("App composer recovery panel", () => {
     await screen.findByRole("dialog", { name: "Recover partial composer draft" });
     await user.click(screen.getByRole("button", { name: "Discard recovery" }));
 
-    expect(useSessionStore.getState().compositionState).toEqual(makeState(4));
+    expect(useSessionStore.getState().compositionState).toEqual(restored);
+    expect(api.revertToVersion).toHaveBeenCalledTimes(1);
     expect(api.sendMessage).toHaveBeenCalledTimes(2);
     expect(api.recompose).not.toHaveBeenCalled();
     expect(api.fetchMessages).toHaveBeenCalled();

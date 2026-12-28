@@ -877,19 +877,14 @@ class InterpretationSurfacing:
         missing_or_unresolvable: dict[tuple[str, str, InterpretationKind], None] = {}
         for site in sites:
             site_key = (site.component_id, site.user_term, site.kind)
-            if site_key not in pending_sites:
+            # A published card stays pending until the reply commits.
+            # Check every term still owed on this draft, without asking
+            # the model to reinstate a removed or settled term.
+            if site_key not in pending_sites or (
+                site.kind is InterpretationKind.VAGUE_TERM
+                and _resolvable_vague_term_count(state, node_id=site.component_id, term=site.user_term) != 1
+            ):
                 missing_or_unresolvable[site_key] = None
-        for event in events:
-            if event.kind is not InterpretationKind.VAGUE_TERM or event.affected_node_id is None or event.user_term is None:
-                continue
-            event_site_key = (event.affected_node_id, event.user_term.strip(), event.kind)
-            wiring_count = _resolvable_vague_term_count(
-                state,
-                node_id=event_site_key[0],
-                term=event_site_key[1],
-            )
-            if wiring_count != 1:
-                missing_or_unresolvable[event_site_key] = None
         return tuple(missing_or_unresolvable)
 
     async def _auto_surface_prompt_template_reviews(

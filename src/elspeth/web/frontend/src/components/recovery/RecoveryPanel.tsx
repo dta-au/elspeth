@@ -5,6 +5,7 @@ import { useShowAdvanced } from "@/stores/preferencesStore";
 import { RecoveryDiff } from "./RecoveryDiff";
 import { RecoveryTranscript } from "./RecoveryTranscript";
 import type { CompositionState, ComposerRecoveryError } from "@/types/api";
+import { unfinishedVersionMessage } from "@/types/recovery";
 
 interface ApplyRecoveredStateOptions {
   confirmed?: boolean;
@@ -19,7 +20,7 @@ interface RecoveryPanelProps {
   activeSessionId: string | null;
   currentState: CompositionState | null;
   recoveryError: ComposerRecoveryError | null;
-  onApply: (options?: ApplyRecoveredStateOptions) => ApplyRecoveredStateResult;
+  onApply: (options?: ApplyRecoveredStateOptions) => ApplyRecoveredStateResult | Promise<ApplyRecoveredStateResult>;
   onDiscard: () => void;
 }
 
@@ -44,6 +45,8 @@ export function RecoveryPanel({
 }: RecoveryPanelProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
   const [needsConfirmation, setNeedsConfirmation] = useState(false);
+  const [restoring, setRestoring] = useState(false);
+  const [restoreFailed, setRestoreFailed] = useState(false);
   const [showTranscriptControls, setShowTranscriptControls] = useState(false);
   const showAdvanced = useShowAdvanced();
   const draftWasSaved = recoveryError !== null &&
@@ -62,15 +65,16 @@ export function RecoveryPanel({
   const reason = reasonLabel(recoveryError.error_type);
   const failedTurn = recoveryError.failed_turn;
 
-  function requestApply() {
-    const result = onApply();
-    setNeedsConfirmation(result.needsConfirmation);
-  }
-
-  function confirmApply() {
-    const result = onApply({ confirmed: true });
-    if (result.applied) {
-      setNeedsConfirmation(false);
+  async function restore(confirmed = false) {
+    if (restoring) return;
+    setRestoring(true);
+    setRestoreFailed(false);
+    try {
+      const result = confirmed ? await onApply({ confirmed: true }) : await onApply();
+      setNeedsConfirmation(result.needsConfirmation);
+      setRestoreFailed(!result.applied && !result.needsConfirmation);
+    } finally {
+      setRestoring(false);
     }
   }
 
@@ -96,7 +100,7 @@ export function RecoveryPanel({
           // handler sees every Escape press.
           if (event.key === "Escape") {
             event.preventDefault();
-            onDiscard();
+            if (!restoring) onDiscard();
             return;
           }
           if (event.key === "Enter" && event.target === event.currentTarget) {
@@ -107,6 +111,7 @@ export function RecoveryPanel({
         <header className="recovery-panel-header">
           <div>
             <h2 id="recovery-panel-title">Recover partial composer draft</h2>
+            {draftWasSaved && <p>{unfinishedVersionMessage(recoveryError.partial_state.version)}</p>}
             <p>{recoveryError.detail}</p>
           </div>
           {/* The "Recovery reason:" context is a visually-hidden prefix —
@@ -118,7 +123,7 @@ export function RecoveryPanel({
           </span>
         </header>
 
-        <section className="recovery-panel-evidence" aria-label="Recovery evidence">
+        {failedTurn && <section className="recovery-panel-evidence" aria-label="Recovery evidence">
           <span>
             {countLabel(
               failedTurn.tool_calls_attempted,
@@ -133,7 +138,8 @@ export function RecoveryPanel({
               "tool responses persisted",
             )}
           </span>
-        </section>
+        </section>}
+        {restoreFailed && <p role="alert">Restore could not be confirmed. Reload the session to check the current version.</p>}
 
         {!draftWasSaved && (
           <p role="alert">
@@ -158,7 +164,8 @@ export function RecoveryPanel({
               <Button
                 variant="danger"
                 type="button"
-                onClick={confirmApply}
+                disabled={restoring}
+                onClick={() => void restore(true)}
               >
                 Apply anyway
               </Button>
@@ -174,7 +181,7 @@ export function RecoveryPanel({
           {/* Raw tool transcript is engineer-register (tool names, call ids,
               raw responses); RecoveryDiff + the two actions above/below are
               the audit-required summary and stay (elspeth-f1394307e3). */}
-          {showAdvanced && (
+          {showAdvanced && failedTurn && (
             <>
               <div className="recovery-panel-transcript-controls">
                 <Button
@@ -204,6 +211,7 @@ export function RecoveryPanel({
           <Button
             variant="danger"
             className="recovery-panel-discard"
+            disabled={restoring}
             type="button"
             onClick={onDiscard}
           >
@@ -214,9 +222,10 @@ export function RecoveryPanel({
               variant="primary"
               className="recovery-panel-apply"
               type="button"
-              onClick={requestApply}
+              disabled={restoring}
+              onClick={() => void restore()}
             >
-              Apply partial draft
+              Restore version {recoveryError.partial_state.version}
             </Button>
           )}
         </footer>

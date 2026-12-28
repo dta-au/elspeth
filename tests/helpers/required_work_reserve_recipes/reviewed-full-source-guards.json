@@ -5,7 +5,7 @@
   },
   "src/elspeth/web/coordination/composer_operation_authority.py": {
     "protected_exports": [],
-    "sha256": "7af6bafcb8e9fad53f81e3deed11c8a2828c848e47c5450dc1d4254722caee35"
+    "sha256": "9fa3ffb8774f0dc41205ee6660b492b49011fd8101adc4e85c14e50d3d9cc40d"
   },
   "src/elspeth/web/coordination/lifecycle.py": {
     "protected_exports": [],
@@ -58,10 +58,10 @@
   },
   "src/elspeth/web/sessions/protocol.py": {
     "protected_exports": [],
-    "sha256": "3d83469a9d3a2adf4332d9d3491230a3c7a678840bbede870a9945600dbeac30"
+    "sha256": "2cf6f2cc418543ce42fd3c5b7bdaf44b994c48cca1c36502024d07c329d543ba"
   },
   "src/elspeth/web/sessions/service.py": {
     "protected_exports": [],
-    "sha256": "555366e433936aa84cf83f39a0b525ca6e5ff73fa1477b5523af773713180031"
+    "sha256": "800c86c115021d3e6c75261391a79022c91a868ed96084c0018d471c9772fce9"
   }
 }

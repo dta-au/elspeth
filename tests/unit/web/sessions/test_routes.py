@@ -32,7 +32,7 @@ from elspeth.contracts.composer_audit import (
     ComposerToolInvocation,
     ComposerToolStatus,
 )
-from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_progress import ComposerProgressEvent
@@ -234,6 +234,13 @@ def _async_return(value: Any):
         return value
 
     return _return_value
+
+
+async def _first_turn_partial(service: SessionServiceImpl, session_id: uuid.UUID) -> CompositionStateRecord:
+    """A failed first turn leaves one recoverable version and no current pipeline."""
+    [partial] = await service.get_state_versions(session_id)
+    assert await service.get_current_state(session_id) is None
+    return partial
 
 
 def _recompose_request(service: SessionServiceImpl, session_id: str | uuid.UUID) -> dict[str, object]:
@@ -2476,6 +2483,13 @@ async def test_cancel_after_pipeline_commit_still_surfaces_durable_review_eviden
     if automatic:
         composer.compose.assert_awaited_once()
     events = await service.list_interpretation_events(session_id, status="pending")
+    if durable_stop:
+        # Cancellation keeps review evidence with the unfinished draft, but
+        # does not offer its review to the user or publish the draft.
+        assert events == []
+        assert await service.get_current_state(session_id) is None
+        events = await service.list_interpretation_events(session_id, status="all")
+        assert [event.choice for event in events] == [InterpretationChoice.SUPERSEDED]
     assert len(events) == 1
     assert events[0].kind is InterpretationKind.LLM_PROMPT_TEMPLATE
     assert events[0].composition_state_id == persisted.row.committed_state_id
@@ -8209,8 +8223,8 @@ class TestRecomposeConvergencePartialState:
         persisted_id, persisted_version = _read_persisted_state_identity(service, session_id)
         assert detail["partial_state"]["id"] == persisted_id
         assert detail["partial_state"]["version"] == persisted_version
-        persisted = asyncio.run(service.get_current_state(uuid.UUID(session_id)))
-        assert persisted is not None
+        persisted = asyncio.run(_first_turn_partial(service, uuid.UUID(session_id)))
+        assert str(persisted.id) == detail["partial_state"]["id"]
         assert deep_thaw(persisted.composer_meta)["ingress"] == {
             "text_sha256": hashlib.sha256(submitted.encode("utf-8")).hexdigest(),
             "foreign_compartment_ids": ["foreign"],
@@ -8562,7 +8576,7 @@ class TestRecomposeConvergencePartialState:
         # DB copy: path must be preserved alongside blob_ref
         loop = asyncio.new_event_loop()
         db_record = loop.run_until_complete(
-            service.get_current_state(uuid.UUID(session_id)),
+            _first_turn_partial(service, uuid.UUID(session_id)),
         )
         loop.close()
 
@@ -9324,8 +9338,8 @@ class TestComposePluginCrashResponse:
         """P1 regression fix: when a plugin crashes AFTER one or more tool
         calls succeeded in the same request, the accumulated ``partial_state``
         MUST be persisted into ``composition_states`` before the 500 is
-        returned.  Without this, recompose restarts from the stale
-        pre-request state and silently reverts the LLM's successful mutations.
+        returned. The user can restore it from history while the next turn
+        starts from the pipeline they had before the fault.
 
         Symmetric with ``TestRecomposeConvergencePartialState`` for the
         convergence-error path.
@@ -9372,7 +9386,7 @@ class TestComposePluginCrashResponse:
         # The partial_state row MUST exist in composition_states now.
         loop = asyncio.new_event_loop()
         try:
-            persisted = loop.run_until_complete(service.get_current_state(uuid.UUID(session_id)))
+            persisted = loop.run_until_complete(_first_turn_partial(service, uuid.UUID(session_id)))
         finally:
             loop.close()
         assert persisted is not None, "partial_state must be persisted to composition_states on plugin crash"
@@ -9418,6 +9432,7 @@ class TestComposePluginCrashResponse:
         # A brand-new session with no successful mutations → no composition
         # state row should have been created by the crash path.
         assert persisted is None
+        assert asyncio.run(service.get_state_versions(uuid.UUID(session_id))) == []
 
     def test_compose_plugin_crash_log_has_no_traceback_fields(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
         """P2 regression fix: the plugin-crash structured log MUST NOT
@@ -10734,7 +10749,7 @@ def test_recompose_convergence_persists_runtime_invalid_partial_state(tmp_path) 
     assert recompose_resp.status_code == 422
     loop = asyncio.new_event_loop()
     try:
-        persisted = loop.run_until_complete(service.get_current_state(session_id))
+        persisted = loop.run_until_complete(_first_turn_partial(service, session_id))
     finally:
         loop.close()
     assert persisted is not None
@@ -10796,7 +10811,7 @@ def test_compose_plugin_crash_persists_runtime_invalid_partial_state(tmp_path) -
     assert response.json()["detail"]["error_type"] == "composer_plugin_error"
     loop = asyncio.new_event_loop()
     try:
-        persisted = loop.run_until_complete(service.get_current_state(session_id))
+        persisted = loop.run_until_complete(_first_turn_partial(service, session_id))
     finally:
         loop.close()
     assert persisted is not None
@@ -10891,7 +10906,7 @@ def test_compose_runtime_preflight_persists_partial_state(tmp_path) -> None:
 
     loop = asyncio.new_event_loop()
     try:
-        persisted = loop.run_until_complete(service.get_current_state(session_id))
+        persisted = loop.run_until_complete(_first_turn_partial(service, session_id))
     finally:
         loop.close()
     assert persisted is not None, (
@@ -11026,7 +11041,7 @@ def test_recompose_runtime_preflight_persists_partial_state(tmp_path) -> None:
 
     loop = asyncio.new_event_loop()
     try:
-        persisted = loop.run_until_complete(service.get_current_state(session_id))
+        persisted = loop.run_until_complete(_first_turn_partial(service, session_id))
     finally:
         loop.close()
     assert persisted is not None
@@ -11082,7 +11097,7 @@ def test_compose_cached_runtime_preflight_persists_partial_state(tmp_path) -> No
 
     loop = asyncio.new_event_loop()
     try:
-        persisted = loop.run_until_complete(service.get_current_state(session_id))
+        persisted = loop.run_until_complete(_first_turn_partial(service, session_id))
     finally:
         loop.close()
     assert persisted is not None, (
@@ -12183,8 +12198,8 @@ def test_handle_convergence_error_persists_convergence_persist_provenance(tmp_pa
     )
     assert response.status_code == 422
     assert response.json()["detail"]["partial_state"] is not None
-    current = asyncio.run(service.get_current_state(uuid.UUID(session_id)))
-    assert current is not None
+    partial_row = asyncio.run(_first_turn_partial(service, uuid.UUID(session_id)))
+    assert str(partial_row.id) == response.json()["detail"]["partial_state"]["id"]
 
     assert _read_persisted_provenance(service, session_id) == "convergence_persist"
 
@@ -12229,8 +12244,8 @@ def test_handle_plugin_crash_persists_plugin_crash_persist_provenance(tmp_path: 
     persisted_id, persisted_version = _read_persisted_state_identity(service, session_id)
     assert detail["partial_state"]["id"] == persisted_id
     assert detail["partial_state"]["version"] == persisted_version
-    current = asyncio.run(service.get_current_state(uuid.UUID(session_id)))
-    assert current is not None
+    partial_row = asyncio.run(_first_turn_partial(service, uuid.UUID(session_id)))
+    assert str(partial_row.id) == persisted_id
     assert _read_persisted_provenance(service, session_id) == "plugin_crash_persist"
 
 
@@ -12299,8 +12314,8 @@ def test_handle_runtime_preflight_failure_persists_preflight_persist_provenance(
     persisted_id, persisted_version = _read_persisted_state_identity(service, session_id)
     assert detail["partial_state"]["id"] == persisted_id
     assert detail["partial_state"]["version"] == persisted_version
-    current = asyncio.run(service.get_current_state(uuid.UUID(session_id)))
-    assert current is not None
+    partial_row = asyncio.run(_first_turn_partial(service, uuid.UUID(session_id)))
+    assert str(partial_row.id) == persisted_id
     assert _read_persisted_provenance(service, session_id) == "preflight_persist"
 
 

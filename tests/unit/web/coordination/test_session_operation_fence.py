@@ -851,6 +851,7 @@ async def test_composer_completion_mutations_write_fixed_shapes_under_exact_blob
                 provenance="session_seed",
             )
         )
+        conn.execute(update(sessions_table).where(sessions_table.c.id == str(created.id)).values(current_state_id=str(state_id)))
     authority = service.session_operation_authority
     # Completion events are writes: COMPOSE authority (elspeth-bf52d495a2, option A).
     context = authority.acquire(
@@ -903,7 +904,8 @@ async def test_composer_completion_mutations_write_fixed_shapes_under_exact_blob
 
 
 @pytest.mark.asyncio
-async def test_composer_completion_mutations_enforce_kind_session_and_latest_state(service, engine) -> None:
+@pytest.mark.parametrize("has_published_state", [False, True])
+async def test_composer_completion_mutations_enforce_kind_session_and_latest_state(service, engine, has_published_state: bool) -> None:
     owned = await service.create_session("alice", "Owned completion", "local")
     foreign = await service.create_session("alice", "Foreign completion", "local")
     old_state_id = uuid4()
@@ -935,6 +937,8 @@ async def test_composer_completion_mutations_enforce_kind_session_and_latest_sta
                     provenance="session_seed",
                 )
             )
+        if has_published_state:
+            conn.execute(update(sessions_table).where(sessions_table.c.id == str(owned.id)).values(current_state_id=str(current_state_id)))
     authority = service.session_operation_authority
     # A shareable read admission is the wrong kind for a completion write.
     wrong_kind = authority.acquire(

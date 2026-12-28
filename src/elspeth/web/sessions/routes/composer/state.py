@@ -1462,7 +1462,7 @@ async def get_current_state(
     request: Request,
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
 ) -> CompositionStateResponse | None:
-    """Get the current (highest-version) composition state."""
+    """Get the published composition state."""
     session = await _verify_session_ownership(session_id, user, request)
     service = request.app.state.session_service
     catalog, _snapshot = _request_plugin_policy_context(request, user)
@@ -1528,7 +1528,9 @@ def _state_version_response(
             error_type=record.error_type,
         )
     response = _state_response(record, policy_catalog=policy_catalog, degrade_unbindable_custody=True)
-    return CompositionStateVersionResponse(**response.model_dump(), is_milestone=is_validation_milestone(record))
+    return CompositionStateVersionResponse(
+        **response.model_dump(), is_milestone=is_validation_milestone(record), is_unfinished=record.is_unfinished
+    )
 
 
 @router.get(
@@ -1541,12 +1543,13 @@ async def get_state_versions(
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    newest: bool = False,
 ) -> list[CompositionStateVersionResponse | UnavailableCompositionStateVersionResponse]:
     """Get composition state versions for a session."""
     session = await _verify_session_ownership(session_id, user, request)
     service: SessionServiceProtocol = request.app.state.session_service
     catalog, _snapshot = _request_plugin_policy_context(request, user)
-    versions = await service.get_state_history_page(session.id, limit=limit, offset=offset)
+    versions = await service.get_state_history_page(session.id, limit=limit, offset=offset, newest=newest)
     return [_state_version_response(v, policy_catalog=catalog) for v in versions]
 
 
@@ -1646,7 +1649,7 @@ async def revert_state(
     async with compose_lock:
         # Fence the version being left behind without requiring it to decode.
         expected_current = await service.get_composition_head(session.id)
-        if body.expected_current_state_id is not None and body.expected_current_state_id != expected_current.state_id:
+        if "expected_current_state_id" in body.model_fields_set and body.expected_current_state_id != expected_current.state_id:
             replay_only_reason = "The saved graph changed. Reload this session before reverting."
         elif body.state_id == "empty":
             if expected_current.state_id is None:
@@ -1670,8 +1673,6 @@ async def revert_state(
                 raise HTTPException(status_code=409, detail=str(exc)) from None
         if replay_only_reason is None:
             await service.refuse_unregistered_pending_decision_events(session.id)
-        if expected_current.state_id is None:
-            raise AuditIntegrityError("State revert session unexpectedly has no current checkpoint")
 
     reservation_error: BaseException | None = None
     try:
@@ -1716,7 +1717,7 @@ async def revert_state(
                     reserved.fence,
                     state_id=body.state_id,
                     expected_current_state_id=expected_current.state_id,
-                    expected_current_state_version=expected_current.version,
+                    expected_current_state_version=expected_current.version if expected_current.state_id is not None else None,
                     actor="composer_route",
                     response_hash_factory=lambda record: operation_receipt_response_hash(_state_response(record)),
                     session_operation_context=reserved.session_operation_context,

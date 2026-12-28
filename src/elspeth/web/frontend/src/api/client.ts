@@ -1270,8 +1270,8 @@ export async function fetchStateVersions(
   };
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const headVersion = await readHead();
-    const offset = Math.max(0, headVersion - limit);
-    const response = await authFetch(`/api/sessions/${sessionId}/state/versions?limit=${limit}&offset=${offset}`, {
+    // Unfinished history rows can be newer than the current head.
+    const response = await authFetch(`/api/sessions/${sessionId}/state/versions?newest=true&limit=${limit}`, {
       headers: authHeaders(),
     });
     const versions = decodeCompositionStateVersions(await parseResponse<unknown>(response));
@@ -1297,7 +1297,7 @@ export async function revertToVersion(
   sessionId: string,
   stateId: string,
   operationId: string,
-  expectedCurrentStateId?: string,
+  expectedCurrentStateId?: string | null,
 ): Promise<CompositionState> {
   const response = await authFetch(
     `/api/sessions/${sessionId}/state/revert`,

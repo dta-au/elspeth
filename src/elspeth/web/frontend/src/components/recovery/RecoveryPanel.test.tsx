@@ -56,6 +56,13 @@ function renderPanel(
   return { ...result, props };
 }
 
+it("offers a named unfinished version without requiring transcript evidence", async () => {
+  const { props } = renderPanel({ currentState: null, recoveryError: { ...makeRecoveryError(), failed_turn: null } });
+  expect(screen.getByRole("dialog")).toHaveTextContent("Your pipeline is unchanged. Unfinished version 3 is in the version history.");
+  await userEvent.setup().click(screen.getByRole("button", { name: "Restore version 3" }));
+  expect(props.onApply).toHaveBeenCalledOnce();
+});
+
 function Harness({
   onApply,
   onDiscard,
@@ -74,8 +81,8 @@ function Harness({
           activeSessionId="session-1"
           currentState={makeState(1)}
           recoveryError={makeRecoveryError()}
-          onApply={(options) => {
-            const result = onApply(options);
+          onApply={async (options) => {
+            const result = await onApply(options);
             if (result.applied) {
               setOpen(false);
             }
@@ -109,7 +116,7 @@ describe("RecoveryPanel", () => {
     expect(dialog.getByRole("alert")).toHaveTextContent(
       "The partial draft was not saved on the server. Discard recovery and retry the composer step.",
     );
-    expect(dialog.queryByRole("button", { name: "Apply partial draft" })).not.toBeInTheDocument();
+    expect(dialog.queryByRole("button", { name: /Restore version/ })).not.toBeInTheDocument();
     expect(dialog.queryByRole("button", { name: "Apply anyway" })).not.toBeInTheDocument();
     await waitFor(() => expect(dialog.getByRole("button", { name: "Discard recovery" })).toHaveFocus());
     await user.keyboard("{Enter}");
@@ -137,7 +144,7 @@ describe("RecoveryPanel", () => {
     expect(screen.getByText("1 tool response persisted")).toBeInTheDocument();
     expect(screen.getByText("Pipeline changes")).toBeInTheDocument();
     expect(screen.getByText("Tool transcript")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply partial draft" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore version 3" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Discard recovery" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "View raw transcript controls" })).toBeInTheDocument();
   });
@@ -145,7 +152,7 @@ describe("RecoveryPanel", () => {
   it("omits the raw transcript and its controls with the flag off; keeps the diff and both actions (elspeth-f1394307e3)", () => {
     const { container } = renderPanel();
     expect(screen.getByText("Pipeline changes")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply partial draft" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Restore version 3" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Discard recovery" })).toBeInTheDocument();
     expect(screen.queryByText("Tool transcript")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "View raw transcript controls" })).not.toBeInTheDocument();
@@ -187,7 +194,7 @@ describe("RecoveryPanel", () => {
       .mockReturnValueOnce({ applied: true, needsConfirmation: false });
     renderPanel({ onApply });
 
-    await user.click(screen.getByRole("button", { name: "Apply partial draft" }));
+    await user.click(screen.getByRole("button", { name: "Restore version 3" }));
     expect(screen.getByRole("alert")).toHaveTextContent(
       "The current pipeline changed after this failed turn started.",
     );
@@ -224,7 +231,7 @@ describe("RecoveryPanel", () => {
     renderPanel();
 
     await waitFor(() =>
-      expect(screen.getByRole("button", { name: "Apply partial draft" })).toHaveFocus(),
+      expect(screen.getByRole("button", { name: "Restore version 3" })).toHaveFocus(),
     );
   });
 
@@ -248,7 +255,7 @@ describe("RecoveryPanel", () => {
     const applyReturn = screen.getByRole("button", { name: "Return target" });
     applyReturn.focus();
     await user.click(applyReturn);
-    await user.click(screen.getByRole("button", { name: "Apply partial draft" }));
+    await user.click(screen.getByRole("button", { name: "Restore version 3" }));
     await waitFor(() => expect(applyReturn).toHaveFocus());
     applyRender.unmount();
 
@@ -260,7 +267,7 @@ describe("RecoveryPanel", () => {
     const confirmReturn = screen.getByRole("button", { name: "Return target" });
     confirmReturn.focus();
     await user.click(confirmReturn);
-    await user.click(screen.getByRole("button", { name: "Apply partial draft" }));
+    await user.click(screen.getByRole("button", { name: "Restore version 3" }));
     await user.click(screen.getByRole("button", { name: "Apply anyway" }));
     await waitFor(() => expect(confirmReturn).toHaveFocus());
     confirmRender.unmount();
@@ -270,7 +277,7 @@ describe("RecoveryPanel", () => {
     const cancelReturn = screen.getByRole("button", { name: "Return target" });
     cancelReturn.focus();
     await user.click(cancelReturn);
-    await user.click(screen.getByRole("button", { name: "Apply partial draft" }));
+    await user.click(screen.getByRole("button", { name: "Restore version 3" }));
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Discard recovery" }));

@@ -1,5 +1,7 @@
 import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { useSessionStore } from "@/stores/sessionStore";
 import type { ComposerOperationFailureNotice } from "@/types/composerOperations";
 import { ComposerOperationOutcomeNotice } from "./ComposerOperationOutcomeNotice";
 
@@ -9,7 +11,10 @@ const outcome: ComposerOperationFailureNotice = {
   diagnostic_id: "33333333-3333-4333-8333-333333333333", request_id: "request-reference",
   saved_revisions: { attribution: "unavailable", count: null, latest_state_id: null, latest_version: null },
 };
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  useSessionStore.setState(useSessionStore.getInitialState(), true);
+});
 describe("operation outcome notice", () => {
   it("shows uncertainty and the canonical support diagnostic without inventing settlement time", () => {
     const { container } = render(<ComposerOperationOutcomeNotice outcome={outcome} />);
@@ -21,8 +26,26 @@ describe("operation outcome notice", () => {
   it("shows actual operation revision facts and timestamp without claiming request satisfaction", () => {
     const settled_at = "2026-10-14T08:00:00Z";
     render(<ComposerOperationOutcomeNotice outcome={{ ...outcome, settled_at, saved_revisions: { attribution: "fenced", count: 2, latest_state_id: outcome.operation_id, latest_version: 7 } }} />);
-    expect(screen.getByRole("note")).toHaveTextContent("saved 2 draft revisions, last saved version 7. Later changes may be newer");
+    expect(screen.getByRole("note")).toHaveTextContent("Your pipeline is unchanged.");
+    expect(screen.getByRole("note")).toHaveTextContent("saved 2 draft revisions");
+    expect(screen.getByRole("note")).toHaveTextContent("Unfinished version 7 is in the version history.");
+    expect(screen.getByRole("button", { name: "Restore version 7" })).toBeInTheDocument();
     expect(screen.getByRole("time")).toHaveAttribute("datetime", settled_at);
+  });
+  it("offers a stopped first turn's fenced version in one step", async () => {
+    const revertToVersion = vi.fn().mockResolvedValue(undefined);
+    useSessionStore.setState({ activeSessionId: outcome.session_id, compositionStateLoaded: true, revertToVersion });
+    render(<ComposerOperationOutcomeNotice outcome={{ ...outcome, failure_code: "request_cancelled",
+      saved_revisions: { attribution: "fenced", count: 1, latest_state_id: outcome.operation_id, latest_version: 1 } }} />);
+    await userEvent.click(screen.getByRole("button", { name: "Restore version 1" }));
+    expect(revertToVersion).toHaveBeenCalledExactlyOnceWith(outcome.operation_id, null);
+  });
+  it("does not promise or offer a version when nothing was saved", () => {
+    render(<ComposerOperationOutcomeNotice outcome={{ ...outcome,
+      saved_revisions: { attribution: "fenced", count: 0, latest_state_id: null, latest_version: null } }} />);
+    expect(screen.getByRole("note")).toHaveTextContent("Your pipeline is unchanged.");
+    expect(screen.getByRole("note")).not.toHaveTextContent(/saved|version history/i);
+    expect(screen.queryByRole("button")).toBeNull();
   });
   it("names a context budget refusal with the server's detail and offers no retry", () => {
     render(<ComposerOperationOutcomeNotice outcome={{ ...outcome, failure_code: "http_error", error_type: "context_budget_exceeded", diagnostic_id: null }} />);
