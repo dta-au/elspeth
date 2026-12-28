@@ -41,11 +41,23 @@ python -m scripts.staging.backup_vm_recovery \
   [--source-root <checkout>]
 ```
 
-Add `--execute` once the plan is right. What it does, in order:
+Run this on the Docker host with the deployed ELSPETH Python environment,
+including SQLAlchemy and psycopg. Use a private local temporary directory
+that Docker can bind-mount for the verification socket. The deployment
+uses a dedicated cluster with Sessions, Landscape and the empty `postgres`
+maintenance database. Include every application writer and keep other
+database clients and scheduled maintenance idle through capture.
+
+Add `--execute` once the plan is right. The tool takes these steps.
 
 1. Takes `<lock-file>` without waiting; if another backup holds it, it stops.
 2. Refuses to continue if any running container carries the judge-metadata
-   HMAC key in its environment.
+   HMAC key in its environment. Before archiving anything it measures free
+   space on a fresh Docker volume. The `logical_restore_space` event gives
+   available and required bytes per cluster. Allow twice the size of the
+   largest non-template database plus 128 MiB for a fresh cluster, indexes
+   and WAL. Restores run one at a time. This is a preflight estimate. Keep
+   that space available in addition to space for the recovery set.
 3. Records the running containers and their images, networks and volumes, saves the images
    and, with `--source-root`, archives the checkout and its `.git` directory.
    Each source archive is fingerprinted before and after; a change aborts.
@@ -53,8 +65,11 @@ Add `--execute` once the plan is right. What it does, in order:
    pending or running in the Sessions database on any `--postgres` cluster
    (`--drain-timeout-seconds` turns the wait into a failure after that long). It does not cancel work.
 5. Pauses the `--writer` containers, re-reads the activity counts and aborts if
-   the counts changed since the drain check, then takes a logical dump of
-   each non-template database, cluster globals and a physical base backup.
+   the counts changed since the drain check. It reads the WAL insert position
+   on every cluster, records exact table counts and foreign keys for each
+   non-template database, dumps the databases and cluster globals, then
+   reads every WAL position again. Any movement stops the capture. Only
+   then does it take physical base backups with their own checkpoints.
    It archives the other volumes mounted by running containers. It checks
    the counts again and aborts on a change in active work or in the totals
    for states, messages or blobs. Each writer is recorded before its pause
@@ -64,16 +79,25 @@ Add `--execute` once the plan is right. What it does, in order:
    before retrying. A failure on one writer does not stop the others. If any
    may still be paused, a `writers_still_paused` event and a stderr warning
    name them and give the exact `docker unpause` command to run.
-6. Lists the contents of each logical dump with `pg_restore --list`. For each physical
-   backup it adds the unpacked file sizes, each rounded up to 4 KiB. When the verification
+6. After resuming writers, starts a fresh cluster per dump using the source
+   image ID, an anonymous data volume and a private Unix socket with no
+   network access. It runs `pg_restore --list`, loads `globals.sql` with
+   `ON_ERROR_STOP` and restores the dump with `pg_restore --exit-on-error`.
+   It opens each restored store with ELSPETH's read-only schema and epoch
+   checks, verifies that the maintenance database is empty, and compares
+   every table count and validated foreign key definition to the source.
+   It removes the cluster and volume even on failure or interruption.
+   `logical_restore_passed` gives the dump, table and foreign key totals
+   and elapsed seconds after removal.
+7. For each physical backup it adds the unpacked file sizes, each rounded
+   up to 4 KiB. When the verification
    volume (the `--verification-mount` volume of `--verification-container`,
    default `/app/state`) has that much free space plus a 128 MiB reserve, it
    extracts a copy, runs `pg_verifybackup`, corrupts `PG_VERSION` and requires
    `pg_verifybackup` to reject it, restores it, verifies again, and removes the
-   copy. Otherwise that cluster is recorded as
-   `not_run_insufficient_local_space`: its archive's SHA-256 was read back,
-   but it was **not** natively verified.
-7. Exports each writer's filesystem (its writable layer), archives bind mounts
+   copy. A space shortage records `not_run_insufficient_local_space` and
+   blocks publication. Free space on that volume and repeat the capture.
+8. Exports each writer's filesystem (its writable layer), archives bind mounts
    and the selected `/etc` paths that exist, writes `RESTORE.txt` and `manifest.json`, and
    only then publishes `<prefix>/CURRENT.json`.
 
@@ -81,19 +105,44 @@ Every artifact is read back from the destination and its SHA-256 compared
 before it is recorded. A failed archive command leaves its exit code and
 stderr in `failed-command-*.json`. A failed logical dump check writes
 `verification-error-*.json`. After taking the lock, the tool attempts to
-record capture failures in `failure.json`.
+record capture failures in `failure.json`. A failed verification leaves
+the previous pointer in place. Check the named dump and step. If
+`restore_cleanup_failed` appears, check the named disposable container
+and remove it with `docker rm --force --volumes <disposable-container>`
+once Docker is available. Never target the source container.
+
+### Plan the maintenance window
+
+On a freshly initialised PostgreSQL 16.16 fixture with one writer, current
+Sessions and Landscape schemas and an empty maintenance database, the
+capture took 24.6 seconds. Writers were paused for 3.8 seconds. The three
+logical checks took 11.2 seconds combined after the writer resumed. The
+largest database was 11,287,575 bytes. Preflight required 156,792,878 bytes
+on Docker volume storage. The largest data directory measured immediately
+before removal was 43,124 KiB. These figures cover a small local rehearsal.
+Allow more time for real data, table scans, image saves and share readback.
+
+If the tool reports `WAL moved during logical capture`, confirm that
+writers resumed. Check for other clients and maintenance, wait for a quiet
+interval and repeat the entire capture. Leave the previous set pinned
+until a new one completes. PostgreSQL background work alone can cause a
+refusal. With no application writes, WAL moved in 8 of 60 ten-second
+windows over ten minutes on that fresh server. Each window included
+three logical dumps and globals. Longer dumps have more opportunity to
+overlap background work.
 
 ## Find the recovery set
 
 Read `<destination>/<prefix>/CURRENT.json`. Use it only when its `status` is
 `complete`. It names the immutable set (`prefix`), its `manifest` with SHA-256,
-and two lists:
+and the verification results.
 
-* `physical_verification_passed` -- clusters whose physical archive passed
-  `pg_verifybackup` and its corruption negative control;
-* `physical_verification_not_run` -- clusters whose physical archive was not
-  natively verified for lack of local space. Verify each on a host with room
-  (or rely on the logical dumps) before you depend on it.
+* `logical_restores_passed` lists the databases restored for each cluster.
+  Check them against the deployment inventory and the manifest's
+  `logical_verification` and `stable_wal_insert_lsn` entries.
+* `physical_verification_passed` lists every cluster. Each must pass
+  `pg_verifybackup` and its corruption negative control.
+  `physical_verification_not_run` must be empty.
 
 The manifest lists every artifact with its byte count and hash. `RESTORE.txt`
 gives the layout and the reconstruction order. Pin the immutable set; a
@@ -116,10 +165,12 @@ commit before resuming.
 Restore the saved images, networks, volume data, bind files and container
 configuration into the approved environment. Each physical archive holds a
 whole cluster and its recovery WAL; match it to its saved PostgreSQL image and
-ownership. Logical dumps and cluster globals are an alternative path. Test the
-restore before relying on them. `pg_restore --list` checks the table of
-contents only. This is the state of 0.8.21 and falls short of the promise that
-every logical dump is decoded and is a verified path.
+ownership. Every logical dump is decoded and restored before publication.
+To use this verified alternative, initialise a fresh cluster with a distinct
+bootstrap role, apply `globals.sql` once with `psql -X -v ON_ERROR_STOP=1`,
+then run `pg_restore --exit-on-error` for each dump into its own empty
+database. Restore the deployment's database ownership and access settings.
+Test the restored deployment before reopening access.
 
 The `filesystems/` archives preserve writable-layer hotfixes. Assess them
 together with the saved image and container configuration when rebuilding a

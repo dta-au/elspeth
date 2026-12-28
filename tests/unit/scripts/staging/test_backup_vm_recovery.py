@@ -69,6 +69,14 @@ class FakeHost:
     calls: list[tuple[str, ...]] = field(default_factory=list)
     activity_reads: int = 0
     corrupted: bool = False
+    restore_error: BaseException | None = None
+    wal: str = "0/1234"
+    restore_free: int = 10 * 1024**3
+    restored: list[str] = field(default_factory=list)
+    removed: list[str] = field(default_factory=list)
+    drift: str | None = None
+    launched: list[str] = field(default_factory=list)
+    fail_step: str | None = None
 
     def containers(self) -> list[dict[str, object]]:
         env = ["ELSPETH_JUDGE_METADATA_HMAC_KEY=x"] if self.hmac_in_env else None
@@ -131,9 +139,46 @@ class FakeHost:
             self.activity_reads += 1
             self.events.append(("activity", json.dumps(value, sort_keys=True)))
             return CommandResult(0, json.dumps(value).encode(), b"")
-        if args[:2] == ["docker", "exec"] and "pg_database" in args[-1]:
-            return CommandResult(0, b"elspeth_sessions\n", b"")
+        if args[:2] == ["docker", "exec"]:
+            if "pg_database_size" in args[-1]:
+                return CommandResult(0, b"12345678", b"")
+            if "pg_current_wal_insert_lsn()" in args[-1]:
+                return CommandResult(0, self.wal.encode(), b"")
+            if "pg_database" in args[-1]:
+                return CommandResult(0, b'["elspeth_sessions","postgres"]', b"")
+            if "pg_isready" in args[-1]:
+                return ok
+            if stdin and b"pg_get_constraintdef" in stdin:
+                restored = args[3] in self.launched
+                maintenance = len(self.launched) == 2 if restored else args[args.index("-d") + 1] == "postgres"
+                if maintenance:
+                    return CommandResult(0, b"[]\n", b"")
+                keys = [["public", "child", "parent_id_fkey", "FOREIGN KEY (id) REFERENCES public.parent(id)", True]]
+                if restored and self.drift == "keys":
+                    keys[0][3] = "FOREIGN KEY (id) REFERENCES public.another(id)"
+                count = 4 if restored and self.drift == "rows" else 5
+                return CommandResult(0, (json.dumps(keys) + "\n" + json.dumps(["public", "child", count, "p"]) + "\n").encode(), b"")
+        if args[:2] == ["docker", "create"]:
+            self.launched.append(args[args.index("--name") + 1])
+            if self.fail_step == "interrupt_create":
+                os.kill(os.getpid(), signal.SIGHUP)
+            return ok
+        if args[:2] == ["docker", "start"]:
+            assert args[-1] in self.launched
+            return ok
+        if args[:2] == ["docker", "rm"]:
+            assert "--volumes" in args and "--force" in args
+            if self.fail_step == "cleanup":
+                return CommandResult(1, b"", b"busy")
+            self.removed.append(args[-1])
+            return ok
         if args[:2] == ["docker", "run"]:
+            if "df" in args:
+                return CommandResult(
+                    0,
+                    f"Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/fs 1 1 {self.restore_free // 1024} 1% /\n".encode(),
+                    b"",
+                )
             self.events.append(("pg_verifybackup", args[-1]))
             accepted = not self.corrupted or self.verifier_accepts_corruption
             return ok if accepted else CommandResult(1, b"", b"checksum mismatch")
@@ -173,7 +218,27 @@ class FakeHost:
         consumed = b"".join(chunks)
         self.events.append(("feed", " ".join(self._strip(argv))[:40]))
         assert consumed
+        if ("--list" in argv and self.fail_step == "toc") or ("psql" in argv and self.fail_step == "globals"):
+            raise CommandFailed(argv, 3, b"private diagnostic")
+        if "pg_restore" in argv and "--exit-on-error" in argv:
+            self.restored.append(argv[argv.index("-i") + 1])
+            if self.fail_step == "last" and len(self.restored) == 2:
+                raise CommandFailed(argv, 3, b"private diagnostic")
+            if self.restore_error is not None:
+                raise self.restore_error
         return b""
+
+
+@pytest.fixture(autouse=True)
+def admitted(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    seen: list[str] = []
+
+    def check(socket_dir: Path, user: str, kind: str) -> None:
+        assert socket_dir.is_dir()
+        seen.append(kind)
+
+    monkeypatch.setattr(backup, "admit_restored_store", check)
+    return seen
 
 
 def make_capture(tmp_path: Path, host: FakeHost, **overrides: object) -> backup.RecoveryCapture:
@@ -196,6 +261,147 @@ def make_capture(tmp_path: Path, host: FakeHost, **overrides: object) -> backup.
 
 def index_of(events: list[tuple[str, str]], kind: str) -> int:
     return next(position for position, (event, _detail) in enumerate(events) if event == kind)
+
+
+def previous_pointer(root: Path) -> Path:
+    current = root / "destination" / "deployment" / "recovery" / "CURRENT.json"
+    current.parent.mkdir(parents=True)
+    current.write_bytes(b'{"prefix":"previous/"}')
+    return current
+
+
+def test_readable_toc_with_damaged_data_preserves_previous_set(tmp_path: Path) -> None:
+    current = previous_pointer(tmp_path)
+    host = FakeHost(restore_error=CommandFailed(["pg_restore"], 3, b"private COPY data"))
+    with pytest.raises(OperationFailed, match=r"elspeth_sessions.dump.*pg_restore"):
+        make_capture(tmp_path, host).run()
+    assert current.read_bytes() == b'{"prefix":"previous/"}'
+    assert host.removed == host.restored and len(host.restored) == 1
+    assert any("--list" in call for call in host.calls)
+    for path in current.parent.rglob("*.json"):
+        assert b"private COPY data" not in path.read_bytes()
+
+
+def test_equal_counts_update_between_dumps_refuses_publication(tmp_path: Path) -> None:
+    current = previous_pointer(tmp_path)
+    host = FakeHost()
+
+    def write_after_dump(command: str) -> None:
+        if "pg_dump " in command:
+            host.wal = "0/5678"
+
+    host.on_stream = write_after_dump
+    with pytest.raises(OperationFailed, match=r"db-a.*WAL"):
+        make_capture(tmp_path, host).run()
+    assert current.read_bytes() == b'{"prefix":"previous/"}'
+    assert not host.paused
+    assert not any("pg_basebackup" in call for call in host.calls)
+
+
+def test_restore_interruption_removes_disposable_database(tmp_path: Path) -> None:
+    current = previous_pointer(tmp_path)
+    host = FakeHost(restore_error=KeyboardInterrupt())
+    with pytest.raises(KeyboardInterrupt):
+        make_capture(tmp_path, host).run()
+    assert host.removed == host.restored and len(host.restored) == 1
+    assert current.read_bytes() == b'{"prefix":"previous/"}'
+    assert not host.paused
+
+
+def test_stop_during_create_is_delivered_after_cleanup_is_armed(tmp_path: Path) -> None:
+    current = previous_pointer(tmp_path)
+    host = FakeHost(fail_step="interrupt_create")
+    previous = signal.signal(signal.SIGHUP, backup._stop_requested)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="signal"):
+            make_capture(tmp_path, host).run()
+    finally:
+        signal.signal(signal.SIGHUP, previous)
+    assert len(host.launched) == 1 and host.removed == host.launched
+    assert current.read_bytes() == b'{"prefix":"previous/"}'
+
+
+@pytest.mark.parametrize(
+    ("failure", "dump", "step"),
+    [
+        ("toc", "elspeth_sessions", "pg_restore --list"),
+        ("globals", "elspeth_sessions", "globals.sql"),
+        ("last", "postgres", "pg_restore --exit-on-error"),
+        ("cleanup", "elspeth_sessions", "remove disposable"),
+    ],
+)
+def test_each_restore_step_blocks_publication(tmp_path: Path, failure: str, dump: str, step: str) -> None:
+    current = previous_pointer(tmp_path)
+    host = FakeHost(fail_step=failure)
+    with pytest.raises(OperationFailed, match=rf"{dump}\.dump.*{step}"):
+        make_capture(tmp_path, host).run()
+    assert current.read_bytes() == b'{"prefix":"previous/"}'
+    assert len(host.launched) == (2 if failure == "last" else 1)
+    if failure != "cleanup":
+        assert host.removed == host.launched
+    (error,) = current.parent.rglob("verification-error-*.json")
+    assert "private diagnostic" not in error.read_text()
+    assert step in json.loads(error.read_bytes())["step"]
+
+
+@pytest.mark.parametrize(
+    "bad", [b'[]\n["public","child",false,"p"]', b'[]\n["public","child",1,"u"]', b'[["public","child","fk","definition",false]]']
+)
+def test_inventory_refuses_invalid_counts_unlogged_tables_and_unvalidated_keys(bad: bytes) -> None:
+    with pytest.raises(OperationFailed):
+        backup.DatabaseInventory.parse(bad)
+
+
+def test_restore_disk_shortage_precedes_capture_and_pause(tmp_path: Path) -> None:
+    host = FakeHost(restore_free=1)
+    with pytest.raises(OperationFailed, match=r"restore.*bytes"):
+        make_capture(tmp_path, host).run()
+    assert not any(event in ("stream", "pause") for event, _ in host.events)
+
+
+@pytest.mark.parametrize(("drift", "reason"), [("rows", "row counts"), ("keys", "foreign keys")])
+def test_restored_inventory_must_match(tmp_path: Path, drift: str, reason: str) -> None:
+    current = previous_pointer(tmp_path)
+    host = FakeHost(drift=drift)
+    with pytest.raises(OperationFailed, match=f"elspeth_sessions.dump.*{reason}"):
+        make_capture(tmp_path, host).run()
+    assert current.read_bytes() == b'{"prefix":"previous/"}'
+    assert host.removed == host.launched
+
+
+def test_rejected_epoch_stops_publication(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def stale(socket_dir: Path, user: str, kind: str) -> None:
+        raise OperationFailed("incompatible epoch")
+
+    monkeypatch.setattr(backup, "admit_restored_store", stale)
+    current = previous_pointer(tmp_path)
+    host = FakeHost()
+    with pytest.raises(OperationFailed, match=r"elspeth_sessions.dump.*schema"):
+        make_capture(tmp_path, host).run()
+    assert current.read_bytes() == b'{"prefix":"previous/"}'
+    assert host.removed == host.launched
+
+
+def test_only_publish_after_isolated_restores_and_stable_wal(tmp_path: Path, admitted: list[str]) -> None:
+    host = FakeHost()
+    pointer = make_capture(tmp_path, host).run()
+    assert len(host.restored) == 2
+    assert len(set(host.restored)) == 2
+    assert POSTGRES not in host.restored
+    assert host.removed == host.restored
+    assert admitted == ["session", "maintenance"]
+    for name in host.restored:
+        create = next(call for call in host.calls if "create" in call and name in call)
+        assert "--network" in create
+        assert create[create.index("--network") + 1] == "none"
+        assert "image-db-a" in create and "--publish" not in create and "-p" not in create
+        assert create[create.index("--volume") + 1] == "/var/lib/postgresql/data"
+        assert any("pg_restore" in call and "--exit-on-error" in call and "-d" in call and name in call for call in host.calls)
+    assert pointer["logical_restores_passed"] == {POSTGRES: ["elspeth_sessions", "postgres"]}
+    wal = [i for i, call in enumerate(host.calls) if "pg_current_wal_insert_lsn()" in call[-1]]
+    dumps = [i for i, call in enumerate(host.calls) if "pg_dump" in call or "pg_dumpall" in call]
+    base = next(i for i, call in enumerate(host.calls) if "pg_basebackup" in call)
+    assert len(wal) == 2 and wal[0] < min(dumps) < max(dumps) < wal[1] < base
 
 
 def test_waits_for_drain_before_pausing_writers(tmp_path: Path) -> None:
@@ -290,13 +496,15 @@ def test_a_stop_signal_during_capture_unpauses_every_writer(tmp_path: Path) -> N
 
 def test_physical_verification_not_run_when_disk_is_short(tmp_path: Path) -> None:
     host = FakeHost(free_bytes=1024)
-    pointer = make_capture(tmp_path, host).run()
-
-    assert pointer["physical_verification_not_run"] == [POSTGRES]
-    assert pointer["physical_verification_passed"] == []
+    current = previous_pointer(tmp_path)
+    run = make_capture(tmp_path, host)
+    with pytest.raises(OperationFailed, match=r"physical.tar.gz.*space"):
+        run.run()
+    assert current.read_bytes() == b'{"prefix":"previous/"}'
+    assert run.report["physical_verification_not_run"] == [POSTGRES]
+    assert run.report["physical_verification_passed"] == []
     assert not any(event == "pg_verifybackup" for event, _detail in host.events)
-    manifest = json.loads((tmp_path / "destination" / "deployment" / "recovery" / "label" / "manifest.json").read_text())
-    assert manifest["physical_verification"][POSTGRES]["pg_verifybackup"] == "not_run_insufficient_local_space"
+    assert run.report["physical_verification"][POSTGRES]["pg_verifybackup"] == "not_run_insufficient_local_space"
 
 
 def test_physical_verification_passes_with_corruption_negative_control(tmp_path: Path) -> None:
