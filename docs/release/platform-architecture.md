@@ -133,17 +133,22 @@ interrupted, the web UI can show the transcript, redacted tool rows, and state
 diffs so the user can decide what to retain.
 
 The session store fences concurrent authoring mutations, preserves exact
-failure evidence, and commits proposals through auto-apply or explicit
-operator approval. Forks, stale responses, cancellation, and
+failure evidence, and keeps reviewed candidates separate from committed state
+until the operator accepts them. Forks, stale responses, cancellation, and
 retries converge on one stored result instead of silently applying a proposal
 twice.
+
+**Not yet met in 0.8.21:** with Auto-apply on, a change is committed without
+waiting for the operator.
 
 ## Security-Relevant Design Choices
 
 - Secrets are referenced by name and resolved at runtime.
 - Secret-resolution events record fingerprints, not raw secret values.
-- The payload store hashes file bytes with SHA-256.
-- Sources record validation failures and route or discard invalid rows as configured.
+- Payload hashes use canonical JSON so records can be compared deterministically.
+  The payload store hashes file bytes with SHA-256.
+- Invalid external rows are quarantined rather than silently dropped. Sources
+  record every validation failure, also where `discard` is configured.
 - Authentication supports local accounts, OpenID Connect (including AWS
   Cognito), Microsoft Entra ID, Google Workspace (restricted to one hosted
   domain), and VANguard (the Australian Government's identity exchange).

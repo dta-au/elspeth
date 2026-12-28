@@ -610,7 +610,9 @@ List uploaded/created files (blobs) in this session with metadata.
 |-----------|------|----------|-------------|
 | `offset` | integer | No | Number of newer files to skip; default 0 |
 
-**Returns:** Array of blob records with ID, filename, MIME type, size, status, creator and creation modality. Pages list up to 50 files, newest first. On a partial listing the `Incomplete list:` hint in `post_call_hints` gives the next offset or marks the end. An unlisted file still works by its ID.
+**Returns:** Array of blob records with ID, filename, MIME type, size, creation time, status, creator and creation modality. Pages list up to 50 files, newest first. On a partial listing the `Incomplete list:` hint in `post_call_hints` gives the number of older files not listed. It also gives the next offset or marks the end. An unlisted file still works by its ID.
+
+**Not yet met in 0.8.21:** the records carry no creation time, and on later pages the hint gives the total and the offset, not the number of older files.
 
 ---
 

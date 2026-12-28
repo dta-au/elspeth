@@ -81,8 +81,10 @@ Composer treats authoring as part of the evidence chain.
   to run or share.
 - If an LLM-assisted step depends on a subjective interpretation, Composer can
   surface that interpretation for review instead of silently deciding it.
-- Pending interpretation cards ask for operator review before execution, even
-  when a change has already been applied.
+- Pending interpretation cards ask for operator review before a subjective
+  decision becomes part of the pipeline.
+  **Not yet met in 0.8.21:** with Auto-apply on, the change can be applied
+  before its card is answered. The pipeline does not run until it is.
 - Authoring operations retain durable request and failure evidence. Concurrent
   mutations are fenced so a stale response cannot overwrite newer work.
 
@@ -114,7 +116,7 @@ Composer gives three ways to finish a composition.
 |---|---|
 | Share inspect link | Composer marks the current composition as ready for another person to inspect, creates a signed share link, and shows the reviewer a redacted snapshot of readiness and YAML. |
 | Run pipeline | ELSPETH starts a background run, streams progress, and records the run in the audit trail. |
-| Export YAML | Composer renders the pipeline as YAML for review or storage. Rebind local files and supply deployment settings before running it outside the web UI. |
+| Export YAML | Composer renders the pipeline as YAML so an operator or engineer can run, review, or store it outside the web UI. Rebind local files and supply deployment settings before a run. |
 
 These actions are deliberately separate. A compliance reviewer may want to save
 for review without running anything. A researcher may want to run immediately.

@@ -644,9 +644,10 @@ into a new session of their own (ADR-022 D9).
   unless the composition passes validation and has no readiness errors.
   For import links the service checks each file against its recorded hash
   and size. Only ready files uploaded verbatim by the user qualify (409
-  otherwise). Missing or mismatched bytes stop issuance (500). The service
-  records the completion event in Sessions, then stores the snapshot and
-  frozen files and opens a Landscape grant with that event ID.
+  otherwise). Missing or mismatched bytes stop issuance (500). The files are
+  stored in the payload store before the audit record is written. The
+  audit record, a completion event in Sessions, is written before the
+  snapshot is stored. The Landscape grant carries the ID of that event.
 - **Token.** The version 3 envelope binds the grant ID, namespace, scope,
   snapshot digest and expiry ceiling to the session, composition state,
   creator, creation and expiry times and a nonce. The service signs the

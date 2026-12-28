@@ -118,7 +118,8 @@ configuration into the approved environment. Each physical archive holds a
 whole cluster and its recovery WAL; match it to its saved PostgreSQL image and
 ownership. Logical dumps and cluster globals are an alternative path. Test the
 restore before relying on them. `pg_restore --list` checks the table of
-contents only.
+contents only. This is the state of 0.8.21 and falls short of the promise that
+every logical dump is decoded and is a verified path.
 
 The `filesystems/` archives preserve writable-layer hotfixes. Assess them
 together with the saved image and container configuration when rebuilding a

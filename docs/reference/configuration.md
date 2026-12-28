@@ -3905,11 +3905,13 @@ telemetry:
 
 | Mode | Behavior | Trade-off |
 |------|----------|-----------|
-| `block` | Wait up to 30 seconds for queue space | Drop the incoming event on timeout |
+| `block` | Block pipeline when exporters can't keep up | Complete telemetry, may slow pipeline |
 | `drop` | Evict the oldest queued event to admit the newest when full | No pipeline impact, lossy telemetry |
 | `slow` | Reserved | Refused at runtime |
 
-**Recommendation:** Use `block` for debugging sessions (wait for queue space), `drop` for production (no pipeline impact).
+**Not yet met in 0.8.21:** `block` waits at most 30 seconds for queue space and then drops the incoming event.
+
+**Recommendation:** Use `block` for debugging sessions (complete data), `drop` for production (no pipeline impact).
 
 ### Exporter Configuration
 

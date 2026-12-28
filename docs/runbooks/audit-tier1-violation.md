@@ -11,7 +11,7 @@ transcript or audit-grade transcript access becomes non-zero.
 | `composer.audit.tool_row_integrity_violation_total` | Critical | A schema or writer invariant rejected an audit row, such as a duplicate tool-call id, invalid writer principal, or sequence collision. |
 | `composer.audit.audit_access_log_write_failed_total` | High | A request for audit-grade transcript rows could not be recorded in `audit_access_log`; the API must fail closed and return no transcript rows. |
 | `composer.audit.tool_row_persist_failed_during_unwind_total` | High | A plugin crashed and the best-effort failure-unwind audit write also failed. The plugin error remains primary, but audit evidence is incomplete. |
-| `composer.audit.audit_grade_view_total` | Informational | Count of recorded audit-grade view requests, before the transcript is fetched, e.g. `GET /api/sessions/{id}/messages?include_tool_rows=true`. |
+| `composer.audit.audit_grade_view_total` | Informational | Count of recorded audit-grade view requests, before the transcript is fetched, e.g. `GET /api/sessions/{id}/messages?include_tool_rows=true`. This is the state of 0.8.21 and falls short of the promise to count successful reads. |
 | `composer.tool_call_cap_exceeded_total` | Informational | The composer emitted more tool calls in one turn than the configured cap and the turn was rejected before tool execution. |
 
 The SLO for the two critical counters is zero. Treat any non-zero increment as
@@ -51,6 +51,8 @@ quotable value sufficient to find the server-side record:
 
 - The `X-Request-ID` response header stamped by `RequestIdMiddleware`.
   A body-size rejection (HTTP 413) before that middleware has no request ID.
+  This is the state of 0.8.21 and falls short of the promise that every
+  response carries the header.
 - The `request_id` field in the error body. When set it is always equal to the
   header. A `null` value means no middleware stamped an id for that request —
   it does not happen in a normally-configured deployment, and it is the signal

@@ -423,7 +423,8 @@ Preferred read paths:
 - `elspeth explain --run <RUN_ID> --row <ROW_ID> --database <DB>` for operator
   lineage investigations.
 - `QueryRepository` for in-process lineage queries.
-- `LandscapeExporter` for audit export evidence.
+- `LandscapeExporter` for complete export/reimport evidence.
+  **Not yet met in 0.8.21:** ELSPETH verifies a delivered export but has no reimport.
 - `elspeth-mcp` for read-only MCP analysis against a Landscape database.
 
 The MCP Landscape server exposes read-only tools from `src/elspeth/mcp/server.py`,
