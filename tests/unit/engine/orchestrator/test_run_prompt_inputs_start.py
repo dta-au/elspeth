@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
@@ -24,6 +25,7 @@ from tests.fixtures.base_classes import as_sink, as_source, as_transform
 from tests.fixtures.landscape import make_factory, make_landscape_db
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink, ListSource
+from tests.fixtures.run_payload_admission import WEB_POLICY
 
 
 def _evidence() -> RunPromptInputEvidence:
@@ -110,23 +112,23 @@ def test_permit_retry_requires_identical_prompt_input_set(tmp_path: Path) -> Non
     with make_landscape_db() as db:
         repo = make_factory(db).run_lifecycle
         binding = RunStartPermitBinding("prompt-run", "permit", 1, "c" * 64)
-        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding).admission
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
+        begin = partial(
+            repo.begin_run,
+            {},
+            "v1",
+            run_id=binding.run_id,
+            run_start_permit=binding,
+            payload_admission=payload,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
+            payload_policy=WEB_POLICY,
+        )
         evidence = _evidence()
-        first = repo.begin_run(
-            {}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload, run_prompt_inputs=(evidence,)
-        )
-        retry = repo.begin_run(
-            {}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload, run_prompt_inputs=(evidence,)
-        )
+        first = begin(run_prompt_inputs=(evidence,))
+        retry = begin(run_prompt_inputs=(evidence,))
         assert retry.run_id == first.run_id
         with pytest.raises(AuditIntegrityError, match="prompt input evidence"):
-            repo.begin_run(
-                {},
-                "v1",
-                run_id=binding.run_id,
-                run_start_permit=binding,
-                payload_admission=payload,
-                run_prompt_inputs=(replace(evidence, content_sha256="d" * 64),),
-            )
+            begin(run_prompt_inputs=(replace(evidence, content_sha256="d" * 64),))
         with pytest.raises(AuditIntegrityError, match="prompt input evidence"):
-            repo.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, payload_admission=payload)
+            begin()

@@ -10,14 +10,21 @@ from __future__ import annotations
 import json
 import signal
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
 
 from elspeth.cli import _emit_leaderless_run_guidance, app
 from elspeth.contracts.enums import RunStatus
+from elspeth.contracts.run_result import RunResult
+from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import run_start_admissions_table, runs_table
+from elspeth.core.landscape.run_start_admission import RunStartAdmissionRepository, RunStartAdmissionState
+from elspeth.core.landscape.schema import runs_table
+from elspeth.core.payload_ledger.permit import stage_for_permit
+from elspeth.engine.orchestrator import Orchestrator
+from tests.fixtures.run_payload_admission import WEB_POLICY
 from tests.integration.cli.test_a_signal_names_the_cause_of_the_stop import Pipeline
 
 _OWNED = "this run was started by the web service and is still running there"
@@ -25,22 +32,40 @@ _OWNED = "this run was started by the web service and is still running there"
 
 @pytest.fixture
 def pipeline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Pipeline:
+    return Pipeline(tmp_path, monkeypatch)
+
+
+def _leave_running(pipeline: Pipeline) -> None:
     """A run with one row in work, left as RUNNING with no leader, as a server that was killed leaves it."""
-    pipeline = Pipeline(tmp_path, monkeypatch)
     pipeline.signal = signal.SIGTERM
     assert pipeline.command("run", "--execute").status is RunStatus.INTERRUPTED
     with LandscapeDB.from_url(pipeline.url, create_tables=False) as db, db.engine.begin() as conn:
         conn.execute(runs_table.update().values(status=RunStatus.RUNNING, completed_at=None, reproducibility_grade=None))
-    return pipeline
 
 
 def _started_by_the_web_service(pipeline: Pipeline) -> None:
-    with LandscapeDB.from_url(pipeline.url, create_tables=False) as db, db.engine.begin() as conn:
-        conn.execute(
-            run_start_admissions_table.insert().values(
-                run_id=pipeline.run_id(), permit_id="permit-1", permit_epoch=1, subject_hash="a" * 64, state="executing"
-            )
+    """Bind the permit at startup so takeover can verify the original admission."""
+    run = Orchestrator.run
+
+    def start(orchestrator: Orchestrator, *args: Any, **kwargs: Any) -> RunResult:
+        permit = RunStartPermitBinding(kwargs["run_id"], "permit-1", 1, "a" * 64)
+        context = stage_for_permit(orchestrator._db, root=kwargs["payload_store"].base_path, permit=permit, policy=WEB_POLICY)
+        kwargs.update(
+            payload_store=context.store,
+            payload_context=context,
+            payload_policy=WEB_POLICY,
+            run_start_permit=permit,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
         )
+        return run(orchestrator, *args, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Orchestrator, "run", start)
+        _leave_running(pipeline)
+    with LandscapeDB.from_url(pipeline.url, create_tables=False) as db:
+        admission = RunStartAdmissionRepository(db).observe(RunStartPermitBinding(pipeline.run_id(), "permit-1", 1, "a" * 64))
+        assert admission is not None and admission.state is RunStartAdmissionState.EXECUTING
 
 
 def _said(pipeline: Pipeline, *arguments: str) -> tuple[int, str]:
@@ -114,6 +139,7 @@ def test_a_refused_join_leaves_the_way_to_the_dry_run_of_resume(pipeline: Pipeli
 
 def test_a_running_run_of_the_command_line_is_still_offered_a_resume(pipeline: Pipeline, capsys: pytest.CaptureFixture[str]) -> None:
     """Control: the start permit decides, not the status."""
+    _leave_running(pipeline)
     run_id = pipeline.run_id()
 
     assert _said(pipeline, "resume", run_id)[0] == 0

@@ -81,7 +81,7 @@ def _corrupt(setup: RecorderSetup, statement: str) -> None:
         ),
         ("UPDATE token_outcomes SET path = 'discarded', outcome = 'failure'", "divergent parent outcomes"),
         ("UPDATE tokens SET token_data_ref = 'changed' WHERE join_group_id IS NOT NULL", "result-token identity"),
-        ("UPDATE tokens SET step_in_pipeline = 99 WHERE join_group_id IS NOT NULL", "identity hashes"),
+        ("UPDATE tokens SET step_in_pipeline = 99 WHERE join_group_id IS NOT NULL", "divergent result-token identity"),
         ("UPDATE coalesce_effects SET parent_set_hash = 'changed'", "identity hashes"),
         ("UPDATE coalesce_effects SET effect_hash = 'changed'", "identity hashes"),
     ],

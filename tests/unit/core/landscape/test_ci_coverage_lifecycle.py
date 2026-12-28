@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -45,7 +46,7 @@ from elspeth.core.landscape.schema import (
 from elspeth.core.payload_ledger.permit import stage_for_permit
 from tests.fixtures.group_lineage import ensure_fork_group_record
 from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run, register_test_node
-from tests.fixtures.run_payload_admission import reserve_run_payload
+from tests.fixtures.run_payload_admission import WEB_POLICY, reserve_run_payload
 from tests.unit.core.landscape.ci_coverage_lifecycle_node_faults import (
     node_fault_setup as node_fault_setup,
 )
@@ -265,7 +266,7 @@ def test_permit_retry_refuses_changed_authority_or_baseline(setup: RecorderSetup
     payload = (
         reserve_run_payload(setup.db, tmp_path / "payload", run_id)
         if case in {"legacy", "wrong-run"}
-        else stage_for_permit(setup.db, root=tmp_path / "payload", permit=binding).admission
+        else stage_for_permit(setup.db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
     )
     policy = _web_policy_evidence()
     values = {"config": {}, "canonical_version": "v1", "run_id": run_id, "run_start_permit": binding, "payload_admission": payload}
@@ -277,12 +278,15 @@ def test_permit_retry_refuses_changed_authority_or_baseline(setup: RecorderSetup
     elif case == "wrong-run":
         message = "exact run UUID"
     else:
+        values.update(
+            initiated_by_user_id=WEB_POLICY.read_user_id, auth_provider_type=WEB_POLICY.read_auth_provider_type, payload_policy=WEB_POLICY
+        )
         if case in {"remove-policy", "corrupt-policy"}:
             values["web_plugin_policy_evidence"] = policy
         setup.run_lifecycle.begin_run(**values)
         original = setup.run_lifecycle.get_run(binding.run_id)
         if case == "attribution":
-            values.update(initiated_by_user_id="user", auth_provider_type="local")
+            values.update(initiated_by_user_id="other-user", payload_policy=replace(WEB_POLICY, read_user_id="other-user"))
             message = "changed run attribution"
         elif case == "remove-policy":
             values["web_plugin_policy_evidence"] = None
