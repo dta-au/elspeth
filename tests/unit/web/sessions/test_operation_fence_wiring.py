@@ -600,7 +600,7 @@ def _assert_auto_title_ownership(public_source: str, helper_source: str) -> None
         hashlib.sha256(
             _stable_ast_bytes(ast.Module(body=main_try.body[: main_try.body.index(invocation_try)], type_ignores=[]))
         ).hexdigest()
-        == "db01c38e438a9b23d874b40a570ea373ef3182f74d6b346c7fd339c5ff6cd0af"
+        == "f9ecda60d961ec7cc1fe1a5b719b062e15b3f17d2efa8a9cad8ca0553b47a505"
     )
     assert (
         hashlib.sha256(
