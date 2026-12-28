@@ -51,5 +51,9 @@ def test_oversized_text_for_a_file_bound_at_a_template_position_is_refused_and_t
     assert refused.success is False
     error = refused.validation.errors[0]
     assert error.error_code == "blob_bound_update"
-    assert error.message == f"Blob '{first['id']}' is referenced by the current composition and cannot be updated; unbind it first."
+    assert error.message == (
+        f"File '{first['id']}' belongs to the user. The current composition uses this file. "
+        "Use create_blob to save changed content as a new file and connect that file. "
+        "The user can delete the original on the page."
+    )
     assert client.get(f"/api/sessions/{session_id}/blobs/{first['id']}/content").content == b"first before"

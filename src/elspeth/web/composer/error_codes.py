@@ -354,9 +354,7 @@ _EMITTED_POLICY_AND_EXECUTION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         # Session-route validation (persisted runtime-preflight failure, and
         # the YAML import's refusal of a prompt file it cannot verify, that an
         # export left out, or that is over an inline size cap; the last is PromptFileTooLargeError's
-        # code, which the prompt-file save route reports too).
-        # Not tool responses; registered so the census covers
-        # the whole web tree without a special case.
+        # code, shared with prompt-file saves and Composer binding tools).
         "runtime_preflight_failed",
         "import_prompt_file_unverified",
         "import_prompt_files_missing",

@@ -28,14 +28,20 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.sink import FILE_SINK_PLUGIN_SLASH_TEXT
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
-from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLINE_PER_REF_BYTE_CAP
+from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.protocol import BlobQuotaExceededError
 from elspeth.web.composer.authority_hashing import composer_authority_hash
 from elspeth.web.composer.graph_recovery import component_name_clashes, dangling_edge_ids, qualify_editable_checkpoint
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.path_canonicalization import canonical_sink_local_paths
-from elspeth.web.composer.pipeline_custody import finalize_pipeline_custody_sync, prepare_pipeline_custody, prompt_call_arguments_hash
+from elspeth.web.composer.pipeline_custody import (
+    finalize_pipeline_custody_sync,
+    pipeline_quota_message,
+    prepare_pipeline_custody,
+    prompt_call_arguments_hash,
+    reserve_pipeline_files,
+)
 from elspeth.web.composer.protocol import (
     INTERPRETATION_RATE_CAP_PER_SESSION_DAY_EXPECTATION,
     INTERPRETATION_RATE_CAP_PER_TERM_EXPECTATION,
@@ -152,11 +158,13 @@ from elspeth.web.composer.tools.blobs import (
     _PreparedBlobCreate,
     _prompt_and_reviews_unchanged,
     _PromptReplacement,
+    _require_blob_tool_authority,
     _resolve_blob_quota_bytes,
     _structured_prompt_template_refusal,
     _whole_prompt_text_replacement,
     _written_options_for_prompt_replacement,
     _written_options_keeping_an_unchanged_prompt,
+    prompt_file_size_error,
 )
 from elspeth.web.composer.tools.declarations import (
     GRAPH_EFFECTS,
@@ -207,6 +215,7 @@ from elspeth.web.interpretation_state import (
     parse_interpretation_requirements,
     prompt_review_draft_from_options,
     reconcile_authoritative_reviews,
+    source_demand_refusal,
     source_name_from_component_id,
     transform_vague_term_site_tuples,
     vague_term_wiring_count,
@@ -677,16 +686,10 @@ def _inline_file_size_refusal(prepared_prompt_blobs: list[tuple[str, _PreparedBl
     Counts only the files this call writes, one per binding; files already
     bound are counted by validation, which applies the same pipeline total.
     """
-    over_file_cap = [
-        f"{field_path} is {len(item.content_bytes)} bytes"
-        for field_path, item in prepared_prompt_blobs
-        if len(item.content_bytes) > BLOB_INLINE_PER_REF_BYTE_CAP
-    ]
-    if over_file_cap:
-        return (
-            f"Inline file over the per-file limit of {BLOB_INLINE_PER_REF_BYTE_CAP} bytes: {'; '.join(over_file_cap)}. "
-            "Shorten each named file."
-        )
+    for field_path, item in prepared_prompt_blobs:
+        error = prompt_file_size_error(field_path, len(item.content_bytes))
+        if error is not None:
+            return error
     total = sum(len(item.content_bytes) for _field_path, item in prepared_prompt_blobs)
     if total > BLOB_INLINE_AGGREGATE_BYTE_CAP:
         return (
@@ -762,6 +765,15 @@ def _build_set_pipeline_candidate(
 
     def _candidate(result: ToolResult) -> SetPipelineCandidate:
         normalized = normalize_tool_result_validation(result, context.catalog)
+        if normalized.success:
+            refusal = source_demand_refusal(normalized.updated_state, normalized.validation)
+            if refusal is not None:
+                normalized = normalize_tool_result_validation(
+                    _candidate_rejection_result(
+                        state, refusal, error_code="source_data_contract_analysis_limit_exceeded", rejected_component=None
+                    ),
+                    context.catalog,
+                )
         size_refusal = _inline_file_size_refusal(prepared_prompt_blobs) if normalized.success else None
         if size_refusal is not None:
             normalized = normalize_tool_result_validation(
@@ -1872,7 +1884,12 @@ def _build_set_pipeline_candidate(
             )
             if prompt_surface_error is not None:
                 _record_component_rejection(
-                    _failure_result(state, prompt_surface_error, error_code="llm_authored_inline_blob_content", rejected_component=node_ref)
+                    _failure_result(
+                        state,
+                        prompt_surface_error.message,
+                        error_code="prompt_file_too_large" if prompt_surface_error.oversized else "llm_authored_inline_blob_content",
+                        rejected_component=node_ref,
+                    )
                 )
                 continue
             # file_inject content is a user-uploaded file on every authoring path.
@@ -2462,9 +2479,31 @@ def _execute_set_pipeline(
         if preparation is not None
         else EffectArgumentsDigest.set_pipeline(authority_hash=composer_authority_hash(custody_args))
     )
+    if preparation is not None:
+        if context.data_dir is None:
+            raise AuditIntegrityError("inline pipeline custody requires data_dir")
+        authority, operation = _require_blob_tool_authority(context)
+        try:
+            reserve_pipeline_files(
+                preparation,
+                engine=session_engine,
+                data_dir=context.data_dir,
+                origin=origin,
+                context=operation,
+                authority=authority,
+                direct_source=prepared_inline_blob,
+            )
+        except BlobQuotaExceededError as exc:
+            return _candidate_rejection_result(
+                state,
+                pipeline_quota_message(exc, preparation, session_engine, direct_source=prepared_inline_blob),
+                error_code="blob_quota_exceeded",
+                rejected_component=None,
+            )
     if prepared_inline_blob is not None:
         quota_error = _persist_prepared_blob_create(
             prepared_inline_blob,
+            already_reserved=preparation is not None,
             session_engine=session_engine,
             session_id=session_id,
             origin=origin,
@@ -2499,7 +2538,7 @@ def _execute_set_pipeline(
     except BlobQuotaExceededError as exc:
         return _candidate_rejection_result(
             state,
-            f"Session blob quota exceeded: {exc.current_bytes} bytes would exceed {exc.limit_bytes} byte limit.",
+            pipeline_quota_message(exc, preparation, session_engine),
             error_code="blob_quota_exceeded",
             rejected_component=None,
         )
@@ -2556,7 +2595,8 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.MUTATION,
     description=(
-        "Atomically create or fully rebuild the graph. For narrow edits, use the "
+        "Atomically create or fully rebuild the graph. Use explicit source schemas for wide field requirements. "
+        "Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. For narrow edits, use the "
         "tool that matches the edit: `patch_node_options` for an option-only change, `splice_transform` to "
         "insert one transform on a direct linear path, `upsert_node` / `upsert_edge` to add or rewire a node. "
         "On structured prompts, changed prompt_template with prompt_template_parts: null "
@@ -2571,7 +2611,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                 "type": "object",
                 "additionalProperties": False,
                 "description": (
-                    "Use blob_id or inline_blob. Files can survive rejection. "
+                    "Use blob_id or inline_blob. Files can survive rejection. A storage quota refusal saves no new files. "
                     "Two non-null bindings are ambiguous and rejected. Supply a source or sources object. "
                     "A null source never preserves the current source. On rebuild, repeat the full source "
                     "block including any existing blob_id."

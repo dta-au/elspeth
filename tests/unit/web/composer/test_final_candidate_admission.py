@@ -14,7 +14,7 @@ from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerResult
 from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.state import CompositionState, OutputSpec
+from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec
 
 from ._helpers import _clean_advisor_checkpoint
 from .conftest import _empty_composition_state, _fake_llm_response, _FakeLLMResponse
@@ -24,7 +24,7 @@ _EDGE = _fake_llm_response(
         {
             "id": "call_edge",
             "name": "upsert_edge",
-            "arguments": {"id": "next_edge", "from_node": "source", "to_node": "later", "edge_type": "on_success"},
+            "arguments": {"id": "next_edge", "from_node": "step", "to_node": "later", "edge_type": "on_success"},
         },
     )
 )
@@ -83,6 +83,9 @@ def draft_service(fake_composer_service: ComposerServiceImpl, monkeypatch: pytes
 async def _compose(service: ComposerServiceImpl, session_id: str, script: _DraftScript, monkeypatch: pytest.MonkeyPatch) -> ComposerResult:
     # Start on the incremental editing surface with an existing, incomplete draft.
     initial = _empty_composition_state().with_output(OutputSpec(name="first", plugin="csv", options={}, on_write_failure="discard"))
+    initial = initial.with_node(
+        NodeSpec("step", "transform", "passthrough", "rows", "later", "discard", {}, None, None, None, None, None, None)
+    )
     assert qualify_editable_checkpoint(initial).eligible
     # Observe the provisional state while keeping actual provider admission,
     # audit and settlement. Only the SDK response is scripted.
@@ -186,7 +189,7 @@ async def test_only_corrected_edge_can_be_staged_for_explicit_approval(
             {
                 "id": "call_corrected",
                 "name": "upsert_edge",
-                "arguments": {"id": "next_edge", "from_node": "source", "to_node": "first", "edge_type": "on_success"},
+                "arguments": {"id": "next_edge", "from_node": "step", "to_node": "first", "edge_type": "on_success"},
             },
         )
     )

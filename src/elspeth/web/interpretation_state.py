@@ -44,6 +44,7 @@ from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig
 from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig
 from elspeth.web.composer.source_demand import (
     SOURCE_DATA_CONTRACT_USER_TERM,
+    SOURCE_DEMAND_LIMIT_MESSAGE,
     SourceDemandAnalysisLimitError,
     backtraced_source_demand,
     parse_source_data_contract_accepted_fields,
@@ -67,6 +68,7 @@ from elspeth.web.composer.state import (
     NodeSpec,
     PipelineMetadata,
     SourceSpec,
+    ValidationSummary,
     _coalesce_branch_names,
     _well_formed_query_entries,
     llm_common_prompt_supplied,
@@ -1648,6 +1650,17 @@ def pending_execution_interpretation_sites(
     )
 
 
+def source_demand_refusal(state: CompositionState, validation: ValidationSummary) -> str | None:
+    """Use the same review enumeration as the turn writer, including accepted contracts."""
+    if state.sources:
+        try:
+            reviewed = open_unfit_reviews(state)
+            _pending_source_data_contract_sites(reviewed, validation=validation if reviewed is state else None)
+        except InterpretationReviewCapacityError:
+            return SOURCE_DEMAND_LIMIT_MESSAGE
+    return None
+
+
 def materialize_state_for_execution(
     state: CompositionState,
     *,
@@ -1906,7 +1919,9 @@ def _source_data_contract_evidence_is_current(
     return acknowledged_fields is not None and guaranteed_fields is not None and frozenset(acknowledged_fields) <= guaranteed_fields
 
 
-def current_source_data_contract_demand(state: CompositionState, source_name: str) -> tuple[str, ...]:
+def current_source_data_contract_demand(
+    state: CompositionState, source_name: str, *, validation: ValidationSummary | None = None
+) -> tuple[str, ...]:
     """Requirement-aware demand backtrace for one source.
 
     The single derivation shared by the pending-site enumerator, the
@@ -1938,7 +1953,7 @@ def current_source_data_contract_demand(state: CompositionState, source_name: st
         )
         disregard = frozenset(acknowledged)
     try:
-        return backtraced_source_demand(state, source_name, disregard_fields=disregard)
+        return backtraced_source_demand(state, source_name, disregard_fields=disregard, validation=validation)
     except SourceDemandAnalysisLimitError as exc:
         raise InterpretationReviewCapacityError(
             "source data-contract demand exceeds the bounded analysis limit",
@@ -1948,7 +1963,9 @@ def current_source_data_contract_demand(state: CompositionState, source_name: st
         ) from exc
 
 
-def _pending_source_data_contract_sites(state: CompositionState) -> tuple[InterpretationReviewSite, ...]:
+def _pending_source_data_contract_sites(
+    state: CompositionState, *, validation: ValidationSummary | None = None
+) -> tuple[InterpretationReviewSite, ...]:
     """Enumerate unacknowledged (or drifted) data-contract sites per source.
 
     Derived, not staged (elspeth-da68332faf work item 2): the site exists
@@ -1988,7 +2005,7 @@ def _pending_source_data_contract_sites(state: CompositionState) -> tuple[Interp
                 )
             )
             continue
-        demand = current_source_data_contract_demand(state, source_name)
+        demand = current_source_data_contract_demand(state, source_name, validation=validation)
         if not demand:
             continue
         if (

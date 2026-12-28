@@ -675,6 +675,7 @@ async def _blob_deletion_calls(
                 f"{prefix}-{index}.txt",
                 b"must remain untouched",
                 "text/plain",
+                created_by="assistant",
                 session_operation_context=context,
                 origin=UserRequest(),
             )
@@ -1691,6 +1692,7 @@ async def test_proposal_attempt_cap_includes_approval_required_blob_only_mutatio
                 "retained.txt",
                 b"must remain untouched",
                 "text/plain",
+                created_by="assistant",
                 session_operation_context=context,
                 origin=UserRequest(),
             )
