@@ -1,7 +1,7 @@
 """Payload admission for CLI and dependency runs.
 
-The CLI never stages payload bytes. The orchestrator rechecks the store and
-takes the source pin before it copies any source data.
+The CLI never stages payload bytes. The orchestrator rechecks the store
+and source eligibility before copying source data.
 """
 
 from __future__ import annotations

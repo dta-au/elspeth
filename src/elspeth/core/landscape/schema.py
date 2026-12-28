@@ -672,6 +672,15 @@ payload_uses_table = _payload_record(
     )
 )
 Index("ix_payload_use_digest", payload_uses_table.c.namespace, payload_uses_table.c.digest)
+# Registration checks know the purpose and digest, but not the publication site.
+Index(
+    "ix_payload_use_membership",
+    payload_uses_table.c.namespace,
+    payload_uses_table.c.owner_kind,
+    payload_uses_table.c.purpose,
+    payload_uses_table.c.digest,
+    payload_uses_table.c.owner_id,
+)
 _live_index(
     "uq_payload_use_site", payload_uses_table, ("namespace", "owner_kind", "owner_id", "site"), payload_uses_table.c.site != "", unique=True
 )

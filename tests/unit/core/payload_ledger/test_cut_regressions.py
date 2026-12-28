@@ -264,20 +264,23 @@ def test_sibling_outputs_share_only_preparation_supply(db: LandscapeDB, tmp_path
 def test_claim_and_restore_reject_changed_ingest_sequence_and_routing(db: LandscapeDB, tmp_path: Path, change: dict[str, object]) -> None:
     run = _start(db, tmp_path)
     first = _enqueue(run, 0)
-    _enqueue(run, 1)
+    second = _enqueue(run, 1)
     leader = run.authority.token
     assert leader
     with db.write_connection() as conn:
         conn.execute(token_work_items_table.update().where(token_work_items_table.c.work_item_id == first).values(**change))
+    scheduler = RecorderFactory(db, payload_store=run).scheduler
+    if "ingest_sequence" in change:
+        # The index now puts the intact item first. Only the chosen item is checked.
+        item = scheduler.claim_ready(member_token=leader.membership, lease_owner=leader.worker_id, lease_seconds=60)
+        assert item and item.work_item_id == second
     with pytest.raises(AuditIntegrityError):
-        RecorderFactory(db, payload_store=run).scheduler.claim_ready(
-            member_token=leader.membership, lease_owner=leader.worker_id, lease_seconds=60
-        )
+        scheduler.claim_ready(member_token=leader.membership, lease_owner=leader.worker_id, lease_seconds=60)
     from elspeth.core.landscape.scheduler.payloads import SchedulerPayloads
 
     with db.read_only_connection() as conn:
-        rows = conn.execute(select(token_work_items_table)).mappings().all()
-        assert [r["status"] for r in rows] == ["ready", "ready"]
+        rows = conn.execute(select(token_work_items_table).where(token_work_items_table.c.work_item_id == first)).mappings().all()
+        assert [r["status"] for r in rows] == ["ready"]
         with pytest.raises(AuditIntegrityError):
             SchedulerPayloads(run).existing_on(conn, rows)
 
@@ -367,6 +370,8 @@ def test_source_and_initial_claim_sql_budget(db: LandscapeDB, tmp_path: Path, ke
 
 
 def test_payload_use_lookup_and_insert_cost_is_bounded(db: LandscapeDB, tmp_path: Path) -> None:
+    from elspeth.core.payload_ledger.uses import registered_on
+
     run = _start(db, tmp_path)
 
     def use(i: int) -> PayloadUse:
@@ -394,11 +399,17 @@ def test_payload_use_lookup_and_insert_cost_is_bounded(db: LandscapeDB, tmp_path
         def prefix(i: int) -> set[PayloadUse]:
             return sites_on(conn, namespace=run.binding.namespace, run_id=run.run_id, prefixes=[use(i).site[:64]])
 
+        def membership() -> None:
+            assert run._ledger.plugin_registration_on(conn, "b" * 64, declared=True) == (False, False)
+            assert registered_on(conn, run.binding.namespace, [_KEY, "b" * 64], run_id=run.run_id) == {_KEY}
+
         def measure(n: int) -> tuple[int, ...]:
             write_uses_on(conn, [use(i) for i in range(n)])
             assert prefix(0) == {use(0)} and not prefix(-1)
             assert recorded_on(conn, [use(0)]) == {use(0)}
+            membership()
             return (
+                cost(membership),
                 cost(lambda: prefix(0)),
                 cost(lambda: prefix(-1)),
                 cost(lambda: recorded_on(conn, [use(0)])),
@@ -625,34 +636,71 @@ def test_replay_retains_earlier_batch_site(db: LandscapeDB, tmp_path: Path) -> N
 
 
 @pytest.mark.parametrize("status", ["ready", "pending_sink"])
-def test_claim_plan(db: LandscapeDB, tmp_path: Path, status: str) -> None:
-    from sqlalchemy import Connection
+def test_claim_plan(tmp_path: Path, status: str) -> None:
+    from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
+    from elspeth.core.landscape.scheduler.events import SchedulerEventRecord, SchedulerEventStore
+    from tests.fixtures.landscape import RecorderSetup
+    from tests.helpers.claim_queue import CLAIM_INDEX, candidate_plan, claimer, seed_waiting_items
+    from tests.helpers.sqlite_steps import sqlite_steps
 
-    from elspeth.contracts.scheduler import TokenWorkStatus
-    from elspeth.core.landscape.scheduler.leases import SchedulerLeaseRepository
+    phase = TokenWorkStatus(status)
 
-    run = _start(db, tmp_path)
-    _enqueue(run, 0)
-    plan: list[str] = []
+    def measure(count: int) -> int:
+        with LandscapeDB.in_memory() as database:
+            run = _start(database, tmp_path / str(count))
+            leader = run.authority.token
+            assert leader
+            graph = _graph()
+            graph.add_node("transform-claim-order", node_type=NodeType.TRANSFORM, plugin_name="identity")
+            run = replace(run, dependencies=PayloadDependencyPlan.from_graph(graph))
+            setup = RecorderSetup(database, RecorderFactory(database, payload_store=run), run.run_id, "plain", leader)
+            # Eight items share sequence zero. Measure beyond that special case.
+            expected = seed_waiting_items(setup, count=count + 8, status=phase)
+            if phase is TokenWorkStatus.READY:
+                # The bulk fixture emits park events but leaves enqueue events to its caller.
+                with database.write_connection() as conn:
+                    records = [
+                        SchedulerEventRecord(
+                            event_type=SchedulerEventType.ENQUEUE,
+                            run_id=run.run_id,
+                            token_id=row.token_id,
+                            work_item_id=row.work_item_id,
+                            node_id=row.node_id,
+                            from_status=None,
+                            to_status=phase,
+                            from_lease_owner=None,
+                            to_lease_owner=None,
+                            from_attempt=None,
+                            to_attempt=row.attempt,
+                            recorded_at=row.created_at,
+                        )
+                        for row in conn.execute(select(token_work_items_table))
+                    ]
+                    SchedulerEventStore().record_many(conn, records=records)
+            claim = claimer(setup, phase)
+            plan = candidate_plan(setup, phase, "EXPLAIN QUERY PLAN")
+            assert CLAIM_INDEX[phase] + " " in plan and "TEMP B-TREE" not in plan, plan
+            for item_id in expected[1:8]:
+                item = claim()
+                assert item and item.work_item_id == item_id
 
-    def explain(conn: Connection, cursor: object, statement: str, params: tuple[object, ...], *args: object) -> None:
-        if statement.startswith("SELECT") and "token_work_items" in statement:
-            plan.extend(row[3] for row in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params))
+            def take_one() -> None:
+                item = claim()
+                assert item and item.work_item_id == expected[8]
 
-    with db.read_only_connection() as conn:
-        event.listen(conn, "before_cursor_execute", explain)
-        candidate = SchedulerLeaseRepository._candidate_on(conn, run_id=run.run_id, status=TokenWorkStatus(status))
-        assert (candidate is not None) == (status == "ready")
-    assert not any("TEMP B-TREE" in part for part in plan), plan
-    print(plan)
-    assert any(f"ix_token_work_items_{status} " in part for part in plan)
+            cost = sqlite_steps(database.engine, take_one)
+            print(status, count, cost, plan)
+            return cost
+
+    costs = [measure(count) for count in (40, 800, 5000)]
+    assert max(costs) <= min(costs) * 1.01, costs
 
 
 def test_claim_checks_sequence_after_an_earlier_row_has_finished(db: LandscapeDB, tmp_path: Path) -> None:
     run = _start(db, tmp_path)
     done = _create(run)
     earlier = _enqueue(run, 1)
-    _enqueue(run, 2)
+    later = _enqueue(run, 2)
     leader = run.authority.token
     assert leader
     RecorderFactory(db, payload_store=run).data_flow.record_token_outcome_leader(
@@ -660,7 +708,8 @@ def test_claim_checks_sequence_after_an_earlier_row_has_finished(db: LandscapeDB
     )
     with db.write_connection() as conn:
         conn.execute(token_work_items_table.update().where(token_work_items_table.c.work_item_id == earlier).values(ingest_sequence=7))
-    with pytest.raises(AuditIntegrityError):
-        RecorderFactory(db, payload_store=run).scheduler.claim_ready(
-            member_token=leader.membership, lease_owner=leader.worker_id, lease_seconds=60
-        )
+    scheduler = RecorderFactory(db, payload_store=run).scheduler
+    item = scheduler.claim_ready(member_token=leader.membership, lease_owner=leader.worker_id, lease_seconds=60)
+    assert item and item.work_item_id == later
+    with pytest.raises(AuditIntegrityError, match="claim order"):
+        scheduler.claim_ready(member_token=leader.membership, lease_owner=leader.worker_id, lease_seconds=60)

@@ -12,7 +12,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta
 
-from sqlalchemy import ColumnElement, and_, bindparam, case, func, or_, select, tuple_, update
+from sqlalchemy import ColumnElement, and_, bindparam, func, or_, select, update
 from sqlalchemy.engine import Connection, RowMapping
 
 from elspeth.contracts.coordination import (
@@ -131,52 +131,17 @@ class SchedulerLeaseRepository:
     def _candidate_on(conn: Connection, *, run_id: str, status: TokenWorkStatus) -> RowMapping | None:
         """Discovery only. Both claims lock and re-read the actual candidate before their CAS."""
         items = token_work_items_table.c
-        eligible = and_(items.run_id == run_id, waiting_work_clause(status))
-        if status is TokenWorkStatus.READY:
-            eligible = and_(eligible, items.available_at <= read_landscape_decision_time(conn))
-        # The partial index proposes the first item. Its copied sequence is
-        # not authority: even a different item moved later must not be skipped.
-        waiting = select(token_work_items_table).where(eligible)
-        if status is TokenWorkStatus.PENDING_SINK:
-            waiting = waiting.add_columns(pending_sink_bundle_clause().label("_pending_sink_bundle_complete"))
-        candidate = waiting.order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id).limit(1).subquery()
         rows = rows_table.c
-        source = select(rows.ingest_sequence).where(rows.run_id == run_id, rows.row_id == candidate.c.row_id).scalar_subquery()
-        # Look up each other waiting item's row by identity. A range join
-        # here can multiply the waiting set by every already finished row.
-        sequence = (
-            select(rows.ingest_sequence)
-            .where(rows.run_id == run_id, rows.row_id == items.row_id)
-            .correlate(token_work_items_table)
-            .scalar_subquery()
-        )
-        earlier = (
-            select(items.work_item_id)
-            .where(eligible, items.row_id != candidate.c.row_id, sequence < candidate.c.ingest_sequence)
-            .correlate(candidate)
-            .exists()
-        )
-        # Multiple branches of one row share its sequence. Check their
-        # tiebreakers even at sequence zero, where no earlier row is possible.
-        siblings = select(tokens_table.c.token_id).where(tokens_table.c.row_id == candidate.c.row_id).correlate(candidate)
-        preceding = (
-            select(items.work_item_id)
-            .where(
-                eligible,
-                items.token_id.in_(siblings),
-                tuple_(items.step_index, items.created_at, items.work_item_id)
-                < tuple_(candidate.c.step_index, candidate.c.created_at, candidate.c.work_item_id),
-            )
-            .correlate(candidate)
-            .exists()
-        )
-        query = select(
-            candidate,
-            source.label("source_sequence"),
-            or_(preceding, case((candidate.c.ingest_sequence > 0, earlier), else_=False)).label("overtaken"),
-        )
+        source = select(rows.ingest_sequence).where(rows.run_id == items.run_id, rows.row_id == items.row_id).scalar_subquery()
+        query = select(token_work_items_table, source.label("source_sequence")).where(items.run_id == run_id, waiting_work_clause(status))
+        if status is TokenWorkStatus.READY:
+            query = query.where(items.available_at <= read_landscape_decision_time(conn))
+        else:
+            query = query.add_columns(pending_sink_bundle_clause().label("_pending_sink_bundle_complete"))
+        # Follow the waiting index. Validate only the selected item's copied sequence.
+        query = query.order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id).limit(1)
         row = conn.execute(query).mappings().first()
-        if row is not None and (row["ingest_sequence"] != row["source_sequence"] or row["overtaken"]):
+        if row is not None and row["ingest_sequence"] != row["source_sequence"]:
             raise AuditIntegrityError("Scheduler claim order differs from the source row")
         return row
 

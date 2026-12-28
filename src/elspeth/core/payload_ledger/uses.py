@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Mapping, Sequence, Set
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from sqlalchemy import Connection, select, tuple_, union_all
+from sqlalchemy import Connection, String, column, select, tuple_, union_all, values
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from elspeth.contracts.errors import AuditIntegrityError
@@ -80,10 +80,15 @@ def sites_on(conn: Connection, *, namespace: str, run_id: str, prefixes: Collect
 
 def registered_on(conn: Connection, namespace: str, requested: Collection[str], *, run_id: str | None = None) -> frozenset[str]:
     u = uses.c
-    query = select(u.digest).distinct().where(u.namespace == namespace, u.owner_kind == "RUN", u.purpose == "CONTENT")
+    query = select(u.digest).where(u.namespace == namespace, u.owner_kind == "RUN", u.purpose == "CONTENT")
     if run_id is not None:
         query = query.where(u.owner_id == run_id)
-    return frozenset(d for page in bind_budget_chunks(sorted(requested)) for d in conn.scalars(query.where(u.digest.in_(page))))
+    # A single digest may have a site on every row. Stop at the first match.
+    found: set[str] = set()
+    for page in bind_budget_chunks(sorted(set(requested))):
+        wanted = values(column("digest", String)).data([(d,) for d in page]).cte("wanted")
+        found.update(conn.scalars(select(wanted.c.digest).where(query.where(u.digest == wanted.c.digest).exists())))
+    return frozenset(found)
 
 
 def membership_uses(
