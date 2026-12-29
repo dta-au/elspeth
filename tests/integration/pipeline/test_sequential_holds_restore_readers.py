@@ -482,6 +482,7 @@ def test_a_released_hold_inside_the_branch_is_no_row_union_release(tmp_path: Pat
             entry = dict(
                 conn.execute(select(token_work_items_table).where(token_work_items_table.c.token_id == items[0].token_id)).mappings().one()
             )
+            del entry["creation_seq"]  # The journal numbers a new item itself.
             assert entry["row_union_name"] == entry["barrier_key"] == names[0]
             assert entry["status"] == TokenWorkStatus.BLOCKED.value
             conn.execute(

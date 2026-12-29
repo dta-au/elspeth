@@ -260,7 +260,7 @@ def test_pipeline_validation_refusal_uses_the_shared_execution_422_shape(closed_
 def test_credential_note_refuses_before_approval_persistence_or_audit(closed_local_app: TestClient) -> None:
     client = closed_local_app
     session_id, state_id, audit, compiled = _seed(client)
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 
     response = client.post(
         f"/api/sessions/{session_id}/approvals",

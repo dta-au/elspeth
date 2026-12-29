@@ -156,10 +156,11 @@ reset or downgrade.
 
 ### 0.8.22
 
-Sessions epoch 86 records which pipeline version is current. Landscape
-epoch 58 records the order in which a step emits siblings. Finish interrupted
-runs and export pipelines with the old application before upgrading. Preserve
-that installation with its databases and files. Provision a fresh Sessions store (epoch 86),
+Sessions epoch 86 records which pipeline version is current and uses
+credential detector version 4. Landscape epoch 58 records the order in which
+a step emits siblings. Finish interrupted runs and export pipelines with the
+old application before upgrading. Preserve that installation with its
+databases and files. Provision a fresh Sessions store (epoch 86),
 a fresh Landscape database (epoch 58) and an empty payload folder together.
 The new application refuses earlier Sessions stores. There is no migration.
 

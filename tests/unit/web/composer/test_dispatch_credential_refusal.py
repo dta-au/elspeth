@@ -20,7 +20,7 @@ from elspeth.contracts.credential_material import find_credential_material
 from elspeth.web.composer.protocol import ComposerPluginCrashError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.credential_guard import MODEL_OUTPUT_CREDENTIAL_REFUSAL_HEADLINE, CredentialMaterialRefused
+from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.routes._helpers import _llm_calls_from_exception
 
@@ -39,7 +39,7 @@ def _text_response() -> Any:
 
 
 def _dispatch_refusal() -> CredentialMaterialRefused:
-    finding = find_credential_material({"value": "sk-" + "d" * 24})
+    finding = find_credential_material({"value": "sk-" + "d" * 20 + "T3Bl" + "bkFJ" + "D" * 20})
     assert finding is not None
     return CredentialMaterialRefused(surface="composer_tool_arguments", finding=finding)
 
@@ -62,14 +62,16 @@ async def test_a_dispatch_time_credential_refusal_leaves_the_turn_as_a_credentia
     assert not isinstance(caught.value, ComposerPluginCrashError)
     # The model wrote the arguments, so the turn reports the model-output cause.
     assert caught.value.from_model_output
-    assert caught.value.progress_headline == MODEL_OUTPUT_CREDENTIAL_REFUSAL_HEADLINE
+    assert caught.value.progress_headline == (
+        'The model\'s answer seems to contain a secret key: text starting with "sk-" (OpenAI API key), in line 1, so it was blocked.'
+    )
 
 
 # The gateway and the tool batch scan a model response for recognised
 # credentials before any call dispatches. The test scripts the gateway call and
 # removes the batch's scan to reach the dispatcher's own scan with real
 # arguments: the defence-in-depth case it exists for.
-_CANARY = "sk-" + "c" * 24
+_CANARY = "sk-" + "c" * 20 + "T3Bl" + "bkFJ" + "C" * 20
 _KEPT_NAME = "Kept before the refusal"
 
 

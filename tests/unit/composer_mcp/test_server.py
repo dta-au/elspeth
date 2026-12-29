@@ -25,7 +25,7 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
 )
-from elspeth.web.credential_guard import CREDENTIAL_REFUSAL_DETAIL, CredentialMaterialRefused
+from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
@@ -323,7 +323,7 @@ async def test_mcp_refuses_blob_substring_target_at_schema_admission(tmp_path: P
 
     before = await call("get_pipeline_state", {})
     assert not before.isError
-    candidate = "sk-" + "a" * 24 if credential_shaped else "original"
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20 if credential_shaped else "original"
     denied = await call(
         "change_substring",
         {
@@ -339,7 +339,7 @@ async def test_mcp_refuses_blob_substring_target_at_schema_admission(tmp_path: P
     content = denied.content[0]
     assert isinstance(content, TextContent)
     if credential_shaped:
-        assert content.text == CREDENTIAL_REFUSAL_DETAIL
+        assert content.text.startswith('The tool call seems to contain a secret key: text starting with "sk-" (OpenAI API key)')
     else:
         body = json.loads(content.text)
         assert body["success"] is False and body["error_code"] == "schema_validation"
@@ -598,7 +598,7 @@ class TestDispatchTool:
         assert result["success"] is True
 
     def test_session_tool_arguments_use_the_shared_credential_guard(self, scratch_dir: Path) -> None:
-        candidate = "sk-" + "a" * 24
+        candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
         session_manager, session_checkout_ref = _session_authority(scratch_dir)
 
         with pytest.raises(CredentialMaterialRefused) as caught:
@@ -623,7 +623,7 @@ class TestDispatchTool:
             nodes=(),
             edges=(),
             outputs=(),
-            metadata=PipelineMetadata(name="sk-" + "b" * 24),
+            metadata=PipelineMetadata(name="sk-" + "b" * 20 + "T3Bl" + "bkFJ" + "B" * 20),
             version=1,
         )
 

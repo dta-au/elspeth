@@ -193,7 +193,7 @@ def test_every_commit_result_that_constructs_is_recordable_after_the_commit_and_
 # The bound is the attempt record's whole evidence check, not only its size:
 # the credential scan over the descriptor and evidence, and its depth limit.
 # A known secret form, built here so the literal is never a real credential.
-_SECRET_SHAPED = "sk-" + "a" * 24
+_SECRET_SHAPED = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 
 
 def _descriptor_with_metadata(metadata: dict[str, object]) -> ArtifactDescriptor:

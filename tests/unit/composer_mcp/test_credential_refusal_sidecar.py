@@ -29,7 +29,7 @@ def _assert_retained_argument_error(row: dict[str, object], text: str) -> None:
 
 @pytest.mark.asyncio
 async def test_dispatch_credential_refusal_sidecar_omits_credential_and_keeps_following_call(tmp_path: Path) -> None:
-    canary = "sk-" + "q" * 24
+    canary = "sk-" + "q" * 20 + "T3Bl" + "bkFJ" + "Q" * 20
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     server = create_server(
@@ -101,7 +101,7 @@ def test_arg_error_arguments_exact_wire() -> None:
 )
 @pytest.mark.asyncio
 async def test_arg_error_sidecar_arguments_are_value_free(tmp_path: Path, category: str, tool_name: str) -> None:
-    canary = "sk-" + "q" * 24 if category == "schema_shape" else _MARKER
+    canary = "sk-" + "q" * 20 + "T3Bl" + "bkFJ" + "Q" * 20 if category == "schema_shape" else _MARKER
     arguments: dict[str, object]
     if category == "schema_bound":
         arguments = {"field_path": canary + "x" * 512}

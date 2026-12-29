@@ -133,23 +133,26 @@ def test_plain_runtime_error_leaves_context_none() -> None:
 def test_exception_text_is_scrubbed_before_audit_integrity_error_messages() -> None:
     execution = _make_execution()
     execution.complete_error = LandscapeRecordError("database unavailable")
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 
     with pytest.raises(AuditIntegrityError) as exc_info, _make_guard(execution):
-        raise RuntimeError("provider leaked api_key=sk-1234567890abcdef1234567890abcdef")  # secret-scan: allow-this-line
+        raise RuntimeError(f"provider leaked api_key={secret}")
 
     message = str(exc_info.value)
     assert REDACTED in message
-    assert "sk-1234567890abcdef1234567890abcdef" not in message  # secret-scan: allow-this-line
+    assert secret not in message
 
 
 def test_audit_evidence_context_is_scrubbed_before_recording() -> None:
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
+
     class _SecretEvidence(AuditEvidenceBase, RuntimeError):
         def to_audit_dict(self) -> Mapping[str, Any]:
             return {
                 "kind": "secret-evidence",
                 "api_key": "sk-1234567890abcdef1234567890abcdef",  # secret-scan: allow-this-line
                 "nested": {
-                    "message": "provider leaked api_key=sk-abcdef1234567890abcdef1234567890"  # secret-scan: allow-this-line
+                    "message": f"provider returned api_key={secret}",
                 },
             }
 

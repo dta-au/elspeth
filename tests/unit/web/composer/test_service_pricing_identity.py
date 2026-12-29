@@ -134,7 +134,7 @@ async def test_malformed_completion_withholds_reasoning_before_audit(
         {
             "surface": "composer_advisor_response" if surface == "advisor" else "composer_provider_response",
             "category": "token_shape",
-            "detector_version": "3",
+            "detector_version": "4",
             "field_class": "reasoning_content",
         }
     ]
@@ -197,9 +197,8 @@ async def test_diagnostics_malformed_response_credential_metadata_is_refused_bef
 
     assert caught.value.surface == "composer_provider_response"
     assert caught.value.to_payload()["detail"] == (
-        "The model's output appears to contain a credential, so it was blocked. "
-        "If you gave the Composer a credential, store it through the secret service and use a secret reference instead. "
-        "Otherwise, retry your request."
+        'The model\'s answer seems to contain a secret key: text starting with "ghp_" (GitHub token), in line 1, '
+        "so it was blocked. Please try again. If this keeps happening and no key is involved, please contact your administrator."
     )
     assert len(requests) == 1
     assert len(recorder.llm_calls) == 1

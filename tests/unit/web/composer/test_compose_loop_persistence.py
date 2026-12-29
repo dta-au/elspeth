@@ -818,7 +818,7 @@ async def test_mixed_internal_tool_batch_refuses_atomically_before_any_handler_o
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     completion = _admit_composer_llm_completion(
         _tool_batch_response(
             (
@@ -995,7 +995,7 @@ async def test_internal_completion_control_metadata_refuses_atomically_before_an
             {
                 "surface": "composer_provider_response",
                 "category": "token_shape",
-                "detector_version": "3",
+                "detector_version": "4",
                 "field_class": credential_field,
             }
         ]

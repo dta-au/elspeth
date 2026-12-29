@@ -30,6 +30,8 @@ from elspeth.web.composer.tools import reports
 from elspeth.web.interpretation_state import pending_execution_interpretation_sites
 from elspeth.web.sessions import composer_turn, models
 from elspeth.web.sessions.composer_operations import ComposerOperationAssistantWrite, ComposerOperationRunning
+from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.current_state import current_state_id
 from elspeth.web.sessions.graph_recovery import GraphRecoveryAdmission, checkpoint_data
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.helpers.proposal_admission import staged_admission
@@ -556,8 +558,12 @@ async def test_handoff(
         current = await sessions.save_composition_state(
             sid, checkpoint_data(changed), provenance="tool_call", session_operation_context=context
         )
-    state = await store.stored_draft(sessions, sid)
+    # The running operation works from its own checkpoint. The page still shows the turn's base.
+    with engine.connect() as c:
+        assert c.scalar(select(current_state_id(str(sid), context))) == str(current.id)
+    state = state_from_record(await sessions.get_state(current.id, visible_session_id=sid))
     assert state == changed
+    await store.assert_published(sessions, sid, str(first.id))
     assert [p.id for p in await sessions.list_composition_proposals(sid, status="pending")] == [proposal.id]
     changed_park = action == "park_changed"
     if changed_park:
@@ -586,7 +592,10 @@ async def test_handoff(
         sid, context=admission.context, intent=intent, session_operation_context=context, candidate_state=result.state if park else None
     )
     assert settlement.failure_reason is None and settlement.target_state_id == target.id and settlement.receipt_id
-    assert (await sessions.get_current_state(sid)).id == current.id
+    with engine.connect() as c:
+        assert c.scalar(select(current_state_id(str(sid), context))) == str(current.id)
+    assert (await sessions.get_current_state(sid)).id == first.id
+    await store.assert_published(sessions, sid, str(first.id))
     parent = uuid4()
     drafts, _ = composer_turn._turn_audit_cohort_drafts(
         result.tool_invocations,
@@ -654,6 +663,8 @@ async def test_handoff(
         )
         assert notice.content == restored + suffix
     response = json.loads(terminal.result_json)
+    assert response["state"]["id"] == str(head.id)
+    await store.assert_published(sessions, sid, response["state"]["id"])
     assert response["recovery_notice"]["id"] == notice.id and response["recovery_notice"]["content"] == notice.content
     if pending.status == "pending":
         assert [p["id"] for p in response["proposals"]] == [pending.id]

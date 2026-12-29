@@ -38,7 +38,7 @@ from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _empty_s
 from tests.unit.web.composer.conftest import _make_settings
 from tests.unit.web.composer.tool_contracts import test_contracts as read
 from tests.unit.web.composer.tool_contracts.test_contracts import Row
-from tests.unit.web.composer.tool_dictionary import blocks, snapshot
+from tests.unit.web.composer.tool_dictionary import blocks, session_store, snapshot
 from tests.unit.web.composer.tool_dictionary.reference_sentences import sentences
 from tests.unit.web.composer.tool_dictionary.surfaces import _unique_json_object
 from tests.unit.web.composer.tool_dictionary.web_cases import _feedback
@@ -438,6 +438,7 @@ async def send(ws: Any, tool: str, patch: pytest.MonkeyPatch, doc: Row, action: 
         step = steps[0]
         assert result.repair_turns_used == len(step["followups"]) == 2
         row = inserted(ws, before, picture(ws), step["arguments"]["pipeline"])
+        await session_store.assert_published(ws.sessions, ws.session.id, row["id"])
         answer = step["answer"]
         assert result.state.version == answer["version"] == 2 and answer["success"] is True
         assert answer["affected_nodes"] == ["source:zulu", "source:alpha", "keep", "orphan", "report", "archive"]
@@ -446,6 +447,7 @@ async def send(ws: Any, tool: str, patch: pytest.MonkeyPatch, doc: Row, action: 
         assert row["validation_errors"] == [ORPHAN] and answer["validation"]["errors"] == [ORPHAN | {"severity": "high"}]
     else:
         assert result.state == ws.state and picture(ws)["composition_states"] == before["composition_states"]
+        await session_store.assert_published(ws.sessions, ws.session.id, ws.base.get("state_id"))
     return offers[0], steps, count
 
 
@@ -574,6 +576,7 @@ async def decide(ws: Any, tool: str, action: str, step: Row, skill_hash: str) ->
     assert committed["committed_state_id"] == row["committed_state_id"] == state_id
     assert payload["committed_state_id"] == payload["final_state_id"] == state_id
     assert str((await ws.sessions.get_current_state(ws.session.id)).id) == state_id
+    await session_store.assert_published(ws.sessions, ws.session.id, state_id)
     assert payload["committed_state_content_hash"] == payload["final_state_content_hash"] == stable_hash(ordered(saved_graph(expected)))
     check_reviews(after, saved, expected, payload["review_cohort"])
     again = ws.client.post(url + "/accept", json={"draft_hash": digest})

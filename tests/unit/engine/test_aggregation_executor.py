@@ -792,7 +792,7 @@ class TestAggregationExecutor:
 
     # --- failed-flush error route (elspeth-d2e3f29d10, B5) ---
 
-    _SECRET_SHAPED = "sk-" + "A" * 40
+    _SECRET_SHAPED = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 
     def _flush_error_result(
         self, executor: AggregationExecutor, nid: NodeID, *, reason: dict[str, Any] | None = None
@@ -922,7 +922,7 @@ class TestAggregationExecutor:
         """Secret-bearing plugin exception text must not be persisted in audit errors."""
         executor, factory, nid = self._make_agg_executor(count=1)
         contract = _make_contract()
-        secret = "sk-" + ("a" * 32)
+        secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 
         _accept_adopted_aggregation_row(executor, nid, _make_token(data={"value": "a"}, token_id="t1", contract=contract))
 

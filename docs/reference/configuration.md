@@ -99,7 +99,7 @@ Nested environment variables use double underscore: `ELSPETH_LANDSCAPE__URL`.
 |------|----------|
 | `live` | Execute normally, make real external calls |
 | `replay` | Reconstruct audited source rows and external responses from `replay_from`; execute the pipeline without contacting those providers or publishing configured sinks |
-| `verify` | Read current sources and call providers, compare source rows and stable call response fields with `replay_from`, and publish no configured sinks |
+| `verify` | Read current sources and call providers, compare source rows, stable call response fields and deterministic step results with `replay_from`, and publish no configured sinks |
 
 Replay and verify require a completed, compatible source run with retained
 payloads and call evidence. The source run may have been interrupted and
@@ -3171,7 +3171,8 @@ Epoch 57 records each run's payload mode and, for runs with a payload
 store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)
 records file use and refusals. For Web, provision a fresh Sessions store
 at epoch 86 alongside Landscape and the new payload folder. The Sessions
-store records the current pipeline version separately from history.
+store records the current pipeline version separately from history and records
+credential findings with detector version 4.
 
 Epoch 56 adds the state `cut_short` to `run_sources.lifecycle_state`, for a
 source that was [not read to its end](#when-a-source-is-not-read-to-its-end),

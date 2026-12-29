@@ -95,7 +95,8 @@ async def test_a_read_cannot_rewrite_an_existing_row_during_a_turn(
         (step,) = run.steps
         assert not isinstance(step.resources.changed, Missing)
         # A first request may have no settled attempt yet. Only a later request can rewrite one.
-        assert (table in {name for name, _, _ in step.resources.changed}) is (rows > 0), run.ref
+        expected = f"sessions.{column}" if table == "sessions" else table
+        assert (expected in {name for name, _, _ in step.resources.changed}) is (rows > 0), run.ref
 
 
 def test_a_new_usage_entry_cannot_hide_a_change_to_an_earlier_entry(tmp_path: Path) -> None:

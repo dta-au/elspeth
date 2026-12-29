@@ -106,7 +106,7 @@ from elspeth.engine._tier_1_chain import raise_keeping_own_links
 from elspeth.engine.admission import caller_latch, record_work_prevented, user_stop_requested, work_was_prevented
 from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.barrier_coordination import BarrierJournalRestoreContext
-from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
+from elspeth.engine.executors.replay_sink_effect import verify_run_results
 from elspeth.engine.executors.sink import validate_original_header_target
 from elspeth.engine.orchestrator.aggregation import check_aggregation_timeouts
 from elspeth.engine.orchestrator.authority_guard import CallerAuthorityGuard
@@ -1792,10 +1792,15 @@ class ResumeCoordinator:
                     source_run_id = loop_ctx.ctx.replay_from
                     if source_run_id is None:
                         raise OrchestrationInvariantError("replay sink verification requires a source run")
-                    verify_virtual_sink_members(factory, source_run_id=source_run_id, current_run_id=run_id, mode=loop_ctx.ctx.run_mode)
                     if loop_ctx.ctx.call_mode_session is None:
                         raise OrchestrationInvariantError("replay/verify call session is missing at run completion")
-                    loop_ctx.ctx.call_mode_session.assert_complete()
+                    verify_run_results(
+                        factory,
+                        source_run_id=source_run_id,
+                        current_run_id=run_id,
+                        mode=loop_ctx.ctx.run_mode,
+                        session=loop_ctx.ctx.call_mode_session,
+                    )
 
                 # ADR-019 Phase 4: resumed row processing reaches stable I1a/I1b
                 # postconditions only after resume sink writes finish.

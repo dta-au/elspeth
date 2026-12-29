@@ -657,7 +657,7 @@ async def send(s: Any, n: str, op: Any, patch: pytest.MonkeyPatch) -> Row:
 ATTEMPTS = "quota_provider_attempts.reserved_or_settled"
 LEDGER = "token_usage_ledger.added"
 REVIEW = {"interpretation_events": 1, "prompt_review_snapshots": 1}
-GRAPH = {"composition_states": 1, "approvals": 0}
+GRAPH = {"composition_states": 1, "approvals": 0, "sessions.current_state_id": 0}
 
 
 def file_effect(s: Any, n: str, before: Any, after: Any, event: Any = None) -> Row:
@@ -742,6 +742,7 @@ async def accept(s: Any, n: str, before: Any) -> None:
     head = s.head if n == DELETE else ids[0]
     assert (final.id, final.status, final.committed_state_id, event.payload["committed_state_id"]) == (s.pid, "committed", head, head)
     assert str((await s.sessions.get_current_state(s.sid)).id) == head
+    assert after[1].sessions[sid]["current_state_id"] == head
     wanted = {"id": s.pid, "session_id": sid, "status": "committed", "tool_name": n, "committed_state_id": head, "audit_event_id": event.id}
     writes = {"session_operation_fences": 0, "composition_proposals": 0, "proposal_events": 1}
     writes.update(file_effect(s, n, before, after, event) if n == DELETE else GRAPH)
@@ -881,6 +882,7 @@ async def test_file_edit(n: str, path: str, tmp_path: Path, monkeypatch: pytest.
             if applied and n in (CREATE, DELETE):
                 writes.update(file_effect(s, n, before, after))
             elif applied and s.provider:
+                edits.assert_published_edit(s, before, after)
                 writes.update(GRAPH)
             assert edits.changes(before, after) == writes
             wanted = answer(s, n, k)
@@ -908,6 +910,8 @@ async def test_file_edit(n: str, path: str, tmp_path: Path, monkeypatch: pytest.
                 assert (inv.result_canonical, inv.result_hash) == (canonical_json(wanted), stable_hash(wanted))
         if s.stage:
             await accept(s, n, await edits.picture(s))
+        if OTHER in start[1].sessions:
+            assert (await edits.picture(s))[1].sessions[OTHER] == start[1].sessions[OTHER]
         if s.provider:
             await consume(s, n)
         assert len(s.retired) == int(s.provider and n in AFFECTED)

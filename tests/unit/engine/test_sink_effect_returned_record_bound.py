@@ -161,7 +161,7 @@ def _nested(depth: int) -> dict[str, object]:
         # descriptor, and did so before the record check existed. It shows the
         # rollback, not the record check.
         pytest.param(
-            {"note": "sk-" + "a" * 24},
+            {"note": "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20},
             "evidence must be credential-free",
             id="control-evidence-check-predates-record-check",
         ),

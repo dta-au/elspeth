@@ -339,6 +339,6 @@ class CallModeSession(Protocol):
         live_error_data: Mapping[str, Any] | None,
     ) -> VerificationDecision: ...
 
-    def assert_complete(self) -> None:
+    def assert_complete(self, *, sink_difference: str | None = None) -> None:
         """Refuse unmatched or unconsumed source calls, failed comparisons and row mismatches."""
         ...

@@ -266,9 +266,13 @@ Further controls on this path:
   fields, so a value accidentally passed to one raises an error instead of
   being sent (`src/elspeth/web/secrets/schemas.py`) [EV-213].
 - **Control-plane credential material is refused atomically.** The shared
-  versioned detector recognises credential-named fields, a closed token-shape
-  set, private keys and credentials in HTTP URLs. It guards in-scope Web
-  request fields, Composer state before provider serialisation, raw and
+  versioned detector recognises credential-named fields; maker-marked OpenAI,
+  Anthropic, OpenRouter, GitHub, Google, AWS, Slack, OAuth and Azure credential
+  formats; private-key headers; Authorization and Proxy-Authorization bearer
+  values; and credentials or sensitive parameters in parsed HTTP URLs. The
+  closed maker formats include Slack rotating and legacy bot tokens, URL-safe
+  Azure Functions keys, Azure AI Search keys and Azure AD client secrets. It
+  guards in-scope Web request fields, Composer state before provider serialisation, raw and
   decoded tool calls, provider request/response metadata, publication,
   approval and execution boundaries. Refusal evidence is value-free, and the
   guarded operation cannot apply the rejected candidate's business mutation
@@ -399,9 +403,10 @@ its key-strength and generation controls in § 7.1.
   database URLs and HTTP headers (§ 2.4) [EV-208] [EV-209] [EV-210].
 - Contract-violation payloads written to the audit trail pass through a
   pattern-based scrubber first (`src/elspeth/contracts/secret_scrub.py`): it
-  replaces the whole string on a match for common key formats (AWS, OpenAI,
-  OpenRouter, GitHub, Google, Slack, JWT, PEM private keys, Azure storage
-  keys and SAS signatures) and for credential-bearing URLs. Mapping and legacy container subclasses are traversed with fixed
+  replaces the whole string on a match for maker-marked key formats (OpenAI,
+  Anthropic, OpenRouter, GitHub, Google, AWS, Slack, OAuth and Azure),
+  private-key headers, Authorization and Proxy-Authorization bearer values
+  and credential-bearing URLs. Mapping and legacy container subclasses are traversed with fixed
   resource bounds and fail to value-free sentinels on hostile traversal. It
   is a last line of defence behind typed payloads [EV-218] [EV-227].
 - The exporter serialises `secret_resolution` records with the resolution

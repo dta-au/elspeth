@@ -793,7 +793,13 @@ def test_planner_and_hatch_anchor_exclude_request_history(hatch):
     assert record.pricing_mode == "anchored"
 
 
-@pytest.mark.parametrize("content,reason", [("data:image/png;base64,abc", "unsupported"), ("sk-" + "z" * 48, "recognized_credential")])
+@pytest.mark.parametrize(
+    ("content", "reason"),
+    [
+        ("data:image/png;base64,abc", "unsupported"),
+        ("sk-" + "z" * 20 + "T3Bl" + "bkFJ" + "Z" * 20, "recognized_credential"),
+    ],
+)
 def test_unavailable_private_capture_reason_is_recorded(content, reason):
     messages = [UserMessage(content)]
     call = replace(

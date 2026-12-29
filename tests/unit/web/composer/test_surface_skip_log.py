@@ -48,7 +48,7 @@ SKIP_EVENT = "composer_interpretation.surface_skipped"
 PROMPT_TERM = "llm_prompt_template:rate_node"
 MODEL_TERM = "llm_model_choice:rate_node"
 # Credential-shaped text built at run time so the secret scanner sees no literal.
-CREDENTIAL = "sk-" + "a" * 24
+CREDENTIAL = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 
 
 class _Sessions:

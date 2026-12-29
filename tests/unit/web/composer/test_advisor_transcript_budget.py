@@ -472,7 +472,7 @@ def test_a_request_is_cut_to_its_exact_head_and_tail_with_a_server_written_field
 
 def test_the_cut_is_taken_on_redacted_text() -> None:
     _require_age_api()
-    secret = "sk-" + "z" * 48
+    secret = "sk-" + "z" * 20 + "T3Bl" + "bkFJ" + "Z" * 20
     # The secret straddles the head's end: cutting first would leave a fragment
     # the redactor no longer recognises.
     request = "REQUEST_0 " + "word " * 294 + secret + " tail" * 400
