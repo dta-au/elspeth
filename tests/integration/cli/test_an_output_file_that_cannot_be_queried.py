@@ -51,16 +51,17 @@ def test_an_appending_run_keeps_the_rows_of_a_file_it_could_not_query(tmp_path: 
     settings = _start_directory(root, fmt, "append", "append_or_create", _EARLIER[fmt])
     target = root / f"out.{_SUFFIX[fmt]}"
     query = _OneFailedQuery(monkeypatch, target)
-    prepare = _SINKS[fmt].prepare_effect
+    # The CSV output asks about its file once, when it inspects the target. The other two ask again when they prepare.
+    asks: Any = {"csv": CSVSink.inspect_effect, "text": TextSink.prepare_effect, "jsonl": JSONSink.prepare_effect}[fmt]
 
-    def prepared(self: Any, *args: Any, **kwargs: Any) -> Any:
+    def asked(self: Any, *args: Any, **kwargs: Any) -> Any:
         query.armed = True
         try:
-            return prepare(self, *args, **kwargs)
+            return asks(self, *args, **kwargs)
         finally:
             query.armed = False
 
-    monkeypatch.setattr(_SINKS[fmt], "prepare_effect", prepared)
+    monkeypatch.setattr(_SINKS[fmt], asks.__name__, asked)
 
     result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute"])
 

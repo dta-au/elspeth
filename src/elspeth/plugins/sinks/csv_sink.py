@@ -137,7 +137,7 @@ _RESERVED_HEADERS = (
     "Do not rename a field to a header ending in '__fallback' or to '__diversion_reason', '__diverted_from' "
     "or '__diversion_timestamp'. Mapping a field to its own name is allowed."
 )
-_APPEND_GUIDANCE = "When appending to a file already present, direct rows may use existing fallback columns if the schema permits."
+_APPEND_GUIDANCE = "When appending to an existing file, direct rows may use its fallback columns if the schema permits."
 
 
 def _fallback_headers(display_map: dict[str, str]) -> dict[str, str]:
@@ -425,7 +425,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:0e7daeab43fcc785"
+    source_file_hash: str | None = "sha256:da020614794cae97"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -1098,7 +1098,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        _RESERVED_HEADERS + " " + _APPEND_GUIDANCE,
+                        "Do not rename a field to a header ending in '__fallback' or to '__diversion_reason', '__diverted_from' or '__diversion_timestamp'. Mapping a field to its own name is allowed. When appending to an existing file, direct rows may use its fallback columns if the schema permits.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
