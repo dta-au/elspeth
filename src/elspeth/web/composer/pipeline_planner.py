@@ -4322,7 +4322,7 @@ async def _plan_pipeline_inner(
                 api_key=api_key,
             )
             transcript_owner.observe_messages(messages)
-            private_request = capture_provider_context(messages=marked_messages, tools=marked_tools)
+            private_request = capture_provider_context(messages=marked_messages, tools=marked_tools, evidence=guard_evidence)
             delivery = (
                 turn_evidence.prepare_delivery(
                     scope="planner", messages=marked_messages, tools=marked_tools, previous_calls=recorder.llm_calls

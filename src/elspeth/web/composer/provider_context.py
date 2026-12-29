@@ -1,26 +1,25 @@
-"""Capture exact safe logical messages/tools, never transport kwargs or images.
+"""Capture bounded logical messages/tools, never transport kwargs or images.
 
-The finite credential detector is not general DLP. This initial version
-withholds the complete context when any slot cannot safely be retained. It
-never labels a filtered prefix as a reconstructable request.
+The finite credential detector is not general DLP. It filters only request
+slots whose owned provenance says they can contain text from outside ELSPETH;
+owned instructions, graphs, catalog metadata, and tool definitions are copied
+without credential scanning.
 """
 
 from __future__ import annotations
 
-import hashlib
-import json
 import math
 import re
-from threading import Lock
-from typing import Final
+from typing import cast
 
 from pydantic import JsonValue
 from rfc8785 import CanonicalizationError
 
 from elspeth.contracts.composer_provider_context import PrivateProviderContext, ProviderContextUnavailableReason
 from elspeth.contracts.composer_provider_request import FunctionTool
-from elspeth.contracts.credential_material import find_credential_material, is_secret_field
+from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT, find_credential_material
 from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer.bounded_json import JSON_MAX_TOTAL_UTF8_BYTES, JsonBoundaryError, JsonTraversalBudget
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_TOOL_RESULT_STUB
 from elspeth.web.composer.diagnostic_evidence import _POLICY, _decode, _DuplicateKeys, _project
@@ -83,42 +82,31 @@ def _object(value: JsonValue) -> dict[str, JsonValue]:
 def _text(value: JsonValue) -> str:
     if type(value) is not str:
         raise _UnavailableContext("unsupported")
-    if find_credential_material(value, _POLICY) is not None:
-        raise _UnavailableContext("recognized_credential")
     return value
 
 
-def _safe_data(value: JsonValue, *, tool_name: str = "") -> None:
-    reasons: set[str] = set()
-    _project(value, tool_name=tool_name, additional_fields=(), reasons=reasons, root=True)
-    if reasons:
-        reason: ProviderContextUnavailableReason = "credential_field" if "credential_field" in reasons else "recognized_credential"
-        raise _UnavailableContext(reason)
-
-
-def _schema(value: JsonValue, *, credential_property: bool = False) -> None:
-    """Preserve schema property names; inspect descriptions and authored values."""
+def _safe_data(value: JsonValue) -> None:
+    """Validate the detached owned value without credential scanning."""
     if type(value) is dict:
         for key, child in value.items():
             _text(key)
-            if key in {"default", "example", "examples", "const", "enum"}:
-                if credential_property and child is not None:
-                    raise _UnavailableContext("credential_field")
-                _safe_data(child)
-            elif key in {"properties", "$defs", "definitions", "patternProperties"}:
-                for property_name, property_schema in _object(child).items():
-                    _text(property_name)
-                    _schema(property_schema, credential_property=key == "properties" and is_secret_field(property_name))
-            else:
-                _schema(child, credential_property=credential_property)
+            _safe_data(child)
     elif type(value) is list:
-        for item in value:
-            _schema(item, credential_property=credential_property)
-    elif type(value) is str:
-        _text(value)
+        for child in value:
+            _safe_data(child)
+    elif value is not None and type(value) not in (str, bool, int, float):
+        raise _UnavailableContext("unsupported")
 
 
-def _encoded_tool_json(value: JsonValue, *, tool_name: str, budget: JsonTraversalBudget, tool_result: bool = False) -> None:
+def _encoded_tool_json(
+    value: JsonValue,
+    *,
+    tool_name: str,
+    budget: JsonTraversalBudget,
+    reasons: set[str],
+    scan: bool,
+    tool_result: bool = False,
+) -> str:
     if tool_name not in MANIFEST and tool_name != "emit_pipeline_proposal":
         raise _UnavailableContext("unsupported")
     if type(value) is not str:
@@ -128,7 +116,7 @@ def _encoded_tool_json(value: JsonValue, *, tool_name: str, budget: JsonTraversa
     # equality, and only as a result: any other non-JSON text, including the
     # constant with anything added, and the constant as arguments, still fails.
     if tool_result and value == CONTEXT_BUDGET_TOOL_RESULT_STUB:
-        return
+        return value
     try:
         decoded = _decode(value)
     except _DuplicateKeys:
@@ -138,14 +126,18 @@ def _encoded_tool_json(value: JsonValue, *, tool_name: str, budget: JsonTraversa
     except ValueError:
         raise _UnavailableContext("malformed_json") from None
     decoded = _copy_json(decoded, budget)
-    _safe_data(decoded, tool_name=tool_name)
+    if not scan:
+        return value
+    slot_reasons: set[str] = set()
+    projected = _project(decoded, tool_name=tool_name, additional_fields=(), reasons=slot_reasons, root=True)
+    reasons.update(slot_reasons)
+    return canonical_json(projected) if slot_reasons else value
 
 
-def _message_content(content: JsonValue) -> None:
+def _message_content(content: JsonValue, *, reasons: set[str], scan: bool) -> None:
     if content is None:
         return
     if type(content) is str:
-        _text(content)
         return
     if type(content) is not list:
         raise _UnavailableContext("unsupported")
@@ -155,17 +147,25 @@ def _message_content(content: JsonValue) -> None:
             raise _UnavailableContext("unsupported")
         if block["type"] != "text":
             raise _UnavailableContext("unsupported")
-        _text(block["text"])
-        if "cache_control" in block:
-            _safe_data(block["cache_control"])
+        text = _text(block["text"])
+        if scan and find_credential_material(text, _POLICY) is not None:
+            reasons.add("recognized_credential")
+            block["text"] = REDACTED_CREDENTIAL_TEXT
 
 
-def _check_messages(messages: JsonValue, budget: JsonTraversalBudget) -> None:
+def _check_messages(
+    messages: JsonValue,
+    budget: JsonTraversalBudget,
+    *,
+    credential_scan_message_indexes: frozenset[int],
+    reasons: set[str],
+) -> None:
     if type(messages) is not list:
         raise _UnavailableContext("unsupported")
     calls: dict[str, str] = {}
-    for message_value in messages:
+    for index, message_value in enumerate(messages):
         message = _object(message_value)
+        scan = index in credential_scan_message_indexes
         if set(message) - {"role", "content", "tool_calls", "tool_call_id", "name", "cache_control", "thinking_blocks"}:
             raise _UnavailableContext("unsupported")
         if "role" not in message:
@@ -184,17 +184,26 @@ def _check_messages(messages: JsonValue, budget: JsonTraversalBudget) -> None:
             raise _UnavailableContext("unsupported")
         if "name" in message:
             _text(message["name"])
-        if "cache_control" in message:
-            _safe_data(message["cache_control"])
         if role == "tool":
             if "tool_call_id" not in message or "content" not in message:
                 raise _UnavailableContext("unsupported")
             call_id = _text(message["tool_call_id"])
             if call_id not in calls:
                 raise _UnavailableContext("unsupported")
-            _encoded_tool_json(message["content"], tool_name=calls.pop(call_id), budget=budget, tool_result=True)
+            message["content"] = _encoded_tool_json(
+                message["content"],
+                tool_name=calls.pop(call_id),
+                budget=budget,
+                reasons=reasons,
+                scan=scan,
+                tool_result=True,
+            )
         elif "content" in message:
-            _message_content(message["content"])
+            content = message["content"]
+            _message_content(content, reasons=reasons, scan=scan)
+            if scan and type(content) is str and find_credential_material(content, _POLICY) is not None:
+                reasons.add("recognized_credential")
+                message["content"] = REDACTED_CREDENTIAL_TEXT
         if "tool_calls" in message:
             if role != "assistant" or type(message["tool_calls"]) is not list:
                 raise _UnavailableContext("unsupported")
@@ -207,7 +216,7 @@ def _check_messages(messages: JsonValue, budget: JsonTraversalBudget) -> None:
                 if set(function) != {"name", "arguments"} or call_id in calls:
                     raise _UnavailableContext("unsupported")
                 name = _text(function["name"])
-                _encoded_tool_json(function["arguments"], tool_name=name, budget=budget)
+                function["arguments"] = _encoded_tool_json(function["arguments"], tool_name=name, budget=budget, reasons=reasons, scan=scan)
                 calls[call_id] = name
     if calls:
         raise _UnavailableContext("unsupported")
@@ -231,48 +240,16 @@ def _check_tools(tools: JsonValue) -> None:
         if "description" in function:
             _text(function["description"])
         if "parameters" in function:
-            _schema(function["parameters"])
+            _safe_data(function["parameters"])
         if "strict" in function and type(function["strict"]) is not bool:
             raise _UnavailableContext("unsupported")
         if "cache_control" in tool:
             _safe_data(tool["cache_control"])
 
 
-# Pass-verdict memo for the tools half of the scan. ``_check_tools`` is a pure
-# function of the detached tool list (module-constant detector policies; no
-# principal, session or message input), and the advertised lists are
-# server-authored and fixed per dialect and discovery policy, so one passing
-# scan per distinct list is enough. The key is the SHA-256 of a sorted-key
-# JSON encoding of the list ``_copy_json`` already proved to be finite JSON,
-# so any changed byte of a definition is a new key and is rescanned. Only
-# passes are recorded: a refused list raises on every call. Messages carry
-# user and provider content and stay scanned on every call.
-_TOOLS_PASS_MEMO: dict[str, None] = {}
-_TOOLS_PASS_MEMO_MAX: Final[int] = 16
-_TOOLS_PASS_MEMO_LOCK = Lock()
-
-
-def _tools_memo_key(tools: JsonValue) -> str:
-    encoded = json.dumps(tools, sort_keys=True, separators=(",", ":"), allow_nan=False)
-    return hashlib.sha256(encoded.encode("ascii")).hexdigest()
-
-
-def _check_tools_memoized(tools: JsonValue) -> None:
-    if tools is None:
-        return
-    key = _tools_memo_key(tools)
-    with _TOOLS_PASS_MEMO_LOCK:
-        if key in _TOOLS_PASS_MEMO:
-            return
-    _check_tools(tools)
-    with _TOOLS_PASS_MEMO_LOCK:
-        if key not in _TOOLS_PASS_MEMO:
-            if len(_TOOLS_PASS_MEMO) >= _TOOLS_PASS_MEMO_MAX:
-                _TOOLS_PASS_MEMO.pop(next(iter(_TOOLS_PASS_MEMO)))
-            _TOOLS_PASS_MEMO[key] = None
-
-
-def capture_provider_context(*, messages: object, tools: list[FunctionTool] | None) -> PrivateProviderContext:
+def capture_provider_context(
+    *, messages: object, tools: list[FunctionTool] | None, evidence: DetachedPromptGuardEvidence | None = None
+) -> PrivateProviderContext:
     """Snapshot only explicitly supplied ordered messages/tools before await.
 
     ``None`` means tools omitted; an empty list means an explicitly empty list.
@@ -280,6 +257,8 @@ def capture_provider_context(*, messages: object, tools: list[FunctionTool] | No
     received the request. Physical dispatch remains the call owner's fact.
     """
     try:
+        if evidence is not None and (type(evidence) is not DetachedPromptGuardEvidence or type(messages) is not list):
+            raise _UnavailableContext("unsupported")
         budget = JsonTraversalBudget()
         context = _object(
             _copy_json(
@@ -292,11 +271,39 @@ def capture_provider_context(*, messages: object, tools: list[FunctionTool] | No
                 budget,
             )
         )
-        _check_messages(context["messages"], budget)
-        _check_tools_memoized(context["tools"])
+        context_messages = context["messages"]
+        if evidence is None:
+            if type(context_messages) is not list:
+                raise _UnavailableContext("unsupported")
+            scan_indexes: set[int] = set()
+            for index, message in enumerate(context_messages):
+                if (
+                    type(message) is dict
+                    and "role" in message
+                    and type(message["role"]) is str
+                    and message["role"] in {"user", "assistant", "tool"}
+                ):
+                    scan_indexes.add(index)
+            credential_scan_message_indexes = frozenset(scan_indexes)
+        else:
+            credential_scan_message_indexes = evidence.credential_scan_message_indexes
+        reasons: set[str] = set()
+        _check_messages(
+            context_messages,
+            budget,
+            credential_scan_message_indexes=credential_scan_message_indexes,
+            reasons=reasons,
+        )
+        _check_tools(context["tools"])
         content = canonical_json(context)
         if len(content.encode("utf-8")) > JSON_MAX_TOTAL_UTF8_BYTES:
             raise JsonBoundaryError("provider context exceeds encoded bounds")
+        if reasons:
+            ordered_reasons = cast(
+                tuple[ProviderContextUnavailableReason, ...],
+                tuple(reason for reason in ("credential_field", "recognized_credential") if reason in reasons),
+            )
+            return PrivateProviderContext(disposition="filtered", canonical=content, reasons=ordered_reasons)
         return PrivateProviderContext(disposition="retained", canonical=content)
     except JsonBoundaryError:
         return PrivateProviderContext(disposition="unavailable", canonical=None, reasons=("bounds",))

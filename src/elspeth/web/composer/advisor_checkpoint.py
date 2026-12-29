@@ -694,8 +694,8 @@ class AdvisorCheckpointOwner:
         )
         projection = lower_for_provider(request_messages)
         messages = projection.messages
-        captured_request = capture_provider_context(messages=messages, tools=None)
-        if abandonment_review and captured_request.disposition != "retained":
+        captured_request = capture_provider_context(messages=messages, tools=None, evidence=projection.evidence)
+        if abandonment_review and captured_request.disposition == "unavailable":
             raise AdvisorAbandonmentContextUnavailable("Abandonment evidence exceeds an existing safe-input boundary")
         private_request: PrivateProviderContext | None = captured_request
         try:

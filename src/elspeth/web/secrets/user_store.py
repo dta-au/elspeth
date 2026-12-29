@@ -14,7 +14,7 @@ import base64
 import hashlib
 import os
 import uuid
-from typing import Any, Protocol, cast, final, runtime_checkable
+from typing import Any, Protocol, cast, final
 
 import sqlalchemy as sa
 from cryptography.fernet import Fernet, InvalidToken
@@ -109,7 +109,6 @@ def _upsert_update_mapping(table: sa.Table, insert_namespace: Any) -> dict[str, 
     }
 
 
-@runtime_checkable
 class UserSecretAuthority(Protocol):
     """Handle-free capability for user-secret table mutations."""
 

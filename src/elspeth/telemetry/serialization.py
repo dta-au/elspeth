@@ -15,13 +15,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 import secrets
 from datetime import UTC, datetime
 from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from elspeth import __version__ as _elspeth_version
+from elspeth.contracts.credential_material import find_credential_material
 from elspeth.contracts.events import RunStarted
 
 if TYPE_CHECKING:
@@ -167,24 +167,17 @@ _OTLP_ATTRIBUTE_ALLOWLIST = frozenset(
     }
 )
 _MAX_OTLP_ATTRIBUTE_CHARS = 256
-_AWS_ACCOUNT_ID_RE = re.compile(r"(?<!\d)\d{12}(?!\d)")
 
 
 def _safe_otlp_attribute_value(value: Any) -> bool:
-    """Return whether a serialized value is bounded and non-secret-shaped."""
+    """Return whether a serialized value is bounded, printable, and no URL, path or known credential."""
     if isinstance(value, str):
-        lowered = value.casefold()
         return (
             len(value) <= _MAX_OTLP_ATTRIBUTE_CHARS
             and all(ch.isprintable() for ch in value)
             and "://" not in value
             and not value.startswith(("/", "\\"))
-            and "bearer " not in lowered
-            and "credential" not in lowered
-            and "password" not in lowered
-            and "secret" not in lowered
-            and "arn:aws:" not in lowered
-            and _AWS_ACCOUNT_ID_RE.search(value) is None
+            and find_credential_material(value) is None
         )
     if isinstance(value, list):
         return len(value) <= 32 and all(_safe_otlp_attribute_value(item) for item in value)

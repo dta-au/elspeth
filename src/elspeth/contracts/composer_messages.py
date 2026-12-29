@@ -24,6 +24,8 @@ from elspeth.contracts.prompt_guard import (
 type _ContentParts = tuple[PromptGuardContentPart, ...] | None
 type _ArgumentParts = tuple[PromptGuardToolArgumentParts, ...] | None
 
+_CREDENTIAL_SCAN_TOOL_RESULTS: Final = frozenset({"get_blob_content", "read_attachment", "inspect_source"})
+
 
 class _Omitted(Enum):
     CONTENT = "omitted"
@@ -354,6 +356,13 @@ def lower_for_provider(messages: Sequence[ComposerMessage]) -> ProviderMessagePr
     evidence = DetachedPromptGuardEvidence(
         _bound_messages=tuple(wire_messages),
         trusted_message_indexes=frozenset(i for i, row in enumerate(records) if row.trust is not None),
+        credential_scan_message_indexes=frozenset(
+            i
+            for i, row in enumerate(records)
+            if (type(row) is UserMessage and row.user_authored)
+            or type(row) is AssistantMessage
+            or (type(row) is ToolResultMessage and row.origin.tool_name in _CREDENTIAL_SCAN_TOOL_RESULTS)
+        ),
         content_parts=tuple(row.content_parts for row in records),
         tool_argument_parts=tuple(row.tool_argument_parts if isinstance(row, AssistantMessage) else None for row in records),
         thinking_parts=tuple(

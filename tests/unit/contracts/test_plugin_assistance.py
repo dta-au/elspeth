@@ -48,13 +48,13 @@ class TestPluginAssistanceExampleFreeze:
 
 class TestPluginAssistanceSecretHygiene:
     @pytest.mark.parametrize(
-        ("field", "value", "match"),
+        ("field", "value"),
         [
-            ("summary", "Fetch https://example.test/private.csv before configuring the plugin.", "raw URL"),
-            ("summary", "Provider failed with BadRequestError: API key abc123 was rejected.", "exception string"),
+            ("summary", "Fetch https://example.test/reference before configuring the plugin."),
+            ("summary", "Provider failed with BadRequestError: inspect the named option."),
         ],
     )
-    def test_assistance_text_fields_reject_unsafe_content(self, field: str, value: object, match: str) -> None:
+    def test_package_owned_assistance_text_keeps_links_and_error_words(self, field: str, value: object) -> None:
         kwargs: dict[str, object] = {
             "plugin_name": "p",
             "issue_code": None,
@@ -62,8 +62,9 @@ class TestPluginAssistanceSecretHygiene:
         }
         kwargs[field] = value
 
-        with pytest.raises(ValueError, match=match):
-            PluginAssistance(**kwargs)  # type: ignore[arg-type]
+        assistance = PluginAssistance(**kwargs)  # type: ignore[arg-type]
+
+        assert assistance.summary == value
 
     def test_own_assistance_text_is_not_credential_scanned(self) -> None:
         assistance = PluginAssistance(
@@ -74,21 +75,23 @@ class TestPluginAssistanceSecretHygiene:
 
         assert assistance.summary.endswith("authentication.")
 
-    def test_composer_hint_text_rejects_a_file_path(self) -> None:
-        with pytest.raises(ValueError, match="file path"):
-            ComposerHint("Read /var/private/input.csv and copy the headers.", frozenset())
+    def test_composer_hint_text_keeps_a_file_path(self) -> None:
+        hint = ComposerHint("Read /var/private/input.csv and copy the headers.", frozenset())
+
+        assert hint.text == "Read /var/private/input.csv and copy the headers."
 
     @pytest.mark.parametrize(
-        ("kwargs", "match"),
+        "kwargs",
         [
-            ({"before": {"headers": {"Authorization": "Bearer sk-testsecret1234567890"}}}, "raw headers"),
-            ({"after": {"rows": [{"email": "user@example.test"}]}}, "raw row data"),
-            ({"before": {"prompt": "Classify this raw customer complaint: ..."}}, "raw prompt"),
+            {"before": {"headers": {"Accept": "application/json"}}},
+            {"after": {"rows": [{"field": "example"}]}},
+            {"before": {"prompt": "Classify the configured field."}},
         ],
     )
-    def test_example_mappings_reject_unsafe_content(self, kwargs: dict[str, object], match: str) -> None:
-        with pytest.raises(ValueError, match=match):
-            PluginAssistanceExample(title="unsafe", **kwargs)  # type: ignore[arg-type]
+    def test_package_owned_example_mappings_keep_descriptive_keys(self, kwargs: dict[str, object]) -> None:
+        example = PluginAssistanceExample(title="example", **kwargs)  # type: ignore[arg-type]
+
+        assert example.before is not None or example.after is not None
 
     def test_safe_option_names_and_placeholder_templates_are_allowed(self) -> None:
         example = PluginAssistanceExample(
