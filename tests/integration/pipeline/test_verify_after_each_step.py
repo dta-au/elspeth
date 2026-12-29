@@ -24,9 +24,10 @@ from tests.integration.pipeline.test_replay_resumed_rows import (
 )
 
 
-def _workflow(path: Path):
+def _workflow(path: Path, count_batch: bool):
     p = _pipeline(path, "llm", "")
-    (path / "input.json").write_text(json.dumps([{"n": 1, "url": "https://found.example/two", "items": [2, 1]}]))
+    items = [5, 2, 1, 4, 3] if count_batch else [2, 1]
+    (path / "input.json").write_text(json.dumps([{"n": 1, "url": "https://found.example/two", "items": items}]))
     fetch, _, _ = p.settings["transforms"]
 
     def transform(name, plugin, source, output, **opts):
@@ -84,11 +85,20 @@ def _workflow(path: Path):
         ],
         scopes=[{"name": "pages_scope", "opener": "explode", "closer": "stats", "policy": "require_all"}],
     )
+    if count_batch:
+        p.settings["gates"].pop()
+        p.settings.pop("coalesce")
+        p.settings.pop("scopes")
+        (stats,) = p.settings.pop("collectors")
+        p.settings["aggregations"].append(
+            {**stats, "input": "pages", "on_error": "discard", "trigger": {"count": len(items)}, "output_mode": "transform"}
+        )
+        p.settings["transforms"] = [*p.settings["transforms"][:2], p.settings["transforms"][-1]]
     return p
 
 
-def _run(path: Path, target: list[str] | None) -> list[list[str]]:
-    p = _workflow(path)
+def _run(path: Path, target: list[str] | None, count_batch: bool) -> list[list[str]]:
+    p = _workflow(path, count_batch)
     seen = set()
     commits = []
 
@@ -138,24 +148,28 @@ def _changed_answer(repeated: list[str]):
     return changed
 
 
-def test_resume_and_verify_at_every_step_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("count_batch", [False, True], ids=["fork-collector", "split-count-batch"])
+def test_resume_and_verify_at_every_step_commit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count_batch: bool) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
     control = tmp_path / "control"
     control.mkdir()
-    commits = _run(control, None)
+    commits = _run(control, None, count_batch)
     print(commits, flush=True)
     assert len(set(map(tuple, commits))) == len(commits)
     seen_repeated = set()
-    for name in ("rank", "fetch", "choice", "second", "explode", "split", "left", "right", "merged", "stats", "done", "output"):
+    branches = () if count_batch else ("split", "left", "right", "merged")
+    for name in ("rank", "fetch", "choice", "second", "explode", *branches, "stats", "done", "output"):
         assert any(name in node for group in commits for node in group), (name, commits)
     for cut, group in enumerate(commits, 1):
         path = tmp_path / str(cut)
         path.mkdir()
         killed = subprocess.run(
-            [sys.executable, "-c", f"from {__name__} import _run,Path; _run(Path({str(path)!r}),{group!r})"], capture_output=True, text=True
+            [sys.executable, "-c", f"from {__name__} import _run,Path; _run(Path({str(path)!r}),{group!r},{count_batch})"],
+            capture_output=True,
+            text=True,
         )
         assert killed.returncode == -signal.SIGKILL, (group, killed.stderr)
-        p = _workflow(path)
+        p = _workflow(path, count_batch)
         run_id = p.last_run()
         _end_the_leases_of(p, run_id)
         repeated: list[str] = []

@@ -12,7 +12,7 @@ from typing import Any
 
 from sqlalchemy import ColumnElement, Select, Text, and_, case, cast, exists, func, literal, or_, select, tuple_
 from sqlalchemy.engine import Row
-from sqlalchemy.sql.selectable import CTE
+from sqlalchemy.sql.selectable import CTE, FromClause
 
 from elspeth.contracts.enums import Determinism, NodeStateStatus, NodeType
 from elspeth.contracts.errors import AuditIntegrityError, VerificationMismatchError
@@ -43,6 +43,9 @@ from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_ledger.uses import recorded_on, site_prefix, site_uses
 
 _PAGE = 512
+# Keep several payload pages before interrupting the cursor. A resumed
+# query reads only a slice of source rows, even on very large runs.
+_BUFFER = 8 * _PAGE
 
 
 def _superseded() -> ColumnElement[bool]:
@@ -80,7 +83,7 @@ def _superseded() -> ColumnElement[bool]:
     )
 
 
-def _token_paths(runs: tuple[str, str]) -> CTE:
+def _token_paths(runs: tuple[str, str], window: CTE | None, batches: bool) -> CTE:
     """Address siblings by their ordinal path, including after frames have been popped.
 
     A token opens at most one group. A merge has one result and several
@@ -88,9 +91,23 @@ def _token_paths(runs: tuple[str, str]) -> CTE:
     position and merged payload at the coalesce step itself.
     """
     t, p = tokens_table.c, token_parents_table.c
+    root_filter = t.run_id.in_(runs)
+    if window is not None:
+        row_ids = select(window.c.row_id)
+        root_filter = t.row_id.in_(row_ids)
+        if batches:
+            # A flush on this page may include siblings from another page.
+            s, a, m = node_states_table.c, aggregation_results_table.c, aggregation_result_members_table.c
+            batch_ids = (
+                select(a.batch_id)
+                .join(node_states_table, s.state_id == a.aggregation_state_id)
+                .where(s.token_id.in_(select(window.c.token_id)))
+            )
+            members = select(m.token_id).where(m.batch_id.in_(batch_ids))
+            root_filter = t.row_id.in_(row_ids.union(select(t.row_id).where(t.token_id.in_(members))))
     roots = (
         select(t.token_id, t.row_id, cast(literal(""), Text).label("path"))
-        .where(t.run_id.in_(runs), ~exists().where(p.token_id == t.token_id))
+        .where(root_filter, ~exists().where(p.token_id == t.token_id))
         .cte("token_paths", recursive=True)
     )
     return roots.union_all(
@@ -145,17 +162,17 @@ def _with_collector_outputs(query: Select[Any]) -> Select[Any]:
     )
 
 
-def _results(snapshot: ReadSnapshot, runs: tuple[str, str]) -> Select[Any]:
+def _results(snapshot: ReadSnapshot, runs: tuple[str, str], window: CTE | None = None) -> Select[Any]:
     s, n, t, r = node_states_table.c, nodes_table.c, tokens_table.c, rows_table.c
     kinds = {
         NodeType(row.node_type)
         for row in snapshot.select_all(select(n.node_type).distinct().where(n.run_id.in_(runs), n.determinism == Determinism.DETERMINISTIC))
     }
     # The common linear pipeline needs neither traversal nor a materialized path table.
-    branched = snapshot.select_all(
+    branched = window is not None or snapshot.select_all(
         select(t.token_id).where(t.run_id.in_(runs), exists().where(token_parents_table.c.token_id == t.token_id)).limit(1)
     )
-    paths = _token_paths(runs) if branched else None
+    paths = _token_paths(runs, window, NodeType.AGGREGATION in kinds) if branched else None
     path = paths.c.path if paths is not None else literal("")
     position = (s.attempt - s.claim_first_attempt).label("position")
     key = (r.ingest_sequence, r.source_node_id, r.source_row_index, s.step_index, s.node_id, path.label("path"), position)
@@ -166,7 +183,7 @@ def _results(snapshot: ReadSnapshot, runs: tuple[str, str]) -> Select[Any]:
         .join(tokens_table, t.token_id == s.token_id)
         .join(rows_table, r.row_id == t.row_id)
         .where(
-            s.run_id.in_(runs),
+            s.run_id.in_(runs) if window is None else and_(checked_only(s.run_id.in_(runs)), s.token_id.in_(select(window.c.token_id))),
             n.determinism == Determinism.DETERMINISTIC,
             s.status.in_((NodeStateStatus.COMPLETED, NodeStateStatus.FAILED)),
             ~_superseded(),
@@ -183,10 +200,21 @@ def _results(snapshot: ReadSnapshot, runs: tuple[str, str]) -> Select[Any]:
     )
     if NodeType.COALESCE in kinds:
         m, effect = coalesce_effect_members_table.c, coalesce_effects_table.c
+        members: FromClause = coalesce_effect_members_table
+        if window is not None:
+            # The members key starts with effect_id. Restrict it before
+            # SQLite builds its lookup by parent_state_id for the join.
+            effects = select(effect.effect_id).where(effect.result_token_id.in_(select(window.c.token_id)))
+            members = (
+                select(m.ordinal, m.effect_id, m.parent_state_id)
+                .where(m.effect_id.in_(effects))
+                .cte("window_members")
+                .prefix_with("MATERIALIZED", dialect="sqlite")
+            )
         query = (
-            query.outerjoin(coalesce_effect_members_table, m.parent_state_id == s.state_id)
-            .outerjoin(coalesce_effects_table, effect.effect_id == m.effect_id)
-            .add_columns(m.ordinal.label("parent_index"), effect.result_token_id, effect.expected_token_data_ref)
+            query.outerjoin(members, members.c.parent_state_id == s.state_id)
+            .outerjoin(coalesce_effects_table, effect.effect_id == members.c.effect_id)
+            .add_columns(members.c.ordinal.label("parent_index"), effect.result_token_id, effect.expected_token_data_ref)
         )
     if NodeType.AGGREGATION in kinds:
         a, member = aggregation_results_table.c, aggregation_result_members_table.c
@@ -250,6 +278,9 @@ def _output(first: Row[Any], rest: Iterator[Row[Any]]) -> str | None:
             if item.route_index is not None:
                 digest.update(canonical_json((item.route_index, item.mode, item.label, item.to_node_id)).encode())
             if batch:
+                # Two unknown members would compare as equal.
+                if item.member_path is None:
+                    raise AuditIntegrityError(f"Batch state {first.state_id} has a member without token lineage")
                 digest.update(canonical_json((item.member_index, item.member_row, item.member_path, item.action)).encode())
         return digest.hexdigest()
     return output
@@ -360,22 +391,48 @@ def _resolve(store: PayloadStore | None, runs: tuple[str, str], pending: list[_C
         raise AuditIntegrityError(unavailable) from exc
     except (ValueError, TypeError, KeyError) as exc:
         raise AuditIntegrityError("Invalid retained token envelope during deterministic step verification") from exc
-    pending.clear()
+
+
+def _window(snapshot: ReadSnapshot, runs: tuple[str, str], start: int) -> tuple[CTE, int] | None:
+    """Seek each run by its ingest index, including gaps and one-sided tails."""
+    r, t = rows_table.c, tokens_table.c
+    starts = []
+    for run in runs:
+        page = snapshot.select_all(
+            select(r.ingest_sequence).where(r.run_id == run, r.ingest_sequence >= start).order_by(r.ingest_sequence).limit(1)
+        )
+        if page:
+            starts.append(page[0].ingest_sequence)
+    if not starts:
+        return None
+    start = min(starts)
+    end = start + _BUFFER - 1
+    rows = select(r.row_id).where(r.run_id.in_(runs), r.ingest_sequence.between(start, end))
+    return select(t.token_id, t.row_id).where(t.row_id.in_(rows)).cte("window_tokens"), end
 
 
 def _slots(
     ops: ReadOnlyDatabaseOps, runs: tuple[str, str], store: PayloadStore | None, pending: list[_Comparison], differences: _Differences
 ) -> Iterator[tuple[_Identity, Iterator[Row[Any]]]]:
-    """Stream finalized results. Only a page of different refs interrupts the cursor.
+    """Stream finalized results. A full buffer switches to indexed windows.
 
     Payload admission needs a closed transaction. Resume strictly after the
     last complete pair, including within a wide release. Draining has ended
     and both runs' terminal results are immutable at this point.
     """
     after = None
-    while True:
+    start: int | None = None
+    finished = False
+    while not finished:
         with ops.read_snapshot() as snapshot:
-            evidence = _results(snapshot, runs).subquery()
+            window = None
+            end: int | None = None
+            if start is not None:
+                bounds = _window(snapshot, runs, start)
+                if bounds is None:
+                    break
+                window, end = bounds
+            evidence = _results(snapshot, runs, window).subquery()
             c = evidence.c
             key = (*_KEY(c), c.child_index)
             ordinals = [c[name] for name in ("route_index", "member_index") if name in c]
@@ -386,13 +443,19 @@ def _slots(
                     if identity[5] is None:
                         raise AuditIntegrityError(f"Disconnected token lineage at step {identity[3]} of row {identity[2]}")
                     yield identity, slot
-                    if len(pending) >= _PAGE:
+                    if len(pending) >= _BUFFER:
                         after = (*identity, child)
+                        start = identity[0]
                         break
                 else:
-                    break
-        _resolve(store, runs, pending, differences)
-    _resolve(store, runs, pending, differences)
+                    if end is None:
+                        finished = True
+                    else:
+                        start = end + 1
+                    after = None
+        for offset in range(0, len(pending), _PAGE):
+            _resolve(store, runs, pending[offset : offset + _PAGE], differences)
+        pending.clear()
 
 
 def assert_deterministic_results(ops: ReadOnlyDatabaseOps, source_run_id: str, current_run_id: str, store: PayloadStore | None) -> None:

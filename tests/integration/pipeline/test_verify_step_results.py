@@ -107,9 +107,29 @@ def test_coalesce_compares_canonical_data(tmp_path: Path, monkeypatch: pytest.Mo
     source = tmp_path / "input.csv"
     source.write_text("value,other\n7,x\n8,y\n")
     _record(tmp_path, settings)
-    source.write_text("other,value\nx,7\ny,8\n")
-    equal = _run(tmp_path, settings)
+    with patch.object(step_verification, "_data_hash", wraps=step_verification._data_hash) as hashes:
+        same = _run(tmp_path, settings)
+        assert same.exit_code == 0, same.output
+        hashes.assert_not_called()
+
+        source.write_text("other,value\nx,7\ny,8\n")
+        with patch.object(step_verification, "_results", wraps=step_verification._results) as queries:
+            equal = _run(tmp_path, settings)
+        assert hashes.call_count == 8
+        assert queries.call_count == 1
     assert equal.exit_code == 0, equal.output
+    # Force both a mid-row restart and a later source row. Only the first
+    # result query may cover both entire runs.
+    monkeypatch.setattr(step_verification, "_BUFFER", 1)
+    with (
+        patch.object(step_verification, "_results", wraps=step_verification._results) as queries,
+        patch.object(step_verification, "_data_hash", wraps=step_verification._data_hash) as hashes,
+    ):
+        paged = _run(tmp_path, settings)
+        assert paged.exit_code == 0, paged.output
+        assert hashes.call_count == 8
+        assert queries.call_count > 1
+        assert sum(call.args[2] is None for call in queries.call_args_list) == 1
     # Lose the retained payload at the final comparison, after admission.
     with patch.object(step_verification, "_data_hash", side_effect=PayloadNotFoundError("missing")):
         unavailable = _run(tmp_path, settings)
@@ -142,14 +162,80 @@ def test_coalesce_compares_joined_content_and_parent_order_across_new_token_ids(
         _mismatch(_run(tmp_path, settings), 4)
 
 
-@pytest.mark.parametrize("collector", [True, False], ids=["collector", "aggregation"])
-def test_verify_batch_result_across_new_child_ids(tmp_path: Path, collector: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_reordered_source_reaches_every_ranked_collector_child(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "docs.jsonl"
+    # json_explode removes items. Two retained keys must trade places.
+    documents = [{"title": "example", **doc} for doc in _DOCUMENTS]
+    source.write_text("".join(json.dumps(doc) + "\n" for doc in documents))
+    settings = yaml.safe_load(_SETTINGS_YAML.format(input_path=source, output_path=tmp_path / "out.jsonl"))
+    settings.update(landscape={"url": f"sqlite:///{tmp_path / 'landscape.db'}"}, payload_store={"base_path": str(tmp_path / "payloads")})
+    (rank,) = settings["collectors"]
+    rank["plugin"] = "batch_rank"
+    rank["options"]["output_prefix"] = "score"
+    _record(tmp_path, settings)
+    # Restart inside the three-child release, then cross to the next document.
+    monkeypatch.setattr(step_verification, "_BUFFER", 2)
+    with patch.object(step_verification, "_data_hash", wraps=step_verification._data_hash) as hashes:
+        same = _run(tmp_path, settings)
+        assert same.exit_code == 0, same.output
+        hashes.assert_not_called()
+        source.write_text("".join(json.dumps(dict(reversed(doc.items()))) + "\n" for doc in documents))
+        reordered = _run(tmp_path, settings)
+        assert reordered.exit_code == 0, reordered.output
+        assert hashes.call_count == 2 * sum(len(doc["items"]) for doc in documents)
+
+
+def test_count_batch_after_collectors_keeps_members_outside_its_window(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "docs.jsonl"
+    source.write_text("".join(json.dumps({"id": i, "items": [i, i + 1]}) + "\n" for i in range(1, 7)))
+    settings = yaml.safe_load(_SETTINGS_YAML.format(input_path=source, output_path=tmp_path / "out.jsonl"))
+    settings.update(landscape={"url": f"sqlite:///{tmp_path / 'landscape.db'}"}, payload_store={"base_path": str(tmp_path / "payloads")})
+    (collector,) = settings["collectors"]
+    collector["on_success"] = "collected"
+    settings["aggregations"] = [
+        {
+            "name": "tally",
+            "plugin": "batch_stats",
+            "input": "collected",
+            "on_success": "out",
+            "on_error": "discard",
+            "trigger": {"count": 3},
+            "output_mode": "transform",
+            "options": {"value_field": "sum", "schema": {"mode": "observed"}},
+        }
+    ]
+    _record(tmp_path, settings)
+    original = BatchStats.process
+
+    def reordered(self, rows, ctx):
+        result = original(self, rows, ctx)
+        return replace(result, row=PipelineRow(dict(reversed(result.row.to_dict().items())), result.row.contract))
+
+    # Each collector result differs in field order only, so every source row opens a window.
+    monkeypatch.setattr(step_verification, "_BUFFER", 1)
+    with (
+        patch.object(BatchStats, "process", reordered),
+        patch.object(step_verification, "_results", wraps=step_verification._results) as queries,
+    ):
+        equal = _run(tmp_path, settings)
+        assert equal.exit_code == 0, equal.output
+        assert queries.call_count > 6
+        # A window that forgets the members of a batch is refused, never compared as equal.
+        whole = step_verification._token_paths
+        with patch.object(step_verification, "_token_paths", lambda runs, window, batches: whole(runs, window, False)):
+            refused = _run(tmp_path, settings)
+        assert refused.exit_code != 0
+        assert "member without token lineage" in refused.output
+
+
+@pytest.mark.parametrize("case", ["collector", "aggregation", "split-count-batch"])
+def test_verify_batch_result_across_new_child_ids(tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(step_verification, "_PAGE", 1)
     source = tmp_path / "docs.jsonl"
-    # A collector orders its siblings by opener ordinal. A plain batch
-    # consumes in arrival order, so give it one member per source position
-    # to hold that input constant while changing only its result.
+    collector = case == "collector"
     documents = _DOCUMENTS if collector else [{"id": i, "items": [i]} for i in range(1, 6)]
+    if case == "split-count-batch":
+        documents = [{"id": 1, "items": [5, 2, 1, 4, 3]}]
     source.write_text("".join(json.dumps(doc) + "\n" for doc in documents))
     settings = yaml.safe_load(_SETTINGS_YAML.format(input_path=source, output_path=tmp_path / "out.jsonl"))
     settings.update(landscape={"url": f"sqlite:///{tmp_path / 'landscape.db'}"}, payload_store={"base_path": str(tmp_path / "payloads")})
@@ -158,8 +244,10 @@ def test_verify_batch_result_across_new_child_ids(tmp_path: Path, collector: boo
         (batch,) = settings.pop("collectors")
         settings["aggregations"] = [{**batch, "on_error": "discard", "trigger": {"count": 5}, "output_mode": "transform"}]
     _record(tmp_path, settings)
-    equal = _run(tmp_path, settings)
-    assert equal.exit_code == 0, equal.output
+    with patch.object(step_verification, "_data_hash", wraps=step_verification._data_hash) as hashes:
+        equal = _run(tmp_path, settings)
+        assert equal.exit_code == 0, equal.output
+        hashes.assert_not_called()
     original = BatchStats.process
 
     def reordered(self, rows, ctx):
@@ -167,9 +255,19 @@ def test_verify_batch_result_across_new_child_ids(tmp_path: Path, collector: boo
         row = result.row
         return replace(result, row=PipelineRow(dict(reversed(row.to_dict().items())), row.contract))
 
-    with patch.object(BatchStats, "process", reordered):
+    with (
+        patch.object(BatchStats, "process", reordered),
+        patch.object(step_verification, "_results", wraps=step_verification._results) as queries,
+    ):
         equal = _run(tmp_path, settings)
         assert equal.exit_code == 0, equal.output
+        assert queries.call_count == 1
+        if collector:
+            monkeypatch.setattr(step_verification, "_BUFFER", 1)
+            paged = _run(tmp_path, settings)
+            assert paged.exit_code == 0, paged.output
+            assert queries.call_count > 2
+            assert sum(call.args[2] is None for call in queries.call_args_list) == 2
 
     def changed(self, rows, ctx):
         return original(self, [PipelineRow({**row.to_dict(), "item": 0}, row.contract) for row in rows], ctx)
