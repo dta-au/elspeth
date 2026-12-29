@@ -1819,7 +1819,7 @@ def test_build_advisor_user_message_fences_and_redacts_user_message():
         build_advisor_user_message,
     )
 
-    secret = "AKIA1234567890ABCDEF"  # AWS-access-key-shaped, deliberately fake  # secret-scan: allow-this-line
+    secret = "AKIA" + "Z" * 16
     message = build_advisor_user_message(
         advisor_request(
             trigger="deterministic_end_checkpoint",
@@ -1836,7 +1836,7 @@ def test_build_advisor_user_message_fences_and_redacts_user_message():
     assert "Use a fixed schema" in message
     # Redacted like every other field sent to the advisor.
     assert secret not in message
-    assert "<redacted-sensitive:aws_access_key>" in message
+    assert "<redacted-sensitive:aws_akia_access_key>" in message
 
 
 @pytest.mark.asyncio
@@ -7486,7 +7486,7 @@ async def test_actual_advisor_receives_whole_current_request_once(
     make_service, simple_state, monkeypatch, physical_advisor, with_publication
 ):
     service = make_service()
-    secret = "sk-" + "A1b2C3d4" * 6
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     request = "CURRENT_REQUEST_START " + "ordinary requirement text " * 800 + " CURRENT_REQUEST_TAIL " + secret
     assert len(request) > 2_000
     fenced = physical_advisor.bind(service, review_state=simple_state if with_publication else None, request=request)
