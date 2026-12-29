@@ -119,6 +119,7 @@ from elspeth.web.composer.tools._generation_responses import (
     LIST_MODELS_RESPONSE_CONTRACT,
     PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
     PREVIEW_PIPELINE_RESPONSE_CONTRACT,
+    MissingBaselineResponse,
     ProofDiagnosticPayload,
     ProofEvidencePayload,
     StructuralCheckPayload,
@@ -5204,6 +5205,7 @@ def _execute_diff_pipeline(
         validation = context.catalog.validate_composition_state(state).validation
         return replace(
             rejection,
+            data=MissingBaselineResponse(error="No comparison baseline is available.", error_code="diff_baseline_unavailable").model_dump(),
             validation=replace(validation, errors=(rejection.validation.errors[0], *validation.errors)),
             _validation_snapshot_hash=context.plugin_snapshot.snapshot_hash,
         )
@@ -5240,7 +5242,7 @@ _DIFF_PIPELINE_DECLARATION = ToolDeclaration(
     "`metadata_changed`, `total_changes`, `warnings_introduced`, "
     "`warnings_resolved`, and per-collection `added` / `removed` / `modified` "
     "lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`. "
-    "Without a baseline, `validation.errors` starts with `diff_baseline_unavailable`.",
+    "Without a baseline, `validation.errors` starts with `diff_baseline_unavailable` and the failure gives `data.error` and `data.error_code`.",
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
     cacheable=False,
 )

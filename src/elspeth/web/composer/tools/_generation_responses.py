@@ -89,6 +89,11 @@ class ChangeSet(_ResponseRecord):
     modified: Strings
 
 
+class MissingBaselineResponse(_ResponseRecord):
+    error: Literal["No comparison baseline is available."]
+    error_code: Literal["diff_baseline_unavailable"]
+
+
 class DiffResponse(_ResponseRecord):
     from_version: int
     baseline_kind: Literal["request_start", "last_validated"] | None = None
@@ -473,6 +478,9 @@ def _admit_preview(value: object) -> PreviewResponse:
     return _admit(PreviewResponse, value)
 
 
+MISSING_BASELINE_RESPONSE_CONTRACT: SelectedResponseContract[MissingBaselineResponse] = SelectedResponseContract(
+    lambda value: _admit(MissingBaselineResponse, value), _encode
+)
 DIFF_PIPELINE_RESPONSE_CONTRACT: SelectedResponseContract[DiffResponse] = SelectedResponseContract(_admit_diff, _encode)
 EXPLAIN_VALIDATION_ERROR_RESPONSE_CONTRACT: SelectedResponseContract[ExplanationResponse] = SelectedResponseContract(
     _admit_explanation, _encode

@@ -1426,6 +1426,21 @@ def test_a_file_marker_cannot_use_the_text_replacement(writer: str, requirements
     assert "wire_blob_inline_ref" in error.message
 
 
+def test_null_deletes_an_ordinary_option_but_keeps_parts_of_the_same_prompt() -> None:
+    state = _approved_state(structured=True)
+    node = state.nodes[0]
+    state = state.with_node(replace(node, options={**node.options, "temperature": 0.25}))
+    patch = {"temperature": None, "prompt_template": node.options["prompt_template"], "prompt_template_parts": None}
+    result = execute_tool("patch_node_options", {"node_id": node.id, "patch": patch}, state, _mock_catalog())
+
+    assert result.success
+    options = result.updated_state.nodes[0].options
+    assert "temperature" not in options
+    assert options["prompt_template_parts"] == node.options["prompt_template_parts"]
+    assert options["interpretation_requirements"] == node.options["interpretation_requirements"]
+    assert state.nodes[0].options["temperature"] == 0.25
+
+
 def test_null_parts_without_prompt_template_replaces_nothing() -> None:
     state = _approved_state(structured=True)
 

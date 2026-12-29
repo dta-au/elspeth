@@ -2002,6 +2002,9 @@ class _NodeTriggerModel(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
+    def authored_fields(self) -> dict[str, int | float | str | None]:
+        return self.model_dump(exclude_unset=True)
+
 
 class _NodeWiringModel(BaseModel):
     """``routes`` and ``trigger`` of one node, typed as in :class:`_PipelineNodeModel`.

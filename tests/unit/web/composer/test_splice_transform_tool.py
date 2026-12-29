@@ -519,6 +519,34 @@ def test_splice_transform_identical_replay_rejects_noncanonical_retained_require
     assert replay.updated_state.version == retained.version
 
 
+def test_splice_repeat_distinguishes_boolean_and_integer_options() -> None:
+    context = _context()
+    options = {"schema": {"mode": "observed"}, "mapping": {"text": "copy"}, "select_only": False}
+    args = _arguments(options=options)
+    args["node"]["plugin"] = "field_mapper"
+    first = call_declared_tool("splice_transform", args, _state(), context)
+    assert first.success
+    options["select_only"] = 0
+    repeated = call_declared_tool("splice_transform", args, first.updated_state, context)
+    assert not repeated.success and repeated.updated_state is first.updated_state
+    assert repeated.validation.errors[0].error_code == "splice_replay_conflict"
+
+
+def test_splice_repeat_checks_review_contract_before_applying_description() -> None:
+    context = _context()
+    args = _arguments()
+    first = call_declared_tool("splice_transform", args, _state(), context)
+    assert first.success
+    before, inserted, after = first.updated_state.nodes
+    scrape = replace(before, plugin="web_scrape", options={"content_field": "html"})
+    mapper = replace(after, plugin="field_mapper", options={"mapping": {"text": "copy"}, "select_only": True})
+    state = replace(first.updated_state, nodes=(scrape, inserted, mapper))
+    args["node"]["description"] = "Pass the text through."
+    repeat = call_declared_tool("splice_transform", args, state, context)
+    assert not repeat.success and repeat.updated_state is state
+    assert repeat.validation.errors[0].error_code == "interpretation_review_contract_unsatisfied"
+
+
 def test_splice_transform_same_id_divergent_retry_is_atomic() -> None:
     context = _context()
     first = call_declared_tool("splice_transform", _arguments(), _state(), context)

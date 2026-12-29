@@ -66,8 +66,8 @@ def test_splice_description_discloses_the_whole_pipeline_validity_requirement() 
     definitions = {definition["name"]: definition for definition in get_tool_definitions()}
     description = " ".join(definitions["splice_transform"]["description"].split())
     assert "A new insertion must fix any earlier errors and leave the whole pipeline valid, or nothing changes." in description
-    assert "A repeat reports existing errors without refusing the same insertion." in description
-    assert "Errors that were there before the splice also refuse it." not in description
+    assert "A repeat must also leave the whole pipeline valid." in description
+    assert "A repeat reports existing errors without refusing the same insertion." not in description
 
 
 def test_splice_node_id_declares_the_reserved_labels_like_set_pipeline_node_id() -> None:

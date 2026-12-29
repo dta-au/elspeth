@@ -391,13 +391,9 @@ def _node(value: object) -> NodeSpec:
         scope_opener=_optional_text(wire["scope_opener"]),
         scope_policy=_optional_text(wire["scope_policy"]),
     )
-    # SourceSpec/NodeSpec freeze configuration without rewriting it. Only
-    # these node fields normalize or collapse in the existing serializer;
-    # compare them without thawing the entire options tree a second time.
+    # Check normalized fields without thawing the entire options tree a second time.
     _require(result.policy == wire["policy"] and result.merge == wire["merge"])
     _require(_json(result.branches) == _json(wire["branches"]))
-    for name in ("routes", "fork_to", "branches", "trigger"):
-        _require(wire[name] is None or bool(wire[name]))
     return result
 
 

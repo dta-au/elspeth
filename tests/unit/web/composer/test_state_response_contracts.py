@@ -370,7 +370,8 @@ def test_diagnostic_node_distinguishes_absent_optional_fields_from_falsey_scalar
     saved = replace(state, nodes=(node,)).to_dict()["nodes"][0]
     emitted = _serialize_node(node)
     assert [saved[key] for key in ("routes", "fork_to", "branches", "trigger")] == [{}, [], [], {}]
-    assert all(emitted[key] is None for key in ("routes", "fork_to", "branches", "trigger"))
+    assert [emitted[key] for key in ("routes", "fork_to", "branches", "trigger")] == [{}, [], [], {}]
+    assert all(bare_wire[key] is None for key in ("routes", "fork_to", "branches", "trigger"))
     assert emitted["condition"] == "" and emitted["expected_output_count"] == 0
     assert saved["description"] == emitted["description"] == ""
     assert list(emitted) == list(bare_wire)

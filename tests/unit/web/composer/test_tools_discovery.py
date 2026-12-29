@@ -338,7 +338,8 @@ def _assert_discovery_refusal(
 ) -> None:
     standing = state.validate() if surface == "handler" else context.catalog.validate_composition_state(state).validation
     assert standing.errors and standing.warnings and standing.edge_contracts and standing.semantic_contracts
-    _assert_refusal(result, state, code, None, standing)
+    data = {"error": "No comparison baseline is available.", "error_code": "diff_baseline_unavailable"} if tool == "diff_pipeline" else None
+    _assert_refusal(result, state, code, None, standing, data=data)
     assert result.validation.errors[0].plugin_identity is None
     assert result.plugin_schemas is None and result.validation_guidance is None
     # Canonical actual policy change, not merely another hash of identical facts.
@@ -349,14 +350,15 @@ def _assert_discovery_refusal(
     assert other_standing != context.catalog.validate_composition_state(state).validation
     assert any((entry.component, entry.error_code) == (f"output:{output.name}", "plugin_not_enabled") for entry in other_standing.errors)
     normalized = normalize_tool_result_validation(result, other)
-    _assert_refusal(normalized, state, code, None, other_standing)
+    _assert_refusal(normalized, state, code, None, other_standing, data=data)
     admitted = admit_discovery_result(tool, result)
-    assert admitted.response is None
+    assert (admitted.response is None) == (data is None)
     wire = json.loads(serialize_admitted_discovery_result(admitted))
     assert wire == admitted.to_dict() and admitted.to_tool_result().to_dict() == result.to_dict()
     assert wire["success"] is False and wire["version"] == state.version
     assert wire["validation"]["errors"][0]["error_code"] == code
-    assert not {"data", "plugin_schemas", "validation_guidance", "prior_validation", "validation_delta"} & wire.keys()
+    assert not {"plugin_schemas", "validation_guidance", "prior_validation", "validation_delta"} & wire.keys()
+    assert ("data" not in wire) if data is None else wire["data"] == data
     feedback = _allowlisted_candidate_feedback(result)["validation"]["errors"]
     assert len(feedback) == 1 and feedback[0]["error_code"] == code
     assert feedback[0]["component"] == "rejected_mutation" and "detail" not in feedback[0]
