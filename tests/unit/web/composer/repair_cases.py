@@ -16,8 +16,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from elspeth.contracts.plugin_capabilities import ControlMode
 from elspeth.web.composer.error_codes import NON_EMITTING_REGISTERED_ERROR_CODES
 from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM, RAW_HTML_CLEANUP_USER_TERM
+from tests.unit.web.composer.test_content_protection_route_contract import _pipeline as _protected_pipeline
 from tests.unit.web.composer.test_fork_relay_real_config import _gate, _separate_fork_gates
 from tests.unit.web.composer.test_set_pipeline_candidate import _linear_args, _structured_llm_args
 from tests.unit.web.composer.test_set_pipeline_review_finalization import _wire_pending_tone_review
@@ -40,6 +42,7 @@ class RepairCase:
     repaired: Build
     taught: tuple[str, ...]
     stored: bool = False
+    content_safety_mode: ControlMode | None = None
 
 
 # --- proposal parts ------------------------------------------------------------------------------
@@ -375,7 +378,35 @@ def _two_scopes(*, second_scope: str = "more_scope", second_opener: str = "explo
     )
 
 
+def _protected_route(on_error: str) -> Build:
+    def build(tmp_path: Path) -> Args:
+        pipeline: Args = _protected_pipeline(tmp_path, on_error=on_error)
+        (control,) = pipeline["nodes"]
+        outputs = ("main", "rejected") if on_error == "rejected" else ("main",)
+        return _graph(control, outputs=outputs)(tmp_path)
+
+    return build
+
+
 CASES: tuple[RepairCase, ...] = (
+    *(
+        RepairCase(
+            f"content_protection_error_route_shares_output-{mode.value}-{route}",
+            "content_protection_error_route_shares_output",
+            _protected_route("main"),
+            _protected_route(route),
+            ("send rejected rows to a separate output or discard them", "Remove the step only when the message offers that choice"),
+            content_safety_mode=mode,
+        )
+        for mode in (ControlMode.RECOMMEND, ControlMode.REQUIRED)
+        for route in ("rejected", "discard")
+    ),
+    _case(
+        "input_copy_requires_one_source",
+        _edit(_edit(_LINEAR, lambda args: args["source"]["options"].update(snapshot_for_resume=True)), _second_source),
+        _edit(_LINEAR, lambda args: args["source"]["options"].update(snapshot_for_resume=True)),
+        "use one source",
+    ),
     # --- node kinds and required fields ---
     _case(
         "transform_missing_on_success",

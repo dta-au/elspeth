@@ -211,7 +211,7 @@ class TestSetSourceFromBlobMigration:
                 "follow the new file. Supplied options replace all settings. Set on_validation_failure outside options. "
                 "A drawn output edge follows on_success or disappears for a processing connection. "
                 "Inspect first. If refused, check the named setting and "
-                "send options for the new file. Report any change the answer names with both values. Column guarantees can drop. "
+                "send options for the new file. Stored delimiters and formats stay. Column guarantees can drop. "
                 "Check unverified settings yourself."
             ),
             "parameters": {

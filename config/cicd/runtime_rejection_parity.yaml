@@ -940,6 +940,16 @@ sites:
   note: Stage 1 rejects a composition with no outputs at state.py:5045; the generator also omits the `sinks`
     key entirely when outputs are empty (yaml_generator.py:341), so the runtime never sees an explicit
     empty mapping.
+- key: 0d0d3434d98fbe6a
+  path: src/elspeth/core/config.py
+  qualname: ElspethSettings.validate_sources_not_empty_and_named
+  exception: PydanticCustomError
+  message: input_copy_requires_one_source
+  ordinal: 0
+  disposition: mirrored
+  counterpart:
+  - input_copy_requires_one_source
+  note: Stage 1 calls the same input_copy_error predicate on each named source.
 - key: 660340faa03eb1f5
   path: src/elspeth/core/config.py
   qualname: ElspethSettings.validate_sources_not_empty_and_named

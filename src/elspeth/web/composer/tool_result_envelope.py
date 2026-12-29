@@ -70,6 +70,7 @@ APPLIED_COMPONENT_KEYS: Final[tuple[str, ...]] = (
     "nodes",
     "outputs",
     "edges",
+    "prompt_reviews",
 )
 """Keys of ``applied_component`` (``_applied_component_echo``), in emission order; each only when non-empty."""
 

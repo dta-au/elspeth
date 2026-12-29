@@ -78,11 +78,6 @@ _INTERPOLATED = {
         ("edge.id", "edge.to_node", "source.on_success", "edge.id", "edge.to_node"),
         "The id of an edge and the names of the outputs it led to and now leads to: data identifiers.",
     ),
-    ("src/elspeth/web/composer/tools/sources.py", "_changed_setting_hint"): (
-        ("source_name", "key", "earlier", "now"),
-        "source_name, as in _rebind_hints. The key is the literal 'delimiter' or 'format', and the two values are its stored and new "
-        "setting, which the source's plugin admitted.",
-    ),
     ("src/elspeth/web/composer/tools/sources.py", "_rebind_cautions"): (
         ("source_name", "source_name"),
         "source_name, as in _rebind_hints.",
@@ -811,7 +806,7 @@ def test_composer_hint_allowances_are_each_load_bearing() -> None:
     """Removing any reviewed site or expression turns the whole-tree check red."""
     pattern = _live_tool_pattern()
     scans = [_HintScan(source.path.relative_to(_ROOT).as_posix(), source.tree, pattern) for source in iter_gate_sources(_ROOT / "src")]
-    assert len(_INTERPOLATED) == 13
+    assert len(_INTERPOLATED) == 12
     for site, (expressions, reason) in _INTERPOLATED.items():
         reduced = {other: entry for other, entry in _INTERPOLATED.items() if other != site}
         with pytest.raises(AssertionError, match=_UNRESOLVED):

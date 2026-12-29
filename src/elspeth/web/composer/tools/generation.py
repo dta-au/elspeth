@@ -2023,6 +2023,11 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "Or merge them into one output that all steps route to.",
     ),
     DirectValidationGuidance(
+        "input_copy_requires_one_source",
+        "Copying the input for resume requires a single source.",
+        "Remove snapshot_for_resume from each source or use one source.",
+    ),
+    DirectValidationGuidance(
         "source_options_file_mismatch",
         "The settings named in the message do not fit the source's file. The call sent them, it kept the source's stored "
         "options, or they follow from the file's stored type or name. Nothing was changed.",

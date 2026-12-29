@@ -559,6 +559,7 @@ def answer(s: Any, n: str, k: str) -> Row:
         if n == SECRET:
             del opts["approved_prompt_artifact_hash"]
             opts["prompt_template"] = "Give a pending interpretation"
+            echo["prompt_reviews"] = [{"node_id": "classify", "kind": "llm_prompt_template", "user_term": "llm_prompt_template:classify"}]
             requirements = [*requirements[:2], requirements[-1]]
         opts["interpretation_requirements"] = [{key: req[key] for key in ("kind", "user_term", "draft")} for req in requirements]
         result["applied_component"] = echo
@@ -998,8 +999,8 @@ def record(s: Any, n: str, out: Row) -> None:
     labels = []
     for text in dict.fromkeys(texts):
         tag = ("open", "recorded, not proved")
-        if text.startswith(("Report any change the answer names", "If refused, check the named setting")):
-            tag = ("test_rebind_table", "Named refusal with advice or changed file default with both values")
+        if text.startswith(("Stored delimiters and formats stay", "If refused, check the named setting")):
+            tag = ("test_rebind_table", "Stored layout retained or refused with retry advice")
         elif text.startswith(("Create a new file", "Delete an unbound blob", "Returns the new blob", "Returns the deleted")):
             tag = ("file_effect", "Bytes, metadata, answer and receipt")
         elif text.startswith(("Blob ID to use", "Blob IDs in authoring", "Wire one or more READY", "Ready inline-text blob")):
@@ -1072,13 +1073,13 @@ def test_rebind(blob_env: Any, kind: str) -> None:
     ("setting", "derived", "second", "expected"),
     [
         ("delimiter", False, b"id\tqty\n3\t4\n", "keep"),
-        ("delimiter", False, b"id,qty\n3,4\n", "send options with delimiter ','"),
+        ("delimiter", False, b"id,qty\n3,4\n", "set delimiter to ','"),
         ("delimiter", True, b"id\tqty\n3\t4\n", "keep"),
-        ("delimiter", True, b"id,qty\n3,4\n", "default"),
+        ("delimiter", True, b"id,qty\n3,4\n", "set delimiter to ','"),
         ("format", False, b'{"id":2}\n{"id":3}\n', "keep"),
-        ("format", False, b'[{"id":2}]', "Send format 'json'"),
+        ("format", False, b'[{"id":2}]', "set format to 'json'"),
         ("format", True, b'{"id":2}\n{"id":3}\n', "keep"),
-        ("format", True, b'[{"id":2}]', "default"),
+        ("format", True, b'[{"id":2}]', "set format to 'json'"),
         pytest.param(
             "format",
             True,
@@ -1087,20 +1088,20 @@ def test_rebind(blob_env: Any, kind: str) -> None:
             id="export",
         ),
         pytest.param("format", True, b'{"rows": [\n{"id": 3},\n{"id": 4}\n]}', "Send data_key", id="wrapped"),
-        pytest.param("format", True, b'{"rows":[{"id":3}]}', "data_key", id="one-line-object"),
-        pytest.param("format", True, b"[]", "default", id="empty-list"),
+        pytest.param("format", True, b'{"rows":[{"id":3}]}', "keep", id="one-line-object"),
+        pytest.param("format", True, b"[]", "keep", id="empty-list"),
         pytest.param("format", True, b'[\n{"id":3}\n{"id":4}\n]', "would lose rows", id="damaged"),
         pytest.param(
             "format",
             True,
             b'[{"id":3},\n{"id":4}\n{"id":5},\n{"id":6}]',
-            "If it is meant to be one document",
+            "would lose rows",
             id="damaged-beside-the-bracket",
         ),
-        pytest.param("delimiter", True, b"id,note\there,qty\n3,x,4\n", "default", id="tab-in-header"),
-        pytest.param("delimiter", True, b"id,qty\t\n3,4\n5,6\n", "default", id="trailing-tab"),
-        pytest.param("delimiter", True, b"id\tqty\n3\n", "default", id="tab-only-in-header"),
-        pytest.param("json", True, b'{"id":3\n', "default", id="damaged-line"),
+        pytest.param("delimiter", True, b"id,note\there,qty\n3,x,4\n", "set delimiter to ','", id="tab-in-header"),
+        pytest.param("delimiter", True, b"id,qty\t\n3,4\n5,6\n", "set delimiter to ','", id="trailing-tab"),
+        pytest.param("delimiter", True, b"id\tqty\n3\n", "keep", id="tab-only-in-header"),
+        pytest.param("json", True, b'{"id":3\n', "keep", id="damaged-line"),
         pytest.param("json", True, b'[{"id":3},{"id":4}]', "keep", id="array-typed-lines"),
     ],
 )
@@ -1122,32 +1123,70 @@ def test_rebind_table(blob_env: Any, setting: str, derived: bool, second: bytes,
     bound = facts._bind(blob_env, ONE, ORIGINAL, inline._empty_state(), options=edits.OBSERVED | {setting: old})
     assert facts._options(bound)[setting] == old
     result = _execute(ONE, {"blob_id": TABLE, "on_success": "rows"}, bound.updated_state, blob_env)
-    if expected not in ("keep", "default"):
+    if expected != "keep":
         assert not result.success and result.updated_state is bound.updated_state
         (error,) = [entry for entry in result.validation.errors if entry.error_code == "source_options_file_mismatch"]
-        assert setting in error.message
-        assert expected in error.message
+        assert setting in error.message and expected in error.message
+        if expected.startswith("set "):
+            retry = facts._bind(blob_env, ONE, TABLE, bound.updated_state, options=edits.OBSERVED | {setting: new})
+            assert facts._options(retry)[setting] == new
+        elif expected == "Send data_key":
+            assert error.message == (
+                "The file is one JSON object. Nothing was changed. "
+                "Retry with all source options except blob_ref, including schema, and set format to 'json'. "
+                "Send data_key for the list of rows."
+                " If it holds none, this source cannot read it as rows."
+            )
+            options = edits.OBSERVED | {"format": "json", "data_key": next(iter(json.loads(second)))}
+            retry = facts._bind(blob_env, ONE, TABLE, bound.updated_state, options=options)
+            assert options.items() <= facts._options(retry).items()
         return
     assert result.success and facts._options(result)["blob_ref"] == TABLE
     notice = f"Source 'source' changed {setting} from {old!r} to {new!r}."
     hints = [hint.text for hint in result.post_call_hints]
-    if expected == "keep":
-        assert facts._options(result)[setting] == old
-        assert notice not in hints and notice not in result.approval_notes
-    else:
-        if new == "jsonl":
-            assert facts._options(result)[setting] == new
-        else:
-            assert setting not in facts._options(result)
-        assert notice in hints and notice in result.approval_notes
-        assert not any(setting in text and "kept its stored options" in text for text in hints)
+    assert facts._options(result)[setting] == old
+    assert notice not in hints and notice not in result.approval_notes
 
 
-def test_rebind_keeps_unchecked_encoding(blob_env: Any) -> None:
+@pytest.mark.parametrize(("codec", "advice"), [("utf-8", "'utf-8'"), ("latin-1", "the file's encoding")])
+def test_rebind_unreadable_encoding(blob_env: Any, codec: str, advice: str) -> None:
     with blob_env["engine"].begin() as c:
-        for key, data in ((ORIGINAL, b"name\nAmy\n"), (TABLE, "name\nZoë\n".encode())):
+        for key, data in ((ORIGINAL, b"name\nAmy\n"), (TABLE, "name\nZoë\n".encode(codec))):
             upload(c, Path(blob_env["data_dir"]), blob_env["session_id"], key, f"{key}.csv", "text/csv", data)
     bound = facts._bind(blob_env, ONE, ORIGINAL, inline._empty_state(), options=edits.OBSERVED | {"encoding": "ascii"})
-    result = facts._bind(blob_env, ONE, TABLE, bound.updated_state)
-    assert facts._options(result)["encoding"] == "ascii"
-    assert any("not checked" in hint.text for hint in result.post_call_hints)
+    result = _execute(ONE, {"blob_id": TABLE, "on_success": "rows"}, bound.updated_state, blob_env)
+    assert not result.success and result.updated_state is bound.updated_state
+    assert result.validation.errors[0].message == (
+        "The kept encoding cannot read the new file. Nothing was changed. "
+        f"Retry with all source options except blob_ref, including schema, and set encoding to {advice}."
+        " If the encoding is right and the file is damaged, send the same encoding."
+    )
+    retry = facts._bind(blob_env, ONE, TABLE, bound.updated_state, options=edits.OBSERVED | {"encoding": codec})
+    assert facts._options(retry)["encoding"] == codec
+
+
+def test_explicit_encoding_can_confirm_damaged_data(blob_env: Any) -> None:
+    with blob_env["engine"].begin() as c:
+        for key, data in ((ORIGINAL, b"name\nAmy\n"), (TABLE, b"name\nAmy\n\xff\nSam\n")):
+            upload(c, Path(blob_env["data_dir"]), blob_env["session_id"], key, f"{key}.csv", "text/csv", data)
+    options = edits.OBSERVED | {"encoding": "utf-8"}
+    state = facts._bind(blob_env, ONE, ORIGINAL, inline._empty_state(), options=options).updated_state
+    refused = _execute(ONE, {"blob_id": TABLE, "on_success": "rows"}, state, blob_env)
+    assert not refused.success and refused.updated_state is state
+    assert refused.validation.errors[0].message.endswith("If the encoding is right and the file is damaged, send the same encoding.")
+    retry = facts._bind(blob_env, ONE, TABLE, state, options=options)
+    assert facts._options(retry)["encoding"] == "utf-8" and facts._options(retry)["blob_ref"] == TABLE
+
+
+@pytest.mark.parametrize("content", [b"id,qty\n2,30\n", b"id,qty\n2,3\n"])
+def test_fixed_byte_order_misfit_is_not_a_schema_error(blob_env: Any, content: bytes) -> None:
+    with blob_env["engine"].begin() as c:
+        for key, data in ((ORIGINAL, "id,qty\n1,2\n".encode("utf-16-le")), (TABLE, content)):
+            upload(c, Path(blob_env["data_dir"]), blob_env["session_id"], key, f"{key}.csv", "text/csv", data)
+    options = {"schema": {"mode": "flexible", "fields": ["id: int", "qty: int"]}, "encoding": "utf-16-le"}
+    state = facts._bind(blob_env, ONE, ORIGINAL, inline._empty_state(), options=options).updated_state
+    refused = _execute(ONE, {"blob_id": TABLE, "on_success": "rows"}, state, blob_env)
+    assert not refused.success and refused.updated_state is state
+    assert refused.validation.errors[0].message.startswith("The kept encoding cannot read the new file.")
+    retry = facts._bind(blob_env, ONE, TABLE, state, options=options | {"encoding": "utf-8"})
+    assert facts._options(retry)["encoding"] == "utf-8" and facts._options(retry)["schema"] == options["schema"]

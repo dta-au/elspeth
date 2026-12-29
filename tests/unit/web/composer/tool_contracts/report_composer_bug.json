@@ -33,7 +33,7 @@
 ["A rejection with no schema entry (for example `plugin_not_installed`) is still a component to repair, from its `message`.","open","recorded, not proved"],
 ["`web_config_authority` tells you whether to author raw `options` (`user_configurable` or `user_configurable_with_policy`) or to supply `options.profile` and other required public fields (`operator_profiled`).","open","recorded, not proved"],
 ["Leave profile-managed settings alone.","open","recorded, not proved"],
-["A successful incremental mutation usually carries `applied_component` (`source`, `sources`, `nodes`, `outputs`, `edges` in authoring form) and `validation_delta` (`new_errors`, `resolved_errors`, `new_warnings`, `resolved_warnings`, each a list of the entries described above); read the delta to choose the next repair and never re-read state to confirm the echo.","open","recorded, not proved"],
+["A successful incremental mutation usually carries `applied_component` (`source`, `sources`, `nodes`, `outputs`, `edges` in authoring form and `prompt_reviews` with only `node_id`, `kind` and `user_term` for each structured prompt review) and `validation_delta` (`new_errors`, `resolved_errors`, `new_warnings`, `resolved_warnings`, each a list of the entries described above); read the delta to choose the next repair and never re-read state to confirm the echo.","open","recorded, not proved"],
 ["`post_call_hints` is a list of plain strings.","open","recorded, not proved"],
 ["The server omits hints that need a tool you lack.","open","recorded, not proved"],
 ["Most entries are advisory next-step notes from the plugin or the server.","open","recorded, not proved"],

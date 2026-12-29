@@ -516,6 +516,14 @@ class TestCsvInspection:
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+def test_missing_byte_order_mark_raises_during_configured_csv_inspection(encoding: str) -> None:
+    with pytest.raises(UnicodeError):
+        inspect_csv_source_content(
+            content=b"id,name\n1,Sam\n", filename="a.csv", mime_type="text/csv", delimiter=",", skip_rows=0, encoding=encoding
+        )
+
+
 class TestCsvSampleRecordBoundaries:
     def test_valid_multiline_csv_cut_at_byte_limit_is_not_jagged(self) -> None:
         body = b'first,second,third\nalpha,beta,gamma\ndelta,"' + b"ordinary multiline field\n" * 400 + b'",epsilon\nzeta,eta,theta\n'

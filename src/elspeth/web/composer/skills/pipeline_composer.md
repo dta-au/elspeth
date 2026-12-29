@@ -61,7 +61,7 @@ keep these in view the whole turn.
 5. **Trust successful mutation echoes.** When a mutation returns
    `applied_component`, it is the authoritative post-change state for everything
    it names, and that result's `validation` / `validation_delta` says what still
-   needs repair. Its authoring form can omit the structured prompt review.
+   needs repair. Structured prompt reviews appear in `applied_component.prompt_reviews`.
    Review rows omit `id` and `status`, and an accepted definition reads
    `pending interpretation`. For review status, use a component or full
    `get_pipeline_state` read. Otherwise never call `get_pipeline_state` to confirm components named in
@@ -653,9 +653,10 @@ listed; repair the listed ones and resubmit.
 
 ### On success
 
-<!-- taught:begin envelope * applied_component; envelope * validation_delta; envelope * post_call_hints; echo * applied_component.source; echo * applied_component.sources; echo * applied_component.nodes; echo * applied_component.outputs; echo * applied_component.edges; delta * validation_delta.new_errors; delta * validation_delta.resolved_errors; delta * validation_delta.new_warnings; delta * validation_delta.resolved_warnings -->
+<!-- taught:begin envelope * applied_component; envelope * validation_delta; envelope * post_call_hints; echo * applied_component.source; echo * applied_component.sources; echo * applied_component.nodes; echo * applied_component.outputs; echo * applied_component.edges; echo * applied_component.prompt_reviews; delta * validation_delta.new_errors; delta * validation_delta.resolved_errors; delta * validation_delta.new_warnings; delta * validation_delta.resolved_warnings -->
 A successful incremental mutation usually carries `applied_component` (`source`,
-`sources`, `nodes`, `outputs`, `edges` in authoring form) and `validation_delta`
+`sources`, `nodes`, `outputs`, `edges` in authoring form and `prompt_reviews` with only
+`node_id`, `kind` and `user_term` for each structured prompt review) and `validation_delta`
 (`new_errors`, `resolved_errors`, `new_warnings`, `resolved_warnings`, each a
 list of the entries described above); read the delta to choose the next
 repair and never re-read state to confirm the echo. `post_call_hints` is a list of plain strings.
@@ -793,6 +794,7 @@ Prompt and query templates must fit 65536 UTF-8 bytes. Each prompt file must fit
 262144 bytes. A storage quota refusal saves no new files. Shorten the files or
 delete unused files you created before retrying.
 
+Use `snapshot_for_resume: true` only with one input. With several inputs, leave it off on every source.
 Set on_validation_failure outside source options. When rebinding, a drawn
 output edge follows on_success and is removed for a processing connection.
 Create the producer before drawing an edge. Only sources and nodes produce rows.
@@ -814,8 +816,8 @@ ask for a file upload, or shrink the workflow after this repairable path error.
 To point an existing source at another file, look at the new file first. If its
 layout is the same, call `set_source_from_blob` (or `set_source_from_blobs`)
 without `options` to reuse settings with the same plugin. The applied result names the options it kept.
-File-specific settings and column guarantees can drop. Report any change the
-answer names with both values. `set_source_from_blob` refuses detected header
+File-specific settings and column guarantees can drop. Stored delimiters and formats stay.
+`set_source_from_blob` refuses detected header
 mismatches by name and changes nothing. If refused, check the named setting and
 send `options` for the new file. They replace all stored settings.
 Compare unchecked settings with the file yourself.
@@ -1555,7 +1557,7 @@ persisted `interpretation_requirements` row: current graph demand for missing
 source fields is the authority, as described above.
 
 For persisted requirement kinds, select reviews from current state, not
-historical tool calls. The echo can omit structured prompt reviews. A component or full
+historical tool calls. The echo lists structured prompt reviews under `prompt_reviews`. A component or full
 `get_pipeline_state` read shows review `status`. If the matching requirement is already resolved, skip it; do not
 re-stage unchanged content to obtain another approval. An earlier generated
 source is not a fresh invented-source decision merely because this turn edits
@@ -1589,7 +1591,7 @@ do not describe the workflow as otherwise complete and ask whether to keep
 repairing. When present, use the latest successful
 mutation's `applied_component` first to find the exact requirement on
 `source.options.interpretation_requirements`, `sources.<name>.options.interpretation_requirements`
-or the relevant node options, then
+or the relevant node options, or in `applied_component.prompt_reviews` for a structured prompt, then
 call `get_pipeline_state` for that component to see whether it is pending. Then retry only if a
 matching pending requirement exists, leaving the draft to the server. If it is resolved,
 continue without another review call. If it is absent, establish whether the

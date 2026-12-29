@@ -28,6 +28,7 @@ from elspeth.plugins.sources.blob_rows import _ROW_FIELDS as _BLOB_ROWS_ROW_FIEL
 from elspeth.plugins.sources.csv_source import CSVSourceConfig
 from elspeth.plugins.sources.field_normalization import declarable_field_name
 from elspeth.plugins.sources.json_source import JSONSourceConfig
+from elspeth.plugins.sources.text_source import TextSourceConfig
 from elspeth.web.blobs.protocol import BlobContentMissingError
 from elspeth.web.blobs.service import open_blob_custody_content, read_verified_custody_content
 from elspeth.web.composer._validation_probe import is_inline_content_reference
@@ -52,7 +53,7 @@ from elspeth.web.composer.source_rebind_fit import (
     FileSample,
     JsonFormatMisfit,
     csv_rebind_fit,
-    first_line_is_a_json_value,
+    encoding_fit,
     json_format_misfit,
     json_rebind_fit,
 )
@@ -857,7 +858,7 @@ def _resolve_source_blob(
     session_id: str | None,
     tool_name: str = "set_source_from_blob",
     source_name: str = "source",
-    file_layout: str | None = None,
+    keeping_options: bool = False,
     existing_options: Mapping[str, Any] | None = None,
 ) -> _ResolvedSourceBlob | ToolResult:
     """Resolve an existing ready blob into authoritative source options."""
@@ -937,7 +938,7 @@ def _resolve_source_blob(
         **_source_authoring_options(creation_modality, blob["content_hash"]),
     }
     bound_content: bytes | None = None
-    if SOURCE_AUTHORING_KEY in merged_options or plugin == "json" or file_layout is not None:
+    if SOURCE_AUTHORING_KEY in merged_options or plugin == "json":
         # Row + bytes must be observed as ONE version under the session
         # custody lock: an unlocked read racing update_blob's in-transaction
         # file swap pairs the stale committed hash with the new bytes and
@@ -967,23 +968,6 @@ def _resolve_source_blob(
                 error_code="source_blob_changed",
             )
         bound_content = data
-        if file_layout is not None:
-            config = {**deep_thaw(_source_options_for_prevalidation(merged_options)), "on_validation_failure": on_validation_failure}
-            if file_layout == "delimiter":
-                sample = FileSample(data[:_INSPECT_SOURCE_MAX_BYTES], blob["filename"], blob["mime_type"], len(data))
-                fit = csv_rebind_fit(CSVSourceConfig.from_dict(config), sample, require_split=True)
-                keep = fit.checked and not fit.misfits
-            else:
-                needed = "not_one_document" if config["format"] == "jsonl" else "one_document"
-                config["format"] = _type_implied_options(plugin, blob["mime_type"]).get("format")
-                json_config = JSONSourceConfig.from_dict(config)
-                keep = json_config.data_key is None and json_format_misfit(json_config, data) == needed
-                if needed == "not_one_document":
-                    keep = keep and first_line_is_a_json_value(data, json_config.encoding)
-            if not keep:
-                remaining = {k: v for k, v in merged_options.items() if k != file_layout}
-                defaults = _file_implied_options(plugin, mime_type=blob["mime_type"], filename=blob["filename"], caller_options=remaining)
-                merged_options = {**remaining, **defaults}
         if SOURCE_AUTHORING_KEY in merged_options:
             try:
                 content = data.decode("utf-8")
@@ -1040,6 +1024,7 @@ def _resolve_source_blob(
             bound_content,
             on_validation_failure=on_validation_failure,
             reading=f"Source '{source_name}' would read blob '{blob_id}'",
+            kept=keeping_options,
         )
         if format_error is not None:
             return _failure_result(state, format_error, error_code="source_options_file_mismatch")
@@ -1061,6 +1046,7 @@ def _data_key_advice(plugin: str, options: PluginOptions, *, mime_type: str) -> 
     return " The file is stored as JSON Lines. If it is one JSON document, send format 'json'; otherwise leave data_key out."
 
 
+_RETRY_OPTIONS: Final = "Nothing was changed. Retry with all source options except blob_ref, including schema,"
 _JSON_MISFIT_TEXTS: Final[Mapping[JsonFormatMisfit, tuple[str, str, str]]] = MappingProxyType(
     {
         "not_one_document": (
@@ -1083,7 +1069,7 @@ _JSON_MISFIT_TEXTS: Final[Mapping[JsonFormatMisfit, tuple[str, str, str]]] = Map
 )
 
 
-def _json_format_error(options: PluginOptions, content: bytes, *, on_validation_failure: str, reading: str) -> str | None:
+def _json_format_error(options: PluginOptions, data: bytes, *, on_validation_failure: str, reading: str, kept: bool = False) -> str | None:
     """Why the format the source will use cannot read the file, with the way out.
 
     It does not matter whether the call, the stored type, the earlier options
@@ -1093,12 +1079,20 @@ def _json_format_error(options: PluginOptions, content: bytes, *, on_validation_
     config = JSONSourceConfig.from_dict(
         {**deep_thaw(_source_options_for_prevalidation(options)), "on_validation_failure": on_validation_failure}
     )
-    misfit = json_format_misfit(config, content)
+    misfit = json_format_misfit(config, data, kept=kept)
+    if kept:
+        if misfit == "not_one_document":
+            return f"The file contains JSON Lines. {_RETRY_OPTIONS} set format to 'jsonl' and omit data_key."
+        if misfit == "one_document":
+            return f"The file is one JSON document. {_RETRY_OPTIONS} and set format to 'json'."
+        if misfit == "one_object":
+            message = f"The file is one JSON object. {_RETRY_OPTIONS} and set format to 'json'. Send data_key for the list of rows."
+            return message + " If it holds none, this source cannot read it as rows."
     if misfit is None:
         return None
     if type(misfit) is DamagedDocument:
         return (
-            f"{reading} with format 'json', but the file looks like one JSON document and {misfit.fault}. Nothing was changed. "
+            f"{reading} with format '{config.format or 'json'}', but the file looks like one JSON document and {misfit.fault}. Nothing was changed. "
             "Format 'jsonl' would lose rows. Have the file corrected; if it is the user's, tell them."
         )
     used, holds, way_out = _JSON_MISFIT_TEXTS[misfit]
@@ -1360,39 +1354,28 @@ def _source_kept_by_rebind(stored: SourceSpec | None, *, plugin: str) -> SourceS
 
 def _source_kept_by_single_blob_rebind(
     stored: SourceSpec | None, *, blob_id: str, explicit_plugin: str | None, context: ToolContext
-) -> tuple[SourceSpec | None, str | None]:
-    """Return the kept settings and the one that may yield to the new file if it cannot read it.
+) -> SourceSpec | None:
+    """Keep every stored layout setting.
 
     Returns nothing when the file cannot be bound: the resolver refuses it.
     """
     selector = canonical_resource_uuid(blob_id)
     if stored is None or selector is None or context.session_engine is None or context.session_id is None:
-        return None, None
+        return None
     blob = _sync_get_blob(context.session_engine, selector, context.session_id)
     if blob is None:
-        return None, None
+        return None
     plugin = explicit_plugin
     if not plugin:
         if blob["mime_type"] not in _MIME_TO_SOURCE:
-            return None, None
+            return None
         plugin, _mime_options = _MIME_TO_SOURCE[blob["mime_type"]]
     kept_source = _source_kept_by_rebind(stored, plugin=plugin)
     if kept_source is None:
-        return None, None
+        return None
     kept = deep_thaw(kept_source.options)
 
     earlier_id = stored.options[_SOURCE_BLOB_REF_OPTION_KEY] if _SOURCE_BLOB_REF_OPTION_KEY in stored.options else None
-    file_layout = None
-    if earlier_id != selector:
-        earlier = _sync_get_blob(context.session_engine, earlier_id, context.session_id) if type(earlier_id) is str else None
-        if earlier is not None:
-            implied = _file_implied_options(plugin, mime_type=earlier["mime_type"], filename=earlier["filename"], caller_options={})
-            for key, value in implied.items():
-                if key in kept and kept[key] == value:
-                    file_layout = key
-        for key in _type_implied_options(plugin, blob["mime_type"]):
-            if key in kept and kept[key] is not None:
-                file_layout = key
     # An observed-mode guarantee is a promise about one file's columns.
     if (
         earlier_id != selector
@@ -1402,7 +1385,7 @@ def _source_kept_by_single_blob_rebind(
         for schema_key in _GUARANTEE_SCHEMA_OPTION_KEYS:
             if _guarantee_stamp_is_card_owned(kept, stored_options=None, schema_key=schema_key):
                 kept[schema_key] = {key: value for key, value in kept[schema_key].items() if key != "guaranteed_fields"}
-    return replace(kept_source, options=kept), file_layout
+    return replace(kept_source, options=kept)
 
 
 def _rebind_reads_another_file(stored: SourceSpec, resolved: _ResolvedSourceBlob, *, context: ToolContext) -> bool:
@@ -1436,7 +1419,7 @@ def _check_kept_options(
         rejected = _source_component_id(source_name)
         return _saved_graph_rejection_result(state, message, error_code=error_code, rejected_component=rejected), False
 
-    if resolved.plugin not in ("csv", "json"):
+    if resolved.plugin not in ("csv", "json", "text"):
         return None, False
     if context.session_engine is None or context.session_id is None:
         raise AuditIntegrityError("A resolved source blob requires the session context it was resolved in")
@@ -1460,12 +1443,26 @@ def _check_kept_options(
     config = {**deep_thaw(_source_options_for_prevalidation(resolved.options)), "on_validation_failure": on_validation_failure}
     if resolved.plugin == "csv":
         fit = csv_rebind_fit(CSVSourceConfig.from_dict(config), sample)
+    elif resolved.plugin == "text":
+        fit = encoding_fit(TextSourceConfig.from_dict(config).encoding, sample)
     else:
         fit = json_rebind_fit(JSONSourceConfig.from_dict(config), sample)
+    if fit.misfits in (("encoding",), ("delimiter", "encoding")):
+        encoding = "the file's encoding" if encoding_fit("utf-8", sample).misfits else "'utf-8'"
+        message = f"The kept encoding cannot read the new file. {_RETRY_OPTIONS} and set encoding to {encoding}."
+        message += " If the encoding is right and the file is damaged, send the same encoding."
+        if "delimiter" in fit.misfits:
+            message += f" To split the columns, set delimiter to {delimiter_for_filename(sample.filename) or ','!r}."
+        return refuse(message, "source_options_file_mismatch")
     if fit.misfits:
         advice = ""
         if "delimiter" in fit.misfits:
             delimiter = delimiter_for_filename(sample.filename) or ","
+            if fit.misfits == ("delimiter",):
+                message = "Nothing was changed. The kept delimiter does not split the file. "
+                message += f"To split the columns, send all options except blob_ref and set delimiter to {delimiter!r}. "
+                message += "To keep one column, send all options except blob_ref with the original delimiter."
+                return refuse(message, "source_options_file_mismatch")
             advice = f" To split the columns, send options with delimiter {delimiter!r}."
         return refuse(
             f"Source '{source_name}' was not rebound: its kept settings ({', '.join(fit.misfits)}) do not fit the new file. "
@@ -1483,10 +1480,6 @@ def _dropped_guarantee(stored: SourceSpec | None, source: SourceSpec) -> bool:
     )
 
 
-def _changed_setting_hint(source_name: str, key: str, earlier: str, now: str) -> ComposerHint:
-    return ComposerHint(f"Source '{source_name}' changed {key} from {earlier} to {now}.")
-
-
 def _rebind_cautions(
     source_name: str, source: SourceSpec, *, kept: SourceSpec | None, stored: SourceSpec | None, checked: bool
 ) -> tuple[ComposerHint, ...]:
@@ -1494,12 +1487,6 @@ def _rebind_cautions(
     if kept is None:
         return ()
     cautions: list[ComposerHint] = []
-    for key in ("delimiter", "format"):
-        if key in kept.options and kept.options[key] is not None:
-            default = "," if key == "delimiter" else "jsonl" if source.options["path"].endswith(".jsonl") else "json"
-            value = source.options[key] if key in source.options else default
-            if kept.options[key] != value:
-                cautions.append(_changed_setting_hint(source_name, key, repr(kept.options[key]), repr(value)))
     if not checked:
         cautions.append(
             ComposerHint(
@@ -1566,8 +1553,8 @@ def _execute_set_source_from_blob(
     stored_source = state.sources[source_name] if source_name in state.sources else None
     stored_source_options = stored_source.options if stored_source is not None else None
     # Omitted options keep the stored ones; supplied options replace them whole.
-    kept, file_layout = (
-        (None, None)
+    kept = (
+        None
         if "options" in validated.model_fields_set
         else _source_kept_by_single_blob_rebind(stored_source, blob_id=validated.blob_id, explicit_plugin=validated.plugin, context=context)
     )
@@ -1622,7 +1609,7 @@ def _execute_set_source_from_blob(
         )
     resolved = _resolve_source_blob(
         blob_id=validated.blob_id,
-        file_layout=file_layout,
+        keeping_options=kept is not None,
         rejection_operation=_RejectionOperation.SAVED_GRAPH,
         explicit_plugin=validated.plugin,
         caller_options=caller_options,
@@ -1971,7 +1958,7 @@ _REBIND_OPTIONS_NOTE: Final[str] = (
 # Only the single binding reads the file, so only it can check what it keeps.
 _REBIND_FIT_NOTE: Final[str] = (
     "Inspect first. If refused, check the named setting and send options for the new file. "
-    "Report any change the answer names with both values. Column guarantees can drop. Check unverified settings yourself."
+    "Stored delimiters and formats stay. Column guarantees can drop. Check unverified settings yourself."
 )
 
 _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
@@ -2301,6 +2288,7 @@ def _execute_inspect_source(
             content_hash=blob["content_hash"],
             total_size_bytes=blob["size_bytes"],
             encoding=encoding,
+            warn_on_decode_error=True,
         )
         facts = replace(
             facts,
