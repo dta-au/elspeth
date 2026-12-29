@@ -31,10 +31,10 @@ _NON_SCALAR_REFUSAL = "File-backed LLM prompts bind only to prompt_template, sys
 _LLM_AUTHORED_MODALITIES = tuple(modality for modality in CreationModality if modality.requires_llm_provenance())
 
 
-def _blob(blob_env: dict[str, Any], modality: CreationModality) -> dict[str, str]:
+def _blob(blob_env: dict[str, Any], modality: CreationModality, *, content: str = "Prompt {{ row.x }}") -> dict[str, str]:
     """Create a ready blob with ``modality`` and return its inline_content marker."""
     llm_authored = modality.requires_llm_provenance()
-    created = blob_tools._create_blob(blob_env, content="Prompt {{ row.x }}", llm_authored=llm_authored)
+    created = blob_tools._create_blob(blob_env, content=content, llm_authored=llm_authored)
     assert created.success is True
     blob_id = created.data["blob_id"]
     if llm_authored:
@@ -170,6 +170,16 @@ def _run(
 
 
 _TOOLS = ("upsert_node", "patch_node_options", "splice_transform", "set_pipeline")
+
+
+@pytest.mark.parametrize("tool", _TOOLS)
+@pytest.mark.parametrize("field", _SCALAR_FIELDS)
+def test_oversized_marker_refuses_binding(tool: str, field: str, blob_env: dict[str, Any]) -> None:
+    size = 262145 if field == "system_prompt" else 65537
+    marker = _blob(blob_env, CreationModality.VERBATIM, content="é" * (size // 2) + "!")
+    result, state, _node_id = _run(tool, field, marker, blob_env)
+    assert not result.success and result.updated_state == state
+    assert all(part in result.validation.errors[0].message for part in (str(size), "65536", "262144")), result.validation.errors
 
 
 @pytest.mark.parametrize("tool", _TOOLS)

@@ -99,7 +99,7 @@ Nested environment variables use double underscore: `ELSPETH_LANDSCAPE__URL`.
 |------|----------|
 | `live` | Execute normally, make real external calls |
 | `replay` | Reconstruct audited source rows and external responses from `replay_from`; execute the pipeline without contacting those providers or publishing configured sinks |
-| `verify` | Read current sources and call providers, compare source rows and stable call response fields with `replay_from`, and publish no configured sinks |
+| `verify` | Read current sources and call providers, compare source rows, stable call response fields and deterministic step results with `replay_from`, and publish no configured sinks |
 
 Replay and verify require a completed, compatible source run with retained
 payloads and call evidence. The source run may have been interrupted and
@@ -620,8 +620,10 @@ even after their issuance defaults are removed.
 If Composer refuses a request header before calling the provider SDK, the
 audit records the refusal without a provider measurement. The attempt uses
 zero tokens against the quota. Correct the header and retry. Once the SDK
-starts, an error without usage data leaves the daily total unknown. With an
-applicable token ceiling, that blocks further chargeable work for the UTC day.
+starts, an error without usage data is recorded as unknown usage. It adds
+nothing to the daily total and does not block further work. The daily total
+counts only usage the provider reported, so calls still open can take it over
+the limit, and a provider that never reports usage is not limited.
 
 Storage usage includes retained run outputs and admitted output/stage reservations,
 as well as uploaded blobs, across the identity's sessions. The container ceiling
@@ -1132,6 +1134,15 @@ needs at the right of the header (its own fields, `__diversion_reason`,
 `__diverted_from` and `__diversion_timestamp`), and all other records have
 empty cells there, including those of an earlier file in `mode: append`.
 
+When an output appends to a file that already exists, a direct row may
+use an existing fallback column if its schema permits that field. This also
+applies when another output created the file in the same run. A fixed schema
+limits direct rows to its declared fields.
+
+In a CSV `headers` mapping, do not rename a field to a name ending in
+`__fallback` or to any of the three diversion names above. Settings checks
+identify the output and the header to change. A field may keep its own name.
+
 A failsink's own `on_write_failure` is always `discard`. A row that it cannot
 write either, or that lacks a field its schema requires, is dropped and counted
 as failed. The audit record holds the reason of both sinks, and the run goes on.
@@ -1369,7 +1380,9 @@ Options common to all providers:
 | `max_dispatch_delay_ms` | int | No | `5000` | Ceiling for the delay between dispatches |
 | `backoff_multiplier` | float | No | `2.0` | Delay multiplier applied on a capacity error; must be > 1 |
 | `recovery_step_ms` | int | No | `50` | Delay reduction applied after a success |
-| `max_capacity_retry_seconds` | int | No | `3600` | How long each attempt on a row may wait for a busy or unavailable model service (1 to 3600 seconds) |
+| `max_capacity_retry_seconds` | int | No | `3600` | Per-row ceiling on retrying capacity errors (1 to 3600 seconds) |
+
+**Not yet met in 0.8.22:** each engine retry gives the row a fresh wait for a busy or unavailable model service.
 
 **When the model service gives no answer**, the row waits in this step and asks
 again. Other rows stay where they are, and the run goes on afterwards.
@@ -2096,9 +2109,9 @@ inline `content` and in `default_content` before expansion. Text read from a
 In Composer, `content` must be a file the user uploaded, attached at
 `node:<node_id>.options.files.<entry_name>.content`. Anything else there is
 refused, including in imported YAML: literal text, a file the planner created,
-a file a pipeline wrote as output, an upload the planner has since rewritten
-with `update_blob` (it becomes the planner's file), and a session-fork copy of
-any of these.
+a file a pipeline wrote as output and a session-fork copy of either file.
+To change the content, upload the new file and connect it with
+`wire_blob_inline_ref`. Composer leaves the original upload intact.
 `default_content` is refused in any form.
 
 An upload can only be attached to an entry whose name starts with a letter or
@@ -3141,13 +3154,19 @@ Keep the original table name in sink settings. In artifact locations,
 `db+quoted://sales%402026@sqlite:///out.db`. Decode the table component
 once for `db+quoted://`. The artifact metadata retains the original name.
 
-### Landscape schema epoch 57
+### Landscape schema epoch 58
+
+Epoch 58 records work item insertion order in `token_work_items.creation_seq`.
+Workers use it to claim eligible siblings at the same step in emission order,
+including after a retry. See [scheduler ordering](../architecture/adr/026-durable-token-scheduler.md#identity-and-ordering)
+for the effect of concurrent workers on count windows.
 
 Epoch 57 records each run's payload mode and, for runs with a payload
 store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)
 records file use and refusals. For Web, provision a fresh Sessions store
-at epoch 85 alongside Landscape and the new payload folder. Earlier
-epoch-85 stores have a different `shared_imports` layout.
+at epoch 86 alongside Landscape and the new payload folder. The Sessions
+store records the current pipeline version separately from history and records
+credential findings with detector version 4.
 
 Epoch 56 adds the state `cut_short` to `run_sources.lifecycle_state`, for a
 source that was [not read to its end](#when-a-source-is-not-read-to-its-end),
@@ -3187,12 +3206,12 @@ before dispatch has no provider latency. A call with rate limiting disabled
 has no measured wait. Replay uses archived timings without acquiring
 capacity. Verify records fresh timings for live calls.
 
-This release refuses earlier Landscape stores, including epochs 51 to 56.
+This release refuses earlier Landscape stores.
 Preserve each database, its payload store and its compatible application.
 Provision an explicitly new, object-free target for a fresh installation.
 There is no in-place upgrade.
 Do not delete, recreate, restamp or downgrade an existing store, or roll an
-older application back over an epoch-57 store. PostgreSQL schema-owner and
+older application back over an epoch-58 store. PostgreSQL schema-owner and
 runtime/DML roles remain separate.
 
 #### Earlier Landscape schema epochs (26 to 51)
@@ -3372,7 +3391,7 @@ compatibility record rather than relying on a structural probe alone.
 `audit-export-v4` includes the decoded `rate_limit_policy` object on the run
 record. Both operation and state call records contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-57). The `sink_effect_stream` record has no
+columns](#landscape-schema-epoch-58). The `sink_effect_stream` record has no
 `role` field; the `sink_effect` and `sink_effect_member` records have it. These
 differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
@@ -3657,7 +3676,7 @@ Rate limits apply per-service across all uses in a pipeline. For example, if you
 The CLI announces the defaults and service count at run start when rate
 limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
 summary in the `run_started` event.
-See [Landscape](#landscape-schema-epoch-57) for the complete policy.
+See [Landscape](#landscape-schema-epoch-58) for the complete policy.
 
 The request timeout covers the provider call. Waiting for capacity can
 extend wall time beyond that timeout. A run shutdown interrupts a pending
@@ -3933,11 +3952,13 @@ telemetry:
 
 | Mode | Behavior | Trade-off |
 |------|----------|-----------|
-| `block` | Wait up to 30 seconds for queue space | Drop the incoming event on timeout |
+| `block` | Block pipeline when exporters can't keep up | Complete telemetry, may slow pipeline |
 | `drop` | Evict the oldest queued event to admit the newest when full | No pipeline impact, lossy telemetry |
 | `slow` | Reserved | Refused at runtime |
 
-**Recommendation:** Use `block` for debugging sessions (wait for queue space), `drop` for production (no pipeline impact).
+**Not yet met in 0.8.21:** `block` waits at most 30 seconds for queue space and then drops the incoming event.
+
+**Recommendation:** Use `block` for debugging sessions (complete data), `drop` for production (no pipeline impact).
 
 ### Exporter Configuration
 
@@ -4133,9 +4154,9 @@ because unread source rows may exist. In that case, start a fresh run. See
 
 ## Payload Store Settings
 
-Configure storage for large binary payloads. When upgrading to 0.8.21,
+Configure storage for large binary payloads. When upgrading to 0.8.22,
 provision a new payload directory with the [new Landscape
-database](#landscape-schema-epoch-57). Preserve the old pair together.
+database](#landscape-schema-epoch-58). Preserve the old pair together.
 
 A payload directory belongs to one Landscape database. ELSPETH refuses it with
 any other database, and refuses a new database on the directory of a deleted one.

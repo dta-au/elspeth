@@ -51,7 +51,6 @@ class TestPluginAssistanceSecretHygiene:
         ("field", "value", "match"),
         [
             ("summary", "Fetch https://example.test/private.csv before configuring the plugin.", "raw URL"),
-            ("suggested_fixes", ("Set Authorization: Bearer sk-testsecret1234567890.",), "credential"),
             ("summary", "Provider failed with BadRequestError: API key abc123 was rejected.", "exception string"),
         ],
     )
@@ -65,6 +64,15 @@ class TestPluginAssistanceSecretHygiene:
 
         with pytest.raises(ValueError, match=match):
             PluginAssistance(**kwargs)  # type: ignore[arg-type]
+
+    def test_own_assistance_text_is_not_credential_scanned(self) -> None:
+        assistance = PluginAssistance(
+            plugin_name="p",
+            issue_code=None,
+            summary="The documentation calls this Authorization: Bearer authentication.",
+        )
+
+        assert assistance.summary.endswith("authentication.")
 
     def test_composer_hint_text_rejects_a_file_path(self) -> None:
         with pytest.raises(ValueError, match="file path"):

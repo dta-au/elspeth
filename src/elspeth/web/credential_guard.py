@@ -12,12 +12,10 @@ from pydantic import JsonValue, ValidationError
 
 from elspeth.contracts.composer_llm_audit import AdmittedThinkingArtifact, ReasoningWithhold
 from elspeth.contracts.credential_material import (
-    CREDENTIAL_REFUSAL_DETAIL as CREDENTIAL_REFUSAL_DETAIL,
-)
-from elspeth.contracts.credential_material import (
     DEFAULT_CREDENTIAL_TRAVERSAL_POLICY,
     CredentialMaterialFinding,
     CredentialTraversalPolicy,
+    credential_refusal_copy,
     find_credential_material,
     is_secret_field,
 )
@@ -52,21 +50,50 @@ _MODEL_OUTPUT_SURFACES: Final[frozenset[str]] = frozenset(
         "composer_recovery_reply",
     }
 )
-_MODEL_OUTPUT_CREDENTIAL_REFUSAL_DETAIL: Final[str] = (
-    "The model's output appears to contain a credential, so it was blocked. "
-    "If you gave the Composer a credential, store it through the secret service and use a secret reference instead. "
-    "Otherwise, retry your request."
+_STOPPED_BEFORE_MODEL_SURFACES: Final[frozenset[str]] = frozenset(
+    {
+        "composer_prompt_guard_request",
+        "web_fork_message_ingress",
+        "web_message_ingress",
+    }
+)
+_FILE_SURFACES: Final[frozenset[str]] = frozenset(
+    {
+        "blob_filename",
+        "composer_blob_content",
+        "composer_read_attachment",
+        "composer_source_inspection",
+        "composer_yaml_import",
+        "prompt_file_text",
+    }
+)
+_STORED_HISTORY_SURFACES: Final[frozenset[str]] = frozenset(
+    {
+        "advisor_historical_read_recovery",
+        "composer_library_fork_state",
+        "composer_provider_request",
+    }
+)
+_TOOL_CALL_SURFACES: Final[frozenset[str]] = frozenset({"composer_mcp_tool_arguments"})
+_MESSAGE_SURFACES: Final[frozenset[str]] = frozenset(
+    {
+        "composer_prompt_guard_request",
+        "web_fork_message_ingress",
+        "web_message_ingress",
+    }
 )
 
 
-# What a failed turn's progress view shows for a credential refusal, by who
-# wrote the refused content (``CredentialMaterialRefused.from_model_output``).
-CREDENTIAL_REFUSAL_HEADLINE: Final[str] = "Something in this session appears to be a credential, so the composer stopped."
-CREDENTIAL_REFUSAL_NEXT_STEP: Final[str] = "Remove the credential and retry. If you can't find or remove it, start a new session."
-MODEL_OUTPUT_CREDENTIAL_REFUSAL_HEADLINE: Final[str] = "The composer blocked the model's output."
-MODEL_OUTPUT_CREDENTIAL_REFUSAL_NEXT_STEP: Final[str] = (
-    "Retry the request without any credential you gave. If it is blocked again, rephrase it or start a new session."
-)
+def _credential_text_place(surface: str) -> Literal["message", "file", "tool_call", "stored_history", "content"]:
+    if surface in _MESSAGE_SURFACES:
+        return "message"
+    if surface in _FILE_SURFACES:
+        return "file"
+    if surface in _TOOL_CALL_SURFACES:
+        return "tool_call"
+    if surface in _STORED_HISTORY_SURFACES:
+        return "stored_history"
+    return "content"
 
 
 class CredentialMaterialRefusalPayload(TypedDict):
@@ -90,16 +117,22 @@ class CredentialMaterialRefused(ComposerAdmissionRefused):
         # Who wrote the refused content: the model, or the user and their
         # pipeline. The detail and every per-cause message follow this one flag.
         self.from_model_output = surface in _MODEL_OUTPUT_SURFACES
-        self.detail = _MODEL_OUTPUT_CREDENTIAL_REFUSAL_DETAIL if self.from_model_output else CREDENTIAL_REFUSAL_DETAIL
+        self.copy = credential_refusal_copy(
+            finding,
+            author="model" if self.from_model_output else "user",
+            stopped_before_model=surface in _STOPPED_BEFORE_MODEL_SURFACES,
+            place=_credential_text_place(surface),
+        )
+        self.detail = self.copy.detail
         super().__init__(self.detail)
 
     @property
     def progress_headline(self) -> str:
-        return MODEL_OUTPUT_CREDENTIAL_REFUSAL_HEADLINE if self.from_model_output else CREDENTIAL_REFUSAL_HEADLINE
+        return self.copy.headline
 
     @property
     def progress_next_step(self) -> str:
-        return MODEL_OUTPUT_CREDENTIAL_REFUSAL_NEXT_STEP if self.from_model_output else CREDENTIAL_REFUSAL_NEXT_STEP
+        return self.copy.next_step
 
     def to_payload(self) -> CredentialMaterialRefusalPayload:
         return {
@@ -335,6 +368,8 @@ def credential_material_tool_arguments_projection(
     if type(arguments) is not dict:
         return arguments
     projected = dict(arguments)
+    if tool_name == "change_substring":
+        return _change_substring_credential_projection(projected)
     if tool_name in {"upsert_node", "splice_transform", "patch_node_options"}:
         try:
             _validate_json_structure(projected, label="credential field-domain projection")
@@ -420,6 +455,52 @@ def credential_material_tool_arguments_projection(
     else:
         projected = project_pipeline(projected)
     return projected
+
+
+def _change_substring_credential_projection(arguments: CompositionJsonObject) -> CompositionJsonObject:
+    """Hide only a valid edit's old text while every replacement and control remains scanned."""
+    expected_keys = {"target", "expected_sha256", "expected_state_id", "edits"}
+    if not set(arguments).issubset(expected_keys) or not {"target", "expected_sha256", "edits"}.issubset(arguments):
+        return arguments
+    target = arguments["target"]
+    expected_sha256 = arguments["expected_sha256"]
+    expected_state_id = arguments.get("expected_state_id")
+    edits = arguments["edits"]
+    if type(target) is not dict or type(expected_sha256) is not str or not (expected_state_id is None or type(expected_state_id) is str):
+        return arguments
+    kind = target.get("kind")
+    if kind == "node_option":
+        if (
+            set(target) != {"kind", "node_id", "option"}
+            or type(target.get("node_id")) is not str
+            or target.get("option") not in {"prompt_template", "system_prompt"}
+        ):
+            return arguments
+    elif kind == "prompt_part":
+        part_index = target.get("part_index")
+        if (
+            set(target) != {"kind", "node_id", "part_index"}
+            or type(target.get("node_id")) is not str
+            or type(part_index) is not int
+            or part_index < 0
+        ):
+            return arguments
+    else:
+        return arguments
+    if type(edits) is not list or not 1 <= len(edits) <= 32:
+        return arguments
+    projected_edits: list[JsonValue] = []
+    for edit in edits:
+        if (
+            type(edit) is not dict
+            or not set(edit).issubset({"old", "replacement", "replace_all"})
+            or not {"old", "replacement"}.issubset(edit)
+        ):
+            return arguments
+        if type(edit["old"]) is not str or type(edit["replacement"]) is not str or type(edit.get("replace_all", False)) is not bool:
+            return arguments
+        projected_edits.append(edit | {"old": "<text-to-replace>"})
+    return arguments | {"edits": projected_edits}
 
 
 def require_no_credential_material_for_tool(

@@ -61,6 +61,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.landscape.step_verification import assert_deterministic_results
 from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.core.payload_ledger.row_references import require_direct_on
@@ -128,6 +129,10 @@ class QueryRepository:
         self._token_outcome_loader = token_outcome_loader
         self._scheduler_event_loader = scheduler_event_loader or SchedulerEventLoader()
         self._payload_store = payload_store
+
+    def verify_deterministic_results(self, *, source_run_id: str, current_run_id: str) -> None:
+        """Compare finalized evidence after the last drain."""
+        assert_deterministic_results(self._ops, source_run_id, current_run_id, self._payload_store)
 
     def get_rows(self, run_id: str) -> list[Row]:
         """Get all rows for a run.
@@ -433,14 +438,13 @@ class QueryRepository:
 
         Returns:
             List of TokenParent models where this token is the parent.
-            Ordered by child token_id for deterministic results.
-            Note: ordinal represents the parent's position in the child's merge,
-            not a child ordering (which doesn't exist semantically).
+            A fork or expansion numbers children in emission order. For a
+            merge the sole child edge gives this parent's input position.
         """
         query = (
             select(token_parents_table)
             .where(token_parents_table.c.parent_token_id == parent_token_id)
-            .order_by(token_parents_table.c.token_id)
+            .order_by(token_parents_table.c.ordinal, token_parents_table.c.token_id)
         )
         db_rows = self._ops.execute_fetchall(query)
         return [self._token_parent_loader.load(r) for r in db_rows]

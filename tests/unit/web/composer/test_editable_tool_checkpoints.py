@@ -74,6 +74,7 @@ async def test_tool_history_outlives_an_ineligible_intermediate_graph(
     sessions = composer._require_sessions_service()
     session_id = UUID(result_session_id)
     seed = _empty_composition_state().with_output(OutputSpec(name="first", plugin="csv", options={}, on_write_failure="discard"))
+    seed = seed.with_named_source("source", SourceSpec("csv", "later", {}, "discard"))
     edge = {
         "id": "draw",
         "name": "upsert_edge",

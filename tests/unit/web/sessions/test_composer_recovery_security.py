@@ -13,6 +13,7 @@ from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
 from elspeth.web.composer.recovery_controls import recovery_context_message
 from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
+from elspeth.web.sessions.current_state import publish_state
 from elspeth.web.sessions.models import composition_graph_parks_table, composition_states_table
 from elspeth.web.sessions.protocol import StoredGraphIntegrityError
 from elspeth.web.sessions.schemas import SendMessageRequest
@@ -51,6 +52,7 @@ def _checkpoint(engine, session_id, *, state=None):
                 provenance="session_seed",
             )
         )
+        publish_state(conn, str(session_id), str(state_id))
     return state_id
 
 
@@ -372,6 +374,7 @@ async def test_completed_restore_refusal_preserves_head_and_pending_proposal(ope
         assert authority.get(session_id=session_id, operation_id=running.claim.operation_id) == completed
         assert await service.list_composition_proposals(session_id) == [proposal]
         assert await service.list_proposal_events(session_id) == before_events
+        assert (await service.get_composition_head(session_id)).state_id == own_state
         with engine.connect() as conn:
             assert conn.execute(
                 select(composition_states_table.c.id).where(composition_states_table.c.session_id == str(session_id))

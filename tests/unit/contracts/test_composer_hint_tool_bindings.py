@@ -74,7 +74,7 @@ _INTERPOLATED = {
         ),
         "Page counts and offsets are integers. The kind is the local literal 'files' or 'ready files'.",
     ),
-    ("src/elspeth/web/composer/tools/sources.py", "_execute_set_source"): (
+    ("src/elspeth/web/composer/tools/sources.py", "_replace_source"): (
         ("edge.id", "edge.to_node", "source.on_success", "edge.id", "edge.to_node"),
         "The id of an edge and the names of the outputs it led to and now leads to: data identifiers.",
     ),

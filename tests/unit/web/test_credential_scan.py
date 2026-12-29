@@ -16,7 +16,7 @@ from elspeth.web import credential_scan
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.credential_scan import record_credential_scan_skipped, scan_best_effort
 
-_TOKEN = "sk-" + "a" * 24
+_TOKEN = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 _MARKER = "MARKER-" + "q" * 40
 
 
@@ -99,8 +99,8 @@ def test_a_match_refuses_and_counts_no_skip(counter: _Counter) -> None:
 
 def test_a_match_before_a_limit_refuses_and_a_match_after_it_is_not_found(counter: _Counter) -> None:
     # The detector stops at the first finding, so a limit ends the scan.
-    over_limit = "x" * 40
-    policy = CredentialTraversalPolicy(max_string_bytes=30)
+    over_limit = "x" * 80
+    policy = CredentialTraversalPolicy(max_string_bytes=len(_TOKEN))
 
     before = scan_best_effort([_TOKEN, over_limit], surface="composer_yaml_import", policy=policy)
     after = scan_best_effort([over_limit, _TOKEN], surface="composer_yaml_import", policy=policy)

@@ -548,6 +548,7 @@ async def test_destructive_blob_proposals_keep_staging_beside_one_composition_pr
                 f"retained-{index}.txt",
                 b"original",
                 "text/plain",
+                created_by="assistant",
                 session_operation_context=operation,
                 origin=UserRequest(),
             )
@@ -592,6 +593,7 @@ async def test_pending_proposal_cap_still_bounds_blob_proposals_and_excludes_imm
                 f"retained-{index}.txt",
                 b"original",
                 "text/plain",
+                created_by="assistant",
                 session_operation_context=operation,
                 origin=UserRequest(),
             )
@@ -630,7 +632,13 @@ async def test_pending_blob_only_proposal_does_not_block_a_composition_proposal(
     state = _incremental_base_state(tmp_path)
     with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as operation:
         blob = await BlobServiceImpl(harness.engine, tmp_path).create_blob(
-            UUID(harness.session_id), "retained.txt", b"original", "text/plain", session_operation_context=operation, origin=UserRequest()
+            UUID(harness.session_id),
+            "retained.txt",
+            b"original",
+            "text/plain",
+            created_by="assistant",
+            session_operation_context=operation,
+            origin=UserRequest(),
         )
     llm = _ScriptedLLM(
         _tool_turn("call_blob", "delete_blob", {"blob_id": str(blob.id)}),

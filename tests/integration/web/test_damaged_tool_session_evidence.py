@@ -1,4 +1,4 @@
-"""Earlier-release Composer history can be refused while its other evidence is read."""
+"""Damage to Composer tool history leaves the session's other evidence readable."""
 
 from __future__ import annotations
 
@@ -25,10 +25,9 @@ from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.models import session_operation_fences_table
 from elspeth.web.sessions.protocol import RunRecord
 from tests.helpers.composer_operations import SettledComposerOperation, message_body, settle_composer_operation
-from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL
 from tests.integration.web.workflow.test_governance_round_trip import GovernedApp, _bearer, _edge, _request, _state
 from tests.integration.web.workflow.test_governance_round_trip import governed_app as governance_fixture
-from tests.unit.web.composer.test_stored_tool_invocation import EARLIER_RELEASE_INVOCATION_SHAPES, _historical_invocation_payload
+from tests.unit.web.composer.test_stored_tool_invocation import MISSING_VARIANT_CASES, _historical_invocation_payload
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 governed_app = governance_fixture
@@ -39,14 +38,14 @@ def _ok(response: Response) -> Any:
     return response.json()
 
 
-def _assert_earlier_release(status: int, body: dict[str, Any]) -> None:
-    assert status == 409, body
-    detail = body["detail"]
-    assert type(detail["request_id"]) is str and detail["request_id"]
-    assert {key: value for key, value in detail.items() if key != "request_id"} == EARLIER_RELEASE_PUBLIC_DETAIL
+def _assert_damaged_history(status: int, body: dict[str, Any]) -> None:
+    assert status == 500, body
+    assert type(body["request_id"]) is str and body["request_id"]
+    assert body["error_type"] == "audit_integrity_error"
+    assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
 
 
-async def _seed_earlier_history(app: GovernedApp, session_id: UUID, state_id: UUID) -> str:
+async def _seed_damaged_history(app: GovernedApp, session_id: UUID, state_id: UUID) -> str:
     service = app.app.state.session_service
     async with await SessionOperationLease.acquire(
         service.session_operation_authority,
@@ -55,7 +54,7 @@ async def _seed_earlier_history(app: GovernedApp, session_id: UUID, state_id: UU
         owner_instance_id=service.session_operation_owner_instance_id,
         lease_seconds=service.session_operation_lease_seconds,
     ) as lease:
-        for name, fields, status, after in EARLIER_RELEASE_INVOCATION_SHAPES:
+        for name, fields, status, after in MISSING_VARIANT_CASES:
             content = '{"success": false}' if status == "failed" else '{"success": true}'
             invocation = _historical_invocation_payload(content, status=status, version_after=after)
             invocation.update(fields, tool_call_id=name)
@@ -148,11 +147,11 @@ async def test_refused_tool_history_keeps_pipeline_export_and_run_evidence_reada
     assert edge.status_code == 201, edge.text
     review = await client.post(f"{session_url}/reviews", headers=alice, json={"state_id": state_id, "reviewer_identity_id": "carol"})
     assert review.status_code == 201, review.text
-    private_id = await _seed_earlier_history(governed_app, UUID(session_id), UUID(state_id))
+    private_id = await _seed_damaged_history(governed_app, UUID(session_id), UUID(state_id))
 
     for query in ("", "?include_tool_rows=true&include_llm_audit=true&include_rejection_reasons=true&include_raw_content=true"):
         listing = await client.get(f"{session_url}/messages{query}", headers=alice)
-        _assert_earlier_release(listing.status_code, listing.json())
+        _assert_damaged_history(listing.status_code, listing.json())
 
     export = _ok(await client.get(f"{session_url}/state/yaml", headers=alice))
     pipeline = yaml.safe_load(export["yaml"])
@@ -251,7 +250,7 @@ async def test_refused_tool_history_keeps_pipeline_export_and_run_evidence_reada
     assert terminal["run_id"] == str(run.id)
     assert terminal["data"]["landscape_run_id"] == run.landscape_run_id
 
-    compose = AsyncMock(spec=composer.compose, side_effect=AssertionError("Earlier-release history must fail before Composer dispatch"))
+    compose = AsyncMock(spec=composer.compose, side_effect=AssertionError("Damaged history must fail before Composer dispatch"))
     monkeypatch.setattr(composer, "compose", compose)
     request = message_body("Continue working on this pipeline.", state_id=state_id)
     accepted = await client.post(f"{session_url}/messages", headers=alice, json=request)
@@ -260,5 +259,5 @@ async def test_refused_tool_history_keeps_pipeline_export_and_run_evidence_reada
         poll_auth.setitem(client.headers, "Authorization", alice["Authorization"])
         final = await settle_composer_operation(client, session_id=session_id, operation_id=request["operation_id"])
     assert final.json()["status"] == "failed", final.text
-    _assert_earlier_release(*SettledComposerOperation(accepted, final).error())
+    _assert_damaged_history(*SettledComposerOperation(accepted, final).error())
     compose.assert_not_awaited()

@@ -59,8 +59,8 @@ def test_status_strenum_values() -> None:
     assert ComposerLLMCallStatus.CANCELLED.value == "cancelled"
 
 
-def test_context_budget_anchor_status_is_closed_and_older_records_still_load() -> None:
-    legacy = ComposerContextBudgetRecord.from_shed_keys(
+def test_context_budget_anchor_status_is_closed_and_optional() -> None:
+    decision = ComposerContextBudgetRecord.from_shed_keys(
         policy_hash="a" * 64,
         bytes_per_token=1.0,
         estimated_tokens_before=10,
@@ -68,12 +68,12 @@ def test_context_budget_anchor_status_is_closed_and_older_records_still_load() -
         request_wire_bytes=10,
         shed_keys=(),
     )
-    assert legacy.anchor_status is None
-    stored = dataclasses.asdict(legacy)
+    assert decision.anchor_status is None
+    stored = dataclasses.asdict(decision)
     stored.pop("anchor_status")
-    assert ComposerContextBudgetRecord(**stored) == legacy
+    assert ComposerContextBudgetRecord(**stored) == decision
     with pytest.raises(ValueError, match="invalid anchor_status"):
-        dataclasses.replace(legacy, anchor_status="not-an-anchor-status")
+        dataclasses.replace(decision, anchor_status="not-an-anchor-status")
 
 
 @pytest.mark.parametrize("rate", [1.0, 3.0, 4.25])
@@ -162,6 +162,23 @@ def test_provider_cost_fields_are_serialized_without_fabricating_cost() -> None:
 
     assert payload["provider_cost"] == 0.0037
     assert payload["provider_cost_source"] == "response_usage.cost"
+
+
+@pytest.mark.parametrize(
+    ("source", "status", "cost"),
+    [
+        ("request_refused", ComposerLLMCallStatus.BAD_REQUEST_ERROR, 0.01),
+        ("rate_limited", ComposerLLMCallStatus.TIMEOUT, 0.0),
+        ("rate_limited", ComposerLLMCallStatus.BAD_REQUEST_ERROR, 0.0),
+        ("request_refused", ComposerLLMCallStatus.AUTH_ERROR, 0.0),
+        ("request_refused", ComposerLLMCallStatus.API_ERROR, 0.0),
+    ],
+)
+def test_refusal_cost_requires_matching_failure_and_zero(source: str, status: ComposerLLMCallStatus, cost: float) -> None:
+    with pytest.raises(ValueError, match="matching failure and zero cost"):
+        _make_call(
+            status=status, error_class="ProviderError", error_message="ProviderError", provider_cost=cost, provider_cost_source=source
+        )
 
 
 def test_pricing_identity_is_retained_in_serialized_audit() -> None:

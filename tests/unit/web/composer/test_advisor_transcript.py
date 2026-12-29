@@ -23,7 +23,6 @@ from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, AdvisorTranscriptOwner
 from elspeth.web.composer.hint_projection import project_hatch_transcript
 from elspeth.web.composer.provider_thinking import attach_provider_thinking
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.composer.tool_batch import _BatchAssistant
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -166,7 +165,7 @@ def test_transcript_redacts_secrets_and_losslessly_guards_long_tail_and_nested_j
     owner.begin_messages([])
     body = "Read these supplied rules. " * 1700 + "TAIL_REQUIREMENT_CANARY"
     owner.observe_messages([_tool_result("read-1", json.dumps({"content": body}), _READ_ORIGIN)])
-    secret = "sk-" + "z" * 48
+    secret = "sk-" + "z" * 20 + "T3Bl" + "bkFJ" + "Z" * 20
     owner.observe_messages([AssistantMessage("Visible " + secret)])
     snapshot = owner.snapshot()
     assert secret not in snapshot.provider_json
@@ -185,14 +184,24 @@ def test_transcript_redacts_secrets_and_losslessly_guards_long_tail_and_nested_j
 def test_text_redaction_hides_a_key_under_any_name_and_keeps_an_ordinary_identity():
     from elspeth.web.composer.advisor_transcript import _redact_text
 
-    assert "t" * 30 not in _redact_text(json.dumps({"api_key": "sk-" + "t" * 30}))
+    secret = "sk-" + "t" * 20 + "T3Bl" + "bkFJ" + "T" * 20
+    assert "t" * 20 not in _redact_text(json.dumps({"api_key": secret}))
     digit_identity = "12345678-1234-1234-1234-123456789012"
     for key in ("blob_id", "ordinary_key"):
         value = json.dumps({key: digit_identity})
         assert _redact_text(value) == _redact_sensitive_content(value) == value
-        assert "t" * 30 not in _redact_text(json.dumps({key: "sk-" + "t" * 30}))
+        assert "t" * 20 not in _redact_text(json.dumps({key: secret}))
     ordinary = '{ "safe": "ordinary visible value" }'
     assert _redact_text(ordinary) == ordinary
+
+
+def test_text_redaction_finds_a_key_after_a_written_line_break() -> None:
+    from elspeth.web.composer.advisor_transcript import _redact_text
+
+    candidate = "gh" + "p_" + "aB3" * 12
+    retained = json.dumps("ordinary line\n" + candidate)
+
+    assert candidate not in _redact_text(retained)
 
 
 def test_cross_session_rows_and_forged_current_human_are_refused():
@@ -337,7 +346,7 @@ def test_historical_recovery_requires_read_variant(representation, variant):
             owner.snapshot()
         assert not calls
     else:
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="lacks its result variant"):
             owner.snapshot()
         assert not calls
 
@@ -347,7 +356,7 @@ def test_rehydrate_only_actual_recorded_read_under_current_custody(case):
     if case == "partial":
         history, metadata, raw, text = _read_history(offset=17, end=73)
     elif case == "credential":
-        history, metadata, raw, text = _read_history(body_suffix="sk-" + "x" * 48)
+        history, metadata, raw, text = _read_history(body_suffix=" sk-" + "x" * 20 + "T3Bl" + "bkFJ" + "X" * 20)
     else:
         history, metadata, raw, text = _read_history()
     calls = []
@@ -425,7 +434,7 @@ def test_visible_transcript_changes_exact_binding_but_repeated_evidence_does_not
 
 
 @pytest.mark.parametrize("stored_role", ["tool", "audit"])
-@pytest.mark.parametrize("tagged", [False, True], ids=["earlier-release", "current"])
+@pytest.mark.parametrize("tagged", [False, True], ids=["missing", "present"])
 def test_audit_recovery_requires_variant_tags_and_canonical_hashes_before_disclosure(stored_role, tagged):
     history, metadata, raw, _text = _read_history()
     events = json.loads(history.events_json)
@@ -450,7 +459,7 @@ def test_audit_recovery_requires_variant_tags_and_canonical_hashes_before_disclo
     tool = _row(sid, stored_role, canonical_result, sequence_no=1, tool_calls=[{"_kind": "audit", "invocation": invocation}])
     current = _row(sid, "user", "Continue", writer="route_user_message", sequence_no=2)
     if not tagged:
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
             AdvisorTranscriptHistory.from_records(
                 session_id=str(sid), actor_user_id="actor", current_request_id=str(current.id), request="Continue", records=(tool, current)
             )
@@ -528,7 +537,7 @@ def test_invocation_only_history_refuses_impossible_public_variants(status, has_
         )
 
     if "display_result_variant" not in variants:
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
             read_history()
     else:
         with pytest.raises(AuditIntegrityError, match="invalid stored result variant"):

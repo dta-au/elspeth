@@ -57,7 +57,7 @@ from tests.unit.web.sessions.test_import_source_binding_prompt_file import _Env
 from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
 # Built at runtime so the source carries no literal token. The admission detector matches it.
-PLANTED_TOKEN = "sk-" + "a" * 24
+PLANTED_TOKEN = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 # The surfaces that still scan during a compose turn on a held graph: the bytes sent to a model.
 PROVIDER_SCAN_SURFACES = frozenset({"composer_provider_request"})
 

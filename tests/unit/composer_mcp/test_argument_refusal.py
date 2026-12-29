@@ -10,7 +10,6 @@ from mcp.types import CallToolResult, TextContent
 
 from elspeth.composer_mcp.audit import verify_events_sidecar_integrity
 from elspeth.composer_mcp.server import create_server
-from elspeth.contracts.credential_material import CREDENTIAL_REFUSAL_DETAIL
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.composer_mcp.test_call_tool_audit import _assert_completed_sidecar_result, _call_handler
@@ -148,7 +147,7 @@ async def test_mcp_retained_root_repair_executes_on_same_checkout(
     ],
 )
 async def test_mcp_protective_refusal_precedes_invalid_shape(tmp_path: Path, name: str, extra: bool | int | None) -> None:
-    canary = "sk-" + "q" * 24
+    canary = "sk-" + "q" * 20 + "T3Bl" + "bkFJ" + "Q" * 20
     arguments = {"patch": {"name": canary}, "extra": extra} if name == "set_metadata" else {"field_path": canary + "x" * 512}
     if name == "set_metadata" and extra is None:
         arguments = {"patch": {"name": "audit", "other": float("nan")}, canary: 1}
@@ -157,7 +156,9 @@ async def test_mcp_protective_refusal_precedes_invalid_shape(tmp_path: Path, nam
     assert row["status"] == "arg_error" and row["error_category"] == "credential_material"
     assert row["error_class"] == "CredentialMaterialRefused" and row["version_after"] is None
     (block,) = reply.content
-    assert isinstance(block, TextContent) and block.text == CREDENTIAL_REFUSAL_DETAIL
+    assert isinstance(block, TextContent)
+    assert block.text.startswith('The tool call seems to contain a secret key: text starting with "sk-" (OpenAI API key)')
+    assert canary not in block.text
     projection = {"_redaction_status": "invalid_tool_arguments", "error_class": "<redacted-arg-error-class>", "field_count": len(arguments)}
     assert row["arguments_canonical"] == canonical_json(projection) and row["arguments_hash"] == stable_hash(projection)
     assert row["result_canonical"] is None and row["result_hash"] is None

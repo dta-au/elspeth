@@ -49,7 +49,7 @@ def test_noop_edit_keeps_the_inspected_revision_and_review() -> None:
     text = state.nodes[0].options["prompt_template"]
     args = _edit(text, "Classify", "Classify")
     result = execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1")
-    assert result.success
+    assert result.success, result.validation.errors
     assert result.updated_state is state
     assert result.data["changed"] is False
     assert "state_id" not in result.data
@@ -148,21 +148,47 @@ def test_exact_matching_bounds_overlap_scans() -> None:
     assert all_matches.find_calls <= 2
 
 
-def test_old_credential_removed_from_candidate_is_refused_before_handler() -> None:
+def test_old_credential_can_be_removed_without_retaining_it() -> None:
+    from elspeth.contracts.freeze import deep_thaw
+    from elspeth.web.interpretation_state import (
+        approved_prompt_artifact_hash_from_options,
+        prompt_review_anchor_hash_from_options,
+        prompt_review_draft_from_options,
+    )
+
     state = _approved_state()
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     stored_text = f"Classify {candidate}"
-    state = state.with_node(replace(state.nodes[0], options={**state.nodes[0].options, "prompt_template": stored_text}))
+    options = deep_thaw(state.nodes[0].options)
+    options["prompt_template"] = stored_text
+    prompt_review = next(row for row in options["interpretation_requirements"] if row["kind"] == "llm_prompt_template")
+    prompt_review["draft"] = prompt_review_draft_from_options(options)
+    prompt_review["accepted_value"] = prompt_review["draft"]
+    prompt_review["resolved_prompt_template_hash"] = prompt_review_anchor_hash_from_options(options)
+    options["approved_prompt_artifact_hash"] = approved_prompt_artifact_hash_from_options(options)
+    state = state.with_node(replace(state.nodes[0], options=options))
     args = _edit(stored_text, candidate, "removed")
-    with pytest.raises(CredentialMaterialRefused):
-        execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1")
+
+    result = execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1")
+
+    assert result.success
+    assert candidate not in result.updated_state.nodes[0].options["prompt_template"]
+    assert result.updated_state.nodes[0].options["prompt_template"] == "Classify removed"
     assert candidate in state.nodes[0].options["prompt_template"]
+
+
+@pytest.mark.parametrize("missing", ["old", "replacement"])
+def test_an_incomplete_edit_is_an_argument_error(missing: str) -> None:
+    args = _edit("Classify {{ row.text }}", "Classify", "Assess", replace_all=True)
+    del args["edits"][0][missing]
+    with pytest.raises(ToolArgumentError):
+        execute_tool("change_substring", args, _approved_state(), _mock_catalog(), current_state_id="state-1")
 
 
 def test_intermediate_replacement_credential_is_refused_before_handler() -> None:
     state = _approved_state()
     text = state.nodes[0].options["prompt_template"]
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     args = _edit(text, "Classify", candidate)
     args["edits"].append({"old": candidate, "replacement": "Assess", "replace_all": False})
     with pytest.raises(CredentialMaterialRefused):
@@ -302,11 +328,13 @@ def test_both_exact_edit_fragments_are_length_only_in_audit_arguments() -> None:
     from elspeth.web.composer.redaction import redact_tool_call_arguments
     from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 
-    args = _edit("Classify", "PRIVATE-OLD", "PRIVATE-NEW")
+    candidate = "sk-" + "q" * 20 + "T3Bl" + "bkFJ" + "Q" * 20
+    args = _edit("Classify", candidate, "PRIVATE-NEW")
     redacted = redact_tool_call_arguments("change_substring", args, telemetry=NoopRedactionTelemetry())
-    assert redacted["edits"][0]["old"] == "<inline-blob:11-bytes>"
+    assert redacted["edits"][0]["old"] == f"<inline-blob:{len(candidate)}-bytes>"
     assert redacted["edits"][0]["replacement"] == "<inline-blob:11-bytes>"
     assert "PRIVATE" not in repr(redacted)
+    assert candidate not in repr(redacted)
 
 
 def test_effects_and_proposal_summary_expose_only_target_and_count() -> None:

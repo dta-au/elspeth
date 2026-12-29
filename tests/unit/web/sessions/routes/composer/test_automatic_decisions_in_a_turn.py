@@ -17,7 +17,6 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
-from itertools import pairwise
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -26,6 +25,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy import select
 from tests.helpers.composer_operations import current_head_state_id, message_body, recompose_body, running_operation_async
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.tree_gate import iter_gate_sources
@@ -68,6 +68,7 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.sessions import prompt_file_review
 from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.current_state import current_state_id, publish_state
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
     CompositionStateRecord,
@@ -594,13 +595,18 @@ async def test_provider_failure_after_the_open_cards_were_settled_is_reported_as
     assert (await _message(harness, PLAIN)).status_code == 200
     failed_before = await _message(harness, RuntimeError("provider down"))
     await _stop_asking(harness)
+    before = await _owed(harness)
+    assert before
 
     failed = await _message(harness, RuntimeError("provider down"))
 
     assert failed.status_code == failed_before.status_code != 200
     assert "audit_integrity_error" not in failed.text
-    assert await _owed(harness) == []
+    assert await _owed(harness) == before
+    decision = (await harness.service.get_state_versions(harness.session_id))[-1]
+    assert not interpretation_sites(state_from_record(decision))
     assert (await _message(harness)).status_code == 200
+    assert await _owed(harness) == []
 
 
 def _calls_that_drop_the_draft() -> list[str]:
@@ -736,7 +742,7 @@ async def test_turn_ends_between_decisions(
         assert user.composition_state_id == base.id
         head = await current_head_state_id(client, sid)
         await _assert_decision_history(harness, base, cards, count=1)
-        assert head == str((await service.get_current_state(sid)).id)
+        assert head == str(base.id)
 
         if retry:
             harness.provider.load(_make_llm_response(content=REPLY))
@@ -747,7 +753,8 @@ async def test_turn_ends_between_decisions(
             assert [m.id for m in await service.get_messages(sid) if m.role == "user"] == [*earlier_users, user.id]
         else:
             assert (await _message(harness)).status_code == 200
-    await _assert_decision_history(harness, base, cards, count=3)
+    assert harness.provider.calls == calls + 1, "the settled term must not trigger repair on the new draft"
+    await _assert_decision_history(harness, base, cards, count=4)
 
 
 async def _assert_decision_history(harness: _Harness, base: CompositionStateRecord, cards: list[dict[str, Any]], *, count: int) -> None:
@@ -755,7 +762,7 @@ async def _assert_decision_history(harness: _Harness, base: CompositionStateReco
     drafts = [draft for draft in await service.get_state_versions(sid) if draft.version >= base.version]
     assert len(drafts) == count + 1
     assert drafts[0].id == base.id
-    assert drafts[-1].id == (await service.get_current_state(sid)).id
+    assert (base if count == 1 else drafts[-1]).id == (await service.get_current_state(sid)).id
     events = await service.list_interpretation_events(sid)
     original_ids = {card["id"] for card in cards}
     [marker] = [event for event in events if event.kind is None]
@@ -763,9 +770,15 @@ async def _assert_decision_history(harness: _Harness, base: CompositionStateReco
     assert marker.composition_state_id is None
     decisions = [event for event in events if event.id != marker.id and str(event.id) not in original_ids]
     assert len(decisions) == count
+    # The first turn made one decision and stopped. The next starts over on
+    # the same base and must decide every open question on its own branch.
     remaining = {card["kind"]: card for card in cards}
-    for before, after in pairwise(drafts):
-        [event] = [decision for decision in decisions if decision.composition_state_id == before.id]
+    before = base
+    for index, (after, event) in enumerate(zip(drafts[1:], decisions, strict=True)):
+        if index == 1:
+            before = base
+            remaining = {card["kind"]: card for card in cards}
+        assert event.composition_state_id == before.id
         assert event.choice is InterpretationChoice.OPTED_OUT
         if before.id == base.id:
             assert event.kind is InterpretationKind.LLM_PROMPT_TEMPLATE
@@ -775,10 +788,10 @@ async def _assert_decision_history(harness: _Harness, base: CompositionStateReco
         assert event.llm_draft == card["llm_draft"]
         assert (event.affected_node_id, event.user_term, event.accepted_value) == (NODE, card["user_term"], card["llm_draft"])
         assert sorted(site.kind.value for site in interpretation_sites(state_from_record(after))) == sorted(remaining)
-    assert sorted(card["id"] for card in await _open_cards(harness)) == sorted(card["id"] for card in remaining.values())
-    assert {str(event.id) for event in events if event.choice is InterpretationChoice.SUPERSEDED} == original_ids - {
-        card["id"] for card in remaining.values()
-    }
+        before = after
+    expected_open = original_ids if count == 1 else set()
+    assert sorted(card["id"] for card in await _open_cards(harness)) == sorted(expected_open)
+    assert {str(event.id) for event in events if event.choice is InterpretationChoice.SUPERSEDED} == original_ids - expected_open
 
 
 @pytest.mark.asyncio
@@ -830,7 +843,11 @@ async def test_other_tab_cannot_write_while_the_turn_runs(tmp_path: Path, monkey
 
 
 async def _other_tab_writes(harness: _Harness, context: SessionOperationContext) -> UUID:
-    head = await harness.service.get_current_state(harness.session_id)
+    # Preserve the review site on the held draft. Changing only the name
+    # isolates stale-state refusal from a missing review requirement.
+    with harness.service._engine.connect() as conn:
+        working_id = conn.scalar(select(current_state_id(str(harness.session_id), context)))
+    [head] = [record for record in await harness.service.get_state_versions(harness.session_id) if str(record.id) == working_id]
     saved = await harness.service.save_composition_state(
         harness.session_id,
         CompositionStateData(
@@ -844,6 +861,11 @@ async def _other_tab_writes(harness: _Harness, context: SessionOperationContext)
         provenance="session_seed",
         session_operation_context=context,
     )
+    # This race injector borrows the held lease to get past admission. Model
+    # the competing writer's publication too, since the turn's own saves are
+    # private until its reply. The test above checks real admission separately.
+    with harness.service._engine.begin() as conn:
+        publish_state(conn, str(harness.session_id), str(saved.id))
     return saved.id
 
 

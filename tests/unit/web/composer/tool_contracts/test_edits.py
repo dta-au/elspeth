@@ -286,8 +286,10 @@ def test_remove_source_edge_keeps_required_route(live: Any) -> None:
     assert "source_on_success_dangling" not in {error.error_code for error in result.validation.errors}
 
 
-def seed(s: Any) -> None:
+def seed(s: Any, *, assistant: bool = False) -> None:
     with s.sessions._engine.begin() as c:
+        if assistant:
+            c.execute(models.blobs_table.update().values(created_by="assistant"))
         row = c.execute(select(models.blobs_table)).one()._asdict()
         path = Path(row["storage_path"].replace(BLOB, BOUND))
         path.write_bytes(Path(row["storage_path"]).read_bytes())
@@ -296,9 +298,25 @@ def seed(s: Any) -> None:
 
 async def picture(s: Any) -> Any:
     state = await store.stored_draft(s.sessions, s.sid)
+    # A single turn may contain several edits. Check the page at the time of
+    # each snapshot, before another edit can replace the published version.
+    page = await s.sessions.read_current_composition_graph(s.sid)
+    assert page.record is not None and page.record.version == state.version
     with s.sessions._engine.connect() as c:
         files = {r.id: r._asdict() for r in c.execute(select(models.blobs_table))}
-        return state, store.held(c, s.root), files
+        held = store.held(c, s.root)
+    assert held.sessions[str(s.sid)]["current_state_id"] == str(page.record.id)
+    return state, held, files
+
+
+def assert_published_edit(s: Any, before: Any, after: Any) -> None:
+    """Each accepted edit publishes exactly the next stored version, even for multi-step graph changes."""
+    states = models.composition_states_table.c
+    with s.sessions._engine.connect() as c:
+        expected_id = c.execute(
+            select(states.id).where(states.session_id == str(s.sid), states.version == before[0].version + 1)
+        ).scalar_one()
+    assert after[1].sessions[str(s.sid)]["current_state_id"] == expected_id
 
 
 def changes(before: Any, after: Any) -> Row:
@@ -482,6 +500,10 @@ def evidence(n: str) -> dict[str, tuple[str, str]]:
             "Sink name to remove.": ("rejection", "step is not an output"),
         },
         "upsert_node": {
+            "A null route is refused.": (
+                "rejection",
+                "test_upsert_node_routing_only.test_an_explicit_null_route_is_refused_and_names_the_stored_route",
+            ),
             "Default false.": ("effect", "omitting routing_only replaces options and description"),
             "Only for the same node kind, an omitted `on_error` keeps the existing choice.": (
                 "test_upsert_preserves_omitted_existing_choice_and_rejects_null_empty",
@@ -747,7 +769,9 @@ async def effect(s: Any, n: str, k: str, path: str, before: Any, after: Any, wri
     wanted = expected(initial, n, k) if saved else initial
     same_draft(current, replace(wanted, version=initial.version + 1) if saved and n in GRAPH else wanted)
     if (n == META or n in GRAPH) and saved:
+        assert_published_edit(s, before, after)
         writes["composition_states"] = 1
+        writes["sessions.current_state_id"] = 0
         if initial.version == 1:
             writes["approvals"] = 0
             with s.sessions._engine.connect() as c:
@@ -1085,7 +1109,7 @@ async def test_edit(n: str, path: str, tmp_path: Path, monkeypatch: pytest.Monke
     catalog = request.getfixturevalue("web_catalog") if path == "web" else live[1]._full
     monkeypatch.setattr(routes, "create_catalog_service", lambda: catalog)
     async with approval.approval_session(tmp_path, web._STRICT if path.endswith("strict") else ToolContractDialect.NONE, draft(n)) as s:
-        seed(s)
+        seed(s, assistant=n == FILE)
         same_draft(s.draft, draft(n))
         if path in DIRECT:
             out = await python(s, n, path, live, monkeypatch)
@@ -1237,7 +1261,7 @@ async def decide(s: Any, n: str, case: str, patch: pytest.MonkeyPatch) -> None:
 async def test_decision(n: str, case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live: Any) -> None:
     monkeypatch.setattr(routes, "create_catalog_service", lambda: live[1]._full)
     async with approval.approval_session(tmp_path, ToolContractDialect.NONE, draft(n)) as s:
-        seed(s)
+        seed(s, assistant=n == FILE)
         if case == "endpoint":
             # A standalone proposal cannot rely on a later tool call to
             # supply an endpoint. In-progress edits can refer forward.
@@ -1332,7 +1356,7 @@ def test_teaching(n: str, live: Any) -> None:
         return
     checks = [effect, effect, effect, answer, answer, answer, test_teaching, effect, effect, effect, answer, answer, test_teaching]
     if n == FILE:
-        checks = [test_prompt, effect, answer, test_teaching, test_prompt, effect, effect]
+        checks = [test_prompt, test_prompt, test_prompt, effect, answer, test_teaching, test_prompt, effect, effect]
     for (_, test, source), proof in zip(proofs, checks, strict=True):
         assert source.strip() and test == proof.__name__
     assert n in registry.proposal and (n in registry.mcp) == (n == META)

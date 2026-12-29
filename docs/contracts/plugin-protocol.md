@@ -219,6 +219,8 @@ If a transform receives `"42"` when its `input_schema` says `int`, the row is re
 
 All lifecycle hooks are REQUIRED in the protocol, even if implementation is `pass`.
 
+**Why:** The audit trail records every lifecycle event. Even an empty `on_start()` produces an audit record: "plugin started at timestamp X". This is defensible under audit.
+
 For plugins whose `on_start()` succeeded, the engine calls `on_complete()` during cleanup even on error, then `close()`. Overrides must call `super().on_start(ctx)` and `super().on_complete(ctx)` respectively. Resume and replay skip source lifecycle hooks, and only live runs start sinks.
 
 ### 5. Built-In Discovery Is Dynamic
@@ -424,6 +426,8 @@ SourceRow.to_pipeline_row(self) -> PipelineRow  # raises ValueError for quaranti
 
 #### Audit Records
 
+- `on_start` called timestamp
+- `on_complete` called timestamp
 - `run_sources` records the source lifecycle state.
 - `rows` records `row_id`, `source_node_id`, `source_row_index`, `ingest_sequence` and `source_data_hash`.
 - `validation_errors` records the rejection, including `error_id`, `run_id`, `node_id`, `row_hash`, `row_data_json`, `error`, `schema_mode`, `destination` and `created_at`.
@@ -1106,7 +1110,10 @@ def on_start(self, ctx: LifecycleContext) -> None:
     """
 
 def on_complete(self, ctx: LifecycleContext) -> None:
-    """Called during cleanup, before close, including on error."""
+    """Called during cleanup, before close, including on error.
+
+    The run CANNOT complete until on_complete() returns for ALL sinks.
+    """
 ```
 
 #### Sink effect result and ArtifactDescriptor contract
@@ -1661,10 +1668,12 @@ and [Collector Group Failures](execution-graph.md#collector-group-failures).
 |---------|------------|
 | `count` | N tokens accumulated |
 | `timeout_seconds` | Duration elapsed since batch start |
-| `condition` | Expression matches `row['batch_count']` or `row['batch_age_seconds']` |
+| `condition` | Row matches expression |
 | `end_of_source` | Source exhausted (implicit, always checked) |
 
 Multiple triggers can be combined (first one to fire wins).
+
+**Not yet met in 0.8.21:** a `condition` can read `row['batch_count']` and `row['batch_age_seconds']` only, not the fields of the arriving row.
 
 #### How It Works (Engine-Level)
 
@@ -1729,7 +1738,7 @@ This means in-progress batches survive crashes and can be resumed.
 - Batch created: `batch_id`, `aggregation_node_id`, `created_at`
 - Batch membership: which tokens belong to which batch (ordinal position)
 - Batch state transitions: draft → executing → completed/failed
-- Trigger details on the batch: `trigger_type` and `trigger_reason`
+- Trigger event: which condition fired (`trigger_type`, `trigger_reason`), when
 - Transform input/output hashes for the batch call
 
 ---
@@ -1790,7 +1799,9 @@ class Determinism(StrEnum):
 ```
 
 **Implications:**
-- `DETERMINISTIC`: Replay and verify rerun the computation. Verify compares calls and source evidence, not every output row.
+- `DETERMINISTIC`: Safe to replay; verify can recompute and compare.
+  Verify compares the status and ordered output of each deterministic step. It skips this comparison for all other determinism classes.
+  **Not yet met in 0.8.22** with several workers: parts of split rows can arrive in a different order when the run is repeated.
 - `SEEDED`: Capture and replay with same seed
 - `IO_READ`: Capture what was read (inputs/metadata) for replay/verify
 - `IO_WRITE`: Side effects; replay requires care and idempotency. An item-lease

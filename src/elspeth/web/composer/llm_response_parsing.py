@@ -45,6 +45,7 @@ from pydantic import JsonValue
 from elspeth.contracts.composer_llm_audit import (
     PROVIDER_SERVED_UNRECOGNISED,
     AdmittedThinkingArtifact,
+    ComposerCallCostSource,
     ComposerContextBudgetRecord,
     ComposerLLMCall,
     ComposerLLMCallStatus,
@@ -82,6 +83,7 @@ from elspeth.web.composer.bounded_json import (
     require_bounded_text,
 )
 from elspeth.web.composer.protocol import ComposerAdmissionRefused
+from elspeth.web.composer.provider_errors import refusal_cost_source
 from elspeth.web.composer.provider_quota import ProviderCallCustody, bind_provider_attempt
 from elspeth.web.composer.provider_thinking import parse_native_thinking_blocks
 from elspeth.web.credential_guard import require_no_credential_material_in_llm_metadata
@@ -846,11 +848,20 @@ def build_llm_call_record(
     from elspeth.web.composer.private_diagnostic_facts import capture_failure_facts
 
     reasoning_details: JsonValue | FrozenResponseJSON
+    provider_cost_source: ComposerCallCostSource
     if response_metadata is None:
         usage = token_usage_from_response(response)
         provider_cost, provider_cost_source = _provider_cost_from_response(
             response, pricing_model=pricing_model if pricing_model is not None else model_requested
         )
+        if response is None and failure is not None:
+            # Wording alone can trigger a smaller retry, but cannot prove that generation never started.
+            # LiteLLM also picks its exception class from wording.
+            size_rejected = rejection_reason_source not in (None, "message_pattern", "sdk_class")
+            refusal = refusal_cost_source(status, failure, size_rejected=size_rejected)
+            if refusal is not None:
+                # No model work was done. Keep token measurements absent.
+                provider_cost, provider_cost_source = 0.0, refusal
         reasoning_metadata = _reasoning_metadata_from_response(response)
         reasoning_content = reasoning_metadata["reasoning_content"]
         reasoning_details = reasoning_metadata["reasoning_details"]

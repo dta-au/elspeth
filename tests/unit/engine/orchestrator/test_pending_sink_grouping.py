@@ -542,7 +542,7 @@ def test_writes_that_a_cut_left_open_go_first_and_oldest_first() -> None:
 
 
 def test_a_write_cannot_put_an_unrelated_output_on_hold() -> None:
-    from elspeth.core.landscape.sink_effect_diagnostics import UncertainWrite
+    from elspeth.contracts.sink_effects import UncertainWrite
     from elspeth.engine.executors.sink_effects import SinkEffectUnknownError
 
     pending = {"out": [(make_token_info(token_id="token"), _completed_pending())]}
@@ -566,7 +566,7 @@ def test_a_write_cannot_put_an_unrelated_output_on_hold() -> None:
 
 
 def test_one_report_keeps_both_open_writes_pending_and_drains_the_independent_output() -> None:
-    from elspeth.core.landscape.sink_effect_diagnostics import UncertainWrite
+    from elspeth.contracts.sink_effects import UncertainWrite
     from elspeth.engine.executors.sink import DiversionCounts
     from elspeth.engine.executors.sink_effects import SinkEffectUnknownError
 

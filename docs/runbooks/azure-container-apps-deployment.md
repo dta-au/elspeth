@@ -118,7 +118,8 @@ Analytics evidence replaces the Landscape audit record.
 - Azure CLI with the `containerapp` extension, the pinned Bicep CLI
   (facts §1.1), `jq`, `curl`, `psql`, `cosign`, Node 24/npm 11 and Playwright
   Chromium installed from reviewed locks before mutation.
-- The exact published 0.8.21 image digest (session epoch 85, Landscape epoch 57) in the registry.
+- The exact image digest in the registry. For 0.8.22 use session epoch 86
+  and Landscape epoch 58 on fresh targets.
   The epoch literals in this runbook are byte-bound to the live constants by
   `tests/unit/web/test_azure_container_apps_runbook_contract.py`.
 
@@ -481,8 +482,8 @@ RUNTIME_B_EXECUTION=$(run_job_to_completion doctor-runtime-b)
   `/mnt/elspeth/data`, `/mnt/elspeth/data/blobs` and `/mnt/elspeth/payloads`
   owned `1654:1654`, mode `0700`.
 - `doctor-schema-init` runs `elspeth doctor deployment --init-schema --json`
-  with the schema-owner URLs and initializes both fresh schemas at session epoch 85
-  and Landscape epoch 57. Existing stores must be preserved and refused.
+  with the schema-owner URLs. For 0.8.22 it initializes both fresh schemas at
+  session epoch 86 and Landscape epoch 58. Existing stores must be preserved and refused.
   Keep the prior payload store with its database and use a new, empty payload
   directory for the candidate.
 - `doctor-runtime-a` / `doctor-runtime-b` run `elspeth doctor deployment --json`
@@ -494,6 +495,10 @@ RUNTIME_B_EXECUTION=$(run_job_to_completion doctor-runtime-b)
 - `verify-blob-managed-identity` re-runs the two `azure_blob@managed_identity`
   cases inside the environment, the one auth mode whose truth depends on
   where the process runs.
+
+For 0.8.22 acceptance, run the Jobs with the candidate digest, require both
+schema checks to pass at session epoch 86 and Landscape epoch 58, and record
+the execution names.
 
 > **LIVE:** for 0.8.21 acceptance, run the Jobs with the candidate digest and
 > require both schema checks to pass after initial creation at session epoch 85
@@ -552,6 +557,10 @@ Fresh/new-store Scenario A only. The controller validates the record with
 `compatibility-record-validate` and passes it through the shared
 `compatibility-record-gate` command (the ECS runbook keeps its `jq` fence; a
 parity test feeds one corpus through both).
+
+For 0.8.22 set `candidate_package_version` to `0.8.22` and use
+`"candidate": {"session_epoch": 86, "landscape_epoch": 58, "run_web_plugin_policy_present": true}`.
+The complete example below records the 0.8.21 release.
 
 ```json
 {

@@ -429,7 +429,7 @@ def test_violation_message_label_does_not_treat_attribute_error_as_absence() -> 
 
 
 def test_aggregate_message_does_not_embed_raw_child_secret_text() -> None:
-    secret = "sk-or-v1-" + ("a" * 32)
+    secret = "sk-or-v1-" + ("a" * 40)
 
     class _RaisesSecretViolationContract(DeclarationContract):
         name = "raises_secret_violation"

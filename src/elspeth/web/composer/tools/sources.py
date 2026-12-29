@@ -115,7 +115,7 @@ from elspeth.web.composer.tools.declarations import (
     ToolKind,
 )
 from elspeth.web.composer.tools.graph_mutation_responses import CLEAR_SOURCE_RESPONSE, PATCH_SOURCE_OPTIONS_RESPONSE, SET_SOURCE_RESPONSE
-from elspeth.web.credential_guard import CREDENTIAL_REFUSAL_DETAIL, CredentialMaterialRefused, require_no_credential_material
+from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     SOURCE_AUTHORING_KEY,
@@ -1297,6 +1297,24 @@ def _execute_set_source(
         on_validation_failure=on_vf,
         description=validated.description,
     )
+    proposed_state, edge_hints = _replace_source(state, source_name, source)
+    try:
+        new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
+    except (KeyError, TypeError, ValueError) as exc:
+        return _saved_graph_rejection_result(
+            state,
+            review_reconciliation_failure_message(exc, retry_hint="Re-inspect the pipeline and retry."),
+            error_code="review_reconciliation_failed",
+            rejected_component=None,
+        )
+    affected = (_source_component_id(source_name),)
+    echo_note = _echoed_metadata_note(requirement_echo=requirement_echo, authoring_echo=authoring_echo)
+    data = {"server_owned_metadata_note": echo_note} if echo_note is not None else None
+    return _mutation_result(new_state, affected, data=data, post_call_hints=edge_hints)
+
+
+def _replace_source(state: CompositionState, source_name: str, source: SourceSpec) -> tuple[CompositionState, tuple[ComposerHint, ...]]:
+    """Keep drawn output routes in sync with the source's explicit on_success."""
     proposed_state = state.with_named_source(source_name, source)
     edge_hints: list[ComposerHint] = []
     if source_name in state.sources and state.sources[source_name].on_success != source.on_success:
@@ -1313,19 +1331,7 @@ def _execute_set_source(
             else:
                 edge_hints.append(ComposerHint(f"Removed edge {edge.id!r} to {edge.to_node!r}."))
         proposed_state = replace(proposed_state, edges=tuple(edges))
-    try:
-        new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
-    except (KeyError, TypeError, ValueError) as exc:
-        return _saved_graph_rejection_result(
-            state,
-            review_reconciliation_failure_message(exc, retry_hint="Re-inspect the pipeline and retry."),
-            error_code="review_reconciliation_failed",
-            rejected_component=None,
-        )
-    affected = (_source_component_id(source_name),)
-    echo_note = _echoed_metadata_note(requirement_echo=requirement_echo, authoring_echo=authoring_echo)
-    data = {"server_owned_metadata_note": echo_note} if echo_note is not None else None
-    return _mutation_result(new_state, affected, data=data, post_call_hints=tuple(edge_hints))
+    return proposed_state, tuple(edge_hints)
 
 
 # Options a file binding writes itself, or that record facts about the bound file's content.
@@ -1343,7 +1349,12 @@ def _source_kept_by_rebind(stored: SourceSpec | None, *, plugin: str) -> SourceS
     """
     if stored is None or stored.plugin != plugin:
         return None
-    kept = {key: deep_thaw(value) for key, value in stored.options.items() if key not in _FILE_BOUND_OPTION_KEYS}
+    # The source's own routing field supplies the previous choice on omission.
+    kept = {
+        key: deep_thaw(value)
+        for key, value in stored.options.items()
+        if key not in _FILE_BOUND_OPTION_KEYS and key != "on_validation_failure"
+    }
     return replace(stored, options=kept) if kept else None
 
 
@@ -1647,7 +1658,7 @@ def _execute_set_source_from_blob(
         on_validation_failure=on_vf,
         description=state.sources[source_name].description if source_name in state.sources else None,
     )
-    proposed_state = state.with_named_source(source_name, source)
+    proposed_state, edge_hints = _replace_source(state, source_name, source)
     try:
         new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
@@ -1664,7 +1675,7 @@ def _execute_set_source_from_blob(
         new_state,
         (_source_component_id(source_name),),
         data={**data, "source_blob": resolved.payload},
-        post_call_hints=_rebind_hints(source_name, source, kept=kept, cautions=cautions),
+        post_call_hints=(*_rebind_hints(source_name, source, kept=kept, cautions=cautions), *edge_hints),
     )
     return replace(bound, approval_notes=tuple(caution.text for caution in cautions))
 
@@ -1932,7 +1943,7 @@ def _execute_set_source_from_blobs(
         on_validation_failure=on_vf,
         description=state.sources[source_name].description if source_name in state.sources else None,
     )
-    proposed_state = state.with_named_source(source_name, source)
+    proposed_state, edge_hints = _replace_source(state, source_name, source)
     try:
         new_state = reconcile_authoritative_reviews(state, proposed_state, turn_start=context.turn_start_state)
     except (KeyError, TypeError, ValueError) as exc:
@@ -1948,13 +1959,14 @@ def _execute_set_source_from_blobs(
         new_state,
         (_source_component_id(source_name),),
         data={**data, "source_blobs": list(payloads)},
-        post_call_hints=_rebind_hints(source_name, source, kept=kept),
+        post_call_hints=(*_rebind_hints(source_name, source, kept=kept), *edge_hints),
     )
 
 
 _REBIND_OPTIONS_NOTE: Final[str] = (
     "Rebinding with the same plugin: omit 'options' to reuse settings except file-specific ones. "
     "Check what was kept. The binding and reviews follow the new file. Supplied options replace all settings."
+    " Set on_validation_failure outside options. A drawn output edge follows on_success or disappears for a processing connection."
 )
 # Only the single binding reads the file, so only it can check what it keeps.
 _REBIND_FIT_NOTE: Final[str] = (
@@ -2300,10 +2312,10 @@ def _execute_inspect_source(
     facts_payload = facts_to_dict(facts)
     try:
         require_no_credential_material(facts_payload, surface="composer_source_inspection")
-    except CredentialMaterialRefused:
+    except CredentialMaterialRefused as exc:
         return _failure_result(
             state,
-            CREDENTIAL_REFUSAL_DETAIL,
+            exc.detail,
             error_code="credential_material_rejected",
         )
     return _discovery_result(state, facts_payload)

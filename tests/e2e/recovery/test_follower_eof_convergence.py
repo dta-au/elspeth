@@ -170,7 +170,7 @@ def test_eof_waits_for_the_joined_peer(tmp_path: Path, monkeypatch: pytest.Monke
                 first = conn.execute(
                     select(work.run_id, work.node_id)
                     .where(work.status == "ready")
-                    .order_by(work.ingest_sequence, work.step_index, work.created_at, work.work_item_id)
+                    .order_by(work.ingest_sequence, work.step_index, work.creation_seq)
                     .limit(1)
                 ).first()
             if first and first.node_id == sibling_node:

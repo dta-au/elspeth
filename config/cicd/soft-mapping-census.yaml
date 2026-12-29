@@ -841,8 +841,6 @@ files:
     Mapping[str, Any]: 6
   src/elspeth/web/composer/context_budget_apply.py:
     Mapping[str, object]: 1
-  src/elspeth/web/composer/context_budget_history.py:
-    Mapping[str, Any]: 1
   src/elspeth/web/composer/control_messages.py:
     UnparsedObject: 1
   src/elspeth/web/composer/diagnostic_evidence.py:
@@ -1033,7 +1031,7 @@ files:
   src/elspeth/web/coordination/run_recovery_authority.py:
     dict[str, Any]: 1
   src/elspeth/web/credential_guard.py:
-    mapping[str, JsonValue]: 3
+    mapping[str, JsonValue]: 5
   src/elspeth/web/doctor.py:
     dict[str, Any]: 1
     dict[str, object]: 1
@@ -1177,7 +1175,7 @@ files:
     mapping[str, JsonValue]: 1
 totals:
   JsonSchemaNode: 5
-  Mapping[str, Any]: 628
+  Mapping[str, Any]: 627
   Mapping[str, object]: 359
   MutableMapping[str, Any]: 9
   PluginOptions: 11
@@ -1185,6 +1183,6 @@ totals:
   boundary: 69
   dict[str, Any]: 789
   dict[str, object]: 387
-  mapping[str, JsonValue]: 209
+  mapping[str, JsonValue]: 211
   mapping[str, wider Any]: 17
-  soft: 2215
+  soft: 2214

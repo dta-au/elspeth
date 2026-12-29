@@ -23,13 +23,13 @@ from elspeth.contracts.errors import (
     OrchestrationInvariantError,
 )
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.sink_effects import UncertainWrite
 from elspeth.contracts.types import (
     NodeID,
     SinkName,
 )
 from elspeth.core.clock import Clock
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.sink_effect_diagnostics import UncertainWrite
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors.sink_effects import SinkEffectUnknownError
 from elspeth.engine.orchestrator.outcomes import (

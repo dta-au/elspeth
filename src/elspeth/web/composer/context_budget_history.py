@@ -10,9 +10,8 @@ The shed state is read only from calls that carry a non-null ``context_budget``:
 the budgeted composer calls (compose loop, planner, escape hatch). An advisor
 or auto-title call stores a null ``context_budget`` and gives no shed state.
 
-An absent ``context_budget`` key means the call predates context budgeting and
-is read exactly like a null value: no shedding was recorded. Anchors come only
-from live private request captures, never persisted rows.
+The key is required even when null. Anchors come only from live private
+request captures, never persisted rows.
 
 The session also retains, per model and tool dialect, the density measured on
 its newest successful budgeted call: the wire bytes that call sent over the
@@ -25,13 +24,23 @@ stored counts and sizes are read, never content.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, final
+from types import MappingProxyType
+from typing import Literal, final, get_args
 
-from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, ContextBudgetAnchorStatus, ToolContractDialect
+from elspeth.contracts.composer_llm_audit import (
+    ComposerLLMCall,
+    ComposerLLMCallStatus,
+    ContextBudgetAnchorStatus,
+    ContextBudgetPricingMode,
+    ContextBudgetWire,
+    LLMCallPublicRecord,
+    ToolContractDialect,
+)
 from elspeth.contracts.composer_messages import ComposerMessage, lower_for_provider
 from elspeth.contracts.composer_provider_request import FunctionTool
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.canonical import canonical_json
@@ -42,6 +51,14 @@ from elspeth.web.composer.context_budget import (
 from elspeth.web.sessions.protocol import ChatMessageRecord
 
 _LLM_CALL_AUDIT_KIND = "llm_call_audit"
+# Both producers attach the pricing decision before recording the call.
+# Only a resend and a measured density have conditional fields.
+_BUDGET_FIELDS = tuple(
+    key for key in ContextBudgetWire.__annotations__ if key not in ("retry_after_provider_rejection", "measured_bytes_per_token")
+)
+_CALL_STATUSES = frozenset(member.value for member in ComposerLLMCallStatus)
+_DIALECTS = frozenset(member.value for member in ToolContractDialect)
+_PRICING_MODES = get_args(ContextBudgetPricingMode)
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +150,8 @@ def _call_anchor(
 
 
 def _history_key(index: int) -> str:
+    if type(index) is not int or index < 0:
+        raise AuditIntegrityError("Composer context_budget.shed_history_indices contains an invalid index")
     return f"history:{index}"
 
 
@@ -227,16 +246,18 @@ class ContextBudgetHistory:
             if row.role != "audit" or row.tool_calls is None:
                 continue
             for envelope in reversed(row.tool_calls):
-                # An audit row also carries envelopes of other kinds, and older
-                # rows carry envelopes with no kind at all; neither is a call audit.
-                if "_kind" not in envelope or envelope["_kind"] != _LLM_CALL_AUDIT_KIND:
+                if type(envelope) not in (dict, MappingProxyType) or "_kind" not in envelope or type(envelope["_kind"]) is not str:
+                    raise AuditIntegrityError("Stored audit envelope lacks its _kind")
+                if envelope["_kind"] != _LLM_CALL_AUDIT_KIND:
                     continue
-                if "call" not in envelope or not isinstance(envelope["call"], Mapping):
+                if "call" not in envelope or type(envelope["call"]) not in (dict, MappingProxyType):
                     raise AuditIntegrityError("Stored composer call audit envelope lacks its call mapping")
-                call = _budgeted_call(envelope["call"])
+                call = _budgeted_call(envelope["call"], read_indices=shed is None)
                 if call is None:
                     continue
                 if shed is None:
+                    # Only the newest decision can affect this turn. Older calls
+                    # supply density evidence, even after an explicit release.
                     shed = call.shed_history
                 if call.density is not None and (call.model, call.dialect) not in measured:
                     measured[(call.model, call.dialect)] = MeasuredDensity(call.model, call.dialect, call.density)
@@ -257,49 +278,60 @@ class _BudgetedCall:
     density: float | None
 
 
-def _budgeted_call(call: Mapping[str, Any]) -> _BudgetedCall | None:
-    """Parse a stored call; ``None`` when it was not a budgeted composer call.
+_PUBLIC_CALL_FIELDS = resolve_payload_schema_key_sets(LLMCallPublicRecord)[0]
 
-    ``context_budget`` is absent on records written before context budgeting
-    and null on advisor and auto-title calls. Required audit fields and the
-    shed-index key are stored on every budgeted call; malformed owned records
-    are corruption and raise.
-    """
-    if "context_budget" not in call or call["context_budget"] is None:
-        return None
-    budget = call["context_budget"]
-    if not isinstance(budget, Mapping):
-        raise AuditIntegrityError("Stored composer call context_budget is not a mapping")
-    for key in ("model_requested", "status", "prompt_tokens"):
+
+def require_public_call_fields(call: LLMCallPublicRecord) -> None:
+    """Both transcript readers require the writer's field names, including explicit nulls."""
+    for key in _PUBLIC_CALL_FIELDS:
         if key not in call:
-            raise AuditIntegrityError(f"Stored budgeted composer call audit lacks {key}")
+            raise AuditIntegrityError(f"Stored composer call audit lacks {key}")
+    split = call["request_byte_split"]
+    if split is not None:
+        if type(split) not in (dict, MappingProxyType) or "total_bytes" not in split:
+            raise AuditIntegrityError("Stored composer call request_byte_split lacks its total")
+        if "message_bytes" not in split or "tools_bytes" not in split:
+            raise AuditIntegrityError("Stored composer call request_byte_split lacks its components")
+    budget = call["context_budget"]
+    if budget is not None:
+        if type(budget) not in (dict, MappingProxyType):
+            raise AuditIntegrityError("Stored composer call context_budget is not a mapping")
+        for key in _BUDGET_FIELDS:
+            if key not in budget:
+                raise AuditIntegrityError(f"Stored composer call context_budget lacks {key}")
+        if budget["pricing_mode"] not in _PRICING_MODES:
+            raise AuditIntegrityError("Stored composer call context_budget has an invalid pricing_mode")
+        if budget["density_source"] != "fallback" and "measured_bytes_per_token" not in budget:
+            raise AuditIntegrityError("Stored composer call context_budget lacks measured_bytes_per_token")
+
+
+def _budgeted_call(call: LLMCallPublicRecord, *, read_indices: bool) -> _BudgetedCall | None:
+    """Check the call and budget shape without traversing superseded omissions."""
+    require_public_call_fields(call)
+    budget = call["context_budget"]
     model, status, prompt_tokens = call["model_requested"], call["status"], call["prompt_tokens"]
     if type(model) is not str or not model:
         raise AuditIntegrityError("Stored composer call audit has no requested model")
-    if type(status) is not str or status not in {member.value for member in ComposerLLMCallStatus}:
+    if type(status) is not str or status not in _CALL_STATUSES:
         raise AuditIntegrityError("Stored composer call audit status is not a known call status")
     if prompt_tokens is not None and (type(prompt_tokens) is not int or prompt_tokens < 0):
         raise AuditIntegrityError("Stored composer call prompt_tokens is not a non-negative integer")
-    if "shed_history_indices" not in budget:
-        raise AuditIntegrityError("Stored composer call context_budget lacks shed_history_indices")
-    indices = budget["shed_history_indices"]
-    if not isinstance(indices, list | tuple) or not all(type(index) is int and index >= 0 for index in indices):
-        raise AuditIntegrityError("Stored composer call context_budget.shed_history_indices is not a list of indices")
-    wire_bytes: int | None = None
-    if "request_wire_bytes" in budget:
-        wire_bytes = budget["request_wire_bytes"]
-        if type(wire_bytes) is not int or wire_bytes < 0:
-            raise AuditIntegrityError("Stored composer call context_budget.request_wire_bytes is not a non-negative integer")
-    # Records written before the dialect was stamped have no key; they match
-    # only a dialect-free route, never a stamped one.
     dialect: ToolContractDialect | None = None
-    if "tool_contract_dialect" in call and call["tool_contract_dialect"] is not None:
+    if call["tool_contract_dialect"] is not None:
         raw_dialect = call["tool_contract_dialect"]
-        if type(raw_dialect) is not str or raw_dialect not in {member.value for member in ToolContractDialect}:
+        if type(raw_dialect) is not str or raw_dialect not in _DIALECTS:
             raise AuditIntegrityError("Stored composer call tool_contract_dialect is not a known dialect")
         dialect = ToolContractDialect(raw_dialect)
+    if budget is None:
+        return None
+    indices = budget["shed_history_indices"]
+    if type(indices) not in (list, tuple):
+        raise AuditIntegrityError("Stored composer call context_budget.shed_history_indices is not a list of indices")
+    wire_bytes = budget["request_wire_bytes"]
+    if type(wire_bytes) is not int or wire_bytes < 0:
+        raise AuditIntegrityError("Stored composer call context_budget.request_wire_bytes is not a non-negative integer")
     return _BudgetedCall(
-        shed_history=frozenset(_history_key(index) for index in indices),
+        shed_history=frozenset(_history_key(index) for index in indices) if read_indices else frozenset(),
         model=model,
         dialect=dialect,
         density=_measured_density(prompt_tokens, wire_bytes) if status == ComposerLLMCallStatus.SUCCESS.value else None,

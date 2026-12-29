@@ -94,7 +94,7 @@ async def test_integrity_failure_logs_ids_and_leaf_once(tmp_path, monkeypatch) -
 
 @pytest.mark.asyncio
 async def test_integrity_failure_text_is_credential_filtered(tmp_path, monkeypatch) -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     _record, _terminal, log = await _fail_one_operation(
         tmp_path, monkeypatch, AuditIntegrityError(f"Provider rejected key {candidate} during audit")
     )

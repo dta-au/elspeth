@@ -25,7 +25,7 @@ import litellm
 import pytest
 from litellm.types.utils import ModelResponse, Usage
 
-from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCall, ComposerLLMCallStatus
+from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.composer_messages import AssistantMessage, ToolCallRecord, ToolResultMessage
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
@@ -46,6 +46,7 @@ from elspeth.web.sessions.protocol import ChatMessageRecord
 from tests.helpers.session_fences import make_compose_context
 from tests.unit.web.composer import test_advisor_checkpoint as checkpoint_fixtures
 from tests.unit.web.composer._advisor_request_builders import advisor_request
+from tests.unit.web.composer.test_context_budget_history import stored_budget
 
 _SKILL = "Stable composer skill prefix.\n" * 40
 _ADVISOR_MODEL = "openai/gpt-4.1"
@@ -163,16 +164,7 @@ def _call(
         response=SimpleNamespace(usage=usage) if usage is not None else None,
         error_class=None if status is ComposerLLMCallStatus.SUCCESS else "APIError",
         error_message=None if status is ComposerLLMCallStatus.SUCCESS else "APIError",
-        context_budget=ComposerContextBudgetRecord.from_shed_keys(
-            policy_hash="a" * 64,
-            bytes_per_token=3.0,
-            estimated_tokens_before=1,
-            estimated_tokens_after=1,
-            request_wire_bytes=request_chars,
-            shed_keys=(),
-        )
-        if budgeted
-        else None,
+        context_budget=stored_budget(request_chars) if budgeted else None,
     )
 
 
@@ -264,6 +256,56 @@ class _Session:
             ]
         )
         return owner.snapshot()
+
+
+def test_duplicate_call_id_in_one_answer_is_rejected_before_parent_lookup() -> None:
+    """An ambiguous parent must never supply a tool name or inherit its child's evidence."""
+    from dataclasses import replace
+
+    session = _Session()
+    session.tool_round("duplicate")
+    assistant, tool = session.rows
+    assert assistant.tool_calls is not None
+    (original,) = assistant.tool_calls
+    assert original["id"] == tool.tool_call_id
+    duplicate = {**original, "function": {"name": "list_sources", "arguments": "{}"}}
+    session.rows[0] = replace(assistant, tool_calls=[original, duplicate])
+    with pytest.raises(AuditIntegrityError, match="Visible assistant request repeats a tool identity"):
+        session.snapshot()
+
+
+def test_parent_resolution_does_not_revisit_each_older_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    session = _Session()
+    for turn in range(24):
+        session.tool_round(str(turn), result_chars=10)
+    current = session.add("user", "Continue", writer="route_user_message")
+    parents = {row.id for row in session.rows if row.role == "assistant"}
+    original = UUID.__str__
+    visits = 0
+
+    def observe(value: UUID) -> str:
+        nonlocal visits
+        visits += int(value in parents)
+        return original(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(UUID, "__str__", observe)
+        history = AdvisorTranscriptHistory.from_records(
+            session_id=str(session.sid),
+            actor_user_id="actor",
+            current_request_id=str(current.id),
+            request=current.content,
+            records=session.rows,
+        )
+    events = json.loads(history.events_json)
+    assert len(parents) == 24
+    for index in range(0, 48, 2):
+        parent, tool = events[index : index + 2]
+        assert parent["event_id"] == tool["parent_assistant_id"]
+        assert parent["creator_operation_id"] == tool["creator_operation_id"]
+        assert parent["tool_calls"][0]["tool_call_id"] == tool["tool_call_id"]
+    # Each parent is serialized a bounded number of times for its event and tool evidence.
+    assert 0 < visits <= 10 * len(parents)
 
 
 def _probe(turns: int) -> AdvisorVisibleTranscript:
@@ -430,7 +472,7 @@ def test_a_request_is_cut_to_its_exact_head_and_tail_with_a_server_written_field
 
 def test_the_cut_is_taken_on_redacted_text() -> None:
     _require_age_api()
-    secret = "sk-" + "z" * 48
+    secret = "sk-" + "z" * 20 + "T3Bl" + "bkFJ" + "Z" * 20
     # The secret straddles the head's end: cutting first would leave a fragment
     # the redactor no longer recognises.
     request = "REQUEST_0 " + "word " * 294 + secret + " tail" * 400
@@ -665,7 +707,7 @@ def test_an_anchor_of_exactly_half_the_request_is_used_and_one_byte_less_is_not(
     assert (row.tokens, row.source) == (math.ceil(100_001 / 3.0), "fallback")
 
 
-def test_a_stored_call_without_anchor_fields_is_skipped_and_a_malformed_one_raises() -> None:
+def test_a_stored_call_with_missing_or_malformed_anchor_fields_raises() -> None:
     _require_age_api()
     stored = llm_call_audit_envelope(_call(_ADVISOR_MODEL, request_chars=100, prompt_tokens=10))["call"]
     assert isinstance(stored, dict)
@@ -676,14 +718,29 @@ def test_a_stored_call_without_anchor_fields_is_skipped_and_a_malformed_one_rais
         session.add("audit", "", tool_calls=[{"_kind": "llm_call_audit", "call": call}])
         return session.snapshot()
 
-    # A call stored before the anchor fields existed prices nothing.
-    old = {key: value for key, value in stored.items() if key != "request_byte_split"}
-    assert [anchor.model_requested for anchor in history(old).anchor_calls] == [_COMPOSER_MODEL]
+    for field in (
+        "call_id",
+        "request_byte_split",
+        "context_budget",
+        "tool_contract_dialect",
+        "tools_spec_hash",
+        "prompt_tokens",
+        "status",
+        "model_requested",
+    ):
+        with pytest.raises(AuditIntegrityError, match=field):
+            history({key: value for key, value in stored.items() if key != field})
     assert [anchor.model_requested for anchor in history(stored).anchor_calls] == [_COMPOSER_MODEL, _ADVISOR_MODEL]
     with pytest.raises(AuditIntegrityError, match="well-formed"):
         history(stored | {"prompt_tokens": "10"})
     with pytest.raises(AuditIntegrityError, match="lacks its total"):
         history(stored | {"request_byte_split": {"message_bytes": [100]}})
+    with pytest.raises(AuditIntegrityError, match="lacks its components"):
+        history(stored | {"request_byte_split": {"total_bytes": 100}})
+    incomplete = dict(stored_budget(100).to_dict())
+    del incomplete["pricing_mode"]
+    with pytest.raises(AuditIntegrityError, match="pricing_mode"):
+        history(stored | {"context_budget": incomplete})
 
 
 @pytest.mark.asyncio

@@ -20,7 +20,6 @@ from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_
 from elspeth.web.composer.hint_projection import project_advisor_transcript
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
 from elspeth.web.composer.stored_tool_invocation import (
-    EarlierReleaseStoredToolInvocationError,
     ListedToolInvocation,
     StoredToolInvocation,
     project_tool_invocation_listing,
@@ -132,7 +131,7 @@ def _listing(content: str, envelope: dict[str, object]) -> object:
         pytest.param(_listing, id="message-listing"),
     ],
 )
-@pytest.mark.parametrize("variant", ["invalid", "earlier-release"])
+@pytest.mark.parametrize("variant", ["invalid", "missing"])
 def test_stored_invocation_variants_at_reader_entry_points(reader: Callable[[str, dict[str, object]], object], variant: str) -> None:
     dispatch = begin_dispatch(_CALL_ID, "set_pipeline", _pipeline(("a", "c", "b")), version_before=1, actor="test")
     invocation = finish_success(dispatch, result_payload=_dispatch_result(), version_after=2)
@@ -146,7 +145,7 @@ def test_stored_invocation_variants_at_reader_entry_points(reader: Callable[[str
             reader(content, envelope)
     else:
         del payload["result_variant"], payload["display_result_variant"]
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
             reader(content, envelope)
 
 
@@ -161,8 +160,8 @@ def test_outcome_listing_refuses_mismatched_canonical_hashes() -> None:
         _listing(content, envelope)
 
 
-def test_earlier_release_refusal_precedes_the_canonical_hash_check() -> None:
-    """An earlier-release row is refused as earlier-release even when its stored hashes also mismatch."""
+def test_missing_variant_precedes_the_canonical_hash_check() -> None:
+    """A missing result variant fails even when the stored hashes also mismatch."""
     dispatch = begin_dispatch(_CALL_ID, "set_pipeline", _pipeline(("a", "c", "b")), version_before=1, actor="test")
     invocation = finish_success(dispatch, result_payload=_dispatch_result(), version_after=2)
     content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
@@ -170,7 +169,7 @@ def test_earlier_release_refusal_precedes_the_canonical_hash_check() -> None:
     assert type(payload) is dict
     del payload["result_variant"], payload["display_result_variant"]
     payload["arguments_hash"] = "a hash that does not match the stored arguments"
-    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+    with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
         _listing(content, envelope)
 
 
@@ -206,17 +205,17 @@ def _bind_admission(payload: dict[str, object]) -> None:
     payload.update(stored_admission(str(payload["tool_name"])) if payload["status"] == "success" else {"admission_reference": None})
 
 
-EARLIER_RELEASE_INVOCATION_SHAPES = (
-    ("617e9fcce4-original", {}, "success", 2),
-    ("617e9fcce4-null-after", {}, "plugin_crash", None),
-    ("a282f0c6dc-cancelled", {}, "cancelled", None),
-    ("49825dd86a-authority", _AUTHORITY_ARGUMENTS, "success", 2),
-    ("d7f75b93fe-category", _ERROR_CATEGORY, "success", 1),
-    ("d7f75b93fe-category-and-authority", {**_ERROR_CATEGORY, **_AUTHORITY_ARGUMENTS}, "success", 2),
-    ("d7f75b93fe-argument-error", {"error_category": "schema_shape"}, "arg_error", None),
-    ("ffe4613949-wire-facts", _WIRE_FACTS, "success", 1),
-    ("ffe4613949-wire-facts-and-authority", {**_WIRE_FACTS, **_AUTHORITY_ARGUMENTS}, "success", 2),
-    ("da9c159a1c-completed-refusal", _WIRE_FACTS, "failed", 1),
+MISSING_VARIANT_CASES = (
+    ("success", {}, "success", 2),
+    ("null-after", {}, "plugin_crash", None),
+    ("cancelled", {}, "cancelled", None),
+    ("authority", _AUTHORITY_ARGUMENTS, "success", 2),
+    ("category", _ERROR_CATEGORY, "success", 1),
+    ("category-and-authority", {**_ERROR_CATEGORY, **_AUTHORITY_ARGUMENTS}, "success", 2),
+    ("argument-error", {"error_category": "schema_shape"}, "arg_error", None),
+    ("wire-facts", _WIRE_FACTS, "success", 1),
+    ("wire-facts-and-authority", {**_WIRE_FACTS, **_AUTHORITY_ARGUMENTS}, "success", 2),
+    ("completed-refusal", _WIRE_FACTS, "failed", 1),
 )
 
 
@@ -250,7 +249,7 @@ def _historical_invocation_payload(
 @pytest.mark.parametrize(
     ("fields", "status", "version_after", "expected"),
     [
-        *(pytest.param(fields, status, after, None, id=name) for name, fields, status, after in EARLIER_RELEASE_INVOCATION_SHAPES),
+        *(pytest.param(fields, status, after, None, id=name) for name, fields, status, after in MISSING_VARIANT_CASES),
         pytest.param({**_WIRE_FACTS, **_COMPLETED_VARIANTS}, "success", 1, ("completed", None), id="b97db2390d-canonical-and-display"),
         pytest.param(
             {**_WIRE_FACTS, **_AUTHORITY_ARGUMENTS, **_COMPLETED_VARIANTS},
@@ -269,7 +268,7 @@ def _historical_invocation_payload(
         ),
     ],
 )
-def test_listing_classifies_current_invocations_and_refuses_earlier_releases(
+def test_listing_classifies_valid_invocations_and_refuses_missing_variants(
     fields: dict[str, object], status: str, version_after: int | None, expected: tuple[str, int | None] | None
 ) -> None:
     content = '{"success": false}' if status == "failed" else '{"success": true}'
@@ -279,9 +278,9 @@ def test_listing_classifies_current_invocations_and_refuses_earlier_releases(
         payload["tool_name"] = "set_pipeline"
     envelope = {"_kind": "audit", "invocation": payload}
     if expected is None:
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
             _listing(content, envelope)
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
             StoredToolInvocation.from_envelope(envelope)
     else:
         _bind_admission(payload)

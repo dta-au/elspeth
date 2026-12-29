@@ -59,7 +59,7 @@ def assert_enrollment(tmp_path: Path, url: str) -> None:
         with LandscapeDB.from_url(url, create_tables=False, read_only=True) as db:
             active.require_binding(require_ready_payload_root(db, tmp_path / "payloads"))
             with db.read_only_connection() as conn:
-                assert conn.exec_driver_sql("SELECT DISTINCT schema_epoch FROM payload_namespaces").scalars().all() == [57]
+                assert conn.exec_driver_sql("SELECT DISTINCT schema_epoch FROM payload_namespaces").scalars().all() == [58]
                 assert conn.exec_driver_sql("SELECT count(*) FROM payload_uses").scalar_one() == 0
     preview = CliRunner().invoke(app, ["--managed", "purge", "--settings", str(settings), "--dry-run"], env=env)
     assert preview.exit_code == 2, preview.output

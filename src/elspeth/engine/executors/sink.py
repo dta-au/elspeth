@@ -71,6 +71,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRole,
     SinkEffectRoutingContext,
     SinkEffectRuntimeBinding,
+    UncertainWrite,
 )
 from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json as pipeline_canonical_json
@@ -83,7 +84,6 @@ from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.sink_effect_attempt_results import decode_sink_effect_returned_result
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_effect_request_hashes, resolve_sink_effect_members
 from elspeth.core.landscape.execution_repository import ExecutionRepository
-from elspeth.core.landscape.sink_effect_diagnostics import UncertainWrite
 from elspeth.core.operations import _render_exception
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.clock import DEFAULT_CLOCK

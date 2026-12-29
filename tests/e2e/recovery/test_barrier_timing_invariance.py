@@ -131,7 +131,7 @@ def _blocked_work_item_ids(db: LandscapeDB) -> list[str]:
             select(token_work_items_table.c.work_item_id)
             .where(token_work_items_table.c.run_id == RUN_ID)
             .where(token_work_items_table.c.status == TokenWorkStatus.BLOCKED.value)
-            .order_by(token_work_items_table.c.ingest_sequence, token_work_items_table.c.work_item_id)
+            .order_by(token_work_items_table.c.ingest_sequence, token_work_items_table.c.step_index, token_work_items_table.c.creation_seq)
         ).all()
     return [str(row.work_item_id) for row in rows]
 

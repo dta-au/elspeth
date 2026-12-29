@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import IO, Final, cast
 from urllib.parse import unquote, urlsplit
 
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
@@ -703,6 +704,23 @@ def _parse_plan(plan: SinkEffectPlan) -> tuple[LocalFileEffectPlanEvidence, Path
     return evidence, target, staging, lock, expected
 
 
+def present_before_first_publication(plan: SinkEffectPlan, target: Path) -> bool:
+    """Verify the first publishing plan without inspecting the live file again."""
+    try:
+        evidence, original, _, _, _ = _parse_plan(plan)
+    except (LocalFilePreconditionError, KeyError, ValueError, TypeError) as exc:
+        raise AuditIntegrityError("Invalid first local file publication plan") from exc
+    if (
+        original != target
+        or evidence.predecessor_declared
+        or evidence.publication_kind != "atomic_replace"
+        or plan.descriptor_mode is not SinkEffectDescriptorMode.PRECOMPUTED
+        or not evidence.accepted_ordinals
+    ):
+        raise AuditIntegrityError("First local file publication does not establish this target")
+    return evidence.predecessor_exists
+
+
 def _matches(snapshot: _FileSnapshot, *, exists: bool, content_hash: str | None, size: int | None, file_id: str | None) -> bool:
     return (
         snapshot.exists is exists and snapshot.content_hash == content_hash and snapshot.size_bytes == size and snapshot.file_id == file_id
@@ -931,5 +949,6 @@ __all__ = [
     "local_file_storage_bytes",
     "predecessor_local_path",
     "prepare_local_effect",
+    "present_before_first_publication",
     "reconcile_local_effect",
 ]

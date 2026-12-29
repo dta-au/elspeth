@@ -2589,6 +2589,19 @@ def _actual_any_as_in(expected: _Ast, actual: _Ast, context: _ExpressionContext)
         array = cast("_Ast", array[1])
     if array[0] != "array":
         return None
+    # After a PostgreSQL dump/restore, the varchar[] to text[] cast can
+    # appear on each literal instead. Match the whole array, including
+    # order and exact values. A length on either cast can change the value.
+    left = cast("_Ast", expected[2])
+    values = cast("tuple[_Ast, ...]", expected[3])
+    if (
+        left[0] == "column"
+        and left[1] in context.varchar_columns
+        and actual[2] == ("cast", left, ("text",))
+        and all(value[0] == "literal" for value in values)
+        and array[1] == tuple(("cast", ("cast", value, ("character", "varying")), ("text",)) for value in values)
+    ):
+        return ("in", negated, actual[2], values)
     return ("in", negated, actual[2], array[1])
 
 

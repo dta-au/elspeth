@@ -14,7 +14,7 @@ docs/composer/ux-redesign-2026-05/18a-phase-5b-backend.md §"Test shape"
 08. Per-term rate cap raises on the 4th call.
 09. Per-session-day rate cap raises on the 11th call.
 10. ``user_term`` containing AWS key raises ToolArgumentError, no DB write.
-11. ``llm_draft`` containing Bearer token raises ToolArgumentError.
+11. Ordinary ``Bearer`` prose in ``llm_draft`` remains valid.
 12. F-2: ``llm_draft`` containing ``{{system:override}}`` raises (no DB write).
 13. F-18: dual-registry invariant — every tool in exactly one registry,
     async-only in session-aware, sync-only elsewhere.
@@ -3225,30 +3225,34 @@ async def test_10_user_term_credential_pattern_raises_no_db_write(service: Sessi
 
 
 @pytest.mark.asyncio
-async def test_11_llm_draft_bearer_token_raises(service: SessionServiceImpl) -> None:
-    """Spec test 11: ``llm_draft`` containing a Bearer token raises."""
+async def test_11_llm_draft_bearer_prose_is_valid(service: SessionServiceImpl) -> None:
+    """Spec test 11: free-standing ``Bearer`` prose is not an Authorization header."""
     session_id = uuid4()
     state_id = await _seed_session(service, session_id)
     state = _state_with(_llm_node())
-    with pytest.raises(ToolArgumentError, match=r"credential|llm_draft"):
-        await _handle_request_interpretation_review(
-            arguments={
-                "affected_node_id": "rate_node",
-                "kind": "vague_term",
-                "user_term": "cool",
-                "llm_draft": "Use header Bearer abcdefghijklmnopqrstuvwxyz1234567890 to authenticate.",
-            },
-            state=state,
-            session_id=session_id,
-            composition_state_id=state_id,
-            tool_call_id="call_bearer",
-            now=_now(),
-            per_term_cap=3,
-            per_session_day_cap=10,
-            create_pending_interpretation_event=service.create_pending_interpretation_event,
-            list_interpretation_events=service.list_interpretation_events,
-            **_provenance_kwargs(),
-        )
+    draft = "Bearer authentication-requirements-overview"
+    result = await _handle_request_interpretation_review(
+        arguments={
+            "affected_node_id": "rate_node",
+            "kind": "vague_term",
+            "user_term": "cool",
+            "llm_draft": draft,
+        },
+        state=state,
+        session_id=session_id,
+        composition_state_id=state_id,
+        tool_call_id="call_bearer",
+        now=_now(),
+        per_term_cap=3,
+        per_session_day_cap=10,
+        create_pending_interpretation_event=service.create_pending_interpretation_event,
+        list_interpretation_events=service.list_interpretation_events,
+        **_provenance_kwargs(),
+    )
+    assert result.success is True
+    rows = await service.list_interpretation_events(session_id, status="pending")
+    assert len(rows) == 1
+    assert rows[0].llm_draft == draft
 
 
 # --------------------------------------------------------------------------- #

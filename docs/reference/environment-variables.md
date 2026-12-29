@@ -50,7 +50,7 @@ Commands run with `--managed` load no `.env` file. The LiteLLM library has a
 
 ### ELSPETH_FINGERPRINT_KEY
 
-Used to HMAC-hash API keys and passwords before storing them in the audit trail. Secrets are not stored in plain text unless `ELSPETH_ALLOW_RAW_SECRETS=true`, which is for development only. In that mode, if the key is absent, ordinary credential-named string options are stored as written, while a database URL records only that a password is present.
+Used to HMAC-hash API keys and passwords before storing them in the audit trail. This ensures secrets are never stored in plain text while still allowing verification of which credentials were used. The exception is `ELSPETH_ALLOW_RAW_SECRETS=true`, which is for development only. In that mode, if the key is absent, ordinary credential-named string options are stored as written, while a database URL records only that a password is present.
 
 By default, ELSPETH will refuse to run without this key if your config contains API keys. This prevents accidental secret leakage to audit databases.
 The same holds for a fixed web address with a credential in its query, such as `?api_key=...`, `?sig=...`, `?jwt=...` or the `?code=...` of an Azure function, in the `url` of `web_scrape` or `blob_fetch`.
@@ -366,11 +366,37 @@ reported unavailable, with the missing variable named, through the sanitized
 `GET /api/system/status` surface, and compose requests fail until the key is
 provided.
 
-With `ELSPETH_WEB__COMPOSER_BOOT_PROBE_ENABLED` (default `true`), startup
-builds probe requests but skips live model calls because sessionless probes
-have no durable prompt-guard audit. The service logs
-`composer_boot_probe_not_qualified`. Startup does not verify provider access
-or tool contract acceptance. The routes each Composer role resolved to are logged once at
+At startup the service also sends short probe requests to the Composer
+models (`ELSPETH_WEB__COMPOSER_BOOT_PROBE_ENABLED`, default `true`), built
+exactly as production builds them: the planner model receives the compose
+loop's full tool list and, separately, the pipeline planner's tool list, each
+stamped with the strict tool contracts its route sends (see
+`ELSPETH_WEB__COMPOSER_STRICT_TOOLS` below), and the advisor model receives
+its structured-output request. When the advisor's route sends strict
+contracts, the advisor model also receives the pipeline planner's
+escape-hatch request (`hatch_terminal`): the pipeline planner's full tool
+list, stamped for the advisor's route, as a
+16-token check that the request is accepted. A provider *bad request* — for
+example a model that rejects the configured
+`ELSPETH_WEB__COMPOSER_TEMPERATURE` or `ELSPETH_WEB__COMPOSER_SEED`, or a
+tool schema — fails startup, because that is a fixable operator
+configuration error. The one exception is a rejected `hatch_terminal`
+request: it is logged as `composer_boot_probe_rejected_nonfatal` and boot
+continues, and escape-hatch turns on that route fail until the route or
+`ELSPETH_WEB__COMPOSER_STRICT_TOOLS` is changed. All probe requests share one
+45-second deadline, and each planner-model request (including
+`hatch_terminal`) is also capped at 5 seconds. Timeouts and transient
+provider, auth, or network failures do not block boot; they are logged as
+`composer_boot_probe_transient_failure` (tool schemas or structured-output
+conformance unverified at boot), and the Composer is exercised again at
+first use.
+
+**Not yet met in 0.8.21:** startup builds these requests but sends none of
+them, and logs `composer_boot_probe_not_qualified`. It does not verify
+provider access or tool contract acceptance. Check both yourself before you
+open the service to users.
+
+The routes each Composer role resolved to are logged once at
 startup as `composer_tool_contract_resolved`.
 
 ### Advisor input allowance
@@ -553,7 +579,9 @@ the connection stays on the box: `/etc/hosts`, NSS, and container DNS can all
 resolve it elsewhere. Only a literal `127.0.0.0/8` or `::1` address
 establishes on-box egress, so only the numeric form is accepted.
 
-The boot probe does not send requests to these endpoints.
+The startup boot probe covers whichever endpoint is configured for each role,
+so a misconfigured endpoint fails at startup rather than at a user's first
+turn. **Not yet met in 0.8.21:** the probe sends no requests to these endpoints.
 
 Before configuring either role this way, read
 [Custom LLM Endpoints](#custom-llm-endpoints) — it sets out what ELSPETH can

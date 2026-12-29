@@ -402,7 +402,7 @@ def test_provider_reasoning_content_degrades_when_oversized() -> None:
 
 
 def test_llm_call_record_redacts_raw_provider_error_detail() -> None:
-    openai_key = "sk-" + ("A" * 48)
+    openai_key = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     bearer_token = "Bearer " + ("x" * 32)
     raw_error = (
         "ProviderError headers={'Authorization': '"

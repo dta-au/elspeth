@@ -32,7 +32,7 @@ from elspeth.contracts.composer_audit import (
     ComposerToolInvocation,
     ComposerToolStatus,
 )
-from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus
 from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_progress import ComposerProgressEvent
@@ -143,6 +143,7 @@ from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_USER_TERM
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_check_shape, assert_prompt_guard_wire_payloads
 from tests.helpers.proposal_admission import admitted
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
+from tests.unit.web.composer.test_context_budget_history import stored_budget
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # Sentinel empty state for mock composer responses
@@ -234,6 +235,13 @@ def _async_return(value: Any):
         return value
 
     return _return_value
+
+
+async def _first_turn_partial(service: SessionServiceImpl, session_id: uuid.UUID) -> CompositionStateRecord:
+    """A failed first turn leaves one recoverable version and no current pipeline."""
+    [partial] = await service.get_state_versions(session_id)
+    assert await service.get_current_state(session_id) is None
+    return partial
 
 
 def _recompose_request(service: SessionServiceImpl, session_id: str | uuid.UUID) -> dict[str, object]:
@@ -2476,6 +2484,13 @@ async def test_cancel_after_pipeline_commit_still_surfaces_durable_review_eviden
     if automatic:
         composer.compose.assert_awaited_once()
     events = await service.list_interpretation_events(session_id, status="pending")
+    if durable_stop:
+        # Cancellation keeps review evidence with the unfinished draft, but
+        # does not offer its review to the user or publish the draft.
+        assert events == []
+        assert await service.get_current_state(session_id) is None
+        events = await service.list_interpretation_events(session_id, status="all")
+        assert [event.choice for event in events] == [InterpretationChoice.SUPERSEDED]
     assert len(events) == 1
     assert events[0].kind is InterpretationKind.LLM_PROMPT_TEMPLATE
     assert events[0].composition_state_id == persisted.row.committed_state_id
@@ -7583,7 +7598,7 @@ class TestLiteLLMErrorRedaction:
             assert canary not in caplog.text
 
     @pytest.mark.parametrize("route", ("messages", "recompose"))
-    def test_accounting_refusal_after_failed_attempt_is_not_reported_as_provider_failure(self, tmp_path, route: str) -> None:
+    def test_quota_exhaustion_after_failed_attempt_is_reported_as_admission_refusal(self, tmp_path, route: str) -> None:
         from elspeth.contracts.chargeable_admission import (
             AdmissionPolicyEvidence,
             AdmissionRefusalReason,
@@ -7595,10 +7610,13 @@ class TestLiteLLMErrorRedaction:
         decision = ChargeableAdmissionDecision(
             evidence=AdmissionPolicyEvidence(
                 identity_policy_id="test-token-policy",
-                quota_disposition=QuotaDisposition.ACCOUNTING_UNAVAILABLE,
+                quota_disposition=QuotaDisposition.EXCEEDED,
+                dimension="tokens",
+                cap=1000,
+                usage=1000,
                 secret_wiring_hash="0" * 64,
             ),
-            refusal_reason=AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE,
+            refusal_reason=AdmissionRefusalReason.QUOTA_EXCEEDED,
         )
         exc = ChargeableAdmissionRefused(decision)
         cast(Any, exc).llm_calls = (
@@ -7632,21 +7650,20 @@ class TestLiteLLMErrorRedaction:
                 body=message_body("Hello", state_id=current_head_state_id_sync(client, session_id)),
             )
 
-        assert response.status_code == 503
+        assert response.status_code == 403
         detail = response.json()["detail"]
-        assert detail["failure_code"] == "token_accounting_unavailable"
-        assert "administrator" in detail["guidance"]
+        assert detail["failure_code"] == "admission_refused"
+        assert "quota_exceeded" in detail["detail"]
         assert "provider failed" not in detail["detail"].lower()
         progress = asyncio.run(app.state.composer_progress_registry.get_latest(str(session_id)))
         assert progress.phase == "failed"
-        assert progress.reason == "accounting_unavailable"
-        assert "accounting" in progress.headline.lower()
+        assert progress.reason == "admission_refused"
         records = asyncio.run(service.get_messages(session_id, limit=None))
         assert len(_llm_call_audit_rows(records)) == 1
         assert not any(record.role == "assistant" for record in records)
 
-    def test_ordinary_retry_respects_real_quota_after_503(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A settled unknown-use call blocks a physical retry at the public route."""
+    def test_ordinary_retry_runs_under_real_quota_after_503(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Unreported usage allows retries until the provider retry budget runs out."""
         from litellm.exceptions import ServiceUnavailableError
         from sqlalchemy import select
 
@@ -7693,44 +7710,40 @@ class TestLiteLLMErrorRedaction:
             body=message_body("Hello", state_id=current_head_state_id_sync(client, session_id)),
         )
 
-        assert response.status_code == 503
-        assert response.json()["detail"]["failure_code"] == "token_accounting_unavailable"
+        assert response.status_code == 502
+        assert response.json()["detail"]["error_type"] == "llm_unavailable"
         assert secret not in response.text
-        assert physical_calls == 1
+        assert physical_calls == 3
         progress = asyncio.run(app.state.composer_progress_registry.get_latest(str(session_id)))
         assert progress.phase == "failed"
-        assert progress.reason == "accounting_unavailable"
+        assert progress.reason == "provider_unavailable"
         assert secret not in str(progress)
         records = asyncio.run(service.get_messages(session_id, limit=None))
         audit_rows = _llm_call_audit_rows(records)
-        assert len(audit_rows) == 1
-        assert audit_rows[0][1]["call"]["error_class"] == "ServiceUnavailableError"
+        assert len(audit_rows) == physical_calls
+        assert all(row[1]["call"]["error_class"] == "ServiceUnavailableError" for row in audit_rows)
         assert secret not in str(audit_rows)
         assert not any(record.role == "assistant" for record in records)
         audit = [record.tool_calls[0] for record in records if record.role == "audit"]
-        assert [envelope["_kind"] for envelope in audit] == [
-            "prompt_guard_audit",
-            "llm_call_audit",
-            DIAGNOSTIC_EVIDENCE_KIND,
-            DIAGNOSTIC_EVIDENCE_KIND,
-            "prompt_guard_audit",
-            DIAGNOSTIC_EVIDENCE_KIND,
-        ]
-        _assert_required_route_guard_checks(audit, guard_mount, roles=["composer", "composer"])
+        cohort = ["prompt_guard_audit", "llm_call_audit", DIAGNOSTIC_EVIDENCE_KIND, DIAGNOSTIC_EVIDENCE_KIND]
+        assert [envelope["_kind"] for envelope in audit] == cohort * physical_calls + [DIAGNOSTIC_EVIDENCE_KIND]
+        _assert_required_route_guard_checks(audit, guard_mount, roles=["composer"] * physical_calls)
         private = [
             ComposerDiagnosticEvidence.from_envelope(envelope, expected_session_id=str(session_id))
             for envelope in audit
             if envelope["_kind"] == DIAGNOSTIC_EVIDENCE_KIND
         ]
-        assert [evidence.status for evidence in private] == ["provider_request", "provider_failure", "operation_failure"]
+        assert [evidence.status for evidence in private] == ["provider_request", "provider_failure"] * physical_calls + [
+            "operation_failure"
+        ]
         assert guard_requests
         assert_prompt_guard_wire_payloads(guard_requests, user_prompt="Hello")
         with service._engine.connect() as connection:
             attempts = connection.execute(select(quota_provider_attempts_table)).all()
             usage = connection.execute(select(token_usage_ledger_table)).all()
-        assert len(attempts) == len(usage) == 1
-        assert attempts[0].settled_at is not None
-        assert usage[0].prompt_tokens is None and usage[0].completion_tokens is None
+        assert len(attempts) == len(usage) == physical_calls
+        assert all(attempt.settled_at is not None for attempt in attempts)
+        assert all(row.prompt_tokens is None and row.completion_tokens is None for row in usage)
 
     def _make_bad_request_error(self) -> Exception:
         from elspeth.web.composer.provider_gateway import _BadRequestLLMError
@@ -7931,7 +7944,7 @@ class TestLiteLLMErrorRedaction:
 
         from elspeth.web.sessions.routes import _litellm_error_detail
 
-        secret = "sk-or-v1-abcdefghijklmnopqrstuvwxyz123456"  # secret-scan: allow-this-line
+        secret = "sk-or-v1-" + "a" * 40
         exc = LiteLLMAPIError(
             status_code=503,
             message=f"Provider echoed Authorization Bearer {secret}",
@@ -7982,7 +7995,7 @@ class TestLiteLLMErrorRedaction:
         from elspeth.web.composer.provider_gateway import _BadRequestLLMError
         from elspeth.web.sessions.routes import _litellm_error_detail
 
-        secret = "sk-or-v1-abcdefghijklmnopqrstuvwxyz123456"  # secret-scan: allow-this-line
+        secret = "sk-or-v1-" + "a" * 40
         exc = _BadRequestLLMError(
             "LLM request rejected (BadRequestError)",
             provider_detail=f"Provider echoed Authorization Bearer {secret}",
@@ -8209,8 +8222,8 @@ class TestRecomposeConvergencePartialState:
         persisted_id, persisted_version = _read_persisted_state_identity(service, session_id)
         assert detail["partial_state"]["id"] == persisted_id
         assert detail["partial_state"]["version"] == persisted_version
-        persisted = asyncio.run(service.get_current_state(uuid.UUID(session_id)))
-        assert persisted is not None
+        persisted = asyncio.run(_first_turn_partial(service, uuid.UUID(session_id)))
+        assert str(persisted.id) == detail["partial_state"]["id"]
         assert deep_thaw(persisted.composer_meta)["ingress"] == {
             "text_sha256": hashlib.sha256(submitted.encode("utf-8")).hexdigest(),
             "foreign_compartment_ids": ["foreign"],
@@ -8562,7 +8575,7 @@ class TestRecomposeConvergencePartialState:
         # DB copy: path must be preserved alongside blob_ref
         loop = asyncio.new_event_loop()
         db_record = loop.run_until_complete(
-            service.get_current_state(uuid.UUID(session_id)),
+            _first_turn_partial(service, uuid.UUID(session_id)),
         )
         loop.close()
 
@@ -9324,8 +9337,8 @@ class TestComposePluginCrashResponse:
         """P1 regression fix: when a plugin crashes AFTER one or more tool
         calls succeeded in the same request, the accumulated ``partial_state``
         MUST be persisted into ``composition_states`` before the 500 is
-        returned.  Without this, recompose restarts from the stale
-        pre-request state and silently reverts the LLM's successful mutations.
+        returned. The user can restore it from history while the next turn
+        starts from the pipeline they had before the fault.
 
         Symmetric with ``TestRecomposeConvergencePartialState`` for the
         convergence-error path.
@@ -9372,7 +9385,7 @@ class TestComposePluginCrashResponse:
         # The partial_state row MUST exist in composition_states now.
         loop = asyncio.new_event_loop()
         try:
-            persisted = loop.run_until_complete(service.get_current_state(uuid.UUID(session_id)))
+            persisted = loop.run_until_complete(_first_turn_partial(service, uuid.UUID(session_id)))
         finally:
             loop.close()
         assert persisted is not None, "partial_state must be persisted to composition_states on plugin crash"
@@ -9418,6 +9431,7 @@ class TestComposePluginCrashResponse:
         # A brand-new session with no successful mutations → no composition
         # state row should have been created by the crash path.
         assert persisted is None
+        assert asyncio.run(service.get_state_versions(uuid.UUID(session_id))) == []
 
     def test_compose_plugin_crash_log_has_no_traceback_fields(self, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
         """P2 regression fix: the plugin-crash structured log MUST NOT
@@ -10734,7 +10748,7 @@ def test_recompose_convergence_persists_runtime_invalid_partial_state(tmp_path) 
     assert recompose_resp.status_code == 422
     loop = asyncio.new_event_loop()
     try:
-        persisted = loop.run_until_complete(service.get_current_state(session_id))
+        persisted = loop.run_until_complete(_first_turn_partial(service, session_id))
     finally:
         loop.close()
     assert persisted is not None
@@ -10796,7 +10810,7 @@ def test_compose_plugin_crash_persists_runtime_invalid_partial_state(tmp_path) -
     assert response.json()["detail"]["error_type"] == "composer_plugin_error"
     loop = asyncio.new_event_loop()
     try:
-        persisted = loop.run_until_complete(service.get_current_state(session_id))
+        persisted = loop.run_until_complete(_first_turn_partial(service, session_id))
     finally:
         loop.close()
     assert persisted is not None
@@ -10891,7 +10905,7 @@ def test_compose_runtime_preflight_persists_partial_state(tmp_path) -> None:
 
     loop = asyncio.new_event_loop()
     try:
-        persisted = loop.run_until_complete(service.get_current_state(session_id))
+        persisted = loop.run_until_complete(_first_turn_partial(service, session_id))
     finally:
         loop.close()
     assert persisted is not None, (
@@ -11026,7 +11040,7 @@ def test_recompose_runtime_preflight_persists_partial_state(tmp_path) -> None:
 
     loop = asyncio.new_event_loop()
     try:
-        persisted = loop.run_until_complete(service.get_current_state(session_id))
+        persisted = loop.run_until_complete(_first_turn_partial(service, session_id))
     finally:
         loop.close()
     assert persisted is not None
@@ -11082,7 +11096,7 @@ def test_compose_cached_runtime_preflight_persists_partial_state(tmp_path) -> No
 
     loop = asyncio.new_event_loop()
     try:
-        persisted = loop.run_until_complete(service.get_current_state(session_id))
+        persisted = loop.run_until_complete(_first_turn_partial(service, session_id))
     finally:
         loop.close()
     assert persisted is not None, (
@@ -12183,8 +12197,8 @@ def test_handle_convergence_error_persists_convergence_persist_provenance(tmp_pa
     )
     assert response.status_code == 422
     assert response.json()["detail"]["partial_state"] is not None
-    current = asyncio.run(service.get_current_state(uuid.UUID(session_id)))
-    assert current is not None
+    partial_row = asyncio.run(_first_turn_partial(service, uuid.UUID(session_id)))
+    assert str(partial_row.id) == response.json()["detail"]["partial_state"]["id"]
 
     assert _read_persisted_provenance(service, session_id) == "convergence_persist"
 
@@ -12229,8 +12243,8 @@ def test_handle_plugin_crash_persists_plugin_crash_persist_provenance(tmp_path: 
     persisted_id, persisted_version = _read_persisted_state_identity(service, session_id)
     assert detail["partial_state"]["id"] == persisted_id
     assert detail["partial_state"]["version"] == persisted_version
-    current = asyncio.run(service.get_current_state(uuid.UUID(session_id)))
-    assert current is not None
+    partial_row = asyncio.run(_first_turn_partial(service, uuid.UUID(session_id)))
+    assert str(partial_row.id) == persisted_id
     assert _read_persisted_provenance(service, session_id) == "plugin_crash_persist"
 
 
@@ -12299,8 +12313,8 @@ def test_handle_runtime_preflight_failure_persists_preflight_persist_provenance(
     persisted_id, persisted_version = _read_persisted_state_identity(service, session_id)
     assert detail["partial_state"]["id"] == persisted_id
     assert detail["partial_state"]["version"] == persisted_version
-    current = asyncio.run(service.get_current_state(uuid.UUID(session_id)))
-    assert current is not None
+    partial_row = asyncio.run(_first_turn_partial(service, uuid.UUID(session_id)))
+    assert str(partial_row.id) == persisted_id
     assert _read_persisted_provenance(service, session_id) == "preflight_persist"
 
 
@@ -12528,7 +12542,7 @@ class TestSendMessageTranscriptSnapshot:
         composer = _make_composer_mock(response_text="must not run")
         app.state.composer_service = composer
         session = await service.create_session("alice", "Credential refusal", "local")
-        candidate = "sk-" + "a" * 24
+        candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post(
@@ -12665,9 +12679,7 @@ class TestSendMessageTranscriptSnapshot:
                     role="audit",
                     content=json.dumps({"_kind": "llm_call_audit"}),
                     raw_content=None,
-                    tool_calls=[
-                        {"_kind": "llm_call_audit", "call": {"status": "error", "prompt_tokens": None, "request_byte_split": None}}
-                    ],
+                    tool_calls=_llm_call_audit_tool_calls(),
                     created_at=record.created_at,
                     sequence_no=record.sequence_no + 1,
                     composition_state_id=None,
@@ -12701,8 +12713,7 @@ class TestSendMessageTranscriptSnapshot:
         """The route derives the context-budget history from the turn's records and hands it to compose.
 
         A stored budgeted call record that shed history index 1 must reach the
-        composer as exactly that shed set. Historical ratios are no longer derived:
-        admission uses live anchors or authored-prefix pricing.
+        composer as exactly that shed set and its measured density.
         """
         mock_composer = _make_composer_mock(response_text="Budgeted")
         app, _service = _make_app(tmp_path)
@@ -12722,18 +12733,18 @@ class TestSendMessageTranscriptSnapshot:
                     role="audit",
                     content=json.dumps({"_kind": "llm_call_audit"}),
                     raw_content=None,
-                    tool_calls=[
-                        {
-                            "_kind": "llm_call_audit",
-                            "call": {
-                                "model_requested": "test/composer-model",
-                                "status": "success",
-                                "prompt_tokens": 100,
-                                "request_byte_split": {"message_bytes": [90], "tools_bytes": None, "total_bytes": 90},
-                                "context_budget": {"shed_history_indices": [1], "request_wire_bytes": 400},
-                            },
-                        }
-                    ],
+                    tool_calls=_llm_call_audit_tool_calls(
+                        _llm_call(
+                            model_requested="test/composer-model",
+                            prompt_tokens=100,
+                            total_tokens=108,
+                            context_budget=replace(
+                                stored_budget(400, ("history:1",)),
+                                estimated_tokens_before=120,
+                                estimated_tokens_after=100,
+                            ),
+                        )
+                    ),
                     created_at=record.created_at,
                     sequence_no=record.sequence_no + 1,
                     composition_state_id=None,

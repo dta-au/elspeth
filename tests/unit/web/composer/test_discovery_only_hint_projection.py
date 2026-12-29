@@ -50,7 +50,6 @@ from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError
 from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools._generation_schema_response import (
     PLUGIN_SCHEMA_RESPONSE_CONTRACT,
@@ -546,12 +545,12 @@ def test_transcript_result_variants_are_checked_for_each_copy(reader: str, copy:
         ):
             read()
     else:
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(CorruptDiscoveryResultError, match=rf"missing {variant_key}"):
             read()
 
 
 @pytest.mark.parametrize("display_shape", ["selected", "canonical-reference", "legacy-only"])
-def test_hatch_refuses_earlier_discovery_content_in_each_representation(display_shape: str) -> None:
+def test_hatch_refuses_untagged_discovery_content_in_each_representation(display_shape: str) -> None:
     transcript = _transcript("get_plugin_schema", {"legacy_hint": "historical selected hint"})
     event = json.loads(transcript.provider_json)["events"][0]
     event["source"] = "persisted_session"
@@ -574,7 +573,7 @@ def test_hatch_refuses_earlier_discovery_content_in_each_representation(display_
         event.pop("tool_name")
     transcript = replace(transcript, provider_json=json.dumps({"events": [event]}))
 
-    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+    with pytest.raises(CorruptDiscoveryResultError, match=r"missing .*variant"):
         project_hatch_transcript(transcript, frozenset({"get_plugin_schema"}))
 
 
@@ -587,7 +586,7 @@ def test_hatch_refuses_variantless_history_for_tools_without_hints() -> None:
     event["legacy_invocations"] = [{"tool_name": "get_blob_content", "result_canonical": event["content"]}]
     transcript = replace(transcript, provider_json=json.dumps({"events": [event]}))
 
-    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+    with pytest.raises(CorruptDiscoveryResultError, match=r"missing .*variant"):
         project_hatch_transcript(transcript, frozenset())
 
 

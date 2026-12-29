@@ -30,7 +30,7 @@ from tests.helpers.composer_operations import message_body, submit_and_settle
 from tests.unit.web.sessions.test_routes import _make_app
 from tests.unit.web.sessions.test_run_composer_turn import _seed_output_only_draft
 
-_CANARY = "sk-" + "r" * 24
+_CANARY = "sk-" + "r" * 20 + "T3Bl" + "bkFJ" + "R" * 20
 _KEPT_NAME = "Kept before the refusal"
 
 

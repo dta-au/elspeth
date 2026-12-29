@@ -1,8 +1,7 @@
 """QuotaAuthority on PostgreSQL: the timestamptz day window, the NULL-aware aggregate and R14 (Task I1).
 
 SQLite stores ``recorded_at`` as text and PostgreSQL as ``timestamptz``, so the
-UTC-midnight boundary and the unknown-row count (a ``SUM`` over a ``CASE``
-expression) are proven on the production dialect, not inferred from the unit run.
+UTC-midnight boundary and partial usage totals are checked on both dialects.
 """
 
 from __future__ import annotations
@@ -26,7 +25,6 @@ from elspeth.contracts.blobs import IdentityStorageQuotaExceededError
 from elspeth.contracts.chargeable_admission import (
     AdmissionRefusalReason,
     ChargeableAdmissionPolicy,
-    ChargeableAdmissionRefused,
     QuotaDisposition,
 )
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationFence, SessionOperationKind
@@ -239,7 +237,7 @@ def test_daily_total_window_and_unknown_measure_on_postgres(pg_fenced: FencedSes
     )
     _record(pg_fenced, None, 5, at=DAY + timedelta(hours=3))
     assert (
-        RepositoryQuotaAuthority.daily_token_total(pg_fenced.connection_token, identity_id=pg_fenced.identity_id, day_start_utc=DAY) is None
+        RepositoryQuotaAuthority.daily_token_total(pg_fenced.connection_token, identity_id=pg_fenced.identity_id, day_start_utc=DAY) == 170
     )
 
 
@@ -330,7 +328,7 @@ def test_undispatched_cancellation_is_atomic_and_idempotent_on_postgres(pg_fence
         )
 
 
-def test_pending_attempt_admission_serializes_on_identity_lock(pg_fenced: FencedSession) -> None:
+def test_pending_attempt_admission_waits_for_identity_lock_then_succeeds(pg_fenced: FencedSession) -> None:
     conn = _resolve_mutation_connection(pg_fenced.connection_token)
     seed_token_policies(conn, identity_id=pg_fenced.identity_id)
     conn.commit()
@@ -354,15 +352,13 @@ def test_pending_attempt_admission_serializes_on_identity_lock(pg_fenced: Fenced
             first_written.set()
             assert release_first.wait(10)
 
-    def second() -> AdmissionRefusalReason | None:
+    def second() -> str:
         with pg_fenced.engine.begin() as owned:
             second_pid.append(owned.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
             second_started.set()
-            try:
-                begin_provider_attempt_on_connection(owned, session_operation_context=context(2), source="composer", policy=policy)
-            except ChargeableAdmissionRefused as exc:
-                return exc.decision.refusal_reason
-        return None
+            return begin_provider_attempt_on_connection(
+                owned, session_operation_context=context(2), source="composer", policy=policy
+            ).attempt_id
 
     with ThreadPoolExecutor(max_workers=2) as workers:
         first_result = workers.submit(first)
@@ -384,7 +380,12 @@ def test_pending_attempt_admission_serializes_on_identity_lock(pg_fenced: Fenced
         finally:
             release_first.set()
         first_result.result(timeout=5)
-        assert second_result.result(timeout=5) is AdmissionRefusalReason.TOKEN_ACCOUNTING_UNAVAILABLE
+        second_id = second_result.result(timeout=5)
+    with pg_fenced.engine.connect() as observer:
+        attempts = observer.execute(select(quota_provider_attempts_table).order_by(quota_provider_attempts_table.c.operation_epoch)).all()
+    assert [attempt.operation_epoch for attempt in attempts] == [1, 2]
+    assert attempts[1].attempt_id == second_id
+    assert all(attempt.settled_at is None for attempt in attempts)
 
 
 def test_storage_admission_joins_archived_session_blobs_on_postgres(pg_fenced: FencedSession) -> None:

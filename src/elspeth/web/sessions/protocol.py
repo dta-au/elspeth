@@ -1252,6 +1252,7 @@ class CompositionStateRecord:
     # Effective reads retain the actual immutable row separately. Historical
     # version-list reads leave this unset and return the original snapshot.
     review_projection: CompositionStateReviewProjection | None = None
+    is_unfinished: bool = False
 
     def __post_init__(self, source: object) -> None:
         require_empty_source_column(source)
@@ -1284,7 +1285,7 @@ class UnavailableCompositionStateVersion:
     session_id: UUID
     version: int
     created_at: datetime
-    error_type: Literal["composition_state_unavailable", "session_conversation_earlier_release"]
+    error_type: Literal["composition_state_unavailable"]
 
 
 @final
@@ -2919,8 +2920,8 @@ class SessionServiceProtocol(Protocol):
         fence: OperationReceiptFence,
         *,
         state_id: UUID | Literal["empty"],
-        expected_current_state_id: UUID,
-        expected_current_state_version: int,
+        expected_current_state_id: UUID | None,
+        expected_current_state_version: int | None,
         actor: str,
         response_hash_factory: Callable[[CompositionStateRecord], str],
         session_operation_context: SessionOperationContext,
@@ -3249,6 +3250,7 @@ class SessionServiceProtocol(Protocol):
         sources: Sequence[InterpretationSource] | None = None,
         kind: InterpretationKind | None = None,
         or_created_since: datetime | None = None,
+        published_only: bool = False,
     ) -> list[InterpretationEventRecord]:
         """Read-back of interpretation events for the session.
 
@@ -3265,6 +3267,9 @@ class SessionServiceProtocol(Protocol):
 
         ``or_created_since``: with ``composition_state_id``, rows of the
         session's other states are returned too when they are not older.
+
+        ``published_only`` hides pending cards on a turn's working revisions
+        from the page. The turn itself still reads its own surfacing evidence.
         """
         ...
 
@@ -3687,7 +3692,7 @@ class SessionServiceProtocol(Protocol):
     ) -> list[CompositionStateRecord]: ...
 
     async def get_state_history_page(
-        self, session_id: UUID, *, limit: int, offset: int
+        self, session_id: UUID, *, limit: int, offset: int, newest: bool = False
     ) -> list[CompositionStateRecord | UnavailableCompositionStateVersion]: ...
 
     async def get_state_version_numbers(

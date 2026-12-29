@@ -40,6 +40,7 @@ from elspeth.web.composer.redaction import (
     _PipelineName,
     _StrictTimeoutSeconds,
 )
+from elspeth.web.composer.source_demand import SOURCE_DEMAND_LIMIT_MESSAGE
 from elspeth.web.composer.state import (
     CoalesceBranches,
     CompositionState,
@@ -137,6 +138,7 @@ from elspeth.web.interpretation_state import (
     AUTHORING_METADATA_OPTION_KEYS,
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
+    InterpretationReviewCapacityError,
     InterpretationReviewSite,
     approved_prompt_artifact_hash_from_options,
     composition_review_contract_error,
@@ -539,7 +541,7 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
     binding=bind_arguments(_UpsertNodeArgumentsModel, _handle_upsert_node, label="upsert_node arguments"),
     kind=ToolKind.MUTATION,
     description=(
-        "Add or update a pipeline node. "
+        "Add or update a pipeline node. Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. Use explicit source schemas for wide field requirements. "
         "upsert_node replaces the node: when updating an existing configured transform/aggregation/collector, "
         "explicitly supply plugin and complete author-owned options. Try "
         "get_pipeline_state(component='set_pipeline_arguments'). For named or multiple blob sources, read the node by id. "
@@ -591,7 +593,8 @@ _UPSERT_EDGE_DECLARATION = ToolDeclaration(
     binding=bind_arguments(_UpsertEdgeArgumentsModel, _handle_upsert_edge, label="upsert_edge arguments"),
     kind=ToolKind.MUTATION,
     description=(
-        "Add or update an edge. A declared sink target updates an existing producer's runtime route. "
+        "Add or update an edge. Create the producer first. Only sources and nodes produce rows. "
+        "A declared sink target updates an existing producer's runtime route. "
         "Retargeting can clear the former sink route. "
         "edge_type='on_error' sink wiring is supported for transform/aggregation nodes only; "
         "a gate's expression-error policy is node-level and must be set with upsert_node.on_error. "
@@ -1002,9 +1005,7 @@ def _execute_upsert_node(
             options=review_options,
         )
         if prompt_surface_error is not None:
-            return _saved_graph_rejection_result(
-                state, prompt_surface_error, error_code="llm_authored_inline_blob_content", rejected_component=node_ref
-            )
+            return prompt_surface_error.on_saved_graph(state, node_ref)
         # file_inject content is a user-uploaded file on every authoring path.
         file_inject_error = _file_inject_node_option_error(
             context,
@@ -1324,8 +1325,14 @@ def _execute_routing_only_upsert(
         raise AssertionError(
             f"routing_only write on node '{node_id}' changed an authored setting — the commit tail must only reconcile server-owned keys."
         )
-    previously_pending = frozenset(pending_execution_interpretation_sites(state))
-    reopened = tuple(site for site in pending_execution_interpretation_sites(new_state) if site not in previously_pending)
+    # The routing echo needs the review sites before the dispatcher's graph check.
+    try:
+        previously_pending = frozenset(pending_execution_interpretation_sites(state))
+        reopened = tuple(site for site in pending_execution_interpretation_sites(new_state) if site not in previously_pending)
+    except InterpretationReviewCapacityError:
+        return _saved_graph_rejection_result(
+            state, SOURCE_DEMAND_LIMIT_MESSAGE, error_code="source_data_contract_analysis_limit_exceeded", rejected_component=node_ref
+        )
     return _mutation_result(
         new_state,
         _node_affected_ids(new_state, node_id),
@@ -2040,6 +2047,19 @@ def _execute_upsert_edge(
     # (component kind, edge type, target kind) combination has any runtime
     # meaning — the same predicate Stage 1 applies to bulk entry paths.
     from_kind = composer_component_kind(from_node, state.sources, state.nodes, state.outputs)
+    if from_kind in (None, "output") or (from_kind == "source" and from_node not in state.sources):
+        producers = sorted([*state.sources, *(node.id for node in state.nodes)])
+        message = (
+            f"{from_node!r} is an output and cannot produce rows. Choose a source or node from these producers: {producers!r}."
+            if from_kind == "output"
+            else f"Unknown producer {from_node!r}. Existing producers: {producers!r}. Create the source or node before adding this edge."
+        )
+        return _saved_graph_rejection_result(
+            state,
+            message,
+            error_code="edge_unknown_node",
+            rejected_component=None,
+        )
     to_kind = composer_component_kind(to_node, state.sources, state.nodes, state.outputs)
     lowering_error = edge_lowering_error(edge, from_kind=from_kind, to_kind=to_kind)
     if lowering_error is not None:
@@ -2466,9 +2486,7 @@ def _apply_guarded_node_option_patch(
             options=new_options,
         )
         if prompt_surface_error is not None:
-            return _saved_graph_rejection_result(
-                state, prompt_surface_error, error_code="llm_authored_inline_blob_content", rejected_component=node_ref
-            )
+            return prompt_surface_error.on_saved_graph(state, node_ref)
         # file_inject content is a user-uploaded file on every authoring path.
         file_inject_error = _file_inject_node_option_error(
             context,
@@ -2675,8 +2693,8 @@ def _execute_change_substring(validated: ChangeSubstringArgumentsModel, state: C
             surface="composer_tool_arguments",
             credential_state=state,
         )
-    except CredentialMaterialRefused:
-        return _substring_refusal(state, "Edited prompt contains disallowed credential material.", "credential_material_rejected")
+    except CredentialMaterialRefused as exc:
+        return _substring_refusal(state, exc.detail, "credential_material_rejected")
     result = _apply_guarded_node_option_patch(target.node_id, patch, state, context)
     if not result.success:
         code = result.validation.errors[0].error_code if result.validation.errors else "node_options_invalid"
@@ -2889,6 +2907,7 @@ _PATCH_NODE_OPTIONS_DECLARATION = ToolDeclaration(
     binding=bind_arguments(PatchNodeOptionsArgumentsModel, _handle_patch_node_options, label="patch_node_options arguments"),
     kind=ToolKind.MUTATION,
     description="Apply a shallow merge-patch to a node's options. Use this for option-only edits. "
+    "Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. For wide field requirements, declare explicit source schemas. "
     "Overwrite named keys. Null normally deletes a key, but resending unchanged prompt text keeps its parts. "
     "Omitted options normally stay. Prompt edits can reset reviews. A nested value like queries "
     "is replaced whole, so send every query (a queries value that omits an existing query is refused; queries: null removes every query). "
@@ -3039,9 +3058,7 @@ def _prepare_transform_candidate(
         options=review_options,
     )
     if prompt_surface_error is not None:
-        return _saved_graph_rejection_result(
-            state, prompt_surface_error, error_code="llm_authored_inline_blob_content", rejected_component=node_ref
-        )
+        return prompt_surface_error.on_saved_graph(state, node_ref)
     # file_inject content is a user-uploaded file on every authoring path.
     file_inject_error = _file_inject_node_option_error(
         context,
@@ -3145,6 +3162,7 @@ _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
     kind=ToolKind.MUTATION,
     description=(
         "Insert one transform between a predecessor and successor on an existing direct linear on_success path. "
+        "Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. Use explicit source schemas for wide field requirements. "
         "Requires one direct logical on_success connection, no routed error branches on either endpoint, "
         "and no other consumers or visual branches on that path. When visual edges exist, exactly one must "
         "directly connect the endpoints; an entirely edge-free graph stays edge-free. "

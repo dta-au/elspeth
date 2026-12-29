@@ -414,7 +414,8 @@ step:
   ends with `PayloadCommitUnknown`. A resume reads the ledger and decides.
 
 Before retrying, check [sink effects](sink-effect-recovery.md). A transform's
-external call may be repeated.
+external call may be repeated. This is the state of 0.8.21 and falls short of
+the promise that a resume writes nothing twice.
 
 1. Check the database for a long-held lock, a long transaction or heavy load
    (PostgreSQL: `pg_stat_activity` and `pg_locks`; SQLite: another process

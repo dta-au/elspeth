@@ -22,7 +22,7 @@ from pydantic_core import PydanticCustomError
 
 from elspeth.contracts.credential_material import (
     CREDENTIAL_PATTERNS,
-    CREDENTIAL_REFUSAL_DETAIL,
+    credential_refusal_copy,
     redact_credential_urls,
 )
 from elspeth.web.credential_scan import scan_best_effort
@@ -95,8 +95,10 @@ def is_reserved_server_secret_name(name: str) -> bool:
 
 def reject_credential_material(value: object) -> None:
     """Reject a request value that matches a known credential pattern, with the shared fixed Pydantic error."""
-    if scan_best_effort(value, surface="web_request_validation") is not None:
-        raise PydanticCustomError("credential_material_rejected", CREDENTIAL_REFUSAL_DETAIL)
+    finding = scan_best_effort(value, surface="web_request_validation")
+    if finding is not None:
+        detail = credential_refusal_copy(finding, author="user", stopped_before_model=False).detail
+        raise PydanticCustomError("credential_material_rejected", detail)
 
 
 def _redact_sensitive_content(value: str) -> str:
@@ -107,8 +109,10 @@ def _redact_sensitive_content(value: str) -> str:
     :func:`reject_credential_material`.
     """
     redacted = value
-    for name, pattern in CREDENTIAL_PATTERNS:
-        redacted = pattern.sub(f"<redacted-sensitive:{name}>", redacted)
+    for credential_pattern in CREDENTIAL_PATTERNS:
+        if credential_pattern.name != "authorization_bearer" and credential_pattern.marker not in redacted:
+            continue
+        redacted = credential_pattern.pattern.sub(f"<redacted-sensitive:{credential_pattern.name}>", redacted)
     return redact_credential_urls(redacted)
 
 

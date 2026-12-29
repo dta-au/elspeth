@@ -33,6 +33,7 @@ from elspeth.web.sessions.models import (
     composition_proposals_table,
     interpretation_events_table,
     metadata,
+    sessions_table,
 )
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.fixtures.identities import ensure_test_identity
@@ -66,7 +67,7 @@ class Holdings:
 
     rows: Mapping[str, int]
     contents: Mapping[str, Counter[str]]
-    sessions: frozenset[str]
+    sessions: Mapping[str, Mapping[str, Any]]
     attempts: Mapping[str, Mapping[str, Any]]
 
 
@@ -78,20 +79,20 @@ def _files(folder: Path) -> list[str]:
 
 def held(connection: Connection, data_dir: Path) -> Holdings:
     found: dict[str, list[str]] = {}
-    sessions: set[str] = set()
+    sessions: dict[str, Mapping[str, Any]] = {}
     attempts: dict[str, Mapping[str, Any]] = {}
     for name, table in metadata.tables.items():
         rows = connection.execute(select(table)).all()
         found[name] = [repr(tuple(row)) for row in rows]
         if name == "sessions":
-            sessions = {repr({k: v for k, v in row._asdict().items() if k != "updated_at"}) for row in rows}
+            sessions = {row.id: row._asdict() for row in rows}
         if name == "quota_provider_attempts":
             attempts = {row.attempt_id: row._asdict() for row in rows}
     found[STORED_FILES] = _files(data_dir / "blobs")
     return Holdings(
         {name: len(items) for name, items in found.items()},
         {name: Counter(items) for name, items in found.items()},
-        frozenset(sessions),
+        sessions,
         attempts,
     )
 
@@ -111,15 +112,22 @@ def _only_settled(before: Holdings, after: Holdings) -> bool:
     return True
 
 
-def _change(name: str, before: Holdings, after: Holdings) -> str:
+def _changes(name: str, before: Holdings, after: Holdings) -> tuple[str, ...]:
     """Name a routine write only when it accounts for the entire difference, including every earlier row."""
-    if name == "sessions" and before.sessions == after.sessions:
-        return "sessions.updated_at"
+    if name == "sessions" and before.sessions.keys() == after.sessions.keys():
+        # Match by primary key. Adding, replacing or removing a row remains a table change.
+        columns = {
+            column
+            for sid, row in before.sessions.items()
+            for column, value in row.items()
+            if repr(value) != repr(after.sessions[sid][column])
+        }
+        return tuple(f"sessions.{column}" for column in sorted(columns))
     if name in ("chat_messages", "token_usage_ledger") and before.contents[name] < after.contents[name]:
-        return f"{name}.added"
+        return (f"{name}.added",)
     if name == "quota_provider_attempts" and _only_settled(before, after):
-        return "quota_provider_attempts.reserved_or_settled"
-    return name
+        return ("quota_provider_attempts.reserved_or_settled",)
+    return (name,)
 
 
 def counted(before: Holdings, after: Holdings, **attempt: Any) -> ResourceObservation:
@@ -127,12 +135,24 @@ def counted(before: Holdings, after: Holdings, **attempt: Any) -> ResourceObserv
     return ResourceObservation(
         held=tuple(name for name in TABLES if before.rows[name]),
         changed=tuple(
-            (_change(name, before, after), before.rows[name], after.rows[name])
+            (change, before.rows[name], after.rows[name])
             for name in TABLES
             if before.contents[name] != after.contents[name]
+            for change in _changes(name, before, after)
         ),
         **attempt,
     )
+
+
+async def assert_published(sessions: SessionServiceImpl, session_id: UUID, expected_id: str | None) -> None:
+    """The session row and the page's graph reader must identify the intended version."""
+    with sessions._engine.connect() as connection:
+        published = connection.execute(select(sessions_table.c.current_state_id).where(sessions_table.c.id == str(session_id))).scalar_one()
+    assert published == expected_id
+    page = await sessions.read_current_composition_graph(session_id)
+    assert page.hydration_error is None
+    assert page.head.state_id == (UUID(expected_id) if expected_id is not None else None)
+    assert (str(page.record.id) if page.record is not None else None) == expected_id
 
 
 async def stored_draft(sessions: SessionServiceImpl, session_id: UUID) -> CompositionState:

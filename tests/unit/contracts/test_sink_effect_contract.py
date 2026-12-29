@@ -446,7 +446,7 @@ def test_sink_effect_protocol_has_independent_kind_capability_and_exact_methods(
                 "reader",
             ),
         ),
-        (SinkEffectPrepareRequest, ("effect_id", "effect_input", "inspection")),
+        (SinkEffectPrepareRequest, ("effect_id", "effect_input", "inspection", "first_publication")),
         (
             SinkEffectPlan,
             (
@@ -701,7 +701,7 @@ def test_effect_level_attempt_encodes_the_full_envelope_at_construction() -> Non
 
 
 def test_freeze_bounded_evidence_detects_a_credential_after_legacy_scrub_width() -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     evidence = {"items": ["ordinary"] * 999 + [candidate]}
 
     with pytest.raises(ValueError, match="must be credential-free"):
@@ -818,7 +818,7 @@ def test_all_evidence_fields_enforce_the_64_kib_canonical_json_bound() -> None:
         "https://user:password@example.test/object",
         "https://example.test/object?token=secret",
         "https://example.test/object#sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890",
-        "sk-abcdefghijklmnopqrstuvwxyz123456",
+        "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20,
     ],
 )
 def test_credential_bearing_target_and_reference_forms_fail_closed(unsafe: str) -> None:

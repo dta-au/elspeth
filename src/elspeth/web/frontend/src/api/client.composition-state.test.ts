@@ -23,7 +23,7 @@ const coded = { message: "Readable diagnosis", error_code: "schema_contract_viol
 describe("composition state HTTP admission", () => {
   it.each([51, 52])("refetches a milestone after the head advances from 50 to %s", async (latest) => {
     const versions = Array.from({ length: latest }, (_, index) => ({
-      ...stateWithErrors(null), version: index + 1, is_milestone: index === 50,
+      ...stateWithErrors(null), version: index + 1, is_milestone: index === 50, is_unfinished: false,
     }));
     let headReads = 0;
     const offsets: number[] = [];
@@ -33,7 +33,7 @@ describe("composition state HTTP admission", () => {
         headReads += 1;
         return new Response(JSON.stringify({ state_id: "state-head", version: headReads === 1 ? 50 : latest }));
       }
-      const offset = Number(url.searchParams.get("offset"));
+      const offset = url.searchParams.get("newest") === "true" ? (headReads === 1 ? 0 : latest - 50) : Number(url.searchParams.get("offset"));
       offsets.push(offset);
       return new Response(JSON.stringify(versions.slice(offset, offset + 50)));
     });
@@ -57,16 +57,16 @@ describe("composition state HTTP admission", () => {
     expect(fetch).toHaveBeenCalledTimes(9);
   });
 
-  it("loads the newest 50 rows into the store for a history longer than 50", async () => {
+  it("loads the newest 50 rows even when unfinished versions are ahead of the head", async () => {
     const versions = Array.from({ length: 55 }, (_, index) => ({
-      ...stateWithErrors(null), version: index + 1, is_milestone: index === 53,
+      ...stateWithErrors(null), version: index + 1, is_milestone: index === 53, is_unfinished: index === 54,
     }));
     vi.mocked(fetch).mockImplementation(async (input) => {
       const url = new URL(String(input), "http://localhost");
       if (url.pathname.endsWith("/state/head")) {
-        return new Response(JSON.stringify({ state_id: "state-55", version: 55 }));
+        return new Response(JSON.stringify({ state_id: "state-54", version: 54 }));
       }
-    const offset = Number(url.searchParams.get("offset") ?? 0);
+      const offset = url.searchParams.get("newest") === "true" ? 5 : Number(url.searchParams.get("offset") ?? 0);
       return new Response(JSON.stringify(versions.slice(offset, offset + 50)));
     });
     useSessionStore.setState({ activeSessionId: "session-1", stateVersions: [] });
@@ -75,17 +75,20 @@ describe("composition state HTTP admission", () => {
       Array.from({ length: 50 }, (_, index) => index + 6),
     );
     expect(useSessionStore.getState().stateVersions[48].is_milestone).toBe(true);
+    expect(useSessionStore.getState().stateVersions[49].is_unfinished).toBe(true);
   });
 
   it("requires the milestone boolean only on history rows", () => {
     const state = stateWithErrors(null);
     expect(() => decodeCompositionStateVersions([state])).toThrow(/is_milestone/);
     expect(() => decodeCompositionStateVersions([{ ...state, is_milestone: "true" }])).toThrow(/is_milestone/);
-    expect(decodeCompositionStateVersions([{ ...state, is_milestone: false }])[0].is_milestone).toBe(false);
+    expect(() => decodeCompositionStateVersions([{ ...state, is_milestone: false }])).toThrow(/is_unfinished/);
+    expect(() => decodeCompositionStateVersions([{ ...state, is_milestone: false, is_unfinished: "false" }])).toThrow(/is_unfinished/);
+    expect(decodeCompositionStateVersions([{ ...state, is_milestone: false, is_unfinished: false }])[0].is_milestone).toBe(false);
     expect(() => decodeCompositionState({ ...state, is_milestone: true })).toThrow();
   });
 
-  it.each([0, 1, 50])("uses offset zero for a head at version %s", async (version) => {
+  it.each([0, 1, 50])("asks for newest rows even for a head at version %s", async (version) => {
     vi.mocked(fetch).mockImplementation(async (input) => new Response(
       String(input).endsWith("/state/head")
         ? JSON.stringify({ state_id: version === 0 ? null : "state-1", version })
@@ -93,7 +96,7 @@ describe("composition state HTTP admission", () => {
     ));
     expect(await fetchStateVersions("session-1")).toEqual([]);
     expect(fetch).toHaveBeenCalledWith(
-      "/api/sessions/session-1/state/versions?limit=50&offset=0", expect.anything(),
+      "/api/sessions/session-1/state/versions?newest=true&limit=50", expect.anything(),
     );
   });
 
@@ -217,8 +220,9 @@ describe("composition state HTTP admission", () => {
     error_type: "composition_state_unavailable" as const,
   };
 
-  it.each(["composition_state_unavailable", "session_conversation_earlier_release"])("preserves %s between readable versions", async (error_type) => {
-    const state = { ...stateWithErrors(null), session_id: headId, is_milestone: false };
+  it("preserves an unavailable graph between readable versions", async () => {
+    const error_type = "composition_state_unavailable";
+    const state = { ...stateWithErrors(null), session_id: headId, is_milestone: false, is_unfinished: false };
     const history = [state, { ...unavailableVersion, error_type }, { ...state, version: 3, id: "state-3" }];
     vi.mocked(fetch).mockImplementation(async (input) => new Response(JSON.stringify(
       String(input).endsWith("/state/head") ? { state_id: "state-3", version: 3 } : history,
@@ -258,7 +262,7 @@ describe("composition state HTTP admission", () => {
     vi.mocked(fetch).mockImplementation(async (input) => new Response(
       String(input).endsWith("/state/head")
         ? JSON.stringify({ state_id: "state-1", version: 1 })
-        : JSON.stringify([{ ...stateWithErrors(["legacy"]), is_milestone: false }]),
+        : JSON.stringify([{ ...stateWithErrors(["legacy"]), is_milestone: false, is_unfinished: false }]),
     ));
     await expect(fetchStateVersions("session-1")).rejects.toThrow(/composition_states\[0\].validation_errors/);
   });

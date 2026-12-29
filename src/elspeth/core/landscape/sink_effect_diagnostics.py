@@ -23,6 +23,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectReconcileKind,
     SinkEffectReconcileResult,
     SinkEffectState,
+    UncertainWrite,
 )
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.execution.sink_effect_attempt_results import decode_sink_effect_returned_result
@@ -116,22 +117,6 @@ def reconcile_verdict(attempt: SinkEffectAttempt) -> SinkEffectReconcileKind | N
 
 def reconcile_request_hash(plan: SinkEffectPlan) -> str:
     return stable_hash({"effect_id": plan.effect_id, "plan_hash": plan.plan_hash, "schema": "sink-effect-reconcile-request-v1"})
-
-
-@dataclass(frozen=True, slots=True)
-class UncertainWrite:
-    """A reference to an open effect, without the rows themselves or provider evidence."""
-
-    effect_id: str
-    output: str
-    target: str
-    rows: str
-
-    def describe(self, *, web: bool) -> str:
-        target = self.target
-        if web and target.startswith("file:"):
-            target = target.rsplit("/", 1)[-1]
-        return f"Output {self.output!r}, target {target!r}, {self.rows} (effect {self.effect_id})."
 
 
 def uncertain_write(plan: SinkEffectPlan, name: str, members: Iterable[SinkEffectMemberRecord], *, whole: bool) -> UncertainWrite:

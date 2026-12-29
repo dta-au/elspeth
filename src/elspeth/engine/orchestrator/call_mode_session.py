@@ -1071,24 +1071,23 @@ class AuditedCallModeSession:
             differences=differences,
         )
 
-    def assert_complete(self) -> None:
+    def assert_complete(self, *, sink_difference: str | None = None) -> None:
         """Require all audited calls and admissions to settle with successful verification decisions."""
         missing = self._required - self._consumed
         pending_preflights = len(self._mi_preflights) + len(self._operation_mi_preflights)
         if missing or self._verify_admissions or pending_preflights:
-            raise AuditIntegrityError(
+            incomplete = (
                 f"{self._mode.value} call verification incomplete: {len(missing)} unconsumed source calls, "
                 f"{len(self._failed_decisions)} failed decisions, {len(self._verify_admissions)} unsettled admissions, "
                 f"{pending_preflights} unsettled managed-identity preflights"
             )
-        if self._row_mismatches:
-            raise VerificationMismatchError(
-                f"Verify row outcomes differ from the source run: {len(self._row_mismatches)} rows, "
-                f"and {len(self._failed_decisions)} call results. "
-                "Compare the node states of these rows in the two runs."
-            )
+            if sink_difference is None:
+                raise AuditIntegrityError(incomplete)
+            # A sink mismatch already determined exit 2 before session completion.
+            sink_difference = f"{incomplete}. {sink_difference}"
+        differences = []
         if self._failed_decisions:
-            raise VerificationMismatchError(
+            differences.append(
                 f"Verify call results differ from source run: {len(self._failed_decisions)} mismatches. "
                 "Fixed response comparison policy: ignore only LLM raw_response.id and raw_response.created; "
                 "HTTP/HTTP_REDIRECT Date headers (case-insensitive); "
@@ -1099,3 +1098,24 @@ class AuditedCallModeSession:
                 "and system_fingerprint; a mismatch can reflect metadata drift as well as content changes. "
                 "Both complete raw responses remain in the audit trail."
             )
+        if self._row_mismatches:
+            differences.append(
+                f"Verify row outcomes differ from the source run: {len(self._row_mismatches)} rows, "
+                f"and {len(self._failed_decisions)} call results. "
+                "Compare the node states of these rows in the two runs."
+            )
+        if sink_difference is not None:
+            differences.append(sink_difference + ".")
+        if self._mode is RunMode.VERIFY:
+            try:
+                self._factory.query.verify_deterministic_results(source_run_id=self._source_run_id, current_run_id=self._current_run_id)
+            except VerificationMismatchError as exc:
+                if not differences:
+                    raise
+                raise VerificationMismatchError(" ".join([*differences, str(exc)])) from exc
+            except AuditIntegrityError as exc:
+                if not differences:
+                    raise
+                raise AuditIntegrityError(" ".join([*differences, str(exc)])) from exc
+        if differences:
+            raise VerificationMismatchError(" ".join(differences))

@@ -1996,8 +1996,8 @@ def test_scheduler_claim_ready_two_workers_claim_distinct_items() -> None:
     assert {claimed_a.lease_owner, claimed_b.lease_owner} == {"worker-a", "worker-b"}
 
 
-def test_scheduler_claim_ready_tiebreaks_by_work_item_id_on_same_tick() -> None:
-    """Sibling tokens share one ingest sequence. The lower work item ID wins a tie even when inserted last."""
+def test_scheduler_claim_ready_keeps_sibling_order_on_same_tick() -> None:
+    """Two workers take siblings in insertion order even when their IDs sort the opposite way."""
     from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
     from elspeth.core.landscape.scheduler.work_items import work_item_id
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
@@ -2026,7 +2026,7 @@ def test_scheduler_claim_ready_tiebreaks_by_work_item_id_on_same_tick() -> None:
     first = repo.claim_ready(member_token=_scheduler_member(engine, "worker-a"), lease_owner="worker-a", lease_seconds=30)
     second = repo.claim_ready(member_token=_scheduler_member(engine, "worker-b"), lease_owner="worker-b", lease_seconds=30)
     assert first is not None and second is not None
-    assert [(first.work_item_id, first.token_id), (second.work_item_id, second.token_id)] == siblings
+    assert [(first.work_item_id, first.token_id), (second.work_item_id, second.token_id)] == siblings[::-1]
 
 
 def _apply_scheduler_transition(

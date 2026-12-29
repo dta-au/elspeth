@@ -16,13 +16,16 @@ export interface ComposerRecoveryErrorFields {
 
 export type ComposerRecoveryError = ApiError & {
   partial_state: CompositionState;
-  failed_turn: FailedTurn;
 };
 
 export function isComposerRecoveryError(
   error: ApiError,
 ): error is ComposerRecoveryError {
-  return error.partial_state != null && error.failed_turn != null;
+  return error.partial_state != null;
+}
+
+export function unfinishedVersionMessage(version: number): string {
+  return `Your pipeline is unchanged. Unfinished version ${version} is in the version history.`;
 }
 
 export type RecoveryTranscriptRow = ChatMessage & {

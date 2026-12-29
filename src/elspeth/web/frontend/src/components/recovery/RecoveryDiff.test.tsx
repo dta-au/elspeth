@@ -166,7 +166,7 @@ describe("RecoveryDiff", () => {
     const state = makeState();
     render(<RecoveryDiff currentState={state} recoveredState={state} />);
 
-    expect(screen.getByText("No pipeline changes to apply.")).toBeInTheDocument();
+    expect(screen.getByText("No changes to pipeline components or connections.")).toBeInTheDocument();
   });
 
   it("keeps large diffs compact until details are opened", async () => {

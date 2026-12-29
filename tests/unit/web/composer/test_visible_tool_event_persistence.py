@@ -26,7 +26,7 @@ from elspeth.web.composer.hint_projection import (
     project_wire_result,
 )
 from elspeth.web.composer.planner_authoring_aids import planner_plugin_contract
-from elspeth.web.composer.stored_tool_invocation import EarlierReleaseStoredToolInvocationError, StoredToolInvocation
+from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
 from elspeth.web.composer.tool_error_payloads import unknown_tool_response_redaction
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.dependencies import create_catalog_service
@@ -297,7 +297,7 @@ async def test_completed_guidance_projects_detached_views_of_stored_evidence(vis
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("compact", [False, True], ids=["inventory", "compact-schema"])
-@pytest.mark.parametrize("missing_copy", [None, "selected", "canonical"], ids=["current", "earlier-selected", "earlier-canonical"])
+@pytest.mark.parametrize("missing_copy", [None, "selected", "canonical"], ids=["complete", "missing-selected", "missing-canonical"])
 async def test_stored_result_requires_each_copys_own_variant(visible_writer, compact, missing_copy):
     from tests.unit.web.composer.test_operation_outcome_persistence import _web_dispatch
 
@@ -341,7 +341,7 @@ async def test_stored_result_requires_each_copys_own_variant(visible_writer, com
         session_operation_context=context,
     )
     if missing_copy is not None:
-        # Recreate historical evidence after the current writer has checked it.
+        # Remove mandatory evidence after the writer has checked it.
         if missing_copy == "selected":
             payload = json.loads(companion.payload_json)
             del payload["result_variant"], payload["display_result_variant"]
@@ -355,7 +355,7 @@ async def test_stored_result_requires_each_copys_own_variant(visible_writer, com
                 .where(chat_messages_table.c.id == str(row.id))
                 .values(tool_calls=[public, companion.to_envelope()])
             )
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match="missing display_result_variant"):
             await _history(service, session, context)
         return
 
@@ -415,7 +415,7 @@ async def test_companion_display_variant_is_bound_even_when_canonical_result_is_
 
 
 @pytest.mark.asyncio
-async def test_advisor_refuses_earlier_result_before_sending_request(tmp_path, monkeypatch):
+async def test_advisor_refuses_untagged_result_before_sending_request(tmp_path, monkeypatch):
     from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
     from elspeth.web.composer.audit import BufferingRecorder
     from tests.unit.web.composer.test_advisor_transcript_budget import _arguments, _owner, _transport
@@ -436,7 +436,7 @@ async def test_advisor_refuses_earlier_result_before_sending_request(tmp_path, m
         semantic_binding="history",
     )
     requests = _transport(monkeypatch)
-    with pytest.raises(EarlierReleaseStoredToolInvocationError):
+    with pytest.raises(AuditIntegrityError, match=r"missing .*variant"):
         await _owner(tmp_path)._call_advisor_with_audit(_arguments(transcript), recorder=BufferingRecorder())
     assert requests == []
 
@@ -729,7 +729,7 @@ def test_capture_redacts_a_key_under_any_name_and_keeps_an_ordinary_identity():
 
     identity = "12345678-1234-1234-1234-123456789012"
     for key in ("api_key", "blob_id", "ordinary_key"):
-        captured = capture(json.dumps({key: "sk-" + "d" * 30}))
+        captured = capture(json.dumps({key: "sk-" + "d" * 20 + "T3Bl" + "bkFJ" + "D" * 20}))
         payload = json.loads(captured.payload_json)
         # The scan marks the key in place. A text that it misses is withheld whole, with a gap.
         assert payload["availability_gaps"] == []
@@ -738,6 +738,20 @@ def test_capture_redacts_a_key_under_any_name_and_keeps_an_ordinary_identity():
         assert captured.payload_hash == hashlib.sha256(captured.payload_json.encode()).hexdigest()
     for key in ("blob_id", "ordinary_key"):
         assert identity in capture(json.dumps({key: identity})).payload_json
+
+
+def test_retained_tool_text_finds_a_key_after_a_written_line_break() -> None:
+    from elspeth.web.composer.visible_tool_event import _retained_text
+
+    candidate = "gh" + "p_" + "aB3" * 12
+    retained = json.dumps("ordinary line\n" + candidate)
+    gaps: list[str] = []
+
+    result = _retained_text("create_blob", "selected_result", retained, gaps)
+
+    assert result is not None
+    assert candidate not in result
+    assert gaps == []
 
 
 @pytest.mark.parametrize(
@@ -1062,9 +1076,9 @@ async def test_same_session_companion_supplies_projection_fields(visible_writer,
     )
     snapshot = AdvisorTranscriptOwner(request=current.content, history=history).snapshot()
     if evidence == "absent":
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match=r"missing .*variant"):
             project_advisor_transcript(snapshot)
-        with pytest.raises(EarlierReleaseStoredToolInvocationError):
+        with pytest.raises(AuditIntegrityError, match=r"missing .*variant"):
             project_hatch_transcript(snapshot, frozenset())
         return
     for projected in (project_advisor_transcript(snapshot), project_hatch_transcript(snapshot, frozenset())):

@@ -48,7 +48,7 @@ from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sources.csv_source import CSVSourceConfig
 from elspeth.plugins.sources.field_normalization import resolve_field_names
 from elspeth.web.composer.source_inspection import inspect_csv_source_content
-from elspeth.web.composer.state import SOURCE_AUTHORING_KEY, CompositionState, SourceSpec
+from elspeth.web.composer.state import SOURCE_AUTHORING_KEY, CompositionState, SourceSpec, ValidationSummary
 
 # Stable user-facing label for the data-contract review row. The card's
 # user-visible title ("Data contract") lives in the frontend renderer.
@@ -199,7 +199,7 @@ def _source_options_without_guaranteed_fields(
     return {**options, schema_key: schema}
 
 
-def _unsatisfied_edge_misses(state: CompositionState) -> dict[tuple[str, str], frozenset[str]]:
+def _unsatisfied_edge_misses(validation: ValidationSummary) -> dict[tuple[str, str], frozenset[str]]:
     """Missing required fields per producer->consumer PAIR, from Stage-1's own ledger.
 
     Keyed on the ledger's own ``(from_id, to_id)`` — one entry per pair
@@ -211,7 +211,7 @@ def _unsatisfied_edge_misses(state: CompositionState) -> dict[tuple[str, str], f
     """
     return {
         (contract.from_id, contract.to_id): frozenset(contract.missing_fields)
-        for contract in state.validate().edge_contracts
+        for contract in validation.edge_contracts
         if not contract.satisfied
     }
 
@@ -265,11 +265,18 @@ def _check_hypothesis_work_bound(*, existing_field_counts: Iterable[int], missin
         raise SourceDemandAnalysisLimitError("source data-contract demand analysis exceeds the bounded hypothesis-work limit")
 
 
+SOURCE_DEMAND_LIMIT_MESSAGE: Final = (
+    f"Source review exceeds {MAX_SOURCE_DEMAND_HYPOTHESIS_FIELD_REFERENCES} field references across observed sources. "
+    "Declare explicit source schemas with fixed or flexible fields, then retry this edit."
+)
+
+
 def backtraced_source_demand(
     state: CompositionState,
     source_name: str,
     *,
     disregard_fields: frozenset[str] = frozenset(),
+    validation: ValidationSummary | None = None,
 ) -> tuple[str, ...]:
     """Minimal field set the pipeline genuinely requires from ``source_name``.
 
@@ -314,7 +321,11 @@ def backtraced_source_demand(
     if _eligible_source_stamp_size(baseline_source) is None:
         return ()
     baseline_state = _state_with_source_options(state, source_name, source, baseline_options)
-    baseline_misses = _unsatisfied_edge_misses(baseline_state)
+    # Removing acknowledged fields changes the baseline. Only the unchanged
+    # candidate can reuse the ledger its tool has already computed.
+    baseline_misses = _unsatisfied_edge_misses(
+        validation if baseline_state is state and validation is not None else baseline_state.validate()
+    )
     if not baseline_misses:
         return ()
     all_missing = frozenset().union(*baseline_misses.values())
@@ -339,14 +350,14 @@ def backtraced_source_demand(
             raise AuditIntegrityError("source guarantee-stamp eligibility changed within one demand analysis")
         stamped_by_name[name] = stamped
 
-    h_all_misses = _unsatisfied_edge_misses(_state_with_stamped_sources(baseline_state, stamped_by_name))
+    h_all_misses = _unsatisfied_edge_misses(_state_with_stamped_sources(baseline_state, stamped_by_name).validate())
     if len(stamped_by_name) == 1:
         # Single eligible source: H_not_S IS the baseline — skip the third
         # validation run and keep the original solo-delta cost.
         h_not_s_misses = baseline_misses
     else:
         without_s = {name: options for name, options in stamped_by_name.items() if name != source_name}
-        h_not_s_misses = _unsatisfied_edge_misses(_state_with_stamped_sources(baseline_state, without_s))
+        h_not_s_misses = _unsatisfied_edge_misses(_state_with_stamped_sources(baseline_state, without_s).validate())
 
     demand: set[str] = set()
     for edge, missing in baseline_misses.items():

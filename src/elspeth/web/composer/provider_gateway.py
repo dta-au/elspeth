@@ -76,6 +76,7 @@ from elspeth.web.credential_guard import (
 from elspeth.web.credential_scan import CredentialScanSurface
 
 _COMPOSER_LLM_SEED_PARAM: Final = "seed"
+INCOMPLETE_ANSWER_NOTICE: Final = "Your answer contains an incomplete Unicode character. Send the answer again as valid UTF-8 text."
 
 
 class _MalformedLLMResponseError(ComposerServiceError):
@@ -235,6 +236,15 @@ def _admit_captured_composer_llm_completion(
 
     from elspeth.web.composer.tool_batch import _admit_tool_batch
 
+    if message.content is not None:
+        try:
+            message.content.encode("utf-8")
+        except UnicodeEncodeError:
+            raise _MalformedLLMResponseError(
+                "The model returned an incomplete Unicode character.",
+                provider_metadata=provider_metadata,
+                rerequest_reason=INCOMPLETE_ANSWER_NOTICE,
+            ) from None
     try:
         admitted_batch = _admit_tool_batch(tool_calls)
     except UnusableModelResponse as exc:

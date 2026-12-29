@@ -2,7 +2,7 @@
 
 Use this runbook when a run has durable sink debt, an effect lease expired, or
 an external call may have completed without its response reaching ELSPETH. It
-applies to Landscape schema epoch 57 and the `sink-effect-v1` protocol.
+applies to Landscape schema epoch 58 and the `sink-effect-v1` protocol.
 Keep the payload store with its Landscape database for recovery.
 Recovery refuses to retry delivery if the decision and the original
 scheduler event disagree. A limiter refusal with
@@ -89,7 +89,9 @@ is not written again.
    worker identities, and the external target's own immutable version or
    transaction identity when available.
 3. Load the history for this `effect_id` through MCP `get_sink_effect_history`. It reports safe effect, member, and attempt
-   records without exposing raw target, plan, or evidence JSON.
+   records without exposing raw target, plan, or evidence JSON. MCP as the only
+   way is the state of 0.8.21 and falls short of the promise that the web
+   interface shows this history too.
 4. Check the durable state, lease owner/generation/expiry, predecessor ID, and
    ordered attempts. A commit attempt left at `intent` after process loss is
    converted to `response_lost` only under **leader-token authority**.
@@ -163,6 +165,8 @@ staged file, records `UNKNOWN` and stays blocked.
 
 Leave **staging cleanup** to the adapter. In the target directory it removes
 up to 16 matching temporary `.building` files at least an hour old per sweep.
+These fixed limits are the state of 0.8.21 and fall short of the promised
+configured age, byte and count budgets.
 
 ### Object stores
 

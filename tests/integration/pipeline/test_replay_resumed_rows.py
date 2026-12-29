@@ -29,6 +29,7 @@ from elspeth.core.landscape.schema import (
     operations_table,
     rows_table,
     run_workers_table,
+    runs_table,
     token_work_items_table,
     tokens_table,
 )
@@ -168,7 +169,7 @@ def _run_two_batches_until_killed(path: str) -> None:
         _with_a_second_batch(Path(path)).live(_NAMES)
 
 
-def _with_two_routes(path: Path) -> _Pipeline:
+def _with_two_routes(path: Path, extra_gate: bool = False) -> _Pipeline:
     """The answer of the model sends a row directly to the second fetch, or first to another batch."""
     pipeline = _pipeline(path, "llm", "")
     (first,) = pipeline.settings["aggregations"]
@@ -184,6 +185,17 @@ def _with_two_routes(path: Path) -> _Pipeline:
         }
     ]
     pipeline.settings["queues"] = {"merged": {}}
+    if extra_gate:
+        pipeline.settings["gates"][0]["routes"]["true"] = "direct"
+        pipeline.settings["gates"].append(
+            {
+                "name": "second",
+                "input": "direct",
+                "condition": "row['n'] >= 0",
+                "on_error": "discard",
+                "routes": {"true": "merged", "false": "merged"},
+            }
+        )
     fetch, kept, again = pipeline.settings["transforms"]
     again.update({"input": "merged", "on_success": "second_done"})
     kept.update({"input": "second_done", "on_success": "output"})
@@ -191,7 +203,7 @@ def _with_two_routes(path: Path) -> _Pipeline:
     return pipeline
 
 
-def _run_the_direct_route_until_killed(path: str) -> None:
+def _run_the_direct_route_until_killed(path: str, extra_gate: bool) -> None:
     """What the killed process runs. It ends behind the second fetch of the second row."""
     mapped = FieldMapper.process
 
@@ -202,7 +214,7 @@ def _run_the_direct_route_until_killed(path: str) -> None:
 
     with respx.mock(assert_all_mocked=True, assert_all_called=False) as router, patch.object(FieldMapper, "process", process):
         router.route().mock(side_effect=_answer)
-        _with_two_routes(Path(path)).live(_NAMES)
+        _with_two_routes(Path(path), extra_gate).live(_NAMES)
 
 
 def _run_until_killed(path: str, plugin: str, cut: str) -> None:
@@ -488,11 +500,14 @@ def test_the_work_behind_a_batch_is_repeated_for_a_row_that_was_cut_before_it(tm
         assert len(known) == 2
 
 
-def test_a_row_that_took_another_route_after_the_kill_is_repeated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("extra_gate", [False, True])
+def test_a_row_that_took_another_route_after_the_kill_is_repeated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extra_gate: bool
+) -> None:
     """The lost claim had fetched the second page directly. The next one got another answer and came there behind a batch."""
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
-    _killed(f"_run_the_direct_route_until_killed({str(tmp_path)!r})")
-    pipeline = _with_two_routes(tmp_path)
+    _killed(f"_run_the_direct_route_until_killed({str(tmp_path)!r}, {extra_gate})")
+    pipeline = _with_two_routes(tmp_path, extra_gate)
     run_id = pipeline.last_run()
     _end_the_leases_of(pipeline, run_id)
 
@@ -508,6 +523,40 @@ def test_a_row_that_took_another_route_after_the_kill_is_repeated(tmp_path: Path
         for repeat in (pipeline.replay, lambda: pipeline.verify(_NAMES)):
             _completed(repeat())
             assert _visits(pipeline, pipeline.last_run(), "again") == sorted([*_WHOLE, (1, 0, 0, "completed", 1)])
+
+
+@pytest.mark.parametrize("sink_changes", [False, True])
+def test_verify_reports_changed_calls_before_their_consequences(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sink_changes: bool
+) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
+    pipeline = _pipeline(tmp_path, "llm", "")
+    fetch, kept, _ = pipeline.settings["transforms"]
+    output = "output" if sink_changes else "go"
+    pipeline.settings["gates"] = [
+        {
+            "name": "g",
+            "input": "fetched",
+            "condition": "row['n'] >= 0",
+            "on_error": "discard",
+            "routes": {"true": output, "false": output},
+        }
+    ]
+    kept.update(input="go", on_success="output")
+    pipeline.settings["transforms"] = [fetch] if sink_changes else [fetch, kept]
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.route().mock(side_effect=_answer)
+        pipeline.live(_NAMES)
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.route().mock(side_effect=lambda request: completion("9") if _asked(request) == "/two" else _answer(request))
+        result = pipeline.verify(_NAMES)
+    assert result.exit_code == 2, result.output
+    message = json.loads(result.output.splitlines()[-1])["error"]
+    assert message.startswith("Verify call results differ from source run:"), message
+    assert "Verify deterministic step results:" in message
+    assert ("Verify sink output differs" in message) == sink_changes
+    with pipeline.database() as db, db.engine.connect() as connection:
+        assert connection.scalars(select(runs_table.c.status).order_by(runs_table.c.started_at)).all() == ["completed", "failed"]
 
 
 def test_a_row_that_was_only_retried_is_repeated_with_its_retry(tmp_path: Path) -> None:

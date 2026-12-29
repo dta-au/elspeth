@@ -53,7 +53,7 @@ async def test_web_reference_meaning_and_wire(live: RegistrarSnapshot, name: str
             if step.invocation.status is not ComposerToolStatus.SUCCESS:
                 assert call_writes(step.resources) == {"composition_rejection_events": 1}
             elif name == "set_metadata":
-                expected = {"composition_states": 1}
+                expected = {"composition_states": 1, "sessions.current_state_id": 0}
                 if step.before.outputs and not edits:
                     expected["approvals"] = 0
                 assert call_writes(step.resources) == expected

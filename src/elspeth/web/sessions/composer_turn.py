@@ -1410,6 +1410,20 @@ async def _run_composer_turn(
         retained_operation_context = history_outcome.context
         if retained_operation_context is None:
             raise AuditIntegrityError("Retained history success lacks its actual projected context")
+        if retained_operation_context.outcomes:
+            failure = retained_operation_context.outcomes[0]
+            previous_user = (
+                next((row.id for row in reversed(records) if row.role == "user" and row.id != turn_user_message_id), None)
+                if isinstance(request, SendMessageRequest)
+                else turn_user_message_id
+            )
+            if (
+                previous_user is not None
+                and failure.user_message_id == previous_user
+                and failure.saved_revisions.latest_version is not None
+                and failure.saved_revisions.latest_version > recovery_context.turn_start_version
+            ):
+                retained_operation_context = replace(retained_operation_context, previous_turn_unfinished=True)
 
         composer = services.composer_service
         post_provider_error: BaseException | None = None
@@ -1854,7 +1868,7 @@ async def _run_composer_turn(
                         if credential_refusal is None
                         else credential_refusal.progress_headline
                     ),
-                    evidence=(str(exc),),
+                    evidence=() if credential_refusal is not None else (str(exc),),
                     likely_next=(
                         "Ask an administrator to review your access and quota configuration."
                         if credential_refusal is None

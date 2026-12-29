@@ -129,7 +129,7 @@ class _FailingWorker:
             waiting = conn.execute(
                 select(items.node_id)
                 .where(items.run_id == leader.run_id, items.status == "ready")
-                .order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id)
+                .order_by(items.ingest_sequence, items.step_index, items.creation_seq)
                 .limit(1)
             ).scalar()
             if waiting is None or f"_{self._node}_" not in waiting:

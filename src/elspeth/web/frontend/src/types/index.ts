@@ -298,6 +298,7 @@ export interface CompositionStateVersion {
   created_at: string;
   node_count?: number;
   is_milestone?: boolean;
+  is_unfinished?: boolean;
   sources?: Record<string, SourceSpec>;
   nodes?: NodeSpec[];
   edges?: EdgeSpec[];
@@ -312,8 +313,9 @@ export interface UnavailableCompositionVersion {
   session_id: string;
   version: number;
   created_at: string;
-  error_type: "composition_state_unavailable" | "session_conversation_earlier_release";
+  error_type: "composition_state_unavailable";
   is_milestone?: never;
+  is_unfinished?: never;
 }
 
 export type CompositionHistoryEntry = CompositionStateVersion | UnavailableCompositionVersion;

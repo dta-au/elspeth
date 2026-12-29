@@ -43,6 +43,7 @@ from elspeth.contracts.sink_effect_http import (
 )
 from elspeth.contracts.sink_effect_timing import MemberCallMeasurements, MemberCallTiming, are_error_answers, member_call_timing
 from elspeth.contracts.sink_effects import (
+    FirstPublicationCapability,
     FreshMemberReconcileCapability,
     MemberSinkEffectCapability,
     ReplanningSinkEffectCapability,
@@ -74,6 +75,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRole,
     SinkEffectRoutingContext,
     SinkEffectState,
+    UncertainWrite,
     guard_publication_wait,
 )
 from elspeth.core.clock import Clock
@@ -90,7 +92,6 @@ from elspeth.core.landscape.execution.sink_effect_lifecycle import error_answers
 from elspeth.core.landscape.execution.sink_effects import SinkEffectRepository
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.sink_effect_diagnostics import (
-    UncertainWrite,
     reconcile_request_hash,
     reconcile_verdict,
     uncertain_write,
@@ -1863,10 +1864,23 @@ class SinkEffectCoordinator:
                 self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
             self._fault(SinkEffectExecutionSeam.AFTER_INSPECTION)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
+            first_publication = None
+            if (
+                isinstance(sink, FirstPublicationCapability)
+                and sink.needs_first_publication
+                and type(request.effect_input) is SinkEffectPipelineMembersInput
+            ):
+                snapshot = request.effect_input.target_snapshot_members
+                has_history = len(snapshot) > len(request.effect_input.members)
+                if has_history != (predecessor is not None):
+                    raise LandscapeRecordError("accepted sink history and published predecessor disagree")
+                if has_history:
+                    first_publication = self._effects.first_publication(effect, snapshot[0])
             prepare_request = SinkEffectPrepareRequest(
                 effect_id=effect.effect_id,
                 effect_input=request.effect_input,
                 inspection=inspection,
+                first_publication=first_publication,
             )
             self._guard_external_effect()
             plan = sink.prepare_effect(prepare_request, ctx)
