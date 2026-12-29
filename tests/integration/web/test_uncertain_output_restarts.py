@@ -77,6 +77,40 @@ async def test_uncertain_output_releases_the_worker_and_survives_restarts(
         assert state() == stopped
     assert failed.error is not None
     for text in (failed.error, event["detail"]):
-        assert "primary" in text and "output.csv" in text and "row 1" in text
+        assert "Output 'primary'" in text and "output.csv" in text and "row 1" in text
+        assert "sink_primary_" not in text and "get_sink_effect_history" not in text
         assert "person must check" in text and "run it again" not in text and "start a new run" not in text
         assert str(tmp_path) not in text
+
+
+def test_web_names_a_file_safely_and_points_to_a_person_for_a_long_list() -> None:
+    from elspeth.contracts.results import ArtifactDescriptor
+    from elspeth.contracts.sink_effects import UncertainWrite
+    from elspeth.core.landscape.sink_effect_diagnostics import _uncertain_rows, uncertainty_message
+
+    path = ArtifactDescriptor.for_file("/private/Überweisungen Mai\n.csv", "a" * 64, 1).path_or_uri
+    rows = _uncertain_rows(range(0, 130, 2), whole=False)
+    write = UncertainWrite("e" * 64, "out", path, rows)
+    web = uncertainty_message([write], web=True)
+    cli = uncertainty_message([write], web=False)
+    for message in (web, cli):
+        assert "Überweisungen Mai\\n.csv" in message and "\n" not in message
+        assert "UNKNOWN" not in message and "row 1" in message
+    assert "operator" in web and "get_sink_effect_history" not in web and "/private" not in web
+    assert "/private" in cli and "get_sink_effect_history" in cli
+    assert _uncertain_rows(range(0, 128, 2), whole=False).endswith(", 127")
+    assert _uncertain_rows([5, 3, 1, 2, 4, 4, 0], whole=False) == "rows 1-6"
+
+
+def test_web_keeps_the_uncertain_output_when_another_write_fails() -> None:
+    from elspeth.contracts.sink_effects import UncertainWrite
+    from elspeth.engine.executors.sink_effects import note_uncertain_outputs
+    from elspeth.web.execution.service import _sanitize_error_for_client
+
+    error = ValueError("provider detail")
+    error.add_note("unrelated note")
+    note_uncertain_outputs(error, [UncertainWrite("ref", "out", "file:///private/x.csv", "row 2")])
+    message = _sanitize_error_for_client(error)
+    assert "ValueError" in message and "Output 'out', file 'x.csv', row 2" in message
+    assert "provider detail" not in message and "unrelated note" not in message and "/private" not in message
+    assert "Independent writes finished" not in message

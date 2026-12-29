@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from functools import reduce
 from types import MappingProxyType
@@ -71,7 +71,6 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRole,
     SinkEffectRoutingContext,
     SinkEffectRuntimeBinding,
-    UncertainWrite,
 )
 from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import canonical_json as pipeline_canonical_json
@@ -95,7 +94,7 @@ from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
     SinkEffectExecutionRequest,
     SinkEffectExecutionSeam,
-    SinkEffectUnknownError,
+    SinkOutputHeldError,
     _SinkEffectAdapter,
 )
 from elspeth.engine.executors.sink_refusal import refusal_context, schema_refusal, verify_recorded_refusal
@@ -348,7 +347,7 @@ class SinkExecutor:
         make_shutdown_error: Callable[[], BaseException] | None = None,
         sink_effect_bindings: Mapping[str, SinkEffectRuntimeBinding] | None = None,
         declared_input_proof: Mapping[NodeID, frozenset[str]] = MappingProxyType({}),
-        blocked_outputs: Mapping[str, UncertainWrite] = MappingProxyType({}),
+        blocked_outputs: Set[str] = frozenset(),
     ) -> None:
         """Initialize executor.
 
@@ -1705,7 +1704,7 @@ class SinkExecutor:
     ) -> tuple[_DurablePartition, list[tuple[TokenInfo, NodeState]]]:
         """Write the refused rows to the failsink as one effect; return what it accepted and the rows' states there."""
         if failsink_name in self._blocked_outputs:
-            raise SinkEffectUnknownError((self._blocked_outputs[failsink_name],))
+            raise SinkOutputHeldError(failsink_name, [entry.enriched.token.token_id for entry in fallback_rows])
         if self._factory is None:
             raise OrchestrationInvariantError("linked failsink effects require an owning factory")
         diverted_tokens = [entry.enriched.token for entry in fallback_rows]

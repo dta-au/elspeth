@@ -428,6 +428,7 @@ def test_get_sink_effect_history_exposes_recovery_state_without_provider_bodies(
         assert history["effect"]["lease_owner"] == lease.owner
         assert history["effect"]["predecessor_effect_id"] is None
         assert history["member_progress"] == {"prepared": 1}
+        assert history["uncertain_member_ordinals"] == []
         assert history["response_lost_attempts"] == 1
         assert history["operator_guidance"].startswith("Do not retry publication speculatively")
         assert history["attempts"][0]["state"] == "response_lost"

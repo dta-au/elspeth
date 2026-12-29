@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
@@ -46,6 +47,7 @@ from elspeth.engine.executors.sink_effects import (
     SinkEffectExecutionRequest,
     SinkEffectExecutionSeam,
     SinkEffectInjectedFault,
+    SinkEffectLeaseHeld,
     SinkEffectUnknownError,
     _SinkEffectLeaseHeartbeat,
 )
@@ -796,6 +798,63 @@ def test_one_report_names_every_ambiguous_member_after_writing_the_others(setup:
     assert "rows 12, 14" in message and "output" in message and "contacts" in message
     assert "unchanged" not in message
     assert client.patch_count_by_key == {"a": 1, "c": 1, "e": 1}
+
+
+@pytest.mark.parametrize("take_over", [False, True], ids=["two_live_workers", "lease_takeover"])
+def test_a_second_worker_meets_a_member_pass_after_an_uncertain_row(
+    setup: RecorderSetup, monkeypatch: pytest.MonkeyPatch, take_over: bool
+) -> None:
+    """Pause the owner inside the third lookup. A rival uses the real reservation and lease while that call is live."""
+    client = _AmbiguousDataverseClient()
+    client.records["b"] = {"emailaddress1": "b", "fullname": "B"}
+    sink = _dataverse_sink(monkeypatch, client)
+    node = register_test_node(setup.factory.data_flow, setup.run_id, "sink", node_type=NodeType.SINK, plugin_name=sink.name)
+    request = _batch_request(setup, node, [{"email": key, "name": key.upper()} for key in "abcd"])
+    effects = setup.execution.sink_effects
+    owner = SinkEffectCoordinator(factory=setup.factory, worker_id="owner", coordination_token=setup.coordination_token)
+    rival = SinkEffectCoordinator(factory=setup.factory, worker_id="rival", coordination_token=setup.coordination_token)
+    lookup = client.get_page
+    visited = []
+
+    def overlap(url, **kwargs):
+        page = lookup(url, **kwargs)
+        if client._key(url) == "c" and not visited:
+            (effect,) = effects.get_open_pipeline_effects(setup.run_id)
+            visited.append(effect.generation)
+            assert effect.lease_owner == "owner"
+            assert client.patch_count_by_key == {"a": 1}
+            if take_over:
+                expire_sink_effect_lease(setup.db.engine, effect.effect_id)
+                lease = effects.takeover_expired(
+                    effect.effect_id, owner="rival", ttl=timedelta(minutes=5), coordination_token=setup.coordination_token
+                )
+                assert lease.generation == effect.generation + 1
+            else:
+                before = list(client.calls)
+                with ThreadPoolExecutor(max_workers=1) as workers, pytest.raises(SinkEffectLeaseHeld, match="live lease"):
+                    workers.submit(rival.execute, request, sink).result()
+                assert client.calls == before
+        return page
+
+    monkeypatch.setattr(client, "get_page", overlap)
+    if take_over:
+        from elspeth.engine.executors.sink_effects import output_notes
+
+        with pytest.raises(LandscapeRecordError, match="stale") as stale:
+            owner.execute(request, sink)
+        assert "row 2" in output_notes(stale.value)
+        assert client.patch_count_by_key == {"a": 1}
+        assert ("get", "d") not in client.calls
+    else:
+        with pytest.raises(SinkEffectUnknownError, match="row 2"):
+            owner.execute(request, sink)
+        assert client.patch_count_by_key == {"a": 1, "c": 1, "d": 1}
+    assert len(visited) == 1
+    client.duplicates = False
+    assert (rival if take_over else owner).execute(request, sink).effect.state is SinkEffectState.FINALIZED
+    assert client.patch_count_by_key == {"a": 1, "c": 1, "d": 1}
+    assert client.calls.count(("get", "a")) == 1
+    assert client.calls.count(("get", "b")) == 2
 
 
 def test_of_rows_sharing_an_alternate_key_in_one_batch_only_the_first_is_sent(

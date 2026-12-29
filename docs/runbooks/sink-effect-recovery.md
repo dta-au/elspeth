@@ -39,8 +39,9 @@ Effects targeting a replacing or append stream have a predecessor chain. A
 new effect is a **blocked successor** until its predecessor is `FINALIZED`;
 this prevents a later generation from overtaking uncertain earlier work.
 An output has one such chain in a run, also when it receives rows directly and
-as another output's fallback. A resumed run first finishes the writes that were
-left open and then writes its new rows.
+as another output's fallback. A resumed run checks open writes before new
+ones. A held fallback delays only rows that need that output. The primary
+continues its other groups.
 
 Inspection and reconciliation answer different questions. `inspect_effect`
 runs before a plan exists and describes the current target so preparation can
@@ -49,7 +50,8 @@ bind the correct predecessor. An adapter may explicitly return
 exists, `reconcile_effect` asks whether that exact plan was applied and returns
 one of three closed results:
 
-- `NOT_APPLIED`: exact absence is proven. The coordinator may commit once.
+- `NOT_APPLIED` reports absence. The coordinator may commit once if the
+  history also proves this is safe.
 - `APPLIED_WITH_EXACT_DESCRIPTOR`: exact application is proven. The
   coordinator finalizes from the returned descriptor without another commit.
 - `UNKNOWN` means the target cannot prove whether the write happened.
@@ -89,9 +91,9 @@ is not written again.
    worker identities, and the external target's own immutable version or
    transaction identity when available.
 3. Load the history for this `effect_id` through MCP `get_sink_effect_history`. It reports safe effect, member, and attempt
-   records without exposing raw target, plan, or evidence JSON. MCP as the only
-   way is the state of 0.8.21 and falls short of the promise that the web
-   interface shows this history too.
+   records without exposing raw target, plan, or evidence JSON. The web
+   interface must show this history too. Its current diagnostic shows the
+   attempts and member counts. Use MCP for individual member records.
 4. Check the durable state, lease owner/generation/expiry, predecessor ID, and
    ordered attempts. A commit attempt left at `intent` after process loss is
    converted to `response_lost` only under **leader-token authority**.
@@ -114,7 +116,7 @@ is not written again.
 | `IN_FLIGHT`, lease expired | Resume through the coordinator. Only the run's leader may take over the lease (ADR-030 D2). Takeover checks expiry on the Landscape database clock and increments the generation. |
 | A commit returned and its result is durable | Resume normally. The coordinator reuses the returned result and finalizes without another commit. |
 | Commit outcome is `response_lost` | Reconcile the exact stored plan. Continue only from the closed result below. |
-| Reconcile says `NOT_APPLIED` | The coordinator may make the one planned commit and finalize its exact result. |
+| Reconcile says `NOT_APPLIED` | The coordinator may make the one planned commit when the history permits it. Absence alone cannot settle an earlier contradiction. |
 | Reconcile says `APPLIED_WITH_EXACT_DESCRIPTOR` | Finalize from the exact descriptor; do not commit again. |
 | Reconcile gave no verdict (`response_lost`) | Restore access to the target and resume. The coordinator asks again. |
 | Reconcile says `UNKNOWN` | Keep the uncertain write and its successors blocked. Do not commit or manually finalize. [Check the target](#finish-the-work-after-unknown). |
@@ -133,19 +135,28 @@ lease to expire. Let it wait.
 
 ### Finish the work after `UNKNOWN`
 
-1. Check the reported rows at each named target. Row numbers count from
-   one in ingestion order across sources. Use the effect ID to match them
-   to the audit trail. A completed member can still belong to an open group.
-   For more than 64 separate row ranges the report identifies the full set
-   in `get_sink_effect_history`. Select members with `member_state` equal to
-   `in_flight` for a row-by-row write. For a whole write take every member
-   except those with `prepared_disposition` equal to `diverted`. Add one to
-   `ingest_sequence` to get the displayed row number.
-2. Preserve the target's own evidence. A missing record after a contradiction
-   cannot on its own prove that the original write never happened.
-3. When evidence becomes available, a resume of the same run checks it.
-   Confirmed rows stay written once. If the evidence is still inconclusive,
-   keep the write open for review.
+1. Check the uncertain rows at each named target. Preserve the target's
+   evidence. Rows listed as waiting have a different status. They still
+   need their turn at that output. Independent writes may already be complete.
+2. If the target can prove the write, resume the same run with
+   `elspeth resume <run_id> --settings <settings.yaml> --execute`. A resume
+   checks again without repeating confirmed writes. For Dataverse, follow
+   the [record check](#dataverse) below.
+3. Without proof, resuming cannot finish this write. This also applies when
+   the contradiction came before the first attempt to write. Restoring the
+   earlier append file alone cannot prove the new rows arrived.
+4. For a separate repair run, include only the rows you verified are missing.
+   Exclude rows already present and outputs that already received them.
+   Keep the original run and its evidence. Use a separate destination or
+   append safely so the repair preserves completed rows. Account separately
+   for waiting rows in their original order. If you cannot tell whether a
+   row arrived, leave it out until its owner can resolve it.
+
+Row numbers count from one across sources in ingestion order. For more than
+64 separate ranges, give the reference to the operator. It is the effect ID
+for `get_sink_effect_history`. Match `uncertain_member_ordinals` to each
+member's `ordinal` and add one to `ingest_sequence`. A lookup that received
+no answer alone does not put a member on this list.
 
 ## Target-specific checks
 
@@ -161,12 +172,15 @@ about to replace is the exception described under "Mental model".
 Before you resume a run whose output is on a network share, check that the
 share is mounted: a run that was cut after its write and is resumed while the
 folder exists but the share is not mounted finds neither the output nor its
-staged file, records `UNKNOWN` and stays blocked.
+staged file and records `UNKNOWN`. Remount the share and resume. If the
+file was swapped in and proves the planned write, the run finishes that
+write without replacing the file again. Otherwise follow the
+[recovery steps](#finish-the-work-after-unknown).
 
 Leave **staging cleanup** to the adapter. In the target directory it removes
 up to 16 matching temporary `.building` files at least an hour old per sweep.
-These fixed limits are the state of 0.8.21 and fall short of the promised
-configured age, byte and count budgets.
+Cleanup must respect configured age, byte and count budgets. The current
+sweep uses the fixed limits above.
 
 ### Object stores
 
@@ -193,7 +207,7 @@ the database schema-owner role before deployment. The runtime role remains
 DML-only and must not create or alter the ledger. The data mutation and ledger
 claim must share the target transaction. Missing ledger DDL, insufficient
 permissions, or a transaction boundary that cannot prove the effect ID is a
-preflight failure; it is not a reason to fall back to legacy writes.
+preflight failure.
 
 A ledger that is missing next to an existing target table is `UNKNOWN`: the
 record of the write is gone. If the target table is missing too, the
@@ -211,10 +225,11 @@ This adapter reconciles durable member sub-effects. Recovery is per member;
 one uncertain member must not cause already proven members to be submitted
 again.
 
-`elspeth resume` finishes a run that writes to Dataverse. A row with a recorded
+`elspeth resume` can finish a run that writes to Dataverse. A row with a recorded
 result is not sent again. A row without one is looked up first: an exact record
 means it was stored, and no record means it is sent, also when Dataverse
-refused it before. For a record that differs from the row, the record of the
+refused it before, unless a lookup already returned `UNKNOWN`. Before such
+a contradiction, for a record that differs from the row, the record of the
 earlier writes decides:
 
 | What the audit trail holds for this row's writes | A differing record |
@@ -243,9 +258,11 @@ refuses changed settings. Two records for one key, and after a write that may
 have arrived a differing record or such an answer, are recorded as `UNKNOWN` and
 kept.
 
-After `UNKNOWN`, check the record in Dataverse for duplicate keys or
-another user's changes. A single record with the planned values lets the
-coordinator finish the row without sending another update.
+After `UNKNOWN`, verify the changes with the record owner and leave exactly
+one record with the planned key and values. With the owner's agreement,
+enter the mapped values in Dataverse by hand if necessary. Removing both
+matches or leaving one different record cannot finish this write. Resume
+the same run. An exact match finishes the row without another update.
 
 A row whose alternate key is missing, empty or not text, that lacks a mapped
 field, or whose lookup value is not a record reference is refused before any

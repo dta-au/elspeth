@@ -16,6 +16,7 @@ These tests drive the real coordinator and verify:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -36,6 +37,7 @@ from elspeth.testing import make_token_info
 class _RecorderFactoryFake:
     execution: object
     data_flow: object
+    query: object
 
 
 @dataclass(frozen=True)
@@ -55,16 +57,25 @@ class _OpenWrites:
     """The writes that a cut left open, oldest first; each is the ids of its rows. A run that was not cut has none."""
 
     writes: tuple[tuple[str, ...], ...] = ()
+    owners: tuple[str, ...] = ()
 
     def get_open_pipeline_effects(self, run_id: str) -> tuple[SimpleNamespace, ...]:
-        return tuple(SimpleNamespace(effect_id=str(index)) for index in range(len(self.writes)))
+        return tuple(SimpleNamespace(effect_id=str(index), sink_node_id=owner) for index, owner in enumerate(self.owners))
 
     def get_members(self, effect_id: str) -> tuple[SimpleNamespace, ...]:
         return tuple(SimpleNamespace(token_id=token_id) for token_id in self.writes[int(effect_id)])
 
 
-def _recorder_factory_fake(open_writes: tuple[tuple[str, ...], ...] = ()) -> _RecorderFactoryFake:
-    return _RecorderFactoryFake(execution=SimpleNamespace(sink_effects=_OpenWrites(open_writes)), data_flow=object())
+def _recorder_factory_fake(open_writes: tuple[tuple[str, ...], ...] = (), *, owners: tuple[str, ...] = ()) -> _RecorderFactoryFake:
+    owners = owners or ("node-1",) * len(open_writes)
+    assert len(owners) == len(open_writes)
+    return _RecorderFactoryFake(
+        execution=SimpleNamespace(sink_effects=_OpenWrites(open_writes, owners)),
+        data_flow=object(),
+        query=SimpleNamespace(
+            get_rows_by_ids=lambda ids: [SimpleNamespace(row_id=key, ingest_sequence=i, run_id="test-run") for i, key in enumerate(ids)]
+        ),
+    )
 
 
 # =============================================================================
@@ -579,7 +590,7 @@ def test_one_report_keeps_both_open_writes_pending_and_drains_the_independent_ou
         executor.return_value.write.side_effect = [SinkEffectUnknownError((write,)) for write in writes] + [(None, DiversionCounts())]
         with pytest.raises(SinkEffectUnknownError) as caught:
             coordinator.write_pending_to_sinks(
-                factory=_recorder_factory_fake((("first",), ("second",))),
+                factory=_recorder_factory_fake((("first",), ("second",)), owners=("node-first", "node-second")),
                 run_id="test-run",
                 config=config,
                 ctx=SimpleNamespace(shutdown_event=None),
@@ -593,7 +604,94 @@ def test_one_report_keeps_both_open_writes_pending_and_drains_the_independent_ou
         assert [call.kwargs["sink_name"] for call in executor.return_value.write.call_args_list] == ["first", "second", "third"]
     assert caught.value.writes == writes
     assert str(caught.value).count("person must check") == 1
+    assert "Waiting for output 'first' (1 row)" in str(caught.value)
     assert [token.token_id for pairs in pending.values() for token, _ in pairs] == ["first", "later", "second"]
+
+
+@pytest.mark.parametrize("primary_first", [True, False])
+def test_resuming_a_primary_can_divert_to_a_fallback_that_already_has_an_open_write(primary_first: bool) -> None:
+    from elspeth.contracts.sink_effects import UncertainWrite
+    from elspeth.engine.executors.sink import DiversionCounts
+    from elspeth.engine.executors.sink_effects import SinkEffectUnknownError, SinkOutputHeldError
+
+    open_writes = [("primary", "new-diversion"), ("aux", "old-diversion")]
+    if not primary_first:
+        open_writes.reverse()
+    factory = _recorder_factory_fake(tuple((key,) for _, key in open_writes), owners=tuple(name for name, _ in open_writes))
+    pending = {"primary": [(make_token_info(token_id=k), _completed_pending()) for k in ("new-diversion", "old-diversion", "later")]}
+    config = _PipelineConfigFake(
+        sinks={"primary": _SinkFake("aux"), "aux": _SinkFake("discard")}, sink_effect_modes={"primary": "write", "aux": "write"}
+    )
+    coordinator = SinkFlushCoordinator(span_factory=SpanFactory(), checkpoints=object())
+    calls = []
+    with patch("elspeth.engine.executors.sink.SinkExecutor", autospec=True) as executor:
+
+        def publish(*, tokens, **kwargs):
+            (token,) = tokens
+            calls.append(token.token_id)
+            if token.token_id == "old-diversion":
+                raise SinkEffectUnknownError((UncertainWrite("ref", "aux", "file:///aux.csv", "row 2"),))
+            if token.token_id == "new-diversion":
+                assert "aux" in executor.call_args.kwargs["blocked_outputs"]
+                raise SinkOutputHeldError("aux", [token.token_id])
+            return None, DiversionCounts()
+
+        executor.return_value.write.side_effect = publish
+        with pytest.raises(SinkEffectUnknownError) as caught:
+            coordinator.write_pending_to_sinks(
+                factory=factory,
+                run_id="test-run",
+                config=config,
+                ctx=SimpleNamespace(shutdown_event=None),
+                counters=ExecutionCounters(),
+                pending_tokens=pending,
+                sink_id_map={"primary": "primary", "aux": "aux"},
+                edge_map={("primary", "__failsink__"): "link"},
+                sink_step=5,
+                declared_input_proof={},
+            )
+    assert calls == ["old-diversion", "new-diversion", "later"]
+    assert "Waiting for output 'aux' (1 row): row 1" in str(caught.value)
+    assert "aux.csv', row 2" in str(caught.value)
+    assert {token.token_id for token, _ in pending["primary"]} == {"new-diversion", "old-diversion"}
+
+
+def test_stop_signalled_during_a_held_flush_keeps_the_rows_and_the_stop() -> None:
+    from elspeth.contracts.sink_effects import UncertainWrite
+    from elspeth.engine.executors.sink import DiversionCounts
+    from elspeth.engine.executors.sink_effects import SinkEffectUnknownError, output_notes
+
+    stop = Event()
+    prevented = WorkPrevented()
+    pending = {n: [(make_token_info(token_id=n), _completed_pending())] for n in ("first", "other")}
+    config = _PipelineConfigFake(sinks={n: _SinkFake() for n in pending}, sink_effect_modes=dict.fromkeys(pending, "write"))
+    coordinator = SinkFlushCoordinator(span_factory=SpanFactory(), checkpoints=object())
+
+    def publish(*, sink_name, **kwargs):
+        if sink_name == "first":
+            raise SinkEffectUnknownError((UncertainWrite("ref", "first", "file:///private/x.csv", "row 1"),))
+        stop.set()
+        return None, DiversionCounts()
+
+    with patch("elspeth.engine.executors.sink.SinkExecutor", autospec=True) as executor:
+        executor.return_value.write.side_effect = publish
+        with pytest.raises(GracefulShutdownError) as caught:
+            coordinator.write_pending_to_sinks(
+                factory=_recorder_factory_fake(),
+                run_id="test-run",
+                config=config,
+                ctx=SimpleNamespace(shutdown_event=stop),
+                counters=ExecutionCounters(rows_processed=2),
+                pending_tokens=pending,
+                sink_id_map={n: f"node-{n}" for n in pending},
+                edge_map={},
+                sink_step=5,
+                declared_input_proof={},
+                work_prevented=prevented,
+            )
+    assert prevented.recorded and caught.value.rows_processed == 2
+    assert pending["first"] and not pending["other"]
+    assert "x.csv" in output_notes(caught.value) and "row 1" in output_notes(caught.value)
 
 
 def test_a_stop_between_two_writes_counts_the_rows_that_the_first_one_discarded() -> None:

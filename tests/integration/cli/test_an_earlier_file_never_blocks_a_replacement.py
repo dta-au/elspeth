@@ -361,6 +361,7 @@ def test_a_rejected_row_that_the_output_refused_does_not_make_the_write_a_later_
     resumed = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
 
     assert "reconciliation is UNKNOWN" not in resumed.output
+    assert "It is uncertain whether" not in resumed.output
     held = _names(target, "csv")
     assert held == ["1", "2"]
     assert_delivered_rows_are_in_the_files_once(

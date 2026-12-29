@@ -294,6 +294,29 @@ def test_a_target_that_changes_after_every_look_is_looked_at_twice_and_then_refu
 _EARLIER_ROWS = {"refused": "caf\u00e9", "written": "ann"}
 
 
+def test_a_contradiction_only_calls_for_reinspection_of_its_own_plan(
+    setup: RecorderSetup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = _csv(tmp_path, "write")
+    request = _request(setup, output.sink.name, output.row, replacing_target=True)
+    with pytest.raises(SinkEffectInjectedFault):
+        _execute(setup, output, request, cut=SinkEffectExecutionSeam.AFTER_PLAN_CAS)
+    (prior,) = setup.execution.sink_effects.get_open_pipeline_effects(setup.run_id)
+    output.contradict()
+    checked = []
+    inspect = output.sink.effect_needs_new_plan
+
+    def only_old_plan(plan, *, commit_started):
+        checked.append(plan.plan_hash)
+        return inspect(plan, commit_started=commit_started)
+
+    monkeypatch.setattr(output.sink, "effect_needs_new_plan", only_old_plan)
+    finished = _execute(setup, output, request).effect
+    assert finished.plan_hash != prior.plan_hash
+    assert checked == [prior.plan_hash]
+    assert output.writes() == 1
+
+
 def _cut_behind(setup: RecorderSetup, output: _Output, earlier: tuple[str, ...]) -> SinkEffectExecutionRequest:
     """Finalize one effect for each of ``earlier``, then plan the write of ``bob`` and cut the run there."""
     before = None
@@ -370,7 +393,7 @@ def test_a_write_behind_a_written_one_is_never_planned_again(
     target.unlink()
     if found is not None:
         target.write_text(found, encoding="utf-8")
-    refusal: tuple[type[Exception], str] = (SinkEffectUnknownError, "reconciliation is UNKNOWN")
+    refusal: tuple[type[Exception], str] = (SinkEffectUnknownError, "It is uncertain whether")
     if asked == "repository":
         monkeypatch.setattr(SinkEffectCoordinator, "_needs_new_plan", lambda *_args: True)
         refusal = (LandscapeRecordError, "only the first pipeline write of a chain")
@@ -435,14 +458,14 @@ payload_store:
         run_id = _die(root, settings, SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
         assert rows() == written
         ledger.drop(target)
-        assert "reconciliation is UNKNOWN" in resume()
+        assert "It is uncertain whether" in resume()
         assert _attempts(root)[-1] == ("reconcile", "returned")
         ledger.create(target)
 
         again = resume()
 
         assert rows() == written
-        assert "reconciliation is UNKNOWN" in again
+        assert "It is uncertain whether" in again
         assert "deals" in again and "_elspeth_effects" in again and "rows 1-2" in again
         with target.connect() as conn:
             assert conn.execute(select(func.count()).select_from(ledger)).scalar_one() == 0

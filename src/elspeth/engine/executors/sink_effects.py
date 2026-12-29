@@ -92,6 +92,7 @@ from elspeth.core.landscape.execution.sink_effect_lifecycle import error_answers
 from elspeth.core.landscape.execution.sink_effects import SinkEffectRepository
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.sink_effect_diagnostics import (
+    OutputRowRanges,
     reconcile_request_hash,
     reconcile_verdict,
     uncertain_write,
@@ -172,11 +173,42 @@ class SinkEffectInjectedFault(RuntimeError):
 class SinkEffectUnknownError(RuntimeError):
     """Raised when reconciliation cannot prove whether publication happened."""
 
-    def __init__(self, writes: Sequence[UncertainWrite]) -> None:
+    def __init__(self, writes: Sequence[UncertainWrite], *, finished: bool = False, waiting: str = "") -> None:
         self.writes = tuple(writes)
         self.effect_id = self.writes[0].effect_id
-        self.web_message = uncertainty_message(self.writes, web=True)
-        super().__init__(uncertainty_message(self.writes, web=False))
+        self.web_message = uncertainty_message(self.writes, web=True, finished=finished, waiting=waiting)
+        super().__init__(uncertainty_message(self.writes, web=False, finished=finished, waiting=waiting))
+
+
+class _OutputNote(str):
+    """Only this Web-safe note may cross the boundary to a client."""
+
+
+def note_uncertain_outputs(error: BaseException, writes: Sequence[UncertainWrite], waiting: str = "") -> None:
+    error.add_note(_OutputNote(uncertainty_message(writes, web=True, waiting=waiting)))
+
+
+def output_notes(error: BaseException) -> str:
+    """Include notes on a translated stop, without relaying arbitrary exception text."""
+    notes: list[str] = []
+    seen: set[int] = set()
+    current: BaseException | None = error
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        match current:
+            case BaseException(__notes__=attached):
+                notes.extend(note for note in attached if isinstance(note, _OutputNote))
+        current = current.__cause__
+    return " ".join(notes)
+
+
+class SinkOutputHeldError(RuntimeError):
+    """These rows need an output whose earlier write is still open."""
+
+    def __init__(self, output: str, tokens: Sequence[str]) -> None:
+        self.output = output
+        self.tokens = tuple(tokens)
+        super().__init__(output)
 
 
 class SinkEffectPredecessorPending(RuntimeError):
@@ -849,11 +881,11 @@ class SinkEffectCoordinator:
             raise LandscapeRecordError("sink effect reopened a plan without authority to replan")
         return result
 
-    def _unknown_write(self, plan: SinkEffectPlan, request: SinkEffectExecutionRequest, *, whole: bool) -> SinkEffectUnknownError:
+    def _unknown_write(self, plan: SinkEffectPlan, request: SinkEffectExecutionRequest) -> SinkEffectUnknownError:
         name = request.finalization_members[0].sink_name if request.finalization_members else "audit export"
         if name is None:
             name = request.reservation.sink_node_id
-        write = uncertain_write(plan, name, self._effects.get_members(plan.effect_id), whole=whole)
+        write = uncertain_write(plan, name, self._effects.get_members(plan.effect_id))
         return SinkEffectUnknownError((write,))
 
     def _plan_and_execute(
@@ -931,15 +963,28 @@ class SinkEffectCoordinator:
             coordination_token=coordination_token,
         )
         if self._is_member_effect_adapter(sink, request.effect_input):
-            return self._execute_member_effects(
-                plan,
-                request,
-                cast("_MemberSinkEffectAdapter", sink),
-                ctx,
-                lease,
-                heartbeat,
-                coordination_token=coordination_token,
-            )
+            uncertain = OutputRowRanges()
+            try:
+                return self._execute_member_effects(
+                    plan,
+                    request,
+                    cast("_MemberSinkEffectAdapter", sink),
+                    ctx,
+                    lease,
+                    heartbeat,
+                    uncertain=uncertain,
+                    coordination_token=coordination_token,
+                )
+            except SinkEffectUnknownError:
+                raise
+            except BaseException as exc:
+                # A later member can lose its connection or its lease. Preserve
+                # the earlier answers without reading the store under a lost lease.
+                if uncertain:
+                    name = request.finalization_members[0].sink_name or request.reservation.sink_node_id
+                    write = UncertainWrite(plan.effect_id, name, plan.target, uncertain.describe(whole=False))
+                    note_uncertain_outputs(exc, (write,))
+                raise
         returned_commit = self._returned_attempt(
             self._effects.get_attempts(effect.effect_id),
             action=SinkEffectAttemptAction.COMMIT,
@@ -970,7 +1015,7 @@ class SinkEffectCoordinator:
         )
         if reconciliation.kind is SinkEffectReconcileKind.UNKNOWN:
             if not may_replan or not self._needs_new_plan(effect, plan, request, sink):
-                raise self._unknown_write(plan, request, whole=True)
+                raise self._unknown_write(plan, request)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
             self._effects.reopen_plan(effect.effect_id, lease=lease, coordination_token=coordination_token)
             return None
@@ -1083,12 +1128,12 @@ class SinkEffectCoordinator:
         lease: SinkEffectLease,
         heartbeat: _SinkEffectLeaseHeartbeat,
         *,
+        uncertain: OutputRowRanges,
         coordination_token: CoordinationToken,
     ) -> SinkEffectFinalizationResult:
         if type(request.effect_input) is not SinkEffectPipelineMembersInput:  # pragma: no cover - guarded by caller
             raise TypeError("member effect execution requires pipeline members")
         effect_input = request.effect_input
-        uncertain = False
         last_exact: tuple[SinkEffectCommitResult | SinkEffectReconcileResult, SinkEffectAttempt] | None = None
         # Each ordinal is visited once under this lease. Work done for one
         # member cannot change the recovery history of a later member.
@@ -1160,7 +1205,7 @@ class SinkEffectCoordinator:
                 # The current record could have been deleted. Only the
                 # delivery status can prove absence after a contradiction.
                 if had_unknown and check is _MemberCheck.CURRENT_RECORD and reconciliation.kind is SinkEffectReconcileKind.NOT_APPLIED:
-                    uncertain = True
+                    uncertain.add(durable.ingest_sequence)
                     continue
             else:
                 reconciliation, reconcile_attempt = returned_reconcile
@@ -1171,7 +1216,7 @@ class SinkEffectCoordinator:
                 coordination_token=coordination_token,
             )
             if reconciliation.kind is SinkEffectReconcileKind.UNKNOWN:
-                uncertain = True
+                uncertain.add(durable.ingest_sequence)
                 continue
             if reconciliation.kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR:
                 last_exact = (reconciliation, reconcile_attempt)
@@ -1193,7 +1238,8 @@ class SinkEffectCoordinator:
             last_exact = (commit_result, commit_attempt)
 
         if uncertain:
-            raise self._unknown_write(plan, request, whole=False)
+            name = request.finalization_members[0].sink_name or request.reservation.sink_node_id
+            raise SinkEffectUnknownError((UncertainWrite(plan.effect_id, name, plan.target, uncertain.describe(whole=False)),))
         if any(
             record.member_state is not SinkEffectState.FINALIZED and record.prepared_disposition != "diverted"
             for record in self._effects.get_members(plan.effect_id)
@@ -2030,7 +2076,7 @@ class SinkEffectCoordinator:
         # In particular an empty, recreated database ledger cannot prove
         # that a write never happened. Keep the answer, but do not commit.
         if had_unknown and result.kind is SinkEffectReconcileKind.NOT_APPLIED and not self._needs_new_plan(effect, plan, request, sink):
-            raise self._unknown_write(plan, request, whole=True)
+            raise self._unknown_write(plan, request)
         return result, attempt.attempt_id
 
     def _commit(

@@ -2,19 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from bisect import bisect_right
+from collections.abc import Generator, Iterable
+from itertools import chain
 from types import MappingProxyType
 
-from sqlalchemy import select
+from sqlalchemy import and_, select
+from sqlalchemy.engine import Connection
 
 from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord
-from elspeth.contracts.export_records import (
-    SinkEffectAttemptExportRecord,
-    SinkEffectExportRecord,
-    SinkEffectMemberExportRecord,
-)
-from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.sink_effects import (
     SinkEffectAttemptAction,
@@ -22,10 +18,12 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectReconcileKind,
     SinkEffectReconcileResult,
+    SinkEffectRecoveryHistory,
     SinkEffectState,
     UncertainWrite,
 )
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.sink_effect_attempt_results import decode_sink_effect_returned_result
 from elspeth.core.landscape.execution.sink_effect_chain import decode_sink_effect_plan
 from elspeth.core.landscape.export_mappers import (
@@ -35,21 +33,6 @@ from elspeth.core.landscape.export_mappers import (
 )
 from elspeth.core.landscape.model_loaders import SinkEffectAttemptLoader, SinkEffectLoader, SinkEffectMemberLoader
 from elspeth.core.landscape.schema import sink_effect_attempts_table, sink_effect_members_table, sink_effects_table
-
-
-@dataclass(frozen=True, slots=True)
-class SinkEffectRecoveryHistory:
-    """Complete safe history for one effect and its external calls."""
-
-    effect: SinkEffectExportRecord
-    members: tuple[SinkEffectMemberExportRecord, ...]
-    attempts: tuple[SinkEffectAttemptExportRecord, ...]
-    member_progress: Mapping[str, int]
-    response_lost_attempts: int
-    operator_guidance: str
-
-    def __post_init__(self) -> None:
-        freeze_fields(self, "member_progress")
 
 
 def load_sink_effect_recovery_history(db: LandscapeDB, effect_id: str) -> SinkEffectRecoveryHistory | None:
@@ -80,10 +63,24 @@ def load_sink_effect_recovery_history(db: LandscapeDB, effect_id: str) -> SinkEf
         member_progress[state] += 1
     response_lost_attempts = sum(attempt.state.value == "response_lost" for attempt in attempts)
 
-    if effect.state is SinkEffectState.IN_FLIGHT and any(reconcile_verdict(a) is SinkEffectReconcileKind.UNKNOWN for a in attempts):
+    uncertain_ordinals: tuple[int, ...] = ()
+    if effect.state is SinkEffectState.IN_FLIGHT:
+        plan_hash = reconcile_request_hash(decode_sink_effect_plan(effect.plan_json))
+        contradictions = {
+            a.member_ordinal
+            for a in attempts
+            if (a.member_ordinal is not None or a.request_hash == plan_hash) and reconcile_verdict(a) is SinkEffectReconcileKind.UNKNOWN
+        }
+        uncertain_ordinals = tuple(
+            m.ordinal
+            for m in members
+            if m.prepared_disposition != "diverted"
+            and (None in contradictions or (m.member_state is SinkEffectState.IN_FLIGHT and m.ordinal in contradictions))
+        )
+    if uncertain_ordinals:
         guidance = (
             "Do not retry publication speculatively. A person must check the uncertain rows at the target. "
-            "A resume checks the target again and keeps confirmed writes."
+            "A resume checks the target again and keeps confirmed writes. Without proof, resuming cannot finish this write."
         )
     elif response_lost_attempts or effect.state.value == "in_flight":
         guidance = (
@@ -97,6 +94,7 @@ def load_sink_effect_recovery_history(db: LandscapeDB, effect_id: str) -> SinkEf
     return SinkEffectRecoveryHistory(
         effect=sink_effect_to_export_record(effect),
         members=tuple(sink_effect_member_to_export_record(member) for member in members),
+        uncertain_member_ordinals=uncertain_ordinals,
         attempts=tuple(
             sink_effect_attempt_to_export_record(effect.run_id, attempt, attempt_index=index) for index, attempt in enumerate(attempts)
         ),
@@ -119,48 +117,114 @@ def reconcile_request_hash(plan: SinkEffectPlan) -> str:
     return stable_hash({"effect_id": plan.effect_id, "plan_hash": plan.plan_hash, "schema": "sink-effect-reconcile-request-v1"})
 
 
-def uncertain_write(plan: SinkEffectPlan, name: str, members: Iterable[SinkEffectMemberRecord], *, whole: bool) -> UncertainWrite:
-    sequences = (
-        member.ingest_sequence
-        for member in members
-        if member.prepared_disposition != "diverted" and (whole or member.member_state is SinkEffectState.IN_FLIGHT)
-    )
+def uncertain_write(plan: SinkEffectPlan, name: str, members: Iterable[SinkEffectMemberRecord]) -> UncertainWrite:
+    """Describe a write whose target can only confirm the entire batch."""
+    sequences = (member.ingest_sequence for member in members if member.prepared_disposition != "diverted")
     target = plan.target
     if target.startswith("database-target:sha256:"):
         # A database reference identifies the connection by digest. The
         # plan also names the two tables the operator needs to check.
         target = f"{plan.safe_evidence['target_table']} (ledger {plan.safe_evidence['ledger_table']}, {target})"
-    return UncertainWrite(plan.effect_id, name, target, _uncertain_rows(sequences, whole=whole))
+    return UncertainWrite(plan.effect_id, name, target, _uncertain_rows(sequences, whole=True))
+
+
+class OutputRowRanges:
+    """Collect the display ranges during a pass. The audit trail retains the complete membership."""
+
+    def __init__(self) -> None:
+        self._ranges: list[tuple[int, int]] = []
+        self._overflow = False
+        self.count = 0
+
+    def __bool__(self) -> bool:
+        return bool(self._ranges)
+
+    def add(self, sequence: int) -> None:
+        self.count += 1
+        ranges = self._ranges
+        number = sequence + 1
+        if self._overflow:
+            return
+        # Groups and primary outputs can arrive out of ingestion order.
+        index = bisect_right(ranges, number, key=lambda pair: pair[0])
+        if index and number <= ranges[index - 1][1]:
+            return
+        right = index < len(ranges) and number + 1 == ranges[index][0]
+        if index and number == ranges[index - 1][1] + 1:
+            end = ranges.pop(index)[1] if right else number
+            ranges[index - 1] = (ranges[index - 1][0], end)
+        elif right:
+            ranges[index] = (number, ranges[index][1])
+        elif len(ranges) == 64:
+            self._overflow = True
+        else:
+            ranges.insert(index, (number, number))
+
+    def describe(self, *, whole: bool) -> str:
+        ranges = self._ranges
+        if not ranges:
+            return "audit export"
+        if self._overflow:
+            subject = "whole write" if whole else "individual rows"
+            return f"starting at row {ranges[0][0]} ({subject}, more than 64 ranges)"
+        label = "row" if len(ranges) == 1 and ranges[0][0] == ranges[0][1] else "rows"
+        return label + " " + ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
 
 
 def _uncertain_rows(sequences: Iterable[int], *, whole: bool) -> str:
-    """Number rows from one across sources. Keep even a sparse report bounded.
-
-    The effect's durable members are the complete list, including the identities
-    of individual children of a split row.
-    """
-    ranges: list[tuple[int, int]] = []
+    rows = OutputRowRanges()
     for sequence in sequences:
-        number = sequence + 1
-        if ranges and number == ranges[-1][1]:
-            continue
-        if ranges and number == ranges[-1][1] + 1:
-            ranges[-1] = (ranges[-1][0], number)
-        elif len(ranges) == 64:
-            which = "all non-diverted" if whole else "all in-flight"
-            return f"{which} rows in get_sink_effect_history for this effect (starting at row {ranges[0][0]})"
-        else:
-            ranges.append((number, number))
-    if not ranges:
-        return "audit export"
-    label = "row" if len(ranges) == 1 and ranges[0][0] == ranges[0][1] else "rows"
-    return label + " " + ", ".join(str(a) if a == b else f"{a}-{b}" for a, b in ranges)
+        rows.add(sequence)
+    return rows.describe(whole=whole)
 
 
-def uncertainty_message(writes: Iterable[UncertainWrite], *, web: bool) -> str:
-    return "Output reconciliation is UNKNOWN. A person must check these writes at the target. " + " ".join(
-        write.describe(web=web) for write in writes
+def uncertainty_message(writes: Iterable[UncertainWrite], *, web: bool, finished: bool = False, waiting: str = "") -> str:
+    writes = tuple(writes)
+    parts = ["It is uncertain whether these rows were written."]
+    parts.extend(write.describe(web=web) for write in writes)
+    parts.append("A person must check these rows at the target.")
+    if finished:
+        parts.append("Independent writes finished. Later writes to the same output wait.")
+    if waiting:
+        parts.append(waiting)
+    parts.append("A resume checks again without repeating confirmed writes.")
+    if any(write.target.startswith("dataverse:") for write in writes):
+        parts.append("In Dataverse, verify the changes with the record owner and leave exactly one record with the planned key and values.")
+    parts.append(
+        "Without proof, resuming cannot finish this write. For a separate repair run, include only the rows you verified are missing."
     )
+    return " ".join(parts)
+
+
+def _output_name(node_id: str) -> str:
+    # DAG builder's sink_<configured name>_<12 hex digits>. Names can contain underscores.
+    prefix, _, rest = node_id.partition("_")
+    name, _, digest = rest.rpartition("_")
+    if prefix != "sink" or not name or len(digest) != 12 or any(c not in "0123456789abcdef" for c in digest):
+        raise LandscapeRecordError("Invalid pipeline output identity")
+    return name
+
+
+def _contradicted_members(conn: Connection, effect_id: str) -> Generator[int]:
+    """Only an actual returned contradiction counts. Stream in row order, even after repeated checks."""
+    attempts = sink_effect_attempts_table.c
+    members = sink_effect_members_table.c
+    query = (
+        select(sink_effect_attempts_table, members.ingest_sequence)
+        .join(sink_effect_members_table, and_(attempts.effect_id == members.effect_id, attempts.member_ordinal == members.ordinal))
+        .where(
+            attempts.effect_id == effect_id,
+            attempts.action == SinkEffectAttemptAction.RECONCILE.value,
+            attempts.state == SinkEffectAttemptState.RETURNED.value,
+            members.member_state == SinkEffectState.IN_FLIGHT.value,
+            members.prepared_disposition.is_distinct_from("diverted"),
+        )
+        .order_by(members.ordinal)
+    )
+    with conn.execute(query.execution_options(yield_per=64)) as result:
+        for row in result:
+            if reconcile_verdict(SinkEffectAttemptLoader().load(row)) is SinkEffectReconcileKind.UNKNOWN:
+                yield row.ingest_sequence
 
 
 def recover_uncertain_writes(db: LandscapeDB, effects: Iterable[SinkEffect]) -> str | None:
@@ -177,31 +241,34 @@ def recover_uncertain_writes(db: LandscapeDB, effects: Iterable[SinkEffect]) -> 
             if effect.state is not SinkEffectState.IN_FLIGHT:
                 continue
             plan = decode_sink_effect_plan(effect.plan_json)
-            still_open = select(members.ordinal).where(
-                members.effect_id == effect.effect_id, members.member_state == SinkEffectState.IN_FLIGHT.value
-            )
             query = select(sink_effect_attempts_table).where(
                 attempts.effect_id == effect.effect_id,
                 attempts.action == SinkEffectAttemptAction.RECONCILE.value,
                 attempts.state == SinkEffectAttemptState.RETURNED.value,
-                (attempts.request_hash == reconcile_request_hash(plan)) | attempts.member_ordinal.in_(still_open),
+                attempts.request_hash == reconcile_request_hash(plan),
+                attempts.member_ordinal.is_(None),
             )
             with conn.execute(query.execution_options(yield_per=64)) as result:
-                for row in result:
-                    if reconcile_verdict(SinkEffectAttemptLoader().load(row)) is SinkEffectReconcileKind.UNKNOWN:
-                        whole = row.member_ordinal is None
-                        break
-                else:
-                    continue
+                whole = any(reconcile_verdict(SinkEffectAttemptLoader().load(row)) is SinkEffectReconcileKind.UNKNOWN for row in result)
+            if not whole:
+                sequences = _contradicted_members(conn, effect.effect_id)
+                try:
+                    first = next(sequences, None)
+                    if first is not None:
+                        summary = _uncertain_rows(chain((first,), sequences), whole=False)
+                        writes.append(UncertainWrite(plan.effect_id, _output_name(effect.sink_node_id), plan.target, summary))
+                finally:
+                    sequences.close()
+                continue
             rows = select(sink_effect_members_table).where(members.effect_id == effect.effect_id).order_by(members.ordinal)
             with conn.execute(rows.execution_options(yield_per=64)) as result:
                 records = (SinkEffectMemberLoader().load(row) for row in result)
-                writes.append(uncertain_write(plan, effect.sink_node_id, records, whole=whole))
+                writes.append(uncertain_write(plan, _output_name(effect.sink_node_id), records))
     return uncertainty_message(writes, web=True) if writes else None
 
 
 __all__ = [
-    "SinkEffectRecoveryHistory",
+    "OutputRowRanges",
     "UncertainWrite",
     "load_sink_effect_recovery_history",
     "reconcile_request_hash",
