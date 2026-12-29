@@ -155,9 +155,10 @@ reset or downgrade.
 
 ### 0.8.22
 
-Sessions epoch 86 records which pipeline version is current. Finish work
-and export pipelines with the old application. Preserve that installation
-with its databases and files. Provision a fresh Sessions store (epoch 86),
+Sessions epoch 86 records which pipeline version is current and uses
+credential detector version 4. Finish work and export pipelines with the old
+application. Preserve that installation with its databases and files.
+Provision a fresh Sessions store (epoch 86),
 a fresh Landscape database (epoch 57) and an empty payload folder together.
 The new application refuses earlier Sessions stores. There is no migration.
 

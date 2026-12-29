@@ -42,6 +42,7 @@ CredentialLocation = Literal["root", "mapping_key", "mapping_value", "sequence_i
 CredentialScanBound = Literal["depth", "nodes", "width", "string_bytes", "reference_bytes"]
 CredentialMatchWord = Literal["starting", "containing"]
 CredentialTextAuthor = Literal["user", "model"]
+CredentialTextPlace = Literal["message", "file", "tool_call", "stored_history", "content"]
 
 SECRET_FIELD_NAMES: Final[frozenset[str]] = frozenset(
     {
@@ -82,7 +83,6 @@ SECRET_FIELD_SUFFIXES: Final[tuple[str, ...]] = (
     "_connection_string",
 )
 STRUCTURAL_FIELD_EXEMPTIONS: Final[frozenset[str]] = frozenset({"data_key", "alternate_key"})
-_NORMALIZED_SECRET_FIELDS = frozenset(name.replace("_", "").replace("-", "") for name in SECRET_FIELD_NAMES)
 _NORMALIZED_STRUCTURAL_FIELD_EXEMPTIONS = frozenset(name.replace("_", "").replace("-", "") for name in STRUCTURAL_FIELD_EXEMPTIONS)
 _EXACT_ENV_VAR_REF_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 _SECRET_REFERENCE_NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9_]*")
@@ -101,9 +101,11 @@ class CredentialPattern:
     match_word: CredentialMatchWord = "starting"
 
 
-_LEFT_TOKEN_BOUNDARY = r"(?<![A-Za-z0-9_-])"
-_RIGHT_TOKEN_BOUNDARY = r"(?![A-Za-z0-9_-])"
-_RIGHT_BASE64_BOUNDARY = r"(?![A-Za-z0-9+/=])"
+_WRITTEN_BLANK_BOUNDARY = r"(?<=\\[nrt])"
+_LEFT_TOKEN_BOUNDARY = rf"(?:(?<![A-Za-z0-9_-])|{_WRITTEN_BLANK_BOUNDARY})"
+_LEFT_ALNUM_BOUNDARY = rf"(?:(?<![A-Za-z0-9])|{_WRITTEN_BLANK_BOUNDARY})"
+_LEFT_AZURE_AD_BOUNDARY = rf"(?:(?<![A-Za-z0-9_~.-])|{_WRITTEN_BLANK_BOUNDARY})"
+_RIGHT_FIXED_BOUNDARY = r"(?![A-Za-z0-9])"
 _OPENAI_KEY_BODY = r"[A-Za-z0-9_-]{20,}T3BlbkFJ[A-Za-z0-9_-]{20,}"
 _WEB_TOKEN_BODY = r"eyJ[A-Za-z0-9_-]{14,}\.eyJ[A-Za-z0-9_-]{14,}\.[A-Za-z0-9_-]+"
 _SLACK_GROUPS = r"[0-9]+-[0-9]+(?:-[A-Za-z0-9]+)+"
@@ -117,11 +119,12 @@ def _pattern(
     kind: str,
     match_word: CredentialMatchWord = "starting",
     *,
-    base64_boundary: bool = False,
+    fixed_length: bool = False,
+    left_boundary: str = _LEFT_TOKEN_BOUNDARY,
     flags: int = 0,
 ) -> CredentialPattern:
-    right = _RIGHT_BASE64_BOUNDARY if base64_boundary else _RIGHT_TOKEN_BOUNDARY
-    return CredentialPattern(name, re.compile(f"{_LEFT_TOKEN_BOUNDARY}{body}{right}", flags), marker, kind, match_word)
+    right = _RIGHT_FIXED_BOUNDARY if fixed_length else ""
+    return CredentialPattern(name, re.compile(f"{left_boundary}{body}{right}", flags), marker, kind, match_word)
 
 
 # Every free-text entry has a maker-chosen marker plus that maker's character
@@ -133,28 +136,44 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
     _pattern("openai_service_key", rf"sk-service-{_OPENAI_KEY_BODY}", "sk-service-", "OpenAI API key"),
     _pattern("openai_admin_key", rf"sk-admin-{_OPENAI_KEY_BODY}", "sk-admin-", "OpenAI API key"),
     _pattern("openai_key", rf"sk-{_OPENAI_KEY_BODY}", "sk-", "OpenAI API key"),
-    _pattern("anthropic_api_key", r"sk-ant-api03-[A-Za-z0-9_-]{93}AA", "sk-ant-api03-", "Anthropic API key"),
-    _pattern("anthropic_admin_key", r"sk-ant-admin01-[A-Za-z0-9_-]{93}AA", "sk-ant-admin01-", "Anthropic admin key"),
+    _pattern("anthropic_api_key", r"sk-ant-api03-[A-Za-z0-9_-]{93}AA", "sk-ant-api03-", "Anthropic API key", fixed_length=True),
+    _pattern(
+        "anthropic_admin_key",
+        r"sk-ant-admin01-[A-Za-z0-9_-]{93}AA",
+        "sk-ant-admin01-",
+        "Anthropic admin key",
+        fixed_length=True,
+    ),
     _pattern("anthropic_token", r"sk-ant-[A-Za-z0-9]{2,}-[A-Za-z0-9_-]{80,}", "sk-ant-", "Anthropic token"),
     _pattern("openrouter_key", r"sk-or-v1-[A-Za-z0-9]{40,}", "sk-or-v1-", "OpenRouter API key"),
     _pattern("github_server_token", rf"ghs_[0-9]+_{_WEB_TOKEN_BODY}", "ghs_", "GitHub server token"),
-    _pattern("github_fine_grained_pat", r"github_pat_[A-Za-z0-9_]{82}", "github_pat_", "GitHub fine-grained token"),
+    _pattern(
+        "github_fine_grained_pat",
+        r"github_pat_[A-Za-z0-9_]{82}",
+        "github_pat_",
+        "GitHub fine-grained token",
+        fixed_length=True,
+    ),
     *(
         _pattern(f"github_{prefix}_token", rf"{prefix}_[A-Za-z0-9]{{36,}}", f"{prefix}_", "GitHub token")
         for prefix in ("ghp", "gho", "ghu", "ghs", "ghr")
     ),
-    _pattern("google_api_key", r"AIza[0-9A-Za-z_-]{35}", "AIza", "Google API key"),
+    _pattern("google_api_key", r"AIza[0-9A-Za-z_-]{35}", "AIza", "Google API key", fixed_length=True),
     *(
-        _pattern(f"aws_{prefix.lower()}_access_key", rf"{prefix}[A-Z2-7]{{16}}", prefix, "AWS access key ID")
+        _pattern(f"aws_{prefix.lower()}_access_key", rf"{prefix}[A-Z2-7]{{16}}", prefix, "AWS access key ID", fixed_length=True)
         for prefix in ("AKIA", "ASIA", "ABIA", "ACCA")
     ),
     _pattern("slack_extended_app_token", rf"xoxe\.xapp-{_SLACK_APP_BODY}", "xoxe.xapp-", "Slack app token"),
     _pattern("slack_app_token", rf"xapp-{_SLACK_APP_BODY}", "xapp-", "Slack app token"),
     _pattern("slack_workflow_token", rf"xwfp-{_SLACK_GROUPS}", "xwfp-", "Slack workflow token"),
+    _pattern("slack_xoxb_token", r"xoxb-[0-9]{8,14}-[A-Za-z0-9]{18,26}", "xoxb-", "Slack token", fixed_length=True),
     *(
-        _pattern(f"slack_{prefix}_token", rf"{prefix}-{_SLACK_GROUPS}", f"{prefix}-", "Slack token")
-        for prefix in ("xoxb", "xoxp", "xoxa", "xoxr", "xoxe")
+        _pattern(f"slack_{prefix}_token", rf"{prefix}-[0-9]+-[A-Za-z0-9-]{{10,}}", f"{prefix}-", "Slack token")
+        for prefix in ("xoxp", "xoxa", "xoxr")
     ),
+    _pattern("slack_xoxe_token", r"xoxe-[0-9]+-[A-Za-z0-9]{80,}", "xoxe-", "Slack refresh token"),
+    _pattern("slack_rotated_bot_token", r"xoxe\.xoxb-[0-9]+-[A-Za-z0-9]{80,}", "xoxe.xoxb-", "Slack bot refresh token"),
+    _pattern("slack_rotated_user_token", r"xoxe\.xoxp-[0-9]+-[A-Za-z0-9]{80,}", "xoxe.xoxp-", "Slack user refresh token"),
     _pattern("oauth_web_token", _WEB_TOKEN_BODY, "eyJ", "OAuth web token"),
     _pattern(
         "azure_storage_key",
@@ -162,15 +181,15 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "+ASt",
         "Azure Storage key",
         "containing",
-        base64_boundary=True,
+        fixed_length=True,
     ),
     _pattern(
         "azure_function_key",
-        r"[A-Za-z0-9+/]{44}AzFu[A-Za-z0-9+/]{5}[AQgw]==",
+        r"[A-Za-z0-9_-]{44}AzFu[A-Za-z0-9_-]{5}[AQgw]==",
         "AzFu",
         "Azure Functions key",
         "containing",
-        base64_boundary=True,
+        fixed_length=True,
     ),
     _pattern(
         "azure_cosmos_key",
@@ -178,7 +197,7 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "ACDb",
         "Azure Cosmos DB key",
         "containing",
-        base64_boundary=True,
+        fixed_length=True,
     ),
     _pattern(
         "azure_batch_key",
@@ -186,7 +205,7 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "+ABa",
         "Azure Batch key",
         "containing",
-        base64_boundary=True,
+        fixed_length=True,
     ),
     _pattern(
         "azure_service_bus_key",
@@ -194,7 +213,7 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "+ASb",
         "Azure Service Bus key",
         "containing",
-        base64_boundary=True,
+        fixed_length=True,
     ),
     _pattern(
         "azure_event_hubs_key",
@@ -202,15 +221,16 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "+AEh",
         "Azure Event Hubs key",
         "containing",
-        base64_boundary=True,
+        fixed_length=True,
     ),
     _pattern(
         "azure_search_key",
-        r"[A-Za-z0-9+/]{42}AzSe[A-D][A-Za-z0-9+/]{5}",
+        r"[A-Za-z0-9]{42}AzSe[A-D][A-Za-z0-9]{5}",
         "AzSe",
         "Azure AI Search key",
         "containing",
-        base64_boundary=True,
+        fixed_length=True,
+        left_boundary=_LEFT_ALNUM_BOUNDARY,
     ),
     _pattern(
         "azure_container_registry_key",
@@ -218,11 +238,20 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "+ACR",
         "Azure Container Registry key",
         "containing",
-        base64_boundary=True,
+        fixed_length=True,
+    ),
+    _pattern(
+        "azure_ad_client_secret",
+        r"[A-Za-z0-9_~.-]{3}[78]Q~[A-Za-z0-9_~.-]{31,34}",
+        "Q~",
+        "Azure AD client secret",
+        "containing",
+        fixed_length=True,
+        left_boundary=_LEFT_AZURE_AD_BOUNDARY,
     ),
     _pattern(
         "authorization_bearer",
-        r"""(?:["']?Authorization["']?\s*:\s*["']?)Bearer\s+[A-Za-z0-9._~+/=-]{20,}""",
+        r"""(?:\\*["']?(?:Proxy-)?Authorization\\*["']?\s*:\s*\\*["']?)Bearer\s+[A-Za-z0-9._~+/=-]{20,}""",
         "Authorization: Bearer",
         "Authorization bearer credential",
         "containing",
@@ -278,6 +307,7 @@ class CredentialMaterialFinding:
     match_word: CredentialMatchWord | None = None
     line: int | None = None
     field_name: str | None = None
+    field_suffix: str | None = None
     pattern_name: str | None = None
 
     def __post_init__(self) -> None:
@@ -287,6 +317,8 @@ class CredentialMaterialFinding:
             raise ValueError("A credential finding pairs its fixed signature and match word")
         if self.line is not None and self.line < 1:
             raise ValueError("A credential finding line must be positive")
+        if self.field_name is not None and self.field_suffix is not None:
+            raise ValueError("A credential finding names either a closed field or a closed suffix")
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +335,7 @@ def credential_refusal_copy(
     *,
     author: CredentialTextAuthor,
     stopped_before_model: bool,
+    place: CredentialTextPlace = "message",
 ) -> CredentialRefusalCopy:
     """Build candidate-free refusal text from fixed detector metadata."""
     if finding.signature is not None:
@@ -312,6 +345,8 @@ def credential_refusal_copy(
         description = f'text {relation} "{finding.signature}" ({kind})'
     elif finding.field_name is not None:
         description = f'{finding.kind or "secret value"} in field "{finding.field_name}"'
+    elif finding.field_suffix is not None:
+        description = f'{finding.kind or "secret value"} in a field ending in "{finding.field_suffix}"'
     else:
         description = finding.kind or "a recognized secret key"
     if finding.line is not None:
@@ -321,11 +356,27 @@ def credential_refusal_copy(
         headline = f"The model's answer seems to contain a secret key: {description}, so it was blocked."
         next_step = "Please try again. If this keeps happening and no key is involved, please contact your administrator."
     else:
-        headline = f"Your message seems to contain a secret key: {description}."
-        outcome = "It was not sent to the model." if stopped_before_model else "It was stopped."
-        next_step = (
-            f"{outcome} Please remove the key and store it under Secrets instead. If this is not a key, please contact your administrator."
-        )
+        subject = {
+            "message": "Your message",
+            "file": "This file",
+            "tool_call": "The tool call",
+            "stored_history": "Stored session history",
+            "content": "This content",
+        }[place]
+        headline = f"{subject} seems to contain a secret key: {description}."
+        outcome = "It was not sent to the model." if place == "message" and stopped_before_model else "It was stopped."
+        if place == "message":
+            guidance = "Please remove the key and store it under Secrets instead. If this is not a key, please contact your administrator."
+        elif place == "tool_call":
+            guidance = "Please remove the key and try again. If this is not a key, please contact your administrator."
+        elif place == "stored_history":
+            guidance = (
+                "Please remove the key and try again. If you can't find or remove it, start a new session. "
+                "If this is not a key, please contact your administrator."
+            )
+        else:
+            guidance = "Please remove the key. If this is not a key, please contact your administrator."
+        next_step = f"{outcome} {guidance}"
     return CredentialRefusalCopy(f"{headline} {next_step}", headline, next_step)
 
 
@@ -335,6 +386,7 @@ class _DetectedMaterial:
     pattern: CredentialPattern | None = None
     line: int | None = None
     field_name: str | None = None
+    field_suffix: str | None = None
     kind: str | None = None
 
     def finding(self, location: CredentialLocation, *, field_name: str | None = None) -> CredentialMaterialFinding:
@@ -347,6 +399,7 @@ class _DetectedMaterial:
             match_word=pattern.match_word if pattern is not None else None,
             line=self.line,
             field_name=self.field_name or field_name,
+            field_suffix=self.field_suffix,
             pattern_name=pattern.name if pattern is not None else None,
         )
 
@@ -356,14 +409,27 @@ DEFAULT_CREDENTIAL_TRAVERSAL_POLICY: Final[CredentialTraversalPolicy] = Credenti
 
 def is_secret_field(field_name: str, additional_fields: Collection[str] = frozenset()) -> bool:
     """Return whether ``field_name`` is in the closed credential vocabulary."""
+    field, suffix = _credential_field_evidence(field_name, additional_fields)
+    return field is not None or suffix is not None
+
+
+def _credential_field_evidence(field_name: str, additional_fields: Collection[str]) -> tuple[str | None, str | None]:
+    """Return only field evidence drawn from a closed owned vocabulary."""
     normalized = field_name.lower()
     compact = normalized.replace("_", "").replace("-", "")
     if compact in _NORMALIZED_STRUCTURAL_FIELD_EXEMPTIONS:
-        return False
-    if normalized in {field.lower() for field in additional_fields}:
-        return True
+        return None, None
+    declared = next((field for field in additional_fields if normalized == field.lower()), None)
+    if declared is not None:
+        return declared, None
     separator_normalized = normalized.replace("-", "_")
-    return compact in _NORMALIZED_SECRET_FIELDS or separator_normalized.endswith(SECRET_FIELD_SUFFIXES)
+    if separator_normalized in SECRET_FIELD_NAMES:
+        return separator_normalized, None
+    known = next((field for field in SECRET_FIELD_NAMES if compact == field.replace("_", "")), None)
+    if known is not None:
+        return known, None
+    suffix = next((ending for ending in SECRET_FIELD_SUFFIXES if separator_normalized.endswith(ending)), None)
+    return None, suffix
 
 
 def find_credential_material(
@@ -407,7 +473,15 @@ def _find(
         reference_finding = _allowed_reference_finding(value, state.policy)
         if reference_finding is not False:
             return reference_finding
-        return CredentialMaterialFinding("credential_field", location, field_name=field_name, kind="secret value")
+        assert field_name is not None
+        safe_field, safe_suffix = _credential_field_evidence(field_name, state.policy.additional_credential_fields)
+        return CredentialMaterialFinding(
+            "credential_field",
+            location,
+            field_name=safe_field,
+            field_suffix=safe_suffix,
+            kind="secret value",
+        )
     if type(value) is str:
         if len(value.encode("utf-8", errors="replace")) > state.policy.max_string_bytes:
             return _limit("string_bytes")
@@ -524,6 +598,8 @@ def _allowed_reference_finding(
 
 def _match_token_shape(value: str) -> tuple[CredentialPattern, re.Match[str]] | None:
     for credential_pattern in CREDENTIAL_PATTERNS:
+        if credential_pattern.name != "authorization_bearer" and credential_pattern.marker not in value:
+            continue
         match = credential_pattern.pattern.search(value)
         if match is not None:
             return credential_pattern, match
@@ -543,7 +619,7 @@ def _classify_string(value: str) -> _DetectedMaterial | None:
             line=value.count("\n", 0, private_key_match.start()) + 1,
         )
     if any(pattern.search(value) for pattern in _CREDENTIAL_URL_PATTERNS):
-        return _DetectedMaterial("credential_url", field_name="userinfo", kind="credential URL")
+        return _DetectedMaterial("credential_url", kind="credential URL")
     for candidate in _http_url_candidates(value):
         detected = _classify_http_url(candidate)
         if detected is not None:
@@ -578,14 +654,14 @@ def _classify_http_url(value: str) -> _DetectedMaterial | None:
         # query/fragment parameter checks on its raw text, and the string's
         # remaining checks still run.
         if _UNPARSED_URL_USERINFO_RE.search(value):
-            return _DetectedMaterial("credential_url", field_name="userinfo", kind="credential URL")
+            return _DetectedMaterial("credential_url", kind="credential URL")
         encoded_parts = tuple(value.partition(separator)[2] for separator in ("?", "#") if separator in value)
         return _classify_url_parameters(encoded_parts)
     assert type(parsed) is ParseResult
     if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
         return None
     if parsed.username is not None or parsed.password is not None:
-        return _DetectedMaterial("credential_url", field_name="userinfo", kind="credential URL")
+        return _DetectedMaterial("credential_url", kind="credential URL")
     return _classify_url_parameters((parsed.query, parsed.fragment))
 
 
@@ -597,8 +673,14 @@ def _classify_url_parameters(encoded_parts: tuple[str, ...]) -> _DetectedMateria
             field_name = _base_param_name(key.lower())
             if field_name in SENSITIVE_PARAMS:
                 return _DetectedMaterial("sensitive_url_parameter", field_name=field_name, kind="credential URL parameter")
-            if any(_classify_decoded_url_value(item) is not None for item in values):
-                return _DetectedMaterial("sensitive_url_parameter", field_name=field_name, kind="credential URL parameter")
+            for item in values:
+                detected = _classify_decoded_url_value(item)
+                if detected is not None:
+                    return _DetectedMaterial(
+                        "sensitive_url_parameter",
+                        pattern=detected.pattern,
+                        kind=detected.kind or "credential URL parameter",
+                    )
     return None
 
 

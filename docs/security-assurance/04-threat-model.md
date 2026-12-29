@@ -356,8 +356,11 @@ Controls:
 - A finite, versioned detector refuses credential-named control fields;
   maker-marked OpenAI, Anthropic, OpenRouter, GitHub, Google, AWS, Slack,
   OAuth and Azure credential formats; private-key headers; Authorization
-  bearer values; and credentials or sensitive parameters in parsed HTTP URLs
-  at the documented Web request, Composer state, tool, provider and
+  and Proxy-Authorization bearer values; and credentials or sensitive
+  parameters in parsed HTTP URLs. The closed maker formats include Slack
+  rotating and legacy bot tokens, URL-safe Azure Functions keys, Azure AI
+  Search keys and Azure AD client secrets. The detector operates at the
+  documented Web request, Composer state, tool, provider and
   publication boundaries. Findings and refusal envelopes retain no candidate value. A
   rejection cannot apply the candidate's business mutation or retain the
   rejected content; provider attempts may still retain a fixed, value-free

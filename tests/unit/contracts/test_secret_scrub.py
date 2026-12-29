@@ -305,7 +305,7 @@ def test_openrouter_key_like_text_is_redacted() -> None:
         ("github_refresh_token", "ghr_" + ("A" * 36)),
         ("google_api_key", "AIza" + ("A" * 35)),
         ("slack_app_token", "xapp-" + "1-AbCd-2345-aabbcc"),
-        ("slack_xoxe_token", "xoxe-" + ("1-" * 8) + "abcde"),
+        ("slack_xoxe_token", "xoxe-1-" + ("aB3x" * 24)),
         ("azure_storage_account_key", "a" * 76 + "+ASt" + "b" * 5 + "A" + "=="),
     ),
 )

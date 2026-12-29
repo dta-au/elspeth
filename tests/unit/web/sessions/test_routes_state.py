@@ -3166,8 +3166,8 @@ sinks:
                 "error_type": "credential_material_rejected",
                 "failure_code": "credential_material_rejected",
                 "detail": (
-                    'Your message seems to contain a secret key: secret value in field "api_key". '
-                    "It was stopped. Please remove the key and store it under Secrets instead. "
+                    'This file seems to contain a secret key: secret value in field "api_key". '
+                    "It was stopped. Please remove the key. "
                     "If this is not a key, please contact your administrator."
                 ),
                 "category": "credential_field",
@@ -3273,8 +3273,8 @@ sinks:
                 "error_type": "credential_material_rejected",
                 "failure_code": "credential_material_rejected",
                 "detail": (
-                    'Your message seems to contain a secret key: secret value in field "url". '
-                    "It was stopped. Please remove the key and store it under Secrets instead. "
+                    'This file seems to contain a secret key: secret value in field "url". '
+                    "It was stopped. Please remove the key. "
                     "If this is not a key, please contact your administrator."
                 ),
                 "category": "credential_field",

@@ -195,6 +195,15 @@ def test_text_redaction_hides_a_key_under_any_name_and_keeps_an_ordinary_identit
     assert _redact_text(ordinary) == ordinary
 
 
+def test_text_redaction_finds_a_key_after_a_written_line_break() -> None:
+    from elspeth.web.composer.advisor_transcript import _redact_text
+
+    candidate = "gh" + "p_" + "aB3" * 12
+    retained = json.dumps("ordinary line\n" + candidate)
+
+    assert candidate not in _redact_text(retained)
+
+
 def test_cross_session_rows_and_forged_current_human_are_refused():
     sid = uuid4()
     current = _row(sid, "user", "Current", writer="compose_loop")
@@ -347,7 +356,7 @@ def test_rehydrate_only_actual_recorded_read_under_current_custody(case):
     if case == "partial":
         history, metadata, raw, text = _read_history(offset=17, end=73)
     elif case == "credential":
-        history, metadata, raw, text = _read_history(body_suffix="sk-" + "x" * 20 + "T3Bl" + "bkFJ" + "X" * 20)
+        history, metadata, raw, text = _read_history(body_suffix=" sk-" + "x" * 20 + "T3Bl" + "bkFJ" + "X" * 20)
     else:
         history, metadata, raw, text = _read_history()
     calls = []

@@ -21,7 +21,6 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
-from elspeth.contracts.composer_progress import ComposerProgressEvent
 from elspeth.contracts.credential_material import find_credential_material
 from elspeth.web.composer.protocol import ComposerAdmissionRefused, ComposerService, ComposerServiceError
 from elspeth.web.credential_guard import CredentialMaterialRefused
@@ -147,9 +146,7 @@ def test_a_credential_refusal_shows_the_headline_and_next_step_for_its_cause(tmp
     assert progress["phase"] == "failed"
     assert progress["reason"] == "admission_refused"
     assert progress["headline"] == headline
-    # The evidence line is the refusal's detail, bounded as every progress text is.
-    bounded = ComposerProgressEvent(phase="failed", headline=headline, evidence=(refusal.detail,), reason="admission_refused").evidence
-    assert progress["evidence"] == list(bounded)
+    assert progress["evidence"] == []
     assert progress["likely_next"] == next_step
 
 

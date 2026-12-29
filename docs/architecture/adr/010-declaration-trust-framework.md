@@ -108,7 +108,7 @@ Registry freezes at bootstrap; orchestrator asserts equality between the registe
 - `negative_example()` requirement closes the dormant-`runtime_check` failure mode — a silently-returning `runtime_check` fails CI immediately.
 - Audit evidence is contract-orthogonal. A future non-plugin Tier-1 exception (e.g., checkpoint-integrity violation) can contribute structured context without subclassing `PluginContractViolation`.
 - TIER_1 registration is greppable at the class declaration site, requires a `reason`, and rejects plugin-module callers.
-- Contract-violation payload serialization has two defensive layers: violation constructors reject every undeclared payload key, and declared text fields are scrubbed for maker-marked Azure credentials, database URLs, basic-auth URLs, Authorization bearer values and bearer/session key names.
+- Contract-violation payload serialization has two defensive layers: violation constructors reject every undeclared payload key, and declared text fields are scrubbed for maker-marked Azure credentials, database URLs, basic-auth URLs, Authorization and Proxy-Authorization bearer values and bearer/session key names.
 
 ### Negative
 
@@ -155,7 +155,7 @@ where the 27 µs N=1 baseline = 25 µs (ADR-008 direct `verify_pass_through` on 
 
 Validation asserts `payload.keys() ⊆ required ∪ optional` AND `required ⊆ payload.keys()`. Violations raise `ValueError` with the schema name and the offending key set in the message — no debugger round-trip needed for triage.
 
-**Layer 2 patterns.** The scrubber uses the patterns and field names of `src/elspeth/contracts/credential_material.py`. They cover maker-marked key formats, private-key headers, Authorization bearer values, database URLs with credentials (`postgres(ql)?://u:p@`, `mysql://`, `mariadb://`, `mongodb://`, `mssql://`, `amqp(s)://` and `redis(s)://`, in any case of letters, also with a driver such as `postgresql+psycopg://`), HTTP(S) basic-auth URLs (with a required `user:pass@` discriminator so credential-free endpoint URIs pass through), sensitive parsed URL parameters, and bearer/session key names (`session_token`, `access_token`, `refresh_token`, `auth_cookie`, `sas_token`, `connection_string`, `conn_string`). Whole-string replacement is retained — partial redaction leaks structure.
+**Layer 2 patterns.** The scrubber uses the patterns and field names of `src/elspeth/contracts/credential_material.py`. They cover maker-marked key formats, including Slack rotating and legacy bot tokens, URL-safe Azure Functions keys, Azure AI Search keys and Azure AD client secrets; private-key headers; Authorization and Proxy-Authorization bearer values; database URLs with credentials (`postgres(ql)?://u:p@`, `mysql://`, `mariadb://`, `mongodb://`, `mssql://`, `amqp(s)://` and `redis(s)://`, in any case of letters, also with a driver such as `postgresql+psycopg://`); HTTP(S) basic-auth URLs (with a required `user:pass@` discriminator so credential-free endpoint URIs pass through); sensitive parsed URL parameters; and bearer/session key names (`session_token`, `access_token`, `refresh_token`, `auth_cookie`, `sas_token`, `connection_string`, `conn_string`). Whole-string replacement is retained — partial redaction leaks structure.
 
 **Adopter obligation.** Each 2B / 2C declaration contract's ADR MUST name the concrete violation subclass and its `payload_schema` TypedDict in the "Violation" subsection. CI does not yet scan for missing schemas (subclass discoverability is weaker than contract discoverability); the review gate is the ADR itself.
 

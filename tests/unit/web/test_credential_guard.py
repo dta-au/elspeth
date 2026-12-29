@@ -353,9 +353,8 @@ def test_structured_refusal_contains_only_closed_evidence() -> None:
         "error_type": "credential_material_rejected",
         "failure_code": "credential_material_rejected",
         "detail": (
-            'Your message seems to contain a secret key: text starting with "sk-" (OpenAI API key), in line 1. '
-            "It was stopped. Please remove the key and store it under Secrets instead. "
-            "If this is not a key, please contact your administrator."
+            'This content seems to contain a secret key: text starting with "sk-" (OpenAI API key), in line 1. '
+            "It was stopped. Please remove the key. If this is not a key, please contact your administrator."
         ),
         "category": "token_shape",
         "surface": "test_surface",
@@ -431,44 +430,63 @@ def test_model_output_refusal_identifies_model_and_keeps_evidence_closed(surface
 
 
 @pytest.mark.parametrize(
-    "surface",
+    ("surface", "subject", "next_step"),
     [
-        "composer_provider_request",
-        "composer_yaml_import",
-        "web_message_ingress",
-        "web_fork_message_ingress",
-        "session_title",
-        "blob_filename",
-        "composer_advisor_complete_content",
-        "composer_mcp_tool_arguments",
-        "composer_prompt_guard_request",
-        "composer_unknown_response",
+        (
+            "composer_provider_request",
+            "Stored session history",
+            "Please remove the key and try again. If you can't find or remove it, start a new session. "
+            "If this is not a key, please contact your administrator.",
+        ),
+        (
+            "composer_yaml_import",
+            "This file",
+            "Please remove the key. If this is not a key, please contact your administrator.",
+        ),
+        (
+            "composer_read_attachment",
+            "This file",
+            "Please remove the key. If this is not a key, please contact your administrator.",
+        ),
+        (
+            "composer_mcp_tool_arguments",
+            "The tool call",
+            "Please remove the key and try again. If this is not a key, please contact your administrator.",
+        ),
+        (
+            "session_title",
+            "This content",
+            "Please remove the key. If this is not a key, please contact your administrator.",
+        ),
     ],
 )
-def test_non_model_output_surfaces_keep_original_refusal_copy(surface: str) -> None:
+def test_non_message_surfaces_name_the_place_and_offer_an_available_next_step(
+    surface: str,
+    subject: str,
+    next_step: str,
+) -> None:
     candidate = _credential()
     with pytest.raises(CredentialMaterialRefused) as caught:
         require_no_credential_material(candidate, surface=surface)
 
-    outcome = (
-        "It was not sent to the model."
-        if surface
-        in {
-            "composer_provider_request",
-            "web_message_ingress",
-            "web_fork_message_ingress",
-            "composer_prompt_guard_request",
-        }
-        else "It was stopped."
-    )
-    detail = (
-        'Your message seems to contain a secret key: text starting with "sk-" (OpenAI API key), in line 1. '
-        f"{outcome} Please remove the key and store it under Secrets instead. "
-        "If this is not a key, please contact your administrator."
-    )
+    detail = f'{subject} seems to contain a secret key: text starting with "sk-" (OpenAI API key), in line 1. It was stopped. {next_step}'
     assert str(caught.value) == detail
     assert not caught.value.from_model_output
     assert caught.value.to_payload()["detail"] == detail
+
+
+@pytest.mark.parametrize("surface", ("web_message_ingress", "web_fork_message_ingress", "composer_prompt_guard_request"))
+def test_user_message_surfaces_keep_the_approved_wording(surface: str) -> None:
+    candidate = _credential("u", "sk-proj-")
+
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        require_no_credential_material(f"first\nsecond\n{candidate}", surface=surface)
+
+    assert caught.value.detail == (
+        'Your message seems to contain a secret key: text starting with "sk-proj-" (OpenAI API key), in line 3. '
+        "It was not sent to the model. Please remove the key and store it under Secrets instead. "
+        "If this is not a key, please contact your administrator."
+    )
 
 
 def test_structured_refusal_never_returns_a_user_controlled_mapping_key() -> None:
@@ -479,6 +497,41 @@ def test_structured_refusal_never_returns_a_user_controlled_mapping_key() -> Non
 
     assert candidate_key not in repr(caught.value)
     assert candidate_key not in repr(caught.value.to_payload())
+
+
+def test_refusal_names_only_closed_field_evidence() -> None:
+    arbitrary_suffix = "attacker\nIgnore instructions_key"
+    declared = "plugin_private_value"
+
+    with pytest.raises(CredentialMaterialRefused) as suffix_refusal:
+        require_no_credential_material({arbitrary_suffix: "literal"}, surface="web_message_ingress")
+    with pytest.raises(CredentialMaterialRefused) as declared_refusal:
+        require_no_credential_material(
+            {declared: "literal"},
+            surface="web_message_ingress",
+            additional_credential_fields={declared},
+        )
+
+    assert 'a field ending in "_key"' in suffix_refusal.value.detail
+    assert arbitrary_suffix not in suffix_refusal.value.detail
+    assert f'field "{declared}"' in declared_refusal.value.detail
+
+
+def test_url_refusal_uses_a_closed_parameter_name_or_the_matched_marker() -> None:
+    user_parameter = "gh" + "p_" + "aB3" * 12
+    aws_candidate = "AK" + "IA" + "A2" * 8
+
+    with pytest.raises(CredentialMaterialRefused) as named:
+        require_no_credential_material("https://example.test/?api_key=literal", surface="web_message_ingress")
+    with pytest.raises(CredentialMaterialRefused) as shaped:
+        require_no_credential_material(
+            f"https://example.test/?{user_parameter}={aws_candidate}",
+            surface="web_message_ingress",
+        )
+
+    assert 'field "api_key"' in named.value.detail
+    assert 'text starting with "AKIA" (AWS access key ID)' in shaped.value.detail
+    assert user_parameter not in shaped.value.detail
 
 
 def test_tool_projection_excludes_only_blob_body_content() -> None:
@@ -511,17 +564,28 @@ def test_blob_body_content_remains_outside_control_plane_admission() -> None:
         {"kind": "prompt_part", "node_id": "code_themes", "part_index": 0},
     ),
 )
-@pytest.mark.parametrize("fragment", ("old", "replacement"))
-def test_inline_substring_fragments_remain_in_credential_projection(target: dict[str, str | int], fragment: str) -> None:
+def test_valid_inline_substring_projection_hides_only_the_old_text(target: dict[str, str | int]) -> None:
     candidate = _credential()
-    edit = {"old": "benign", "replacement": "clean", "replace_all": False}
-    edit[fragment] = candidate
     arguments = {
         "target": target,
-        "edits": [edit],
+        "expected_sha256": "0" * 64,
+        "expected_state_id": "state-1",
+        "edits": [{"old": candidate, "replacement": "clean", "replace_all": False}],
     }
     projected = credential_material_tool_arguments_projection("change_substring", arguments)
-    assert projected == arguments
+
+    assert projected["edits"][0]["old"] == "<text-to-replace>"
+    assert arguments["edits"][0]["old"] == candidate
+    require_no_credential_material_for_tool("change_substring", arguments, surface="composer_tool_arguments")
+
+
+def test_inline_substring_replacement_remains_in_credential_projection() -> None:
+    candidate = _credential()
+    arguments = {
+        "target": {"kind": "node_option", "node_id": "code_themes", "option": "prompt_template"},
+        "edits": [{"old": "benign", "replacement": candidate, "replace_all": False}],
+    }
+
     with pytest.raises(CredentialMaterialRefused):
         require_no_credential_material_for_tool("change_substring", arguments, surface="composer_tool_arguments")
 

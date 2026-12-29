@@ -740,6 +740,20 @@ def test_capture_redacts_a_key_under_any_name_and_keeps_an_ordinary_identity():
         assert identity in capture(json.dumps({key: identity})).payload_json
 
 
+def test_retained_tool_text_finds_a_key_after_a_written_line_break() -> None:
+    from elspeth.web.composer.visible_tool_event import _retained_text
+
+    candidate = "gh" + "p_" + "aB3" * 12
+    retained = json.dumps("ordinary line\n" + candidate)
+    gaps: list[str] = []
+
+    result = _retained_text("create_blob", "selected_result", retained, gaps)
+
+    assert result is not None
+    assert candidate not in result
+    assert gaps == []
+
+
 @pytest.mark.parametrize(
     "inline_value",
     [

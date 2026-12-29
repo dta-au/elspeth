@@ -18,6 +18,7 @@ names, plugin names, enum values, and human-readable advice. They MUST
 NOT contain raw URLs, headers, prompts, row data, credentials, raw
 provider errors, file paths, or exception strings. Enforcement is by
 plugin authors and tests (see secret-leakage tests in Phase 3).
+Not yet met in 0.8.22
 """
 
 from __future__ import annotations

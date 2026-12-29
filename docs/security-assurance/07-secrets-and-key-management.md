@@ -268,9 +268,11 @@ Further controls on this path:
 - **Control-plane credential material is refused atomically.** The shared
   versioned detector recognises credential-named fields; maker-marked OpenAI,
   Anthropic, OpenRouter, GitHub, Google, AWS, Slack, OAuth and Azure credential
-  formats; private-key headers; Authorization bearer values; and credentials
-  or sensitive parameters in parsed HTTP URLs. It guards in-scope Web
-  request fields, Composer state before provider serialisation, raw and
+  formats; private-key headers; Authorization and Proxy-Authorization bearer
+  values; and credentials or sensitive parameters in parsed HTTP URLs. The
+  closed maker formats include Slack rotating and legacy bot tokens, URL-safe
+  Azure Functions keys, Azure AI Search keys and Azure AD client secrets. It
+  guards in-scope Web request fields, Composer state before provider serialisation, raw and
   decoded tool calls, provider request/response metadata, publication,
   approval and execution boundaries. Refusal evidence is value-free, and the
   guarded operation cannot apply the rejected candidate's business mutation
@@ -400,8 +402,8 @@ its key-strength and generation controls in § 7.1.
   pattern-based scrubber first (`src/elspeth/contracts/secret_scrub.py`): it
   replaces the whole string on a match for maker-marked key formats (OpenAI,
   Anthropic, OpenRouter, GitHub, Google, AWS, Slack, OAuth and Azure),
-  private-key headers, Authorization bearer values and credential-bearing
-  URLs. Mapping and legacy container subclasses are traversed with fixed
+  private-key headers, Authorization and Proxy-Authorization bearer values
+  and credential-bearing URLs. Mapping and legacy container subclasses are traversed with fixed
   resource bounds and fail to value-free sentinels on hostile traversal. It
   is a last line of defence behind typed payloads [EV-218] [EV-227].
 - The exporter serialises `secret_resolution` records with the resolution

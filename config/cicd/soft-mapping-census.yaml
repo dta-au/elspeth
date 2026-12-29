@@ -1031,7 +1031,7 @@ files:
   src/elspeth/web/coordination/run_recovery_authority.py:
     dict[str, Any]: 1
   src/elspeth/web/credential_guard.py:
-    mapping[str, JsonValue]: 3
+    mapping[str, JsonValue]: 5
   src/elspeth/web/doctor.py:
     dict[str, Any]: 1
     dict[str, object]: 1
@@ -1183,6 +1183,6 @@ totals:
   boundary: 69
   dict[str, Any]: 789
   dict[str, object]: 387
-  mapping[str, JsonValue]: 209
+  mapping[str, JsonValue]: 211
   mapping[str, wider Any]: 17
   soft: 2214

@@ -110,6 +110,8 @@ def _redact_sensitive_content(value: str) -> str:
     """
     redacted = value
     for credential_pattern in CREDENTIAL_PATTERNS:
+        if credential_pattern.name != "authorization_bearer" and credential_pattern.marker not in redacted:
+            continue
         redacted = credential_pattern.pattern.sub(f"<redacted-sensitive:{credential_pattern.name}>", redacted)
     return redact_credential_urls(redacted)
 

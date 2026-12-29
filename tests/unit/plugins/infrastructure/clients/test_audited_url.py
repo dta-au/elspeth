@@ -40,7 +40,7 @@ _VALUE = "raw-value-7"
 
 
 def _function_key() -> str:
-    return "a" * 44 + "Az" + "Fu" + "b" * 5 + "A" + "=="
+    return "a" * 20 + "-" + "a" * 23 + "Az" + "Fu" + "b" * 5 + "A" + "=="
 
 
 def _cleaned_forms(url: str) -> tuple[AuditedURL, AuditedURL]:

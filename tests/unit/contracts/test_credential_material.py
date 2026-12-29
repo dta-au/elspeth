@@ -44,16 +44,23 @@ def _token_examples() -> dict[str, str]:
         "slack_extended_app_token": "xoxe.xapp-1-AbCd-2345-aabbcc",
         "slack_app_token": "xapp-1-AbCd-2345-aabbcc",
         "slack_workflow_token": "xwfp-" + slack_groups,
-        **{f"slack_{prefix}_token": prefix + "-" + slack_groups for prefix in ("xoxb", "xoxp", "xoxa", "xoxr", "xoxe")},
+        "slack_xoxb_token": "xoxb-" + "1234567890" + "-" + "aB3x" * 6,
+        "slack_xoxp_token": "xoxp-1-" + "aB3x" * 6,
+        "slack_xoxa_token": "xoxa-1-" + "aB3x" * 6,
+        "slack_xoxr_token": "xoxr-1-" + "aB3x" * 6,
+        "slack_xoxe_token": "xoxe-1-" + "aB3x" * 24,
+        "slack_rotated_bot_token": "xoxe.xoxb-1-" + "aB3x" * 24,
+        "slack_rotated_user_token": "xoxe.xoxp-1-" + "aB3x" * 24,
         "oauth_web_token": web_token,
         "azure_storage_key": "a" * 76 + "+ASt" + "b" * 5 + "A" + "==",
-        "azure_function_key": "a" * 44 + "AzFu" + "b" * 5 + "Q" + "==",
+        "azure_function_key": "a" * 20 + "-" + "a" * 23 + "AzFu" + "b" * 5 + "Q" + "==",
         "azure_cosmos_key": "a" * 76 + "ACDb" + "b" * 5 + "g" + "==",
         "azure_batch_key": "a" * 76 + "+ABa" + "b" * 5 + "w" + "==",
         "azure_service_bus_key": "a" * 33 + "+ASb" + "A" + "b" * 5 + "=",
         "azure_event_hubs_key": "a" * 33 + "+AEh" + "P" + "b" * 5 + "=",
         "azure_search_key": "a" * 42 + "AzSe" + "A" + "b" * 5,
         "azure_container_registry_key": "a" * 42 + "+ACR" + "D" + "b" * 5,
+        "azure_ad_client_secret": "aB7" + "7Q~" + "cD9_" * 8,
         "authorization_bearer": "Authorization: Bearer " + "z" * 24,
     }
 
@@ -89,20 +96,7 @@ def test_every_registered_token_pattern_has_a_positive_control() -> None:
         assert find_credential_material(examples[credential_pattern.name]) is not None, credential_pattern.name
 
 
-@pytest.mark.parametrize(
-    "candidate",
-    [
-        _token_examples()["openai_project_key"],
-        _token_examples()["anthropic_api_key"],
-        _token_examples()["openrouter_key"],
-        _token_examples()["github_fine_grained_pat"],
-        _token_examples()["google_api_key"],
-        _token_examples()["aws_akia_access_key"],
-        _token_examples()["slack_app_token"],
-        _token_examples()["oauth_web_token"],
-        _token_examples()["azure_storage_key"],
-    ],
-)
+@pytest.mark.parametrize("candidate", _token_examples().values())
 @pytest.mark.parametrize("context", ["alone", "sentence", "json", "equals"])
 def test_each_maker_is_found_at_an_allowed_left_boundary(candidate: str, context: str) -> None:
     value = {
@@ -130,6 +124,57 @@ def test_marker_text_without_the_maker_shape_is_ordinary() -> None:
 
     for value in harmless:
         assert find_credential_material(value) is None, value
+
+
+def test_azure_ad_client_secret_shape_does_not_match_ordinary_text() -> None:
+    ordinary = "The design has 7Q~ as a notation, but it does not put that marker at the maker's fixed position inside a client secret."
+
+    assert find_credential_material(ordinary) is None
+
+
+@pytest.mark.parametrize("written_blank", (r"\n", r"\r", r"\t"))
+def test_written_blank_is_an_allowed_left_boundary_without_decoding(written_blank: str) -> None:
+    candidate = _token_examples()["github_ghp_token"]
+
+    assert find_credential_material(written_blank + candidate) is not None
+    assert find_credential_material("n" + candidate) is None
+
+
+@pytest.mark.parametrize(
+    "candidate",
+    [
+        _token_examples()["github_ghp_token"],
+        _token_examples()["openrouter_key"],
+        _token_examples()["slack_xoxe_token"],
+    ],
+)
+@pytest.mark.parametrize("suffix", ("_", "-prod"))
+def test_open_length_formats_do_not_need_a_right_boundary(candidate: str, suffix: str) -> None:
+    assert find_credential_material(candidate + suffix) is not None
+
+
+@pytest.mark.parametrize("suffix", ("_", "-", ".", ","))
+def test_fixed_length_formats_accept_non_alphanumeric_suffixes(suffix: str) -> None:
+    assert find_credential_material(_token_examples()["aws_akia_access_key"] + suffix) is not None
+
+
+@pytest.mark.parametrize("suffix", ("a", "7"))
+def test_fixed_length_formats_reject_an_alphanumeric_suffix(suffix: str) -> None:
+    assert find_credential_material(_token_examples()["aws_akia_access_key"] + suffix) is None
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "Proxy-Authorization: Bearer " + "aB3x" * 10,
+        json.dumps(json.dumps({"Authorization": "Bearer " + "aB3x" * 10})),
+    ],
+)
+def test_authorization_bearer_forms_behind_supported_headers_are_found(value: str) -> None:
+    finding = find_credential_material(value)
+
+    assert finding is not None
+    assert finding.pattern_name == "authorization_bearer"
 
 
 def test_base64_without_an_azure_marker_is_ordinary_except_in_a_declared_secret_field() -> None:

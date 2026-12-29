@@ -394,15 +394,15 @@ def test_copy_cannot_restore_independent_category_or_digest() -> None:
         audit.recorded_text(clone, original.reason)
 
 
-def test_structured_reason_preserves_an_ordinary_base64_checksum() -> None:
-    response = {"password": "synthetic", "note": "A" * 86 + "=="}
+def test_structured_reason_is_not_scrubbed_again_as_prose() -> None:
+    response = {"password": "synthetic", "\\Authorization": "Bearer " + "aB3x" * 10}
     carrier = audit.record_transform_reason({"reason": "invalid_input", "response": response})
     assert "synthetic" not in carrier.text
-    assert "A" * 86 + "==" in carrier.text
-    assert scrub_text_for_audit(carrier.text) == carrier.text
+    assert "Bearer " + "aB3x" * 10 in carrier.text
+    assert scrub_text_for_audit(carrier.text) != carrier.text
     assert FailureInfo.from_recorded(carrier).message == carrier.text
     ordinary = FailureInfo(exception_type="Exception", message=carrier.text, last_error=carrier.text)
-    assert ordinary.message == ordinary.last_error == carrier.text
+    assert ordinary.message == ordinary.last_error == "<redacted-secret>"
 
 
 def test_reason_projection_cannot_be_rebound_through_its_cache() -> None:

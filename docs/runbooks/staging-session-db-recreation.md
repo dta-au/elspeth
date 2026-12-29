@@ -11,8 +11,9 @@ apply to the current candidate. They do not authorize a deployment or a reset.
 
 ## Current Cutover: 0.8.22 candidate (session epoch 86, Landscape epoch 57)
 
-Sessions epoch 86 records the current pipeline version in the session.
-Earlier Sessions stores are refused at startup.
+Sessions epoch 86 records the current pipeline version in the session and
+records credential findings with detector version 4. Earlier Sessions stores
+are refused at startup.
 
 Sessions epoch 85 records the version of the credential check as 3 and stores
 advisor checkpoint records without `email_redactions`. Epoch 84 records the

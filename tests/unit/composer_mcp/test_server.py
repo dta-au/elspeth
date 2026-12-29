@@ -339,7 +339,7 @@ async def test_mcp_refuses_blob_substring_target_at_schema_admission(tmp_path: P
     content = denied.content[0]
     assert isinstance(content, TextContent)
     if credential_shaped:
-        assert content.text.startswith('Your message seems to contain a secret key: text starting with "sk-" (OpenAI API key)')
+        assert content.text.startswith('The tool call seems to contain a secret key: text starting with "sk-" (OpenAI API key)')
     else:
         body = json.loads(content.text)
         assert body["success"] is False and body["error_code"] == "schema_validation"
