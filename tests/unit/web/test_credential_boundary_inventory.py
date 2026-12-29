@@ -689,6 +689,8 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # The draft a review is judged against; it is compared and dropped, never returned, sent or written.
     "src/elspeth/web/sessions/pending_interpretation.py:StoredDraft.restored_draft.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_source_data_contract_demand_from_state_record.state_from_committed_record": "interpretation_internal",
+    # Reads only which sources of the published head still need a contract decision.
+    "src/elspeth/web/sessions/dead_site_supersession.py:supersede_dead_site_pending_interpretation_events.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/proposal_authority.py:_verify_committed_pipeline_authority.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/routes/_helpers.py:_open_decision_matters._state_from_record": "authenticated_state_response",
     "src/elspeth/web/sessions/routes/composer/pipeline_settlement.py:_settle_pipeline_proposal_under_compose_lock._state_from_record": "proposal_internal",
