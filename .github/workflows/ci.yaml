@@ -1033,20 +1033,22 @@ jobs:
   # ===========================================================================
   # Stage 5b: Testcontainer proofs (real PostgreSQL contention via Docker)
   # ===========================================================================
-  testcontainer:
-    name: Testcontainer (PostgreSQL contention proofs)
+  testcontainer-shard:
+    name: PostgreSQL (shard ${{ matrix.shard }})
     # Run on the host so testcontainers-python can use the runner's Docker
     # daemon directly; container jobs do not expose that daemon.
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     # Run PostgreSQL proofs even if static analysis fails. CI Success requires both.
-    # The full required serial suite must finish and report its result
-    # within the job limit. Run 51581246158 took 235 minutes
-    # for 3,295 ids while the machine was busy with other tests.
-    timeout-minutes: 360
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        shard: [0, 1, 2, 3]
     env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-testcontainer
+      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-testcontainer-${{ matrix.shard }}
       UV_PYTHON: "3.14"
     defaults:
       run:
@@ -1104,7 +1106,10 @@ jobs:
         # PrivateTmp isolates the runner's /tmp from the host Docker daemon.
         # Bind-mounted TLS fixture files must live in the shared checkout.
         run: |
-          uv run pytest tests/ \
+          uv run python -m pytest tests/ -p scripts.ci_test_shards \
+            --ci-partition=testcontainer \
+            --ci-shard-count=4 --ci-shard-index=${{ matrix.shard }} \
+            --ci-shard-report=shard-manifest.json \
             -v \
             -m testcontainer \
             -n 0 \
@@ -1115,9 +1120,59 @@ jobs:
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: testcontainer-junit
+          name: testcontainer-junit-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: ${{ env.CI_CHECKOUT_PATH }}/testcontainer-junit.xml
+          if-no-files-found: error
           retention-days: 30
+
+      - name: Upload PostgreSQL selection evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: testcontainer-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: ${{ env.CI_CHECKOUT_PATH }}/shard-manifest.json
+          if-no-files-found: error
+          retention-days: 30
+
+  testcontainer:
+    name: Testcontainer (PostgreSQL contention proofs)
+    needs: [release-gate, testcontainer-shard]
+    if: ${{ !cancelled() && (needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
+    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    timeout-minutes: 20
+    env:
+      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-testcontainer
+    steps:
+      - name: Require every PostgreSQL shard to pass
+        run: test "${{ needs.testcontainer-shard.result }}" = "success"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          enable-cache: false
+          prune-cache: true
+      - name: Use checkout-local uv cache
+        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
+      - name: Install system dependencies
+        run: dpkg-query -W libsqlcipher-dev
+      - name: Install dependencies
+        working-directory: ${{ env.CI_CHECKOUT_PATH }}
+        run: uv sync --frozen --all-extras
+      - name: Download PostgreSQL selection evidence
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          pattern: testcontainer-shard-*
+          path: ${{ env.CI_CHECKOUT_PATH }}/postgres-evidence
+      - name: Validate PostgreSQL shards
+        working-directory: ${{ env.CI_CHECKOUT_PATH }}
+        run: uv run python scripts/ci_test_shards.py --artifact-dir postgres-evidence --shard-count 4 --testcontainer --python-version 3.14
 
   host-runner-unit:
     name: Host-runner unit (docker CLI, non-root filesystem)
@@ -1874,6 +1929,7 @@ jobs:
       - timing-sensitive
       - landscape-proof
       - coverage
+      - testcontainer-shard
       - testcontainer
       - host-runner-unit
       - state-engine-validation
@@ -1933,7 +1989,7 @@ jobs:
             echo "Combined coverage job failed"
             exit 1
           fi
-          if [[ "${{ needs.testcontainer.result }}" != "success" ]]; then
+          if [[ "${{ needs.testcontainer-shard.result }}" != "success" || "${{ needs.testcontainer.result }}" != "success" ]]; then
             echo "Testcontainer (PostgreSQL contention proofs) job failed"
             exit 1
           fi

@@ -1248,6 +1248,8 @@ requested output to stdout. Read stderr by line. JSON log records have
 - Release branch pushes no longer start CI directly. Mark the release pull
   request into main ready for review or apply `ci:run-release`. A successful
   full run records `release-qualified` on the tested commit.
+- PostgreSQL CI runs four shards one at a time. Rerunning failed jobs keeps
+  the successful shards from the same run and commit.
 
 ### Publication and acceptance
 

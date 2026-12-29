@@ -671,9 +671,10 @@ def test_every_job_prepares_the_folder_of_its_test_files() -> None:
         else:
             _assert_container_test_files(containers[name])
     # The PostgreSQL job runs on the host and gives files to Docker by their path.
-    _assert_test_files_folder(jobs["testcontainer"], _CHECKOUT_FOLDER)
+    _assert_test_files_folder(jobs["testcontainer-shard"], _CHECKOUT_FOLDER)
+    assert _pytest_numprocesses_values(_step_run(jobs["testcontainer-shard"], "Run testcontainer suite")) == ["0"]
     named = {name for name, job in jobs.items() if any("--basetemp" in step.get("run", "") for step in job.get("steps", []))}
-    assert named == {"test", "timing-sensitive", "integration", "testcontainer"}
+    assert named == {"test", "timing-sensitive", "integration", "testcontainer-shard"}
 
 
 @pytest.mark.parametrize(
@@ -975,14 +976,18 @@ def test_three_case_commands_cannot_mask_supervisor_failure(step_name: str, muta
 
 
 @pytest.mark.parametrize(
-    "job_name,step_name",
+    "job_name,step_name,producer",
     [
-        ("coverage", "Require every test shard and exhaustive proof to pass"),
-        ("ci-success", "Check all jobs passed"),
+        ("coverage", "Require every test shard and exhaustive proof to pass", "landscape-proof"),
+        ("coverage", "Require every test shard and exhaustive proof to pass", "timing-sensitive"),
+        ("testcontainer", "Require every PostgreSQL shard to pass", "testcontainer-shard"),
+        ("ci-success", "Check all jobs passed", "landscape-proof"),
+        ("ci-success", "Check all jobs passed", "timing-sensitive"),
+        ("ci-success", "Check all jobs passed", "testcontainer-shard"),
+        ("ci-success", "Check all jobs passed", "testcontainer"),
     ],
 )
 @pytest.mark.parametrize("proof_result", ["success", "failure", "cancelled", "skipped", "timed_out", ""])
-@pytest.mark.parametrize("producer", ["landscape-proof", "timing-sensitive"])
 def test_active_native_proof_result_remains_required(job_name: str, step_name: str, proof_result: str, producer: str) -> None:
     job = _ci_workflow()["jobs"][job_name]
     assert producer in job["needs"]

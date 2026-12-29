@@ -211,7 +211,8 @@ the following jobs [EV-604].
 | `Static analysis` | actionlint, ruff, mypy, contract checks, elspeth-lints rules (§ 2.3) |
 | `Test (Python 3.14, shard 0–7)` | Eight deterministic shards over the default pytest selection on the single supported interpreter; every shard emits coverage data |
 | `Combined coverage` | Requires ordinary, proof and timing-sensitive jobs; validates disjoint manifests, combines 3.14 coverage and enforces every coverage floor |
-| `Testcontainer (PostgreSQL contention proofs)` | `pytest tests/ -m testcontainer -n 0` against real PostgreSQL |
+| `PostgreSQL (shard 0–3)` | Four whole-file shards of `pytest tests/ -m testcontainer -n 0` against real PostgreSQL, run one at a time |
+| `Testcontainer (PostgreSQL contention proofs)` | Requires all four shards to pass and verifies that their newest manifests cover the same collection exactly once |
 | `Timing-sensitive tests (Python 3.14)` | Required serial timing-sensitive selection; default tests exclude it |
 | `Landscape long-run proofs` | Three mandatory Landscape mutation-fencing proofs on Python 3.14, each with coverage, through the reusable `landscape-long-run.yml` workflow |
 | `Host-runner unit (docker CLI, non-root filesystem)` | Tests that need a Docker CLI or a non-root user; required skips become failures |
@@ -382,14 +383,14 @@ Hypothesis is imported by 124 files under `tests/`, 76 of them under
 `pyproject.toml` sets `-m "not slow and not stress and not performance and
 not testcontainer and not live_provider and not timing_sensitive"` and
 `-n 12`. **The default selection excludes the PostgreSQL testcontainer tests**, which run only in the
-separate CI job (§ 2.1) or with `pytest tests/ -m testcontainer -n 0`.
+separate CI shards (§ 2.1) or with `pytest tests/ -m testcontainer -n 0`.
 It also excludes `timing_sensitive` tests: a green `pytest tests/` does NOT
 cover them. Run `pytest tests/ -m timing_sensitive -n 0` serially, as the
 separate required `timing-sensitive` CI job does.
 
 | Marker | Tests (whole tree) | Where they run |
 |---|---|---|
-| `testcontainer` | 2,625 | CI `Testcontainer` job, required |
+| `testcontainer` | 2,625 | PostgreSQL shards, required by the `Testcontainer` check |
 | `timing_sensitive` | 302 | CI `Timing-sensitive tests` job, required |
 | `live_provider` | 52 | Operator-gated (`--run-live-provider`) and the manual `state-engine-live-provider.yml` workflow; no automatic CI job |
 | `performance` | 81 | On demand |

@@ -28,9 +28,9 @@ Default behavior:
   tests; run `pytest tests/ -m timing_sensitive -n 0` serially. The separate
   `timing-sensitive` CI job also excludes the other five markers.
 - The `testcontainer` tests (real PostgreSQL 16 via testcontainers-python,
-  Docker required) run in CI in their own required job,
-  `Testcontainer (PostgreSQL contention proofs)` in
-  `.github/workflows/ci.yaml`, as `pytest tests/ -m testcontainer -n 0`. The
+  Docker required) run in four whole-file shards, one at a time in CI.
+  `Testcontainer (PostgreSQL contention proofs)` validates each shard's latest
+  attempt against the `pytest tests/ -m testcontainer -n 0` selection. The
   selection is the whole tree, not only `tests/testcontainer/`: modules
   under `tests/integration/web/` also carry
   `testcontainer` marks. The run is serial because
