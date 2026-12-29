@@ -61,6 +61,7 @@ from elspeth.web.sessions.composer_operation_errors import (
 from elspeth.web.sessions.composer_operations import (
     COMPOSER_CANCEL_REQUESTED,
     COMPOSER_LEASE_LOST,
+    COMPOSER_OPERATION_PUBLIC_FAILURE_TYPES,
     COMPOSER_SHUTDOWN,
     ComposerOperationCancelledBeforeStart,
     ComposerOperationClaim,
@@ -1308,12 +1309,24 @@ class ComposerAsyncWorker:
         # a record of its own: the ids find the row, and the leaf's class and
         # text are only what that row may retain, bounded smaller.
         support_id = operation_failure_diagnostic_id(session_id=str(current.session_id), operation_id=current.operation_id)
+        # Recovery can return a different terminal than the attempted failure.
+        # Only the sealed status and a listed code are logged: an HTTP detail can
+        # carry any text as its error type.
+        error_type = None
+        http_status = None
+        if terminal.status == "failed" and terminal.result_json is not None:
+            error = ComposerOperationError.model_validate_json(terminal.result_json, strict=True)
+            http_status = error.http_status
+            if error.error_type in COMPOSER_OPERATION_PUBLIC_FAILURE_TYPES:
+                error_type = error.error_type
         slog.info(
             "composer_operation.settled",
             session_id=str(current.session_id),
             operation_id=current.operation_id,
             status=terminal.status,
             failure_code=terminal.failure_code,
+            error_type=error_type,
+            http_status=http_status,
             settled_by=terminal.settled_by,
             diagnostic_id=support_id,
         )

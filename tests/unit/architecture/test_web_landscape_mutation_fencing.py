@@ -6785,7 +6785,7 @@ _reserve_CANCEL_CONSUMERS = {
     # If a damaged lease record prevents recovery after failed adoption, the
     # worker completes the projection, clears pending recovery and re-raises.
     "src/elspeth/web/sessions/composer_turn.py": "a9ed21417ff73e9f3bdc6b775df88d06aa865a487b17fdfcd01043cd5655b647",
-    "src/elspeth/web/sessions/composer_async_worker.py": "7bd9c6e16f130f0d7e3f03316a02816248d24350b4af68ee14c337421f10113a",
+    "src/elspeth/web/sessions/composer_async_worker.py": "01eb506c988ff1c8d51f2b6582865cca7ca1dd3c994dbc1d21777bd65eb8f215",
 }
 
 

@@ -984,13 +984,18 @@ class EditBattery:
         ``findings``: the caller judges it after the approval (or adds it back if none happens).
         """
         if operation["status"] != "completed" or operation["result"] is None:
+            finding = f"turn_not_completed:{operation['status']}"
             error = operation["error"] if "error" in operation else None
-            findings.insert(
-                0,
-                "turn_not_completed:"
-                + str(operation["status"])
-                + (":" + str(error["code"]) if type(error) is dict and "code" in error else ""),
-            )
+            if error is not None:
+                # Load the server's type only for a refused turn.
+                from elspeth.web.sessions.composer_operations import COMPOSER_OPERATION_PUBLIC_FAILURE_TYPES, ComposerOperationError
+
+                refusal = ComposerOperationError.model_validate(error)
+                finding += f":{refusal.failure_code}:{refusal.http_status}"
+                # A code outside the list can be any text a refusal carried.
+                if refusal.error_type in COMPOSER_OPERATION_PUBLIC_FAILURE_TYPES:
+                    finding += f":{refusal.error_type}"
+            findings.insert(0, finding)
         failures, unrelated, server_written = self.judge(edit, baseline_state, before_state, after_state)
         findings.extend(failures)
         findings.extend("unrelated_change:" + path for path in unrelated)

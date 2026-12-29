@@ -21,6 +21,8 @@ from uuid import uuid4
 
 from scripts.staging.opslib import HttpResponse
 
+from elspeth.web.sessions.composer_operations import ComposerOperationError
+
 BASE_URL = "https://deployment.invalid"
 
 type JsonObject = dict[str, Any]
@@ -35,7 +37,7 @@ class FakeTurn:
     assistant_tool_calls: list[JsonObject] = field(default_factory=list)
     reviews: dict[str, JsonObject] = field(default_factory=dict)
     status: str = "completed"
-    error_code: str | None = None
+    error_type: str | None = None
     created_at: tuple[str, str] = ("2026-01-01T00:00:00+00:00", "2026-01-01T00:00:05+00:00")
     # The provider audit row is stored only after this many later reads of the messages view,
     # as on a server whose evidence rows land after the operation reports completed.
@@ -318,7 +320,16 @@ class FakeDeployment:
                 "status": turn.status,
                 "poll_after_ms": 0,
                 "result": {"message": {"segments": turn.reply_segments, "rejection": turn.rejection}} if completed else None,
-                "error": None if completed else {"code": turn.error_code},
+                # The server's own type, so that a field it does not have cannot be made up here.
+                "error": None
+                if completed
+                else ComposerOperationError(
+                    http_status=503,
+                    failure_code="http_error",
+                    error_type=turn.error_type,
+                    body={"detail": "private refusal body"},
+                    diagnostic_id=None,
+                ).model_dump(mode="json"),
             }
         return self._json(202, {"operation_id": operation_id, "status": "queued", "poll_after_ms": 1000})
 
