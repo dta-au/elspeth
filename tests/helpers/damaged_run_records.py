@@ -41,6 +41,7 @@ from elspeth.web.sessions.protocol import SESSION_TERMINAL_RUN_STATUS_VALUES, Co
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.fixtures.landscape import leader_coordination_token, register_test_node
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+from tests.helpers.standstill import follow_run, hold_session_leases
 
 USERNAME = "damaged-record-owner"
 PASSWORD = "damaged record test password"
@@ -189,7 +190,9 @@ def observed_recovery_passes() -> Iterator[RecoveryPasses]:
 
 
 def make_app(settings: WebSettings) -> Any:
-    return app_module.create_app(settings=settings, process_watchdog_factory=OwnedTestProcessWatchdog)
+    app = app_module.create_app(settings=settings, process_watchdog_factory=OwnedTestProcessWatchdog)
+    hold_session_leases(app.state.session_service)
+    return app
 
 
 def assert_server_stays_up(app: Any) -> None:
@@ -522,15 +525,13 @@ async def complete_a_run_in_another_session(app: Any, client: AsyncClient) -> Se
     started = await client.post(f"/api/sessions/{session_id}/execute")
     assert started.status_code == 202, started.text
     run_id = started.json()["run_id"]
-    loop = asyncio.get_running_loop()
-    deadline = loop.time() + _BOUND_SECONDS
-    status = ""
-    while status not in SESSION_TERMINAL_RUN_STATUS_VALUES and loop.time() < deadline:
+
+    async def look() -> str:
         answer = await client.get(f"/api/runs/{run_id}")
         assert answer.status_code == 200, answer.text
-        status = answer.json()["status"]
-        await asyncio.sleep(0.05)
-    assert status == "completed"
+        return str(answer.json()["status"])
+
+    assert await follow_run(app, run_id, look, SESSION_TERMINAL_RUN_STATUS_VALUES.__contains__, poll_seconds=0.05) == "completed"
     assert output.read_text().splitlines() == ["id,name", "1,first", "2,second"]
     await wait_until_closed(app, run_id)
     return SeededRun(run_id, session_id)

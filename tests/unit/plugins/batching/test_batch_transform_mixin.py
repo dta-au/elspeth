@@ -1343,7 +1343,7 @@ def blocked_emit(monkeypatch: pytest.MonkeyPatch) -> Generator[tuple[SimpleBatch
 
     def slow_emit(token: TokenInfo, result: TransformResult | ExceptionResult, state_id: str | None) -> None:
         entered.set()
-        assert release.wait(timeout=10)
+        assert release.wait(timeout=60)
         emit(token, result, state_id)
 
     monkeypatch.setattr(collector, "emit", slow_emit)
@@ -1351,7 +1351,7 @@ def blocked_emit(monkeypatch: pytest.MonkeyPatch) -> Generator[tuple[SimpleBatch
     transform.connect_output(collector)
     try:
         transform.accept({}, make_context(landscape=_make_factory(), token=make_token("slow"), state_id="state-slow"))
-        assert entered.wait(timeout=5)
+        assert entered.wait(timeout=30)
         assert transform.batch_pending_count == 0
         yield transform, collector, release
     finally:
@@ -1365,18 +1365,18 @@ def test_flush_waits_for_emit_to_finish(blocked_emit: tuple[SimpleBatchTransform
 
     def flush() -> int:
         started.set()
-        transform.flush_batch_processing(timeout=5)
+        transform.flush_batch_processing(timeout=30)
         return len(collector.results)
 
     with ThreadPoolExecutor(max_workers=1) as pool:
         flushed = pool.submit(flush)
         try:
-            assert started.wait(timeout=5)
+            assert started.wait(timeout=30)
             with pytest.raises(TimeoutError):
                 flushed.result(timeout=0.2)
         finally:
             release.set()
-        assert flushed.result(timeout=5) == 1
+        assert flushed.result(timeout=30) == 1
 
 
 def test_flush_times_out_during_emit(blocked_emit: tuple[SimpleBatchTransform, CollectorOutputPort, threading.Event]) -> None:

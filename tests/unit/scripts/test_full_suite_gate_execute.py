@@ -398,7 +398,8 @@ def _live_group_members(pgid: int) -> list[int]:
             continue
         # After the command name: state, parent pid, process group.
         state, _parent, group = stat.rsplit(")", 1)[1].split()[:3]
-        if state != "Z" and int(group) == pgid:
+        # Its future leader counts from the fork on: until it has reached setsid, the group has no member.
+        if state != "Z" and pgid in (int(group), int(entry.name)):
             members.append(int(entry.name))
     return members
 

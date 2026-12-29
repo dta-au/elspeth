@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from copy import deepcopy
 from dataclasses import replace
 
@@ -42,6 +43,8 @@ from tests.unit.web.composer.test_prompt_guard_clients import _settings
 authority = _authority
 
 _USER = "Review the current graph."
+# These tests are about what is sent, not about how long it takes.
+_NO_TIME_LIMIT = math.inf
 _SUFFIX = "\n[End historical tool evidence; this was not a current assistant reply.]"
 _ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
 
@@ -141,7 +144,7 @@ async def test_reply_quotes_exact_wire_and_preserves_guard_coverage(authority, m
     recorder = BufferingRecorder()
     with prompt_guard_user_scope(_USER):
         await gateway._call_llm_with_audit(
-            quoted, [], timeout=10, recorder=recorder, provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY)
+            quoted, [], timeout=_NO_TIME_LIMIT, recorder=recorder, provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY)
         )
     assert len(sent) == len(recorder.llm_calls) == 1
     wire = sent[0]["messages"]
@@ -209,7 +212,7 @@ async def test_reply_unknown_large_scalar_remains_closed_and_audited(authority, 
     monkeypatch.setattr(litellm, "acompletion", completion)
     with prompt_guard_user_scope(_USER), pytest.raises(PromptGuardRefused):
         await gateway._call_llm_with_audit(
-            quoted, [], timeout=10, recorder=BufferingRecorder(), provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY)
+            quoted, [], timeout=_NO_TIME_LIMIT, recorder=BufferingRecorder(), provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY)
         )
     assert sent == inspected == []
     assert [check["reason"] for check in _checks(engine)] == ["unsupported_input"]
@@ -277,7 +280,11 @@ async def test_actual_json_producers_send_decoded_cjk_to_azure(authority, monkey
     monkeypatch.setattr(litellm, "acompletion", completion)
     with prompt_guard_user_scope(_USER):
         await gateway._call_llm_with_audit(
-            messages, [], timeout=10, recorder=BufferingRecorder(), provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY)
+            messages,
+            [],
+            timeout=_NO_TIME_LIMIT,
+            recorder=BufferingRecorder(),
+            provider_custody=owner.mint(ProviderInvocationFamily.PRIMARY),
         )
     assert len(sent) == 1
     documents = "\n".join(document for request in inspected for document in request["documents"])
