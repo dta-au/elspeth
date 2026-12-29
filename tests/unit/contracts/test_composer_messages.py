@@ -54,7 +54,7 @@ def test_native_replay_and_bindings_survive_detached_wire_mutation() -> None:
     evidence = projection.evidence
     assert projection.messages[:2] == [{"role": "system", "content": "recovery"}, {"role": "user", "content": "input"}]
     assert evidence.trusted_message_indexes == frozenset()
-    assert evidence.credential_scan_message_indexes == frozenset({1, 2})
+    assert evidence.credential_scan_message_indexes == frozenset({1, 2, 3})
     assert evidence.content_parts == (None, None, None, parts)
     assert evidence.tool_argument_parts == (None, None, arguments, None)
     assert evidence.thinking_parts == (None, None, inspection, None)

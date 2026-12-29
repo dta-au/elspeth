@@ -1,6 +1,8 @@
 """Safe reconstructable logical request context with fake providers only."""
 
+import ast
 import asyncio
+import inspect
 import json
 from copy import deepcopy
 from dataclasses import replace
@@ -10,6 +12,7 @@ import pytest
 
 from elspeth.contracts.composer_messages import (
     AssistantMessage,
+    AssistantTextBlocks,
     ComposerMessage,
     SystemMessage,
     ToolCallRecord,
@@ -18,7 +21,8 @@ from elspeth.contracts.composer_messages import (
     lower_for_provider,
 )
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
-from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence, PromptGuardContentPart
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence, PromptGuardContentPart, PromptGuardTrust
 from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope
 from elspeth.web.composer.provider_context import capture_provider_context
 from tests.fixtures.credential_samples import SYNTHETIC_OPENAI_KEY
@@ -470,22 +474,28 @@ def test_one_untrusted_hit_does_not_discard_other_request_slots() -> None:
     assert payload["tools"] == _tools()
 
 
-def test_owned_graph_message_is_not_scanned_but_human_message_is() -> None:
-    owned = lower_for_provider((UserMessage(SYNTHETIC_OPENAI_KEY),))
+def test_explicitly_owned_reference_is_not_scanned_but_unmarked_message_is() -> None:
+    owned = lower_for_provider((UserMessage(SYNTHETIC_OPENAI_KEY, trust=PromptGuardTrust.REFERENCE),))
     owned_context = capture_provider_context(messages=owned.messages, tools=None, evidence=owned.evidence)
     assert owned_context.disposition == "retained"
 
-    human = lower_for_provider((UserMessage(SYNTHETIC_OPENAI_KEY, user_authored=True, user_message_id="human-message"),))
-    human_context = capture_provider_context(messages=human.messages, tools=None, evidence=human.evidence)
-    assert human_context.disposition == "filtered"
-    assert SYNTHETIC_OPENAI_KEY not in human_context.canonical
+    unmarked = lower_for_provider((UserMessage(SYNTHETIC_OPENAI_KEY),))
+    unmarked_context = capture_provider_context(messages=unmarked.messages, tools=None, evidence=unmarked.evidence)
+    assert unmarked_context.disposition == "filtered"
+    assert SYNTHETIC_OPENAI_KEY not in unmarked_context.canonical
 
 
 @pytest.mark.parametrize(
     ("tool_name", "expected_disposition"),
-    [("get_pipeline_state", "retained"), ("get_blob_content", "filtered")],
+    [
+        ("get_pipeline_state", "retained"),
+        ("get_plugin_schema", "retained"),
+        ("get_blob_content", "filtered"),
+        ("read_attachment", "filtered"),
+        ("inspect_source", "filtered"),
+    ],
 )
-def test_only_tool_results_that_can_hold_outside_text_are_scanned(tool_name: str, expected_disposition: str) -> None:
+def test_only_explicitly_owned_graph_and_catalog_results_skip_scanning(tool_name: str, expected_disposition: str) -> None:
     arguments = '{"_elspeth_no_arguments":true}'
     result = '{"api_key":"synthetic-private-value"}'
     records = (
@@ -502,3 +512,130 @@ def test_only_tool_results_that_can_hold_outside_text_are_scanned(tool_name: str
     context = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
 
     assert context.disposition == expected_disposition
+
+
+def test_new_tool_result_without_an_ownership_entry_is_scanned_by_default() -> None:
+    result = '{"note":"ordinary"}'
+    projection = lower_for_provider(
+        (
+            ToolResultMessage(
+                "future-call",
+                result,
+                (PromptGuardContentPart(result),),
+                ToolResultOrigin("future_tool", ToolResultVariant.COMPLETED),
+            ),
+        )
+    )
+
+    assert projection.evidence.credential_scan_message_indexes == frozenset({0})
+
+
+def test_real_main_loop_current_user_message_is_scanned_in_the_record() -> None:
+    from tests.unit.web.composer.test_prompts import _empty_state, _stub_catalog, build_messages
+
+    projection = lower_for_provider(build_messages([], _empty_state(), SYNTHETIC_OPENAI_KEY, _stub_catalog()))
+
+    context = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
+
+    assert context.disposition == "filtered"
+    assert SYNTHETIC_OPENAI_KEY not in context.canonical
+
+
+def test_real_planner_request_message_is_scanned_in_the_record() -> None:
+    from elspeth.web.composer.pipeline_planner import _planner_request_message
+
+    projection = lower_for_provider((_planner_request_message({"intent": SYNTHETIC_OPENAI_KEY}),))
+
+    context = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
+
+    assert context.disposition == "filtered"
+    assert SYNTHETIC_OPENAI_KEY not in context.canonical
+
+
+def test_real_hatch_transcript_message_is_scanned_in_the_record() -> None:
+    from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
+    from elspeth.web.composer.pipeline_planner import _hatch_transcript_message
+
+    payload = {
+        "events": [{"role": "user", "content": SYNTHETIC_OPENAI_KEY}],
+        "availability_gaps": [],
+        "current_request_ref": "initial_planner_request.intent",
+        "scope": "planner",
+    }
+    transcript = AdvisorVisibleTranscript("", "binding", json.dumps(payload), "semantic")
+    projection = lower_for_provider((_hatch_transcript_message(transcript),))
+
+    context = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
+
+    assert context.disposition == "filtered"
+    assert SYNTHETIC_OPENAI_KEY not in context.canonical
+
+
+def test_real_reply_stage_quoted_file_result_is_scanned_in_the_record() -> None:
+    from elspeth.web.composer.service import _reply_only_messages
+
+    arguments = '{"blob_id":"blob"}'
+    result = json.dumps({"success": True, "data": {"content": SYNTHETIC_OPENAI_KEY}})
+    history = [
+        AssistantMessage(None, (ToolCallRecord("file-call", "get_blob_content", arguments),)),
+        ToolResultMessage(
+            "file-call",
+            result,
+            (PromptGuardContentPart(result),),
+            ToolResultOrigin("get_blob_content", ToolResultVariant.COMPLETED),
+        ),
+    ]
+    projection = lower_for_provider(_reply_only_messages(history))
+
+    context = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
+
+    assert context.disposition == "filtered"
+    assert SYNTHETIC_OPENAI_KEY not in context.canonical
+
+
+def test_recognized_credential_replaces_only_its_assistant_content_block() -> None:
+    content = AssistantTextBlocks.from_blocks(
+        [
+            {"type": "text", "text": SYNTHETIC_OPENAI_KEY},
+            {"type": "text", "text": "keep this sibling"},
+        ]
+    )
+    projection = lower_for_provider((AssistantMessage(content),))
+
+    context = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
+    captured = json.loads(context.canonical)
+
+    assert context.disposition == "filtered"
+    assert captured["messages"][0]["content"] == [
+        {"type": "text", "text": "<redacted-secret>"},
+        {"type": "text", "text": "keep this sibling"},
+    ]
+
+
+def test_credential_scan_positions_are_inside_the_bound_message_sequence() -> None:
+    projection = lower_for_provider((UserMessage("ordinary"),))
+
+    with pytest.raises(AuditIntegrityError, match="Credential-scan evidence lacks exact message positions"):
+        replace(projection.evidence, credential_scan_message_indexes=frozenset({1}))
+
+
+def test_capture_refuses_non_evidence_objects() -> None:
+    context = capture_provider_context(messages=[{"role": "user", "content": "ordinary"}], tools=None, evidence=object())
+
+    assert context.disposition == "unavailable"
+    assert context.reasons == ("unsupported",)
+
+
+def test_every_production_capture_call_supplies_bound_evidence() -> None:
+    from elspeth.web.composer import advisor_checkpoint, pipeline_planner, provider_gateway
+
+    expected_calls = {advisor_checkpoint: 1, pipeline_planner: 1, provider_gateway: 2}
+    for module, expected_count in expected_calls.items():
+        tree = ast.parse(inspect.getsource(module))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "capture_provider_context"
+        ]
+        assert len(calls) == expected_count
+        assert all(any(keyword.arg == "evidence" for keyword in call.keywords) for call in calls)

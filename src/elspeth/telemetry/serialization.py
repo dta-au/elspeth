@@ -189,8 +189,9 @@ def serialize_otlp_event_attributes(event: TelemetryEvent) -> dict[str, Any]:
 
     The generic audit DTO remains complete; this projection is deliberately
     narrower.  Payloads, provider strings, field-resolution maps, URLs, local
-    paths, exception text, bearer material, and AWS identifiers never cross the
-    OTLP boundary.
+    paths, and exception text never cross the OTLP boundary. Promise: bearer
+    material and AWS identifiers never cross the OTLP boundary.
+    Not yet met in 0.8.22.
     """
     serialized = serialize_event_attributes(event)
     if isinstance(event, RunStarted):

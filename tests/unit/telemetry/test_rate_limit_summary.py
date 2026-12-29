@@ -9,7 +9,7 @@ from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.events import RateLimitSummary, RunStarted
 from elspeth.core.config import RateLimitSettings, ServiceRateLimit
 from elspeth.core.rate_limit import RateLimitRegistry
-from elspeth.telemetry.serialization import serialize_otlp_event_attributes
+from elspeth.telemetry.serialization import _safe_otlp_attribute_value, serialize_otlp_event_attributes
 
 
 def _start(settings: RateLimitSettings) -> RunStarted:
@@ -56,3 +56,12 @@ def test_long_name_and_otlp_omissions_are_signalled_without_losing_ordinary_word
     filtered = _start(RateLimitSettings(services={"/local/path": ServiceRateLimit()}))
     assert not filtered.rate_limit_policy.truncated
     assert serialize_otlp_event_attributes(filtered)["rate_limit_truncated"] is True
+
+
+@pytest.mark.parametrize("value", ["https://example.invalid", "\\\\server\\share", "line\nbreak"])
+def test_otlp_value_gate_independently_refuses_urls_paths_and_nonprintable_text(value: str) -> None:
+    assert not _safe_otlp_attribute_value(value)
+
+
+def test_otlp_docstring_keeps_the_numbered_unmet_promise() -> None:
+    assert "Not yet met in 0.8.22" in serialize_otlp_event_attributes.__doc__

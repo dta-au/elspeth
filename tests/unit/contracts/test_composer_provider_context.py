@@ -15,6 +15,9 @@ def test_filtered_provider_context_requires_content_and_reasons() -> None:
     assert context.canonical == "{}"
     assert context.reasons == ("recognized_credential",)
 
+    with pytest.raises(TypeError, match="content is invalid"):
+        PrivateProviderContext(disposition="filtered", canonical="{}")
+
 
 @pytest.mark.parametrize(
     "reason", ["bounds", "unsupported", "malformed_json", "duplicate_keys", "credential_field", "recognized_credential"]

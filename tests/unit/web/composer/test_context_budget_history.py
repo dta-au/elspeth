@@ -12,12 +12,15 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.audit import llm_call_audit_envelope
 from elspeth.web.composer.context_budget_apply import detached_request_wire_bytes
-from elspeth.web.composer.context_budget_history import ContextBudgetHistory
+from elspeth.web.composer.context_budget_history import ContextBudgetHistory, request_anchor
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
+from elspeth.web.composer.provider_context import capture_provider_context
 from elspeth.web.sessions.protocol import ChatMessageRecord
+from tests.fixtures.credential_samples import SYNTHETIC_OPENAI_KEY
 from tests.unit.contracts.test_composer_llm_audit import _make_call
 
 _SESSION = uuid.uuid4()
@@ -258,3 +261,28 @@ def test_a_real_stored_call_envelope_gives_its_shed_state() -> None:
     history = ContextBudgetHistory.from_records([row])
 
     assert history.previously_shed_history == frozenset({"history:3"})
+
+
+def test_filtered_private_request_is_never_used_as_the_exact_token_anchor() -> None:
+    messages = (UserMessage(SYNTHETIC_OPENAI_KEY),)
+    projection = lower_for_provider(messages)
+    private = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
+    assert private.disposition == "filtered"
+    call = _make_call(
+        model_requested=_COMPOSER,
+        tool_contract_dialect=None,
+        prompt_tokens=1,
+        private_request=private,
+    )
+
+    anchor = request_anchor(
+        calls=(call,),
+        model=_COMPOSER,
+        dialect=None,
+        messages=messages,
+        tools=None,
+        mutable_positions=frozenset(),
+    )
+
+    assert anchor.tokens is None
+    assert anchor.reason == "recognized_credential"

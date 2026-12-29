@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer import provider_gateway
@@ -13,6 +14,70 @@ from tests.unit.web.composer._advisor_request_builders import advisor_request
 
 make_service = checkpoint_fixtures.make_service
 simple_state = checkpoint_fixtures.simple_state
+
+
+@pytest.mark.asyncio
+async def test_filtered_abandonment_capture_still_reaches_the_advisor(make_service, simple_state, monkeypatch):
+    from elspeth.web.composer import advisor_checkpoint
+    from elspeth.web.composer.advisor_abandonment import build_abandonment_review
+    from elspeth.web.composer.tools.sessions import ADVISOR_TRIGGER_CANNOT_COMPLETE
+    from elspeth.web.dependencies import create_catalog_service
+    from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+
+    catalog = create_catalog_service()
+    review = build_abandonment_review(
+        request="Review the source.",
+        messages=(),
+        state=simple_state,
+        plugin_snapshot=PluginAvailabilitySnapshot.for_trained_operator(catalog),
+        request_identity="filtered-advisor-review",
+        request_scope=(None, None, "filtered-advisor-review"),
+        registration_revision=0,
+    )
+    arguments = advisor_request(
+        trigger=ADVISOR_TRIGGER_CANNOT_COMPLETE,
+        problem_summary="Review the available source fields.",
+        abandonment_context=review,
+    )
+    service = make_service(composer_advisor_model="anthropic/claude-sonnet-4-6")
+    calls = []
+
+    async def completion(**kwargs):
+        calls.append(kwargs)
+        return SimpleNamespace(
+            model="advisor-test-model",
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content=json.dumps(
+                            {
+                                "decision": "STOP_CONFIRMED",
+                                "reason": "Required input is unavailable.",
+                                "next_action": None,
+                                "question": None,
+                            }
+                        ),
+                        tool_calls=None,
+                    )
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=1, total_tokens=11),
+        )
+
+    monkeypatch.setattr(provider_gateway, "_litellm_acompletion", completion)
+    monkeypatch.setattr(
+        advisor_checkpoint,
+        "capture_provider_context",
+        lambda **_kwargs: PrivateProviderContext(
+            disposition="filtered",
+            canonical="{}",
+            reasons=("recognized_credential",),
+        ),
+    )
+
+    await service._advisor_checkpoint._call_advisor_with_audit_body(arguments, recorder=None, structured_output=True)
+
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio

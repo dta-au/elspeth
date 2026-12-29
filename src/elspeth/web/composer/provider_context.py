@@ -1,9 +1,9 @@
 """Capture bounded logical messages/tools, never transport kwargs or images.
 
-The finite credential detector is not general DLP. It filters only request
-slots whose owned provenance says they can contain text from outside ELSPETH;
-owned instructions, graphs, catalog metadata, and tool definitions are copied
-without credential scanning.
+The finite credential detector is not general DLP. It filters every message
+unless an owned message type or explicit producer provenance says the complete
+slot is ELSPETH text. Owned instructions, graph/catalog results and tool
+definitions are copied without credential scanning.
 """
 
 from __future__ import annotations
