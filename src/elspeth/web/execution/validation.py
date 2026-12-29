@@ -765,6 +765,7 @@ def _validate_pipeline_impl(
         ledger,
         validate_graph_structure(
             value_source_validated,
+            plugin_snapshot=plugin_snapshot,
             build_graph=build_graph,
             warning_to_validation_warning=_graph_warning_to_validation_warning,
             edge_patch_target_for_node_id=_edge_patch_target_for_node_id,

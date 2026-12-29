@@ -168,7 +168,7 @@ class AzureContentSafety(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b83790fbe1ca1741"
+    source_file_hash: str | None = "sha256:eaca3ca8a831d624"
     config_model = AzureContentSafetyConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "content-safety", "moderation")
@@ -397,6 +397,10 @@ class AzureContentSafety(BaseAzureSafetyTransform):
                     ),
                     ComposerHint(
                         "Every category threshold (hate, violence, sexual, self_harm) is required, with no default — set each one from the audit policy. Lower values are stricter.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "For a required output control, put this step directly after the model and scan its raw response plus every structured text field.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(

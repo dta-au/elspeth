@@ -40,6 +40,26 @@ scope:
   - src/elspeth/web/plugin_policy/
   - src/elspeth/web/preferences/
 open_types:
+  - file: src/elspeth/plugins/infrastructure/base.py
+    type: PluginOptions
+    count: 1
+    data: The authored options of a transform being evaluated as a blocking control.
+    reason: The concrete control plugin owns and validates its option schema before returning its exact scan scope; non-controls return no scope.
+  - file: src/elspeth/plugins/transforms/aws/_guardrail_transform.py
+    type: PluginOptions
+    count: 1
+    data: The authored options of a Bedrock Guardrail control.
+    reason: The plugin owns the option schema; this method reads fields through the same bounded field validator as its config model.
+  - file: src/elspeth/plugins/transforms/azure/base.py
+    type: PluginOptions
+    count: 1
+    data: The authored options of an Azure safety control.
+    reason: The plugin owns the option schema; this method reads fields through the same field validator as its config model.
+  - file: src/elspeth/plugins/transforms/llm/__init__.py
+    type: PluginOptions
+    count: 3
+    data: The authored options that declare an LLM plugin's text inputs and generated fields.
+    reason: The LLM plugin owns the option schema and parses the response, query, input and output declarations into its owned config types here.
   - file: src/elspeth/web/composer/tools/_common.py
     type: PluginOptions
     count: 1
@@ -427,9 +447,7 @@ owed:
       - {file: src/elspeth/web/composer/protocol.py, context: 'ComposerService.explain_run_diagnostics', position: 'param:snapshot', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_context.py, context: '_check_messages', position: 'param:messages', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_context.py, context: '_check_tools', position: 'param:tools', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_context.py, context: '_check_tools_memoized', position: 'param:tools', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/provider_context.py, context: '_message_content', position: 'param:content', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/provider_context.py, context: '_tools_memo_key', position: 'param:tools', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/service.py, context: 'ComposerServiceImpl.explain_run_diagnostics', position: 'param:snapshot', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/service.py, context: '_has_quoted_tool_result_fields', position: 'param:wire', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/turn_effects.py, context: 'TurnEvidence.prepare_delivery', position: 'param:messages', form: 'Mapping[str, Any]', boundary: false, count: 1}
@@ -2036,9 +2054,6 @@ reasons:
   - reason: Hands any JSON value to the credential walk; reads no key.
     sites:
       - {file: src/elspeth/web/composer/provider_context.py, context: '_safe_data', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
-  - reason: Walks a parameter schema for credentials; the JSON Schema standard decides the keys.
-    sites:
-      - {file: src/elspeth/web/composer/provider_context.py, context: '_schema', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
   - reason: The error body or code that the provider sent; unknown shapes are only classified.
     sites:
       - {file: src/elspeth/web/composer/provider_errors.py, context: '_body_reason', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
@@ -2984,10 +2999,6 @@ reasons:
       - {file: src/elspeth/web/interpretation_state.py, context: 'vague_term_query_override_error', position: 'param:queries', form: 'erasure:Any', boundary: false, count: 1}
   - reason: Plugin options before, during or after an operator profile is applied; the plugin and the profile decide the keys.
     sites:
-      - {file: src/elspeth/web/plugin_policy/coverage.py, context: '_ControlEffectEvaluator.is_effective_blocking_control', position: 'param:options', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/plugin_policy/coverage.py, context: '_declared_scan_scopes', position: 'param:options', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/plugin_policy/coverage.py, context: '_llm_output_fields_from_options', position: 'param:options', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/plugin_policy/coverage.py, context: '_llm_source_output_fields', position: 'annassign:options', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/plugin_policy/profiles.py, context: 'DetachedProfileLowering.lower_options', position: 'param:safe_options', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/plugin_policy/profiles.py, context: 'LoweredPluginConfig', position: 'annassign:audit_safe_options', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/plugin_policy/profiles.py, context: 'LoweredPluginConfig', position: 'annassign:executable_options', form: 'Mapping[str, object]', boundary: false, count: 1}

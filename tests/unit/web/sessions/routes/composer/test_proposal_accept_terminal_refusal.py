@@ -88,6 +88,45 @@ def _proposal(
     )
 
 
+def test_proposal_accept_rechecks_content_protection_routes(tmp_path: Path) -> None:
+    app, service = _make_app(tmp_path)
+    client = TestClient(app)
+    session_id = UUID(client.post("/api/sessions", json={"title": "Protection route"}).json()["id"])
+    input_path = tmp_path / "blobs" / str(session_id) / "input.csv"
+    input_path.parent.mkdir(parents=True)
+    input_path.write_text("value\n1\n", encoding="utf-8")
+    arguments = _set_pipeline_arguments(input_path)
+    arguments["nodes"] = [
+        {
+            "id": "protect",
+            "node_type": "transform",
+            "plugin": "azure_content_safety",
+            "input": "rows",
+            "on_success": "main",
+            "on_error": "main",
+            "options": {
+                "endpoint": "https://example.cognitiveservices.azure.com",
+                "api_key": {"secret_ref": "CONTENT_SAFETY_KEY"},
+                "fields": "all",
+                "thresholds": {"hate": 2, "violence": 2, "sexual": 2, "self_harm": 2},
+                "schema": {"mode": "observed"},
+            },
+        }
+    ]
+    arguments["outputs"][0]["sink_name"] = "main"
+    proposal = _proposal(service, session_id, "set_pipeline", arguments)
+
+    response = client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept")
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["error_type"] == "proposal_validation_failed"
+    assert "content_protection_error_route_shares_output" in response.text
+    assert asyncio.run(service.get_current_state(session_id)) is None
+    assert (
+        asyncio.run(service.get_authoritative_composition_proposal(session_id=session_id, proposal_id=proposal.id)).row.status == "rejected"
+    )
+
+
 @pytest.mark.parametrize("override", [*({key: value} for key, value in SCOPE.items()), SCOPE, {"scope_policy": []}])
 def test_legacy_queue_scope_replay_terminalizes_without_changing_private_composition(
     tmp_path: Path,
@@ -471,7 +510,9 @@ def test_per_tool_proposal_accept_checks_new_required_control_gaps(tmp_path: Pat
 
     # The new step reads the first answer, which no prompt shield scans; the upsert
     # reroutes the step's errors past its output control.
-    expected = [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY] if case == "added-llm-step" else [CONTENT_SAFETY_ENTRY]
+    expected = (
+        [{**CONTENT_SAFETY_ENTRY, "uncovered_llm_steps": 2}, PROMPT_SHIELD_ENTRY] if case == "added-llm-step" else [CONTENT_SAFETY_ENTRY]
+    )
     assert detail["missing_controls"] == expected
     assert after.id == before.id
     with service._engine.connect() as conn:

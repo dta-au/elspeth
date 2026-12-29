@@ -207,7 +207,9 @@ class UnresolvedInterpretationPlaceholderError(Exception):
         *,
         placeholders: tuple[tuple[str, str], ...] | None = None,
         sites: tuple[InterpretationReviewSite, ...] | None = None,
+        needs_shield_edit: bool = False,
     ) -> None:
+        self.needs_shield_edit = needs_shield_edit
         if sites is None:
             if not placeholders:
                 # Offensive guard: callers must not raise this exception with

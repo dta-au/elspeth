@@ -5,7 +5,8 @@
     "List every untrusted prompt field that must be checked before an LLM call.",
     "Long text is checked in overlapping parts, and every part must pass.",
     "This control reads text fields only, not image bytes. Extract document text first and shield that text before the model step.",
-    "A field-scoped shield proves coverage only for declared model inputs; required_input_fields omitted or [] is unprovable unless a dominating all-fields shield scans every field.",
+    "Name every row field each LLM prompt reads in required_input_fields, and put the same fields into the prompt shield directly before it.",
+    "If one shield cannot name every field at once, use consecutive prompt shield steps directly before the model.",
     "Both detect-only positives and Guardrail interventions are blocked."
   ],
   "description": "Block prompt attacks identified by an operator-owned Guardrail.",

@@ -54,10 +54,12 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.shareable_reviews import importer as importer_module
 from elspeth.web.shareable_reviews.routes import create_shareable_reviews_router
 from elspeth.web.shareable_reviews.signer import ShareTokenSigner
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.helpers.declared_order import OTHER_SCRIPTS, lost_orders, reversed_names
 from tests.integration.web.conftest import _lifespan_test_client, _save_composition_state_with_compose_authority
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
+from tests.unit.web.sessions.routes.composer.test_protection_route_import import _runtime_yaml
 
 _TOM = "alice"
 _CHRIS = "bob"
@@ -413,6 +415,28 @@ def test_import_openapi_declares_optional_uuid_header_for_recovery() -> None:
     assert header["schema"] == {"type": "string", "format": "uuid"}
     assert "same" in header["description"]
     assert {"201", "409", "410", "422"} <= operation["responses"].keys()
+
+
+def test_shared_import_rechecks_content_protection_routes(
+    client: SyncASGITestClient,
+    actor: _Actor,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared = _tom_shares(client, actor)
+    seed = client.app.state.library_state_seeder
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(client.app.state.catalog_service)
+
+    async def seed_with_shared_route(**kwargs: Any) -> Any:
+        kwargs["body"] = kwargs["body"].model_copy(update={"yaml": _runtime_yaml(on_error="main")})
+        return await seed(**kwargs)
+
+    monkeypatch.setattr(client.app.state, "plugin_snapshot_factory", StaticPluginSnapshotFactory(snapshot))
+    monkeypatch.setattr(client.app.state, "library_state_seeder", seed_with_shared_route)
+
+    response = _import(client, actor, shared.token)
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["error_code"] == "content_protection_error_route_shares_output"
 
 
 def test_keyed_receipt_replays_only_for_exact_recipient_and_preserves_fresh_posts(client: SyncASGITestClient, actor: _Actor) -> None:

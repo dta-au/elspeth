@@ -17,6 +17,7 @@ from elspeth.contracts.security import SecretFingerprintError
 from elspeth.core.config import AggregationSettings, ElspethSettings
 from elspeth.core.dag.graph import ExecutionGraph
 from elspeth.core.dag.models import EdgeContractError, GraphValidationError, GraphValidationWarning
+from elspeth.core.dag.protection_routes import BlockingControlSharedOutputError
 from elspeth.core.dag.wiring import WiredTransform
 from elspeth.core.secrets import (
     exact_env_reference_as_marker,
@@ -60,6 +61,7 @@ from elspeth.web.execution.schemas import (
 )
 from elspeth.web.interpretation_state import strip_authoring_options
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.plugin_policy.protection_routes import authored_protection_route_message
 
 if TYPE_CHECKING:
     from elspeth.core.security.secret_audit import SecretAccessRecorder
@@ -452,6 +454,7 @@ def validate_value_source_compliance(instantiated: InstantiatedRuntime) -> Phase
 def validate_graph_structure(
     instantiated: InstantiatedRuntime,
     *,
+    plugin_snapshot: PluginAvailabilitySnapshot,
     build_graph: _GraphBuilder,
     warning_to_validation_warning: _WarningConverter,
     edge_patch_target_for_node_id: _EdgePatchTargetResolver,
@@ -504,6 +507,11 @@ def validate_graph_structure(
             semantic_contracts=_semantic_contracts(instantiated.loaded.materialized),
         )
     except GraphValidationError as exc:
+        message = (
+            authored_protection_route_message(exc.finding, plugin_snapshot)
+            if isinstance(exc, BlockingControlSharedOutputError)
+            else str(exc)
+        )
         component_id = exc.component_id
         component_type = exc.component_type
         if component_id is not None:
@@ -517,12 +525,12 @@ def validate_graph_structure(
             component_type = target.component_type
         return PhaseFailure(
             passed_checks=(),
-            failed_check=_check(RUNTIME_CHECK_GRAPH_STRUCTURE, passed=False, detail=str(exc)),
+            failed_check=_check(RUNTIME_CHECK_GRAPH_STRUCTURE, passed=False, detail=message),
             errors=(
                 ValidationError(
                     component_id=component_id,
                     component_type=component_type,
-                    message=str(exc),
+                    message=message,
                     suggestion=None,
                     error_code=exc.code.value if exc.code is not None else None,
                 ),

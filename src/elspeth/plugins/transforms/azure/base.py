@@ -15,7 +15,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping
 from threading import Event, Lock
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlparse
 
 import httpx
@@ -42,6 +42,7 @@ from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.limiter_wait import exclude_limiter_waits
 from elspeth.contracts.malformed_response import MalformedResponseError as ContractResponseError
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedError
+from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.url_validation import validate_credential_safe_https_url
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -178,6 +179,26 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
     discovery_secret_requirements: Mapping[str, tuple[str, ...]] = {
         "api_key": ("AZURE_CONTENT_SAFETY_KEY",),
     }
+
+    @classmethod
+    def control_scan_scope(cls, options: PluginOptions) -> Literal["all"] | frozenset[str] | None:
+        """Parse the scan scope with the control family's own field contract."""
+        configured = options["fields"] if "fields" in options else None
+        if isinstance(configured, str):
+            authored: str | list[str] = configured
+        elif isinstance(configured, (list, tuple)) and all(isinstance(field, str) for field in configured):
+            authored = list(configured)
+        else:
+            return None
+        try:
+            validated = BaseAzureSafetyConfig.validate_fields_not_empty(authored)
+        except (TypeError, ValueError):
+            return None
+        if validated == "all":
+            return "all"
+        if isinstance(validated, str):
+            return frozenset({validated})
+        return frozenset(validated)
 
     API_VERSION = "2024-09-01"
 

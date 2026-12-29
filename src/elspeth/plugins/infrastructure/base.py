@@ -39,7 +39,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal, cast
 
 from elspeth.contracts import (
     DeclaredAuditCharacteristics,
@@ -50,6 +50,7 @@ from elspeth.contracts import (
 from elspeth.contracts.diversion import OutputRefusalKind, RowDiversion, SinkWriteResult
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.field_spelling import FieldMappingKeys, SourceFieldRenames, normalized_field_name_or_empty
+from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.contracts.plugin_capabilities import (
     CapabilityDeclaration,
     ContentTrust,
@@ -452,6 +453,16 @@ class BaseTransform(ABC):
             declaration.capability is capability and declaration.control_role is role and declaration.blocks_positive_detection
             for declaration in cls.policy_capabilities
         )
+
+    @classmethod
+    def control_scan_scope(cls, options: PluginOptions) -> Literal["all"] | frozenset[str] | None:
+        """Return the text fields this concrete control configuration scans.
+
+        Non-control transforms scan nothing. Control plugins override this
+        owned class contract and validate their own configuration before
+        returning either every field or an exact normalized field set.
+        """
+        return None
 
     # Config model — each subclass sets this to its Pydantic config class.
     # get_config_model() is the public API; override it for dynamic dispatch

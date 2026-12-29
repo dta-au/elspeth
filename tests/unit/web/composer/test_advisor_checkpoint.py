@@ -6562,7 +6562,7 @@ async def test_end_advisor_wire_does_not_withhold_a_bounded_edit_for_a_preexisti
     # The base wording kept every required-control condition in scope wherever it sat in the graph.
     assert "Still flag violations of explicit workflow requirements, required-control policy or routing contracts. " not in system
     # The composer skill the advisor reads as binding policy carries the same scope for the shield plugin rule.
-    assert "If LLM steps the request did not name already lack the prompt-injection shield plugin, leave them unchanged" in system
+    assert "Mention unrelated gaps once and leave those steps alone" in system
 
 
 @pytest.mark.asyncio
@@ -6582,10 +6582,9 @@ async def test_end_advisor_wire_still_flags_an_unshielded_llm_step_the_turn_adds
         "Inserting, removing or moving a step that leaves the content reaching an LLM step unchanged "
         "does not change that step's input." in system
     )
-    assert (
-        "On an edit, apply it to the LLM steps the edit adds and to those whose untrusted input the edit changes; "
-        "a step inserted, removed or moved in front of an LLM step without changing the content it receives does not count." in system
-    )
+    assert "Review added models and changed inputs" in system
+    assert "Adding, moving or removing a step that passes the same text leaves its authorship unchanged" in system
+    assert "put the selected prompt shield directly before it without asking" in system
     assert "an LLM step it added or rewired" not in system and "the edit adds or rewires" not in system
     # FLAGGED stays the blocking verdict and WITHHOLD still needs findings.
     assert "Set verdict to FLAGGED for a concrete visible blocking defect" in system

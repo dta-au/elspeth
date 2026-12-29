@@ -6,7 +6,7 @@ ELSPETH `0.8.21` @ `bf594c407f7bdb56cd67239b82f4af16639062e8`
 (2026-12-28) ·
 **Owner:** DTA Cloud Engineering
 
-EV-301 records the Landscape measurement for 0.8.22. Sessions epoch 87
+EV-301 records the Landscape measurement for 0.8.22. Sessions epoch 88
 records the current pipeline version and records credential findings with
 detector version 4. EV-306 describes the assessed 0.8.21 build.
 

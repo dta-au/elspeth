@@ -33,8 +33,9 @@ from elspeth.contracts.field_spelling import header_spelling_canonical
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.open_mappings import PluginOptions
-from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
+from elspeth.contracts.plugin_capabilities import ControlMode, ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
+from elspeth.core.config import ElspethSettings
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
 from elspeth.core.templates import TemplateSourceRefusedError, extract_jinja2_field_usage, template_uses_whole_row
 from elspeth.plugins.infrastructure.manager import untrusted_content_transform_names
@@ -68,6 +69,7 @@ from elspeth.web.composer.state import (
     NodeSpec,
     PipelineMetadata,
     SourceSpec,
+    ValidationEntry,
     ValidationSummary,
     _coalesce_branch_names,
     _well_formed_query_entries,
@@ -92,6 +94,7 @@ from elspeth.web.plugin_policy.coverage import (
 from elspeth.web.plugin_policy.coverage import (
     build_output_stream_graph as _output_stream_graph,
 )
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.validation import INTERPRETATION_PLACEHOLDER_RE
 
 INTERPRETATION_REQUIREMENTS_KEY: Final = "interpretation_requirements"
@@ -191,46 +194,15 @@ def composer_pipeline_decision_user_term_error(*, user_term: str, context: str) 
     )
 
 
-PROMPT_SHIELD_WARNING_DRAFT: Final[str] = (
-    "Recommend inserting a prompt-injection shield transform "
-    "between the untrusted-content producer and this LLM. The current draft routes "
-    "untrusted or externally controlled upstream content directly into the LLM without that shield, "
-    "which is a prompt-injection exposure, but continuing without it is allowed. "
-)
-PROMPT_SHIELD_AVAILABLE_DRAFT: Final[str] = (
-    "An authorized prompt-injection shield IS available in this deployment. Wire "
-    "it between the untrusted-content producer and this LLM: untrusted or externally "
-    "controlled upstream content routed straight into the LLM is a prompt-injection exposure, and the "
-    "shield is configured and ready to use. Wiring it in is strongly recommended, "
-    "but you may proceed without it. "
-)
-PROMPT_SHIELD_IMAGE_WARNING: Final[str] = "The images of this step are not checked by the prompt shield. "
-# Provenance-honest siblings for an LLM with no declared untrusted-content
-# producer upstream. The constants above describe a declared producer; staged
-# verbatim onto an operator-supplied-data pipeline that claim would be false
-# for the graph. Every draft-choosing site therefore selects by the closed
-# ContentTrust declaration: untrusted producers present -> the constants
-# above; none -> these.
+PROMPT_SHIELD_WARNING_DRAFT: Final[str] = "the writer could steer the model, but you can go on."
+PROMPT_SHIELD_AVAILABLE_DRAFT: Final[str] = "the writer could steer the model, so consider the available shield."
 PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT: Final[str] = (
-    "This pipeline has no declared untrusted-content producer upstream. "
-    "Operator-supplied or uploaded data is not necessarily trusted. "
-    "If this LLM consumes untrusted or externally controlled text, stage the required "
-    "prompt-injection-shield recommendation decision card. "
-    "Shield installation is optional and may be declined by the user. "
-    "Trusted internal-only values do not require this recommendation. "
-    "Continue authoring while review is pending; pending review does not approve or execute the pipeline. "
+    "whoever wrote the text, even in an upload, could steer the model, but you can go on."
 )
 PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT: Final[str] = (
-    "An authorized prompt-injection shield IS available in this deployment and is strongly recommended "
-    "for untrusted or externally controlled text. "
-    "No upstream producer is declared untrusted in this pipeline. "
-    "Operator-supplied or uploaded data is not necessarily trusted. "
-    "If this LLM consumes untrusted or externally controlled text, stage the required "
-    "prompt-injection-shield recommendation decision card. "
-    "Shield installation is optional and may be declined by the user. "
-    "Trusted internal-only values do not require this recommendation. "
-    "Continue authoring while review is pending; pending review does not approve or execute the pipeline. "
+    "whoever wrote the text, even in an upload, could steer the model, so consider the available shield."
 )
+
 
 # A pending vague_term requirement with no resolvable prompt wiring stages a
 # review the operator can approve but never resolve: the resolver dead-ends
@@ -794,7 +766,7 @@ def validate_pipeline_decision_semantics(
         return
 
     if user_term == PROMPT_SHIELD_USER_TERM:
-        if not transform_plugin_has_capability(plugin, PluginCapability.LLM):
+        if plugin != "azure_content_understanding" and not transform_plugin_has_capability(plugin, PluginCapability.LLM):
             raise ValueError(
                 f"{context}: prompt-shield decision must stand on the LLM step that runs without the shield; "
                 f"node {node_id!r} is no LLM step"
@@ -1118,17 +1090,60 @@ def prompt_shield_recommendation_warning_pairs(
     """
 
     return tuple(
-        (f"node:{finding.node_id}", _prompt_shield_warning_message((finding.node_id,), finding.producer_names, finding.draft))
-        for finding in _prompt_shield_findings(state, shield_available=shield_available)
+        (f"node:{item.node_id}", _prompt_shield_warning_message((item.node_id,), item.producer_names, item.draft, item.subject))
+        for item in _prompt_shield_findings(state, shield_available=shield_available)
     )
+
+
+def prompt_shield_advice_state(config: ElspethSettings) -> CompositionState:
+    """Project validated input routes for standalone YAML validation."""
+    sources = {name: SourceSpec(src.plugin, src.on_success, {}, "discard") for name, src in config.sources.items()}
+    nodes = [
+        NodeSpec(t.name, "transform", t.plugin, t.input, t.on_success, t.on_error, t.options, None, None, None, None, None, None)
+        for t in config.transforms
+    ]
+    nodes.extend(
+        NodeSpec(a.name, "aggregation", a.plugin, a.input, a.on_success, a.on_error, a.options, None, None, None, None, None, None)
+        for a in config.aggregations
+    )
+    nodes.extend(
+        NodeSpec(c.name, "collector", c.plugin, c.input, c.on_success, None, c.options, None, None, None, None, None, None)
+        for c in config.collectors
+    )
+    nodes.extend(
+        NodeSpec(g.name, "gate", None, g.input, None, g.on_error, {}, g.condition, g.routes, tuple(g.fork_to or ()), None, None, None)
+        for g in config.gates
+    )
+    nodes.extend(
+        NodeSpec(j.name, "coalesce", None, "", j.on_success, None, {}, None, None, None, j.branches, j.policy, j.merge)
+        for j in config.coalesce
+    )
+    nodes.extend(
+        NodeSpec(u.name, "row_union", None, "", u.on_success, None, {}, None, None, None, u.branches, None, None) for u in config.row_unions
+    )
+    nodes.extend(NodeSpec(q, "queue", None, "", None, None, {}, None, None, None, None, None, None) for q in config.queues)
+    return CompositionState(sources=sources, nodes=tuple(nodes), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
+
+
+def with_card_advisories(state: CompositionState, validation: ValidationSummary) -> ValidationSummary:
+    """MCP cannot display cards, so include the corresponding warnings in its preview."""
+    extra = tuple(
+        ValidationEntry(component, message, "medium")
+        for component, message in prompt_shield_recommendation_warning_groups(state, has_card=True)
+    )
+    return replace(validation, warnings=(*validation.warnings, *extra)) if extra else validation
 
 
 def prompt_shield_recommendation_warning_groups(
     state: CompositionState,
     *,
     shield_available: bool | None = None,
+    has_card: bool | None = False,
 ) -> tuple[tuple[str, str], ...]:
     """Return the prompt-shield advisory once per distinct text, naming every node.
+
+    Web validation names only steps without cards. MCP adds the complement
+    because it cannot show cards. Standalone YAML names both sets together.
 
     :func:`prompt_shield_recommendation_warning_pairs` yields one near-identical
     entry per unshielded LLM node, so a 25-LLM graph carried 13 KB of repeats
@@ -1146,16 +1161,16 @@ def prompt_shield_recommendation_warning_groups(
     same graph yields the same bytes whatever order its nodes were inserted in.
     """
 
-    grouped: dict[tuple[tuple[str, ...] | None, str], list[str]] = {}
-    for finding in _prompt_shield_findings(state, shield_available=shield_available):
-        grouped.setdefault((finding.producer_names, finding.draft), []).append(finding.node_id)
+    grouped: dict[tuple[tuple[str, ...] | None, str, str], list[str]] = {}
+    for finding in _prompt_shield_findings(state, shield_available=shield_available, has_card=has_card):
+        grouped.setdefault((finding.producer_names, finding.draft, finding.subject), []).append(finding.node_id)
     groups = sorted(((tuple(sorted(node_ids)), key) for key, node_ids in grouped.items()), key=lambda group: group[0])
     return tuple(
         (
             f"node:{node_ids[0]}" if len(node_ids) == 1 else "pipeline",
-            _prompt_shield_warning_message(node_ids, producer_names, draft),
+            _prompt_shield_warning_message(node_ids, producer_names, draft, subject),
         )
-        for node_ids, (producer_names, draft) in groups
+        for node_ids, (producer_names, draft, subject) in groups
     )
 
 
@@ -1166,70 +1181,152 @@ class _PromptShieldFinding:
     node_id: str
     producer_names: tuple[str, ...] | None
     draft: str
+    subject: str = "the text"
+
+
+def _document_model(node: NodeSpec) -> bool:
+    return node.plugin == "azure_content_understanding" and _node_str_option(node, "analyzer_id") not in (
+        "prebuilt-read",
+        "prebuilt-layout",
+    )
+
+
+def _shield_subject(node: NodeSpec, walk: _ShieldWalk) -> str:
+    if _document_model(node):
+        return "the document"
+    if llm_sends_images(node):
+        return "the image" if walk.shielded else "the text or image"
+    return "the text"
+
+
+def _shield_risk(subject: str) -> str:
+    if subject == "the text":
+        return "Whoever writes the text could steer the model toward a decision that benefits them."
+    if subject == "the text or image":
+        return f"The text is unchecked and a shield cannot read the image, so whoever supplies {subject} could steer the model for their own gain."
+    medium = "document" if subject == "the document" else "image"
+    return f"A shield cannot read the {medium}, so whoever supplies {subject} could steer the model toward a decision that benefits them."
+
+
+def with_prompt_shield_reviews(
+    state: CompositionState, snapshot: PluginAvailabilitySnapshot, *, accepted_from: CompositionState | None = None
+) -> CompositionState:
+    """Fill missing Web decisions after reconciliation, before validation and event preparation."""
+    if (PluginCapability.PROMPT_SHIELD, ControlMode.REQUIRED) in snapshot.control_modes:
+        return state
+    available = any(cap is PluginCapability.PROMPT_SHIELD and plugin is not None for cap, plugin in snapshot.selected)
+    reader = any(
+        PluginId("transform", name) in snapshot.available
+        for name in (
+            "azure_content_understanding",
+            "azure_document_intelligence",
+            "aws_textract_document_analysis",
+            "aws_textract_inline_analysis",
+        )
+    )
+    findings = {f.node_id: f for f in _prompt_shield_findings(state, shield_available=available, has_card=None)}
+    changed: dict[str, NodeSpec] = {}
+    for node in state.nodes:
+        if node.id not in findings and (
+            not _decision_applies(node, user_term=PROMPT_SHIELD_USER_TERM) or not _llm_has_shield_recommendation(node)
+        ):
+            continue
+        rows = list(_requirements(node.options) or ())
+        existing = next((r for r in rows if r["kind"] == "pipeline_decision" and r["user_term"].strip() == PROMPT_SHIELD_USER_TERM), None)
+        if node.id not in findings:
+            if existing is None:
+                continue
+            rows.remove(existing)
+        else:
+            if existing is not None and (
+                existing["status"] == "resolved"
+                or (existing["draft"] and existing["draft"].strip() and existing["draft"] != NO_LLM_TEXT_DRAFT)
+            ):
+                continue
+            row = _open_decision_row(node.id, PROMPT_SHIELD_USER_TERM) if existing is None else existing.copy()
+            subject = findings[node.id].subject
+            advice = "You can go on."
+            if available and subject == "the text":
+                advice = "You can add a prompt shield before this step or go on."
+            elif available and reader:
+                advice = (
+                    "Read the text with prebuilt-read or prebuilt-layout, check it, and give it to the model step."
+                    if _document_model(node) and PluginId("transform", "azure_content_understanding") in snapshot.available
+                    else "Read the text out with a document step, check it, and give the text to the model step."
+                )
+            row["draft"] = f"{_shield_risk(subject)} {advice}"
+            if existing is None:
+                rows.append(row)
+            else:
+                rows[rows.index(existing)] = row
+        options = dict(node.options)
+        if rows:
+            options[INTERPRETATION_REQUIREMENTS_KEY] = rows
+        else:
+            del options[INTERPRETATION_REQUIREMENTS_KEY]
+        changed[node.id] = replace(node, options=options)
+    reviewed = replace(state, nodes=tuple(changed[n.id] if n.id in changed else n for n in state.nodes)) if changed else state
+    if accepted_from is not None and findings:
+        return keep_matching_shield_decisions(accepted_from, reviewed)
+    return reviewed
 
 
 def _prompt_shield_findings(
     state: CompositionState,
     *,
     shield_available: bool | None,
+    has_card: bool | None = False,
 ) -> tuple[_PromptShieldFinding, ...]:
     graph = _output_stream_graph(state.nodes, state.sources)
     findings: list[_PromptShieldFinding] = []
     for node in state.nodes:
-        if not node_has_capability(node, PluginCapability.LLM):
+        document = _document_model(node)
+        if not document and not node_has_capability(node, PluginCapability.LLM):
             continue
-        sends_images = llm_sends_images(node)
-        if _llm_has_shield_recommendation(node):
-            continue  # review already staged on this node
+        if has_card is not None and _llm_has_shield_recommendation(node) != has_card:
+            continue
         walk = _shield_upstream(node, graph)
-        if walk.shielded and not sends_images:
-            continue  # State A — already shielded, silent
+        subject = _shield_subject(node, walk)
+        if subject != "the text":
+            advice = "use prebuilt-read or prebuilt-layout and check the text" if document and shield_available else "you can go on"
+            medium = "document" if document else "image"
+            draft = f"a shield cannot read the {medium}, so whoever supplies {subject} could steer the model, but {advice}."
+            findings.append(_PromptShieldFinding(node.id, None, draft, subject))
+            continue
+        if walk.shielded:
+            continue
         producer_names = tuple(sorted(walk.untrusted_plugins))
         detail = _shield_scope_detail(walk)
-        if walk.shielded:
-            findings.append(_PromptShieldFinding(node.id, None, PROMPT_SHIELD_IMAGE_WARNING))
-            continue
-        if detail and not producer_names:
-            if shield_available is True:
-                detail = f"An authorized shield is available and recommended. {detail}"
-            if sends_images:
-                detail += f" {PROMPT_SHIELD_IMAGE_WARNING}"
-            findings.append(_PromptShieldFinding(node.id, None, detail))
-            continue
         if producer_names:
-            draft = PROMPT_SHIELD_AVAILABLE_DRAFT if shield_available is True else PROMPT_SHIELD_WARNING_DRAFT
-            if detail:
-                draft = f"{detail} {draft}"
+            draft = PROMPT_SHIELD_AVAILABLE_DRAFT if shield_available else PROMPT_SHIELD_WARNING_DRAFT
         else:
-            # Provenance-honest draft: no declared untrusted producer exists in
-            # this graph, so the producer-specific constants would be false —
-            # and the staged review card carries the DRAFT alone, discarding
-            # the computed lead, so the draft itself must tell the truth.
-            draft = PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT if shield_available is True else PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT
-        if sends_images:
-            draft += PROMPT_SHIELD_IMAGE_WARNING
+            draft = PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT if shield_available else PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT
+        if detail:
+            findings.append(_PromptShieldFinding(node.id, None, f"{detail}, so {draft}"))
+            continue
         findings.append(_PromptShieldFinding(node_id=node.id, producer_names=producer_names, draft=draft))
     return tuple(findings)
 
 
-def _prompt_shield_warning_message(node_ids: Sequence[str], producer_names: tuple[str, ...] | None, draft: str) -> str:
+def _prompt_shield_warning_message(node_ids: Sequence[str], producer_names: tuple[str, ...] | None, draft: str, medium: str) -> str:
     """Lead naming every node in ``node_ids``, then the draft; one id keeps the per-node wording."""
 
+    model = "Azure Content Understanding" if medium == "the document" else "LLM"
     if len(node_ids) == 1:
-        subject = f"LLM node {node_ids[0]!r}"
+        subject = f"{model} node {node_ids[0]!r}"
         consumes, has, it = "consumes", "has", "it"
     else:
-        subject = "LLM nodes " + ", ".join(repr(node_id) for node_id in node_ids)
+        subject = f"{model} nodes " + ", ".join(repr(node_id) for node_id in node_ids)
         consumes, has, it = "consume", "have", "them"
     if producer_names is None:
-        lead = f"{subject} {has} incomplete prompt-injection shield coverage. "
+        lead = f"{subject} {has} incomplete prompt-injection shield coverage — "
     elif producer_names:
         lead = (
             f"{subject} {consumes} untrusted or externally controlled upstream content "
-            f"produced by {' and '.join(producer_names)} without an authorized prompt-injection shield between them. "
+            f"produced by {' and '.join(producer_names)} without an authorized prompt-injection shield between them — "
         )
     else:
-        lead = f"{subject} {has} no authorized prompt-injection shield in front of {it}. "
+        lead = f"{subject} {has} no authorized prompt-injection shield in front of {it} — "
     return f"{lead}{draft}"
 
 
@@ -1249,26 +1346,27 @@ class _ShieldWalk:
 
 
 def _shield_scope_detail(walk: _ShieldWalk) -> str:
-    """Explain partial coverage without changing the steps and links a decision binds."""
+    """Explain the same adjacent-coverage result used by REQUIRED policy."""
     gap = walk.gap
     if gap is None or not walk.shielding_steps:
         return ""
     if gap.unchecked_fields:
         names = ", ".join(repr(field) for field in gap.unchecked_fields)
-        reason = f"Shield {gap.step_id!r} does not check {names}. Include these fields in the check."
+        reason = f"shield {gap.step_id!r} does not check {names}"
     elif gap.step_id in walk.shielding_steps:
-        reason = f"Shield {gap.step_id!r} cannot be confirmed to cover this prompt. Set it to check every field."
-    elif gap.written_fields:
-        names = ", ".join(repr(field) for field in gap.written_fields)
-        reason = f"Step {gap.step_id!r} writes {names}. Check the text after that step."
+        reason = (
+            f"shield {gap.step_id!r} must check every field if it supports that scope; otherwise name every row field the prompt reads "
+            "in required_input_fields and put the same fields in the shield"
+        )
     elif walk.untrusted_plugins:
         # The producer-specific advisory already names the source of the new text.
         return ""
-    elif gap.step_id is not None:
-        reason = f"Composer cannot confirm that step {gap.step_id!r} preserves the checked text. Check it after that step."
+    elif gap.neighbor_steps:
+        names = ", ".join(repr(step) for step in gap.neighbor_steps)
+        reason = f"the shield needs to stand directly before the model step after {names}"
     else:
-        reason = "Composer cannot confirm a check on every input path. Check the text on each path."
-    return f"{reason} The shield is optional. You can continue without it."
+        reason = "the shield does not stand directly before the model step on every input path"
+    return reason
 
 
 def _shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> _ShieldWalk:
@@ -1295,8 +1393,10 @@ def _shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> _ShieldWalk:
 
 
 def _llm_has_authorized_shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> bool:
-    """State A requires an effective prompt shield on every way in."""
-    return node_has_capability(node, PluginCapability.LLM) and prompt_shield_input_gap(node, graph) is None
+    """State A uses the same adjacent prompt-shield proof as REQUIRED mode."""
+    if node.plugin == "azure_content_understanding":
+        return not _document_model(node)
+    return node_has_capability(node, PluginCapability.LLM) and not llm_sends_images(node) and prompt_shield_input_gap(node, graph) is None
 
 
 def prompt_shield_state_for_node(
@@ -1318,7 +1418,7 @@ def prompt_shield_state_for_node(
     ``False`` (State C, fail-safe).
     """
 
-    if not node_has_capability(node, PluginCapability.LLM):
+    if not _document_model(node) and not node_has_capability(node, PluginCapability.LLM):
         return "A"
     graph = _output_stream_graph(state.nodes, state.sources)
     if _llm_has_authorized_shield_upstream(node, graph):
@@ -2616,8 +2716,10 @@ class _PromptShieldMatter(TypedDict):
     review_kind: Literal["prompt_shield_recommendation"]
     llm_node_id: str
     upstream_paths: list[list[tuple[str, str | None]]]
+    read_fields: list[tuple[str, str]]
     shielding_steps: list[str]
-    sources: list[tuple[str, str]]
+    sources: list[tuple[str, str, str]]
+    whole_row: bool
     merge_order: list[tuple[str, tuple[str, ...], list[str | None]]]
 
 
@@ -2692,16 +2794,43 @@ def _web_scrape_http_identity_artifact_hash(node: NodeSpec) -> str:
 def _prompt_shield_matter(node: NodeSpec, state: CompositionState, *, graph: _OutputStreamGraph | None = None) -> _PromptShieldMatter:
     """What the prompt-shield review is about; see :func:`_prompt_shield_artifact_hash`."""
     stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph
-    return _shield_matter_from_walk(node, stream_graph, _shield_upstream(node, stream_graph))
+    return _shield_matter_from_walk(node, state, stream_graph, _shield_upstream(node, stream_graph))
 
 
-def _shield_matter_from_walk(node: NodeSpec, stream_graph: _OutputStreamGraph, walk: _ShieldWalk) -> _PromptShieldMatter:
+def _shield_read_fields(node: NodeSpec) -> list[tuple[str, str]]:
+    """Review the columns read, independent of query labels, aliases and order."""
+    if node.plugin == "azure_content_understanding":
+        return [("Document", _node_str_option(node, "source_field") or "")]
+    options = node.options
+    declared = options["required_input_fields"] if "required_input_fields" in options else ()
+    fields = {("Text", field) for field in declared if isinstance(field, str)} if isinstance(declared, (list, tuple)) else set()
+    if "queries" in options:
+        for _, query in _well_formed_query_entries(options["queries"]):
+            inputs = query["input_fields"] if "input_fields" in query else None
+            if isinstance(inputs, Mapping):
+                fields.update(("Query", field) for field in inputs.values() if isinstance(field, str))
+    images = options["image_inputs"] if "image_inputs" in options else ()
+    if isinstance(images, (tuple, list)):
+        for image in images:
+            if isinstance(image, Mapping):
+                for key, label in (("field", "Image"), ("format_field", "Image format")):
+                    if key in image and isinstance(image[key], str):
+                        fields.add((label, image[key]))
+    return sorted(fields)
+
+
+def _shield_matter_from_walk(node: NodeSpec, state: CompositionState, graph: _OutputStreamGraph, walk: _ShieldWalk) -> _PromptShieldMatter:
+    declared = node.options["required_input_fields"] if "required_input_fields" in node.options else None
     return {
         "review_kind": "prompt_shield_recommendation",
         "llm_node_id": node.id,
+        "read_fields": _shield_read_fields(node),
+        "whole_row": node.plugin != "azure_content_understanding" and isinstance(declared, (list, tuple)) and not declared,
         "upstream_paths": _prompt_shield_upstream_paths(node, walk),
         "shielding_steps": sorted(walk.shielding_steps),
-        "sources": sorted((step_id, name) for step_id in walk.inputs for name in sources_into(walk.steps[step_id], stream_graph)),
+        "sources": sorted(
+            (step_id, name, state.sources[name].plugin) for step_id in walk.inputs for name in sources_into(walk.steps[step_id], graph)
+        ),
         # Branch identities and ordered producers are both material. Two
         # branches may come from one fork, so repeated producers stay repeated.
         "merge_order": [
@@ -2720,7 +2849,7 @@ def _prompt_shield_artifact_hash(node: NodeSpec, state: CompositionState, *, gra
     """Bind the decision to who feeds this LLM, up to each source or shield.
 
     Step ids, plugins, links, shield identity, source names and coalesce order
-    are material. Step options, including the fields a shield checks, are not.
+    and declared inputs are material. Shield settings and presentation are excluded.
     """
     return stable_hash(_prompt_shield_matter(node, state, graph=graph))
 
@@ -2734,6 +2863,9 @@ DecisionFactName = Literal[
     "scraping_reason",
     "allowed_hosts",
     "llm_step",
+    "shield_risk",
+    "whole_row",
+    "model_input",
     "step_before",
     "shield_before",
     "shield_field",
@@ -2824,7 +2956,7 @@ def pipeline_decision_facts(
     if user_term == PROMPT_SHIELD_USER_TERM:
         stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph
         walk = _shield_upstream(node, stream_graph)
-        shield = _shield_matter_from_walk(node, stream_graph, walk)
+        shield = _shield_matter_from_walk(node, state, stream_graph, walk)
         detail = _shield_scope_detail(walk)
         # A fork can feed several steps, or feed one join on several branches.
         feeds: dict[str, set[str]] = defaultdict(set)
@@ -2834,6 +2966,9 @@ def pipeline_decision_facts(
                     feeds[producer.id].add(consumer)
         return (
             DecisionFact("llm_step", shield["llm_node_id"]),
+            DecisionFact("shield_risk", _shield_risk(_shield_subject(node, walk))),
+            *((DecisionFact("whole_row", "All columns"),) if shield["whole_row"] else ()),
+            *(DecisionFact("model_input", field, label) for label, field in shield["read_fields"]),
             *(
                 DecisionFact(
                     "shield_before" if step_id in walk.shielding_steps else "step_before",
@@ -2845,7 +2980,7 @@ def pipeline_decision_facts(
             ),
             *(fact for step_id in shield["shielding_steps"] for fact in _shield_field_facts(walk.steps[step_id])),
             *((DecisionFact("shield_scope", detail, ", ".join(shield["shielding_steps"])),) if detail else ()),
-            *(DecisionFact("source_before", name, step_id) for step_id, name in shield["sources"]),
+            *(DecisionFact("source_before", name, step_id) for step_id, name, _ in shield["sources"]),
             *(
                 DecisionFact(
                     "branch_order",
@@ -4522,7 +4657,7 @@ def _decision_applies(node: NodeSpec, *, user_term: str) -> bool:
     if user_term == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
         return node.plugin == "web_scrape"
     if user_term == PROMPT_SHIELD_USER_TERM:
-        return node_has_capability(node, PluginCapability.LLM)
+        return node.plugin == "azure_content_understanding" or node_has_capability(node, PluginCapability.LLM)
     raise ValueError(f"no standing decision has user_term {user_term!r}")
 
 
@@ -4823,7 +4958,6 @@ def _reconcile_node_options(
         if (
             kind is InterpretationKind.PIPELINE_DECISION
             and user_term == PROMPT_SHIELD_USER_TERM
-            and node_has_capability(proposed, PluginCapability.LLM)
             and _llm_has_authorized_shield_upstream(proposed, proposed_graph)
         ):
             continue
@@ -4832,7 +4966,7 @@ def _reconcile_node_options(
         previous_requirement = previous_index[identity] if identity in previous_index else None
         if (
             kind is InterpretationKind.PIPELINE_DECISION
-            and user_term == RAW_HTML_CLEANUP_USER_TERM
+            and user_term in (RAW_HTML_CLEANUP_USER_TERM, PROMPT_SHIELD_USER_TERM)
             and previous is not None
             and previous_requirement is not None
             and shell["draft"] == previous_requirement["draft"]
@@ -5198,6 +5332,33 @@ def _with_rows(node: NodeSpec, replacements: Mapping[_ReviewIdentity, Interpreta
         for kept, row in zip(stored, _requirements(node.options) or (), strict=True)
     ]
     return replace(node, options={**node.options, INTERPRETATION_REQUIREMENTS_KEY: rows})
+
+
+def keep_matching_shield_decisions(current: CompositionState, chosen: CompositionState) -> CompositionState:
+    """A revert or fork can select a pending version of the exact inputs since acknowledged."""
+    before = {n.id: n for n in current.nodes}
+    old_graph = _output_stream_graph(current.nodes, current.sources)
+    graph = _output_stream_graph(chosen.nodes, chosen.sources)
+    replacements: dict[str, NodeSpec] = {}
+    for node in chosen.nodes:
+        if node.id not in before or not _llm_has_shield_recommendation(node):
+            continue
+        prior = before[node.id]
+        for row in _standing_decision_rows(prior):
+            if _standing_term(row) != PROMPT_SHIELD_USER_TERM or not resolved_review_evidence_is_coherent(
+                row, InterpretationKind.PIPELINE_DECISION
+            ):
+                continue
+            if row["accepted_artifact_hash"] != _prompt_shield_artifact_hash(prior, current, graph=old_graph):
+                continue
+            if row["accepted_artifact_hash"] != _prompt_shield_artifact_hash(node, chosen, graph=graph):
+                continue
+            for identity, target in _validated_review_index(node.options).items():
+                if identity[1:] == _review_identity(row)[1:] and target["status"] == "pending":
+                    replacements[node.id] = _with_rows(node, {identity: row})
+    if not replacements:
+        return chosen
+    return replace(chosen, nodes=tuple(replacements[n.id] if n.id in replacements else n for n in chosen.nodes))
 
 
 def with_unfit_reviews_open(node: NodeSpec, state: CompositionState) -> NodeSpec:

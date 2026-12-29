@@ -35,6 +35,17 @@ import * as api from "@/api/client";
 
 const SID = "11111111-1111-1111-1111-111111111111";
 
+const risk = "Whoever writes the text could steer the model toward a decision that benefits them.";
+const shieldDecision: InterpretationEvent["decision"] = {
+  shown_by_value: true,
+  llm_gave_text: true,
+  facts: [
+    { name: "llm_step", value: "Rate rows", label: null },
+    { name: "shield_risk", value: risk, label: null },
+    { name: "whole_row", value: "All columns", label: null },
+  ],
+};
+
 function makeEvent(
   id: string,
   overrides: Partial<InterpretationEvent> = {},
@@ -350,7 +361,7 @@ describe("AcknowledgementStack — foot-of-stack opt-out", () => {
       kind: "pipeline_decision",
       user_term: "prompt_injection_shield_recommendation",
       llm_draft: "Run without a prompt shield.",
-      decision: { shown_by_value: true, llm_gave_text: true, facts: [{ name: "llm_step", value: "Rate rows", label: null }] },
+      decision: shieldDecision,
     });
     seedPending([card]);
     vi.mocked(api.resolveInterpretation).mockResolvedValueOnce({
@@ -365,6 +376,7 @@ describe("AcknowledgementStack — foot-of-stack opt-out", () => {
     expect(screen.queryByRole("alertdialog")).toBeNull();
     expect(screen.queryByRole("button", { name: stop })).toBeNull();
 
+    expect(screen.getByText(risk)).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Acknowledge the pipeline decision" }));
     await waitFor(() => expect(screen.queryByTestId("acknowledgement-card")).toBeNull());
     expect(useInterpretationEventsStore.getState().resolvedBySession[SID][0].id).toBe(card.id);
@@ -375,7 +387,7 @@ describe("AcknowledgementStack — foot-of-stack opt-out", () => {
     const card = makeEvent("shield", {
       kind: "pipeline_decision", user_term: "prompt_injection_shield_recommendation",
       llm_draft: "Run without a prompt shield.",
-      decision: { shown_by_value: true, llm_gave_text: true, facts: [{ name: "llm_step", value: "Rate rows", label: null }] },
+      decision: shieldDecision,
     });
     seedPending([card]);
     vi.mocked(api.optOutOfInterpretations).mockResolvedValueOnce({
@@ -386,6 +398,7 @@ describe("AcknowledgementStack — foot-of-stack opt-out", () => {
     await user.click(screen.getByRole("button", { name: /stop reviewing interpretations this session/i }));
     await user.click(screen.getByRole("button", { name: /stop reviewing for this session/i }));
     expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.getByText(risk)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Acknowledge the pipeline decision" })).toBeEnabled();
   });
 

@@ -32,7 +32,7 @@ class AWSBedrockPromptShield(BedrockGuardrailTransformBase):
         }
     )
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:de51e4f635eaf63f"
+    source_file_hash: str | None = "sha256:9444637c877d6a73"
     config_model = AWSBedrockPromptShieldConfig
     _required_filters = PROMPT_ATTACK_FILTERS
     _detected_reason = "prompt_injection_detected"
@@ -81,7 +81,11 @@ class AWSBedrockPromptShield(BedrockGuardrailTransformBase):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "A field-scoped shield proves coverage only for declared model inputs; required_input_fields omitted or [] is unprovable unless a dominating all-fields shield scans every field.",
+                        "Name every row field each LLM prompt reads in required_input_fields, and put the same fields into the prompt shield directly before it.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "If one shield cannot name every field at once, use consecutive prompt shield steps directly before the model.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint("Both detect-only positives and Guardrail interventions are blocked.", requires_tools=frozenset()),

@@ -144,7 +144,7 @@ def _statuses(state: CompositionState) -> list[str]:
         (["content"], ["content"], "content", "rewrite"),
         ("all", [], "content", "rewrite"),
         (["content"], [], None, "every field"),
-        (["content"], ["content"], "title", None),
+        (["content"], ["content"], "title", "rewrite"),
         ("all", [], None, None),
     ],
 )
@@ -180,7 +180,7 @@ def test_shield_warning_and_card_follow_the_prompt_inputs(
         assert any(detail in warning.message for warning in state.validate().warnings)
 
 
-def test_unchanged_covered_pipeline_does_not_ask_for_the_decision_again() -> None:
+def test_unchanged_uncovered_pipeline_keeps_its_accepted_decision() -> None:
     guard = _step("guard", "shield", "rows", "checked")
     mapper = _node("rename", "field_mapper", {**PASS, "mapping": {"content": "body"}}, input_name="checked", output="renamed")
     model = _model("renamed")
@@ -190,15 +190,15 @@ def test_unchanged_covered_pipeline_does_not_ask_for_the_decision_again() -> Non
     schema = {"mode": "observed", "guaranteed_fields": ["content"]}
     state = state.with_named_source("source", replace(source, options={**source.options, "schema": schema}))
     assert not state.validate().errors
-    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD) == ()
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD)
     decided = _decided(state, "model", PROMPT_SHIELD_USER_TERM, accepted=True)
     settled = reconcile_authoritative_reviews(decided, decided, turn_start=decided)
-    assert _statuses(settled) == []
+    assert _statuses(settled) == ["resolved"]
     unchanged = reconcile_authoritative_reviews(settled, settled, turn_start=settled)
-    assert (_shield_state(unchanged), _warnings(unchanged), _statuses(unchanged)) == ("A", (), [])
+    assert (_shield_state(unchanged), _warnings(unchanged), _statuses(unchanged)) == ("B", (), ["resolved"])
 
 
-def test_a_shared_shield_checks_the_original_field_on_each_branch() -> None:
+def test_a_shared_shield_before_branch_processing_does_not_cover_the_later_model() -> None:
     guard = _step("guard", "shield", "rows", "checked")
     split = _fork("split", "checked", "a", "b")
     first = _node("first", "field_mapper", {**PASS, "mapping": {"content": "body"}}, input_name="a", output="a_out")
@@ -209,8 +209,8 @@ def test_a_shared_shield_checks_the_original_field_on_each_branch() -> None:
     state = _state(guard, split, first, second, join, replace(model, options=options))
     assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD)
     [(_, message)] = _warnings(state)
-    assert "'notes'" in message and "'content'" not in message
-    covered = state.with_node(replace(guard, options={**guard.options, "fields": ["content", "notes"]}))
+    assert "'first'" in message and "'second'" in message
+    covered = _check_after_join(state)
     assert control_coverage_findings(covered, PluginCapability.PROMPT_SHIELD) == ()
     assert _warnings(covered) == ()
 
@@ -246,6 +246,7 @@ def test_one_shielded_branch_does_not_shield_the_other(kind: JoinKind, first: st
     facts = pipeline_decision_facts(_model_of(state), state, user_term=PROMPT_SHIELD_USER_TERM)
     assert {(f.name, f.value, f.label) for f in facts if f.name != "branch_order"} == {
         ("llm_step", "model", None),
+        ("shield_risk", "Whoever writes the text could steer the model toward a decision that benefits them.", None),
         ("step_before", "join", None),
         ("shield_before", "left_step", "azure_prompt_shield"),
         ("shield_scope", "every field", "left_step"),
@@ -537,7 +538,7 @@ def test_the_card_distinguishes_every_field_from_a_field_named_all() -> None:
     assert scope[:2] == ("shield_scope", "first_step") and "check every field" in scope[2]
     every, path = shown("all")
     assert every == ("shield_scope", "first_step", "every field")
-    assert path[:2] == ("shield_scope", "first_step") and "every input path" in path[2]
+    assert path[:2] == ("shield_scope", "first_step") and "directly before" in path[2]
     facts = pipeline_decision_facts(_model_of(state), state, user_term=PROMPT_SHIELD_USER_TERM)
     assert [(f.value, f.feeds) for f in facts if f.name == "shield_before"] == [("first_step", ("pool",))]
 
@@ -600,8 +601,7 @@ def test_the_description_grows_with_the_steps_not_with_the_ways_through_them(kin
     def entries(pairs: int) -> int:
         state = _check_all_fields(_joins(kind, pairs))
         assert not state.validate().errors
-        expected = "A" if kind == "row_union" and pairs == 1 else "B"
-        assert _shield_state(state) == expected
+        assert _shield_state(state) == "B"
         assert _shield_state(_check_after_join(state)) == "A"
         return sum(len(path) for path in _prompt_shield_matter(_model_of(state), state)["upstream_paths"])
 
@@ -666,7 +666,11 @@ def test_the_place_named_for_a_shield_settles_the_decision_and_the_required_cont
 def test_a_step_a_source_feeds_directly_names_the_source() -> None:
     state = _state(_model("rows"))
     facts = pipeline_decision_facts(_model_of(state), state, user_term=PROMPT_SHIELD_USER_TERM)
-    assert [(f.name, f.label, f.value) for f in facts] == [("llm_step", None, "model"), ("source_before", "model", "source")]
+    assert [(f.name, f.label, f.value) for f in facts] == [
+        ("llm_step", None, "model"),
+        ("shield_risk", None, "Whoever writes the text could steer the model toward a decision that benefits them."),
+        ("source_before", "model", "source"),
+    ]
 
 
 def test_the_sources_of_a_queue_are_part_of_the_decision() -> None:
@@ -674,7 +678,11 @@ def test_the_sources_of_a_queue_are_part_of_the_decision() -> None:
     turned = replace(two, sources=dict(reversed(two.sources.items())))
     renamed = replace(one, sources={"other" if name == "direct" else name: source for name, source in one.sources.items()})
 
-    assert _prompt_shield_matter(_model_of(two), two)["sources"] == [("first_step", "source"), ("pool", "direct"), ("pool", "more")]
+    assert _prompt_shield_matter(_model_of(two), two)["sources"] == [
+        ("first_step", "source", "csv"),
+        ("pool", "direct", "csv"),
+        ("pool", "more", "csv"),
+    ]
     assert len({_hash(_queue(sources=(), step="pass")), _hash(one), _hash(two), _hash(renamed)}) == 4
     assert _hash(turned) == _hash(two)
 
@@ -812,7 +820,7 @@ def test_a_queue_whose_only_open_way_is_taken_away_needs_no_decision(accepted: b
 def test_a_source_behind_a_shield_is_not_part_of_the_decision() -> None:
     state = _queue(sources=("direct",))
 
-    assert _prompt_shield_matter(_model_of(state), state)["sources"] == [("pool", "direct")]
+    assert _prompt_shield_matter(_model_of(state), state)["sources"] == [("pool", "direct", "csv")]
 
 
 def test_a_source_under_the_name_of_a_branch_counts() -> None:
@@ -823,7 +831,7 @@ def test_a_source_under_the_name_of_a_branch_counts() -> None:
 
     assert not fed.validate().errors
     assert _shield_state(fed) == "B"
-    assert _prompt_shield_matter(_model_of(fed), fed)["sources"] == [("join", "direct")]
+    assert _prompt_shield_matter(_model_of(fed), fed)["sources"] == [("join", "direct", "csv")]
 
 
 def test_a_removed_llm_steps_accepted_shield_decision_is_owed_by_the_next_llm_step() -> None:

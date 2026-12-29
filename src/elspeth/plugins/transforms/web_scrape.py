@@ -910,7 +910,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:c3000de3b96865d5"
+    source_file_hash: str | None = "sha256:3112f2cdd595f9dd"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -1159,19 +1159,11 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "If scraped public internet content flows into an LLM, surface prompt-injection shielding as an important recommendation.",
+                        "Put the selected prompt shield directly before each LLM you add or feed without asking. Respect an optional shield refusal or removal. Do not substitute azure_content_safety.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "Recommend an available authorized prompt-injection shield; use azure_prompt_shield only when discovery lists it, or use the deployment's equivalent when available.",
-                        requires_tools=frozenset({"list_transforms"}),
-                    ),
-                    ComposerHint(
-                        "Recommendation is not permission to add a node; do not substitute azure_content_safety; do not insert it automatically unless requested or policy-required.",
-                        requires_tools=frozenset(),
-                    ),
-                    ComposerHint(
-                        "If no prompt shield is authorized, make the direct public-content-to-LLM routing reviewable with a pipeline_decision requirement on the LLM node using user_term prompt_injection_shield_recommendation.",
+                        "Without coverage, stage a pipeline_decision on the LLM using user_term prompt_injection_shield_recommendation. Say who could steer the model, why and how the answer is used.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(

@@ -105,16 +105,17 @@
             "tool": "list_sources",
             "arguments": {},
             "answer": {
-              "affected_nodes": [],
-              "data": {
-                "$block": "091c547e5f78c5b4"
-              },
               "success": true,
               "validation": {
-                "errors": [],
-                "graph_repair_suggestions": [],
                 "is_valid": true,
-                "semantic_contracts": [],
+                "errors": [],
+                "warnings": [
+                  {
+                    "component": "node:code_themes",
+                    "message": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it — whoever wrote the text, even in an upload, could steer the model, but you can go on.",
+                    "severity": "medium"
+                  }
+                ],
                 "suggestions": [
                   {
                     "component": "pipeline",
@@ -122,15 +123,14 @@
                     "severity": "low"
                   }
                 ],
-                "warnings": [
-                  {
-                    "component": "node:code_themes",
-                    "message": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it. This pipeline has no declared untrusted-content producer upstream. Operator-supplied or uploaded data is not necessarily trusted. If this LLM consumes untrusted or externally controlled text, stage the required prompt-injection-shield recommendation decision card. Shield installation is optional and may be declined by the user. Trusted internal-only values do not require this recommendation. Continue authoring while review is pending; pending review does not approve or execute the pipeline. ",
-                    "severity": "medium"
-                  }
-                ]
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
               },
-              "version": 1
+              "affected_nodes": [],
+              "version": 1,
+              "data": {
+                "$block": "091c547e5f78c5b4"
+              }
             }
           }
         ]
@@ -151,33 +151,33 @@
             "tool": "list_sources",
             "arguments": {},
             "answer": {
-              "affected_nodes": [],
-              "data": {
-                "$block": "091c547e5f78c5b4"
-              },
               "success": true,
               "validation": {
+                "is_valid": false,
                 "errors": [
                   {
                     "component": "source",
-                    "error_code": "no_source_configured",
                     "message": "No source configured.",
-                    "severity": "high"
+                    "severity": "high",
+                    "error_code": "no_source_configured"
                   },
                   {
                     "component": "pipeline",
-                    "error_code": "no_sinks_configured",
                     "message": "No sinks configured.",
-                    "severity": "high"
+                    "severity": "high",
+                    "error_code": "no_sinks_configured"
                   }
                 ],
-                "graph_repair_suggestions": [],
-                "is_valid": false,
-                "semantic_contracts": [],
+                "warnings": [],
                 "suggestions": [],
-                "warnings": []
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
               },
-              "version": 1
+              "affected_nodes": [],
+              "version": 1,
+              "data": {
+                "$block": "091c547e5f78c5b4"
+              }
             }
           }
         ]
@@ -198,7 +198,17 @@
             "tool": "list_sources",
             "arguments": {},
             "answer": {
+              "success": true,
+              "validation": {
+                "is_valid": true,
+                "errors": [],
+                "warnings": [],
+                "suggestions": [],
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
+              },
               "affected_nodes": [],
+              "version": 1,
               "data": {
                 "available": [
                   {
@@ -211,105 +221,95 @@
                     "$block": "97fe90f4bf78ee36"
                   },
                   {
-                    "aggregation_output_modes": [],
-                    "audit_characteristics": [
-                      "non_deterministic"
-                    ],
-                    "capability_tags": [
-                      "llm",
-                      "generation",
-                      "single-row"
-                    ],
+                    "name": "llm",
+                    "description": "Issue one authored prompt and emit at most one validated source row.",
+                    "plugin_type": "source",
                     "config_fields": [
                       {
-                        "default": null,
-                        "description": "Operator-approved LLM profile alias",
                         "name": "profile",
+                        "type": "string",
                         "required": true,
-                        "type": "string"
+                        "description": "Operator-approved LLM profile alias",
+                        "default": null
                       },
                       {
                         "$block": "d325b1ca561d7315"
                       },
                       {
-                        "default": null,
-                        "description": "Static Jinja2 prompt template",
                         "name": "prompt_template",
+                        "type": "string",
                         "required": true,
-                        "type": "string"
+                        "description": "Static Jinja2 prompt template",
+                        "default": null
                       },
                       {
-                        "default": null,
-                        "description": "Optional system prompt",
                         "name": "system_prompt",
+                        "type": "string",
                         "required": false,
-                        "type": "string"
+                        "description": "Optional system prompt",
+                        "default": null
                       },
                       {
-                        "default": "llm_response",
-                        "description": "Field name for LLM response in output",
                         "name": "response_field",
+                        "type": "string",
                         "required": false,
-                        "type": "string"
+                        "description": "Field name for LLM response in output",
+                        "default": "llm_response"
                       },
                       {
-                        "default": "standard",
-                        "description": "Response format mode (standard JSON object vs. enforced json_schema)",
                         "name": "response_format",
+                        "type": "object",
                         "required": false,
-                        "type": "object"
+                        "description": "Response format mode (standard JSON object vs. enforced json_schema)",
+                        "default": "standard"
                       },
                       {
-                        "default": null,
-                        "description": "Typed structured-output field definitions (None = unstructured response)",
                         "name": "output_fields",
+                        "type": "array",
                         "required": false,
-                        "type": "array"
+                        "description": "Typed structured-output field definitions (None = unstructured response)",
+                        "default": null
                       },
                       {
-                        "default": null,
-                        "description": "Sink name for non-conformant output, or 'discard' for explicit drop",
                         "name": "on_validation_failure",
+                        "type": "string",
                         "required": true,
-                        "type": "string"
+                        "description": "Sink name for non-conformant output, or 'discard' for explicit drop",
+                        "default": null
                       },
                       {
-                        "default": null,
-                        "description": "Lookup data loaded from YAML file",
                         "name": "lookup",
+                        "type": "object",
                         "required": false,
-                        "type": "object"
+                        "description": "Lookup data loaded from YAML file",
+                        "default": null
                       }
                     ],
-                    "description": "Issue one authored prompt and emit at most one validated source row.",
+                    "usage_when_to_use": "Use an operator-approved LLM profile when a pipeline should begin with one authored prompt and one generated row, with the served model and reported token usage available to downstream nodes.",
+                    "usage_when_not_to_use": "Do not use this source for row-by-row enrichment, streaming generation, or deterministic replay. Use the LLM transform when prompts depend on incoming rows.",
                     "example_use": "sources:\n  generated_brief:\n    plugin: llm\n    on_success: output\n    options:\n      profile: \"house\"\n      prompt_template: 'Write a concise audit briefing.'\n      response_field: briefing\n      schema: {mode: observed}\n      on_validation_failure: discard",
-                    "name": "llm",
-                    "plugin_type": "source",
+                    "capability_tags": [
+                      "llm",
+                      "generation",
+                      "single-row"
+                    ],
+                    "aggregation_output_modes": [],
+                    "web_config_authority": "operator_profiled",
                     "policy_capabilities": [
                       {
-                        "blocks_positive_detection": false,
                         "capability": "llm",
-                        "control_role": null
+                        "control_role": null,
+                        "blocks_positive_detection": false
                       }
                     ],
-                    "secret_requirements": [],
-                    "usage_when_not_to_use": "Do not use this source for row-by-row enrichment, streaming generation, or deterministic replay. Use the LLM transform when prompts depend on incoming rows.",
-                    "usage_when_to_use": "Use an operator-approved LLM profile when a pipeline should begin with one authored prompt and one generated row, with the served model and reported token usage available to downstream nodes.",
-                    "web_config_authority": "operator_profiled"
+                    "audit_characteristics": [
+                      "non_deterministic"
+                    ],
+                    "secret_requirements": []
                   }
                 ],
                 "prohibited": []
-              },
-              "success": true,
-              "validation": {
-                "errors": [],
-                "graph_repair_suggestions": [],
-                "is_valid": true,
-                "semantic_contracts": [],
-                "suggestions": [],
-                "warnings": []
-              },
-              "version": 1
+              }
             }
           }
         ]
@@ -317,194 +317,194 @@
     ],
     "blocks": {
       "f15e9c042c7cfba3": {
-        "error": "Tool 'list_sources' arguments do not match the declared schema.",
-        "error_code": "schema_validation",
-        "repair_instruction": "This tool takes no arguments. Call it with {}.",
         "success": false,
+        "error_code": "schema_validation",
+        "error": "Tool 'list_sources' arguments do not match the declared schema.",
         "validation_errors": [
           {
             "loc": [],
             "msg": "Unexpected value",
             "type": "unexpected"
           }
-        ]
+        ],
+        "repair_instruction": "This tool takes no arguments. Call it with {}."
       },
       "d325b1ca561d7315": {
-        "default": null,
-        "description": "Schema configuration for data validation. Use 'schema: {mode: observed}' to infer types from data, or provide explicit field definitions with mode (fixed/flexible).",
         "name": "schema",
+        "type": "object",
         "required": true,
-        "type": "object"
+        "description": "Schema configuration for data validation. Use 'schema: {mode: observed}' to infer types from data, or provide explicit field definitions with mode (fixed/flexible).",
+        "default": null
       },
       "86cdb76e0c5f6f7b": {
-        "aggregation_output_modes": [],
-        "audit_characteristics": [
-          "coerce",
-          "quarantine"
+        "name": "csv",
+        "description": "Load rows from a CSV file.",
+        "plugin_type": "source",
+        "config_fields": [
+          {
+            "$block": "d325b1ca561d7315"
+          },
+          {
+            "name": "path",
+            "type": "string",
+            "required": true,
+            "description": "Filesystem path for the source input or sink output, resolved relative to the run data directory.",
+            "default": null
+          },
+          {
+            "name": "on_validation_failure",
+            "type": "string",
+            "required": true,
+            "description": "Sink name for non-conformant rows, or 'discard' for explicit drop",
+            "default": null
+          },
+          {
+            "name": "columns",
+            "type": "array",
+            "required": false,
+            "description": "Column names for headerless tabular input, in order, carried as written.",
+            "default": null
+          },
+          {
+            "name": "field_mapping",
+            "type": "object",
+            "required": false,
+            "description": "Optional mapping from normalized source names (or headerless columns as written) to the names rows carry downstream.",
+            "default": null
+          },
+          {
+            "name": "snapshot_for_resume",
+            "type": "boolean",
+            "required": false,
+            "description": "For a single-source pipeline, materialize at most 64 MiB of immutable rows before processing so a failed run can resume unread rows.",
+            "default": false
+          },
+          {
+            "name": "delimiter",
+            "type": "string",
+            "required": false,
+            "description": "Single-character delimiter used to split CSV fields.",
+            "default": ","
+          },
+          {
+            "name": "encoding",
+            "type": "string",
+            "required": false,
+            "description": "Text encoding used to decode the CSV file.",
+            "default": "utf-8"
+          },
+          {
+            "name": "skip_rows",
+            "type": "integer",
+            "required": false,
+            "description": "Number of leading physical rows to skip before reading headers or data.",
+            "default": 0
+          }
         ],
+        "usage_when_to_use": "Use for a finite tabular file that should be read incrementally. Observed schemas preserve CSV cells as strings; fixed and flexible schemas can coerce declared columns at the source boundary. Invalid records can be quarantined.",
+        "usage_when_not_to_use": "Do not use for inline records, live or unbounded streams, or direct HTTP input; materialize a bounded CSV file first.",
+        "example_use": "sources:\n  primary:\n    plugin: csv\n    on_success: output\n    options:\n      path: data/input.csv\n      schema:\n        mode: observed\n      on_validation_failure: discard\n",
         "capability_tags": [
           "csv",
           "file",
           "batch",
           "tabular"
         ],
-        "config_fields": [
-          {
-            "$block": "d325b1ca561d7315"
-          },
-          {
-            "default": null,
-            "description": "Filesystem path for the source input or sink output, resolved relative to the run data directory.",
-            "name": "path",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "default": null,
-            "description": "Sink name for non-conformant rows, or 'discard' for explicit drop",
-            "name": "on_validation_failure",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "default": null,
-            "description": "Column names for headerless tabular input, in order, carried as written.",
-            "name": "columns",
-            "required": false,
-            "type": "array"
-          },
-          {
-            "default": null,
-            "description": "Optional mapping from normalized source names (or headerless columns as written) to the names rows carry downstream.",
-            "name": "field_mapping",
-            "required": false,
-            "type": "object"
-          },
-          {
-            "default": false,
-            "description": "For a single-source pipeline, materialize at most 64 MiB of immutable rows before processing so a failed run can resume unread rows.",
-            "name": "snapshot_for_resume",
-            "required": false,
-            "type": "boolean"
-          },
-          {
-            "default": ",",
-            "description": "Single-character delimiter used to split CSV fields.",
-            "name": "delimiter",
-            "required": false,
-            "type": "string"
-          },
-          {
-            "default": "utf-8",
-            "description": "Text encoding used to decode the CSV file.",
-            "name": "encoding",
-            "required": false,
-            "type": "string"
-          },
-          {
-            "default": 0,
-            "description": "Number of leading physical rows to skip before reading headers or data.",
-            "name": "skip_rows",
-            "required": false,
-            "type": "integer"
-          }
-        ],
-        "description": "Load rows from a CSV file.",
-        "example_use": "sources:\n  primary:\n    plugin: csv\n    on_success: output\n    options:\n      path: data/input.csv\n      schema:\n        mode: observed\n      on_validation_failure: discard\n",
-        "name": "csv",
-        "plugin_type": "source",
+        "aggregation_output_modes": [],
+        "web_config_authority": "user_configurable",
         "policy_capabilities": [],
-        "secret_requirements": [],
-        "usage_when_not_to_use": "Do not use for inline records, live or unbounded streams, or direct HTTP input; materialize a bounded CSV file first.",
-        "usage_when_to_use": "Use for a finite tabular file that should be read incrementally. Observed schemas preserve CSV cells as strings; fixed and flexible schemas can coerce declared columns at the source boundary. Invalid records can be quarantined.",
-        "web_config_authority": "user_configurable"
+        "audit_characteristics": [
+          "coerce",
+          "quarantine"
+        ],
+        "secret_requirements": []
       },
       "c3d150b2e99678f8": {
-        "aggregation_output_modes": [],
-        "audit_characteristics": [
-          "deterministic"
-        ],
+        "name": "null",
+        "description": "A source that yields no rows.",
+        "plugin_type": "source",
+        "config_fields": [],
+        "usage_when_to_use": "Use only while reconstructing a graph for resume: this placeholder emits zero rows, while the original run's audit trail supplies the schema and stored payloads supply row data.",
+        "usage_when_not_to_use": "This source emits no rows. Use it only for resume.",
+        "example_use": "sources:\n  resume_placeholder:\n    plugin: \"null\"\n    on_success: output\n",
         "capability_tags": [
           "internal",
           "resume",
           "placeholder"
         ],
-        "config_fields": [],
-        "description": "A source that yields no rows.",
-        "example_use": "sources:\n  resume_placeholder:\n    plugin: \"null\"\n    on_success: output\n",
-        "name": "null",
-        "plugin_type": "source",
+        "aggregation_output_modes": [],
+        "web_config_authority": "user_configurable",
         "policy_capabilities": [],
-        "secret_requirements": [],
-        "usage_when_not_to_use": "This source emits no rows. Use it only for resume.",
-        "usage_when_to_use": "Use only while reconstructing a graph for resume: this placeholder emits zero rows, while the original run's audit trail supplies the schema and stored payloads supply row data.",
-        "web_config_authority": "user_configurable"
+        "audit_characteristics": [
+          "deterministic"
+        ],
+        "secret_requirements": []
       },
       "97fe90f4bf78ee36": {
-        "aggregation_output_modes": [],
-        "audit_characteristics": [],
+        "name": "text",
+        "description": "Load one output row per text line into a configured column.",
+        "plugin_type": "source",
+        "config_fields": [
+          {
+            "$block": "d325b1ca561d7315"
+          },
+          {
+            "name": "path",
+            "type": "string",
+            "required": true,
+            "description": "Filesystem path for the source input or sink output, resolved relative to the run data directory.",
+            "default": null
+          },
+          {
+            "name": "on_validation_failure",
+            "type": "string",
+            "required": true,
+            "description": "Sink name for non-conformant rows, or 'discard' for explicit drop",
+            "default": null
+          },
+          {
+            "name": "column",
+            "type": "string",
+            "required": true,
+            "description": "Pipeline field name that receives each emitted text line.",
+            "default": null
+          },
+          {
+            "name": "encoding",
+            "type": "string",
+            "required": false,
+            "description": "Text encoding used to decode the input file.",
+            "default": "utf-8"
+          },
+          {
+            "name": "strip_whitespace",
+            "type": "boolean",
+            "required": false,
+            "description": "Whether to trim leading and trailing whitespace from each line.",
+            "default": true
+          },
+          {
+            "name": "skip_blank_lines",
+            "type": "boolean",
+            "required": false,
+            "description": "Whether to drop blank lines after optional whitespace trimming.",
+            "default": true
+          }
+        ],
+        "usage_when_to_use": "Use for a bounded plain-text or Markdown file when each retained line should become one row in a named field.",
+        "usage_when_not_to_use": "Do not use for structured or multi-field records, or when preserving the whole document as one value is required.",
+        "example_use": "sources:\n  url_lines:\n    plugin: text\n    on_success: output\n    options:\n      path: data/urls.txt\n      column: url\n      schema:\n        mode: observed\n      on_validation_failure: discard\n",
         "capability_tags": [
           "text",
           "file",
           "line-oriented",
           "batch"
         ],
-        "config_fields": [
-          {
-            "$block": "d325b1ca561d7315"
-          },
-          {
-            "default": null,
-            "description": "Filesystem path for the source input or sink output, resolved relative to the run data directory.",
-            "name": "path",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "default": null,
-            "description": "Sink name for non-conformant rows, or 'discard' for explicit drop",
-            "name": "on_validation_failure",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "default": null,
-            "description": "Pipeline field name that receives each emitted text line.",
-            "name": "column",
-            "required": true,
-            "type": "string"
-          },
-          {
-            "default": "utf-8",
-            "description": "Text encoding used to decode the input file.",
-            "name": "encoding",
-            "required": false,
-            "type": "string"
-          },
-          {
-            "default": true,
-            "description": "Whether to trim leading and trailing whitespace from each line.",
-            "name": "strip_whitespace",
-            "required": false,
-            "type": "boolean"
-          },
-          {
-            "default": true,
-            "description": "Whether to drop blank lines after optional whitespace trimming.",
-            "name": "skip_blank_lines",
-            "required": false,
-            "type": "boolean"
-          }
-        ],
-        "description": "Load one output row per text line into a configured column.",
-        "example_use": "sources:\n  url_lines:\n    plugin: text\n    on_success: output\n    options:\n      path: data/urls.txt\n      column: url\n      schema:\n        mode: observed\n      on_validation_failure: discard\n",
-        "name": "text",
-        "plugin_type": "source",
+        "aggregation_output_modes": [],
+        "web_config_authority": "user_configurable",
         "policy_capabilities": [],
-        "secret_requirements": [],
-        "usage_when_not_to_use": "Do not use for structured or multi-field records, or when preserving the whole document as one value is required.",
-        "usage_when_to_use": "Use for a bounded plain-text or Markdown file when each retained line should become one row in a named field.",
-        "web_config_authority": "user_configurable"
+        "audit_characteristics": [],
+        "secret_requirements": []
       },
       "091c547e5f78c5b4": {
         "available": [

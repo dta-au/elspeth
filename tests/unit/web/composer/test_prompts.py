@@ -742,8 +742,19 @@ class TestBuildSystemPrompt:
         assert "material prompt-injection risk" in flattened
         assert "live policy capability groups, plugin schemas, and plugin assistance" in flattened
         assert "Recommend only a control that discovery proves is available" in flattened
-        assert "stage a pending `pipeline_decision` requirement" in flattened
-        assert "A recommendation is not permission to add a node" in flattened
+        assert "stage one pending `pipeline_decision`" in flattened
+        assert "put the selected prompt shield directly before it without asking" in flattened
+        assert "Respect a refusal or deliberate removal when optional" in flattened
+        assert "Only a person can acknowledge the card" in flattened
+        assert "Ask at most one short question in the user's words, using only their examples" in flattened
+        assert "if a missing fact changes safety or human review advice" in flattened
+        assert "If declined, unanswered or history is incomplete, go on without asking again" in flattened
+        assert "Recommend content safety for public input before the model and for text people read after it" in flattened
+        assert "Always allow it. Suggest human review before acting" in flattened
+        assert "Join checked text parts with `scope_policy: require_all`" in flattened
+        assert "Use `lookup` for your own lists. Put others' text in the row for shielding" in flattened
+        assert "Cover all risks on one card per step" in flattened
+        assert "Suggest extracting text, shielding it and feeding it to the model only if both tools exist" in flattened
         assert "placeholder, passthrough, or renamed utility is not protection" in flattened
         assert "Do not substitute content moderation for prompt-injection protection" in flattened
         assert "azure_prompt_shield" not in result
@@ -1151,8 +1162,8 @@ class TestBuildSystemPrompt:
             "the prompt-injection shield recommendation review is staged wherever untrusted or externally controlled content flows into an LLM"
             in flattened
         )
-        assert "Operator upload/custody does not make third-party dataset cells trusted LLM instructions" in flattened
-        assert "Apply this recommendation to every LLM consumer of those cells, including later consumers" in flattened
+        assert "Uploading others' text does not make it trusted" in flattened
+        assert "Protect every model that reads it, including later readers" in flattened
         assert "no non-review validation errors remain" in flattened
         assert "Do not stop in pending-review state when schema contract, missing field, or unreferenced output errors remain" in flattened
         assert "Do not tell the user review cards are waiting for a partial pipeline" in flattened

@@ -141,7 +141,7 @@ class AzurePromptShield(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:8b5165193cbdba5f"
+    source_file_hash: str | None = "sha256:33da24ca30fb4049"
     config_model = AzurePromptShieldConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "prompt-shield", "security")
@@ -194,7 +194,8 @@ class AzurePromptShield(BaseAzureSafetyTransform):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "A field-scoped shield proves coverage only for declared model inputs; required_input_fields omitted or [] is unprovable unless a dominating all-fields shield scans every field.",
+                        "Name every row field each LLM prompt reads in required_input_fields, and put the same fields into the prompt shield directly before it. "
+                        "This shield accepts fields: 'all' and can use that instead.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(

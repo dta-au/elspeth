@@ -3,6 +3,7 @@
   "composer_hints": [
     "Use this source only when the prompt needs no incoming row data; use the LLM transform for row-dependent prompts.",
     "The response field and its usage/model diagnostic fields are emitted automatically.",
+    "When content safety is required, put it directly after this source and scan the raw response plus every structured text field.",
     "Choose quarantine when an invalid generated row must remain inspectable; choose discard only for intentional dropping."
   ],
   "description": "Issue one authored prompt and emit at most one validated source row.",

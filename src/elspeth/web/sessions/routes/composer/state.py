@@ -92,6 +92,7 @@ from elspeth.web.interpretation_state import (
     parse_interpretation_requirements,
     refuse_unregistered_stored_decision_reviews,
     stored_decision_review_refs,
+    with_prompt_shield_reviews,
 )
 from elspeth.web.paths import (
     MAX_SESSION_RELATIVE_PATH_CHARS,
@@ -312,6 +313,29 @@ def _reject_imported_plugin_policy(
             "component_id": component_id,
             "plugin_id": plugin_id,
             "snapshot_fingerprint": snapshot.snapshot_hash,
+        },
+    )
+
+
+def _reject_imported_protection_route(state: CompositionState, catalog: PolicyCatalogView) -> None:
+    """Refuse a protection route before imported state can be stored."""
+
+    error = next(
+        (
+            entry
+            for entry in catalog.validate_composition_state(state).validation.errors
+            if entry.error_code == "content_protection_error_route_shares_output"
+        ),
+        None,
+    )
+    if error is None:
+        return
+    raise HTTPException(
+        status_code=422,
+        detail={
+            "error_code": "content_protection_error_route_shares_output",
+            "component_id": error.component,
+            "message": error.message,
         },
     )
 
@@ -1818,6 +1842,7 @@ async def list_files_missing_from_import(
     except RuntimeYamlImportError as exc:
         raise _runtime_yaml_import_error(exc) from exc
     _reject_imported_plugin_policy(state, catalog, plugin_snapshot)
+    _reject_imported_protection_route(state, catalog)
     state = await run_sync_in_worker(require_draft_that_can_be_opened, state, dialect=request.app.state.session_engine.dialect)
     return await run_sync_in_worker(
         _files_missing_from_import,
@@ -1921,6 +1946,7 @@ async def seed_state_from_runtime_yaml(
                 env_ref_names=env_ref_names,
             )
             _reject_imported_plugin_policy(imported_state, catalog, plugin_snapshot)
+            _reject_imported_protection_route(imported_state, catalog)
             marked, damaged = await run_sync_in_worker(_checked_marker_options, imported_state, body.yaml)
             await _check_pasted_inline_prompt_files(
                 imported_state,
@@ -1992,6 +2018,7 @@ async def seed_state_from_runtime_yaml(
             _reject_malformed_interpretation_requirements(imported_state)
             _reject_unusable_interpretation_requirements(imported_state)
             _reject_resolved_interpretation_requirements(imported_state)
+            imported_state = await run_sync_in_worker(with_prompt_shield_reviews, imported_state, plugin_snapshot)
             # Import must be atomic with respect to review recoverability. Reuse
             # the generic Composer surfacer's own pure site-to-writer mapping so a
             # pending site that cannot become a consumable event is rejected before
@@ -2430,6 +2457,7 @@ async def seed_state_for_e2e(
             except CompositionRestoreError as exc:
                 raise HTTPException(status_code=400, detail="Invalid composition state JSON") from exc
             _reject_imported_plugin_policy(seeded_state, catalog, plugin_snapshot)
+            _reject_imported_protection_route(seeded_state, catalog)
 
             _reject_unbound_blob_storage_sources(
                 seeded_state,
@@ -2448,6 +2476,7 @@ async def seed_state_for_e2e(
             _reject_file_inject_content_not_uploaded(seeded_state)
             _reject_malformed_interpretation_requirements(seeded_state)
             _reject_unusable_interpretation_requirements(seeded_state)
+            seeded_state = await run_sync_in_worker(with_prompt_shield_reviews, seeded_state, plugin_snapshot)
             from elspeth.web.composer.interpretation_surfacing import prepare_pending_interpretation_event_drafts_for_state
 
             try:

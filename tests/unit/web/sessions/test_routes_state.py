@@ -44,6 +44,7 @@ from elspeth.web.composer.yaml_generator import (
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.execution.schemas import ValidationError
+from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.models import PluginId
 from elspeth.web.provider_config_policy import AWS_S3_ENDPOINT_URL_POLICY_ERROR
@@ -202,6 +203,19 @@ class TestStateRoutes:
         )
         assert versions_resp.status_code == 200
         assert versions_resp.json() == []
+
+
+def _install_review_policy(app: FastAPI, service: FencedSessionServiceHarness) -> None:
+    """The revert writer needs the same plugin snapshot as the import route."""
+    from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+    from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
+    from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
+
+    runtime = RuntimeWebPluginConfig.from_settings(app.state.settings)
+    policy = compile_web_plugin_policy(registry=get_shared_plugin_manager(), settings=runtime)
+    service._operator_profile_registry = OperatorProfileRegistry(policy=policy, settings=runtime)
+    service._catalog = app.state.catalog_service
+    service._plugin_snapshot_factory = app.state.plugin_snapshot_factory
 
 
 class TestRevertEndpoint:
@@ -538,6 +552,7 @@ class TestRevertEndpoint:
 
         app, service = _make_app(tmp_path)
         client = TestClient(app)
+        _install_review_policy(app, service)
         session = await service.create_session("alice", "Review revert", "local")
         yaml_text = """
 sources:
@@ -577,6 +592,7 @@ sinks:
         assert {event.kind for event in original_events} == {
             InterpretationKind.LLM_PROMPT_TEMPLATE,
             InterpretationKind.LLM_MODEL_CHOICE,
+            InterpretationKind.PIPELINE_DECISION,
         }
         for event in original_events:
             resolved = client.post(
@@ -617,6 +633,7 @@ sinks:
         revert committed but post-commit card surfacing failed."""
         app, service = _make_app(tmp_path)
         client = TestClient(app, raise_server_exceptions=False)
+        _install_review_policy(app, service)
         session = await service.create_session("alice", "Review revert replay", "local")
         yaml_text = """
 transforms:
@@ -683,7 +700,7 @@ transforms:
         mismatch must abort with ZERO interpretation and state writes.
 
         The fixture drives BOTH halves rather than merely detecting them: the
-        reverted state owes two fresh cards, and a later import leaves two
+        reverted state owes three fresh cards, and a later import leaves three
         PENDING cards on a different state whose reviewed content the reverted
         state no longer matches, which the repair's writer supersedes. The
         positive control at the end proves both writes really do fire on a
@@ -699,6 +716,7 @@ transforms:
 
         app, service = _make_app(tmp_path)
         client = TestClient(app)
+        _install_review_policy(app, service)
         session = await service.create_session("alice", "Revert replay hash mismatch", "local")
         yaml_text = """
 transforms:
@@ -709,6 +727,7 @@ transforms:
   on_error: discard
   options:
     model: anthropic/claude-haiku-4.5
+    required_input_fields: [value]
     prompt_template: 'Score {{ row.value }}'
 """
         superseding_yaml = """
@@ -720,6 +739,7 @@ transforms:
   on_error: discard
   options:
     model: anthropic/claude-sonnet-4.5
+    required_input_fields: []
     prompt_template: 'Rank {{ row.value }} carefully'
 """
         imported = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": yaml_text})
@@ -743,6 +763,7 @@ transforms:
         assert {event.kind for event in stale_pending} == {
             InterpretationKind.LLM_PROMPT_TEMPLATE,
             InterpretationKind.LLM_MODEL_CHOICE,
+            InterpretationKind.PIPELINE_DECISION,
         }
         assert {str(event.composition_state_id) for event in stale_pending} == {superseding.json()["id"]}
         operation_id = str(uuid.uuid4())
@@ -855,8 +876,8 @@ transforms:
         # POSITIVE CONTROL. Everything above is a ZERO-write assertion, which a
         # fixture that could never write also satisfies. Re-POST the same
         # operation with the projection intact and prove that BOTH writes the
-        # rejected replay was in a position to make do in fact happen: two
-        # fresh cards minted on the reverted state, and the two stale PENDING
+        # rejected replay was in a position to make do in fact happen: three
+        # fresh cards minted on the reverted state, and the three stale PENDING
         # cards flipped to SUPERSEDED.
         repaired = client.post(f"/api/sessions/{session.id}/state/revert", json=revert_body)
         assert repaired.status_code == 200, repaired.text
@@ -864,8 +885,10 @@ transforms:
         assert {event.kind for event in repaired_events} == {
             InterpretationKind.LLM_PROMPT_TEMPLATE,
             InterpretationKind.LLM_MODEL_CHOICE,
+            InterpretationKind.PIPELINE_DECISION,
         }, "the verified replay did not mint the cards the rejected one was refused, so the INSERT half was never driven"
         assert [event.choice for event in await service.list_interpretation_events(session.id, status="all") if event.id in stale_ids] == [
+            InterpretationChoice.SUPERSEDED,
             InterpretationChoice.SUPERSEDED,
             InterpretationChoice.SUPERSEDED,
         ], "the verified replay superseded nothing, so the supersession half was never driven"
@@ -996,6 +1019,7 @@ transforms:
     async def _missing_review_case(self, tmp_path: Path) -> tuple:
         app, service = _make_app(tmp_path)
         client = TestClient(app)
+        _install_review_policy(app, service)
         session = await service.create_session("alice", "Replay review debt", "local")
         imported = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": self._REVIEW_YAML})
         assert imported.status_code == 200, imported.text
@@ -1003,6 +1027,7 @@ transforms:
         assert {event.kind for event in originals} == {
             InterpretationKind.LLM_PROMPT_TEMPLATE,
             InterpretationKind.LLM_MODEL_CHOICE,
+            InterpretationKind.PIPELINE_DECISION,
         }
         for event in originals:
             resolved = client.post(
@@ -1024,7 +1049,9 @@ transforms:
         assert record is not None and record.metadata_ is not None
         assert str(record.id) != imported.json()["id"]
         assert await service.list_interpretation_events(session.id, status="all", composition_state_id=record.id) == []
-        return app, service, client, session, record, body, originals
+        # Reverting to these same inputs retains the acknowledged shield decision.
+        reopened = [event for event in originals if event.kind is not InterpretationKind.PIPELINE_DECISION]
+        return app, service, client, session, record, body, reopened
 
     async def _snapshot(self, service, session_id: uuid.UUID) -> tuple:
         return (
@@ -2023,7 +2050,12 @@ sinks:
 
         events = await service.list_interpretation_events(session.id, status="pending")
         by_kind = {event.kind: event for event in events}
-        assert set(by_kind) == {InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE}
+        assert set(by_kind) == {
+            InterpretationKind.LLM_PROMPT_TEMPLATE,
+            InterpretationKind.LLM_MODEL_CHOICE,
+            InterpretationKind.PIPELINE_DECISION,
+        }
+        assert by_kind[InterpretationKind.PIPELINE_DECISION].user_term == PROMPT_SHIELD_USER_TERM
         pt = by_kind[InterpretationKind.LLM_PROMPT_TEMPLATE]
         assert pt.affected_node_id == "score"
         assert pt.llm_draft == "Score this: {{ row.value }}"
@@ -2092,7 +2124,8 @@ sinks:
         assert current is not None
         assert response.json()["id"] == str(current.id)
         assert response.json()["version"] == current.version
-        assert await service.list_interpretation_events(session.id, status="pending") == []
+        [shield] = await service.list_interpretation_events(session.id, status="pending")
+        assert (shield.kind, shield.user_term) == (InterpretationKind.PIPELINE_DECISION, PROMPT_SHIELD_USER_TERM)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("automatic", [False, True])
@@ -2161,6 +2194,13 @@ sinks:
 
         assert response.status_code == 200, response.text
         assert reimported.status_code == 200, reimported.text
+        pending = await service.list_interpretation_events(session.id, status="pending")
+        [shield] = [event for event in pending if event.kind is InterpretationKind.PIPELINE_DECISION]
+        assert shield.user_term == PROMPT_SHIELD_USER_TERM
+        answer = client.post(
+            f"/api/sessions/{session.id}/interpretations/{shield.id}/resolve", json=accept_body(client, session.id, shield)
+        )
+        assert answer.status_code == 200, answer.text
         record = await service.get_current_state(session.id)
         assert record is not None
         if automatic:
@@ -2255,6 +2295,7 @@ sinks:
             ("score", InterpretationKind.LLM_PROMPT_TEMPLATE),
             ("source", InterpretationKind.SOURCE_DATA_CONTRACT),
             ("score", InterpretationKind.LLM_MODEL_CHOICE),
+            ("score", InterpretationKind.PIPELINE_DECISION),
         ]
         assert all(event.surface_origin is InterpretationSurfaceOrigin.YAML_IMPORT for event in events)
         assert all(event.composer_skill_hash is None for event in events)
@@ -2559,7 +2600,7 @@ transforms:
     async def test_post_state_yaml_reviews_are_resolvable_and_unblock_execution(self, tmp_path) -> None:
         """The defect in elspeth-ae5160c3cb was an UNRESOLVABLE block: the run
         gate held while nothing existed to resolve. Lock in the full loop —
-        import, accept both surfaced cards, requirements patch to resolved,
+        import, accept all three surfaced cards, requirements patch to resolved,
         no pending events remain, and the interpretation run gate clears."""
         from elspeth.web.interpretation_state import InterpretationReviewPending, materialize_state_for_execution
         from elspeth.web.sessions.routes._helpers import _state_from_record
@@ -2602,7 +2643,7 @@ sinks:
         assert resp.status_code == 200, resp.text
 
         events = await service.list_interpretation_events(session.id, status="pending")
-        assert len(events) == 2
+        assert len(events) == 3
         for event in events:
             resolve_resp = client.post(
                 f"/api/sessions/{session.id}/interpretations/{event.id}/resolve",
@@ -2615,7 +2656,7 @@ sinks:
         assert record is not None
         node = next(n for n in record.nodes if n["id"] == "score")
         statuses = {r["kind"]: r["status"] for r in node["options"]["interpretation_requirements"]}
-        assert statuses == {"llm_prompt_template": "resolved", "llm_model_choice": "resolved"}
+        assert statuses == {"llm_prompt_template": "resolved", "llm_model_choice": "resolved", "pipeline_decision": "resolved"}
 
         gate_result = materialize_state_for_execution(_state_from_record(record))
         assert not isinstance(gate_result, InterpretationReviewPending)
@@ -2667,7 +2708,7 @@ sinks:
 
         events = await service.list_interpretation_events(session.id, status="pending")
         kinds = sorted(event.kind.value for event in events)
-        assert kinds == ["llm_model_choice", "llm_prompt_template"], kinds
+        assert kinds == ["llm_model_choice", "llm_prompt_template", "pipeline_decision"], kinds
 
         for event in events:
             resolve_resp = client.post(

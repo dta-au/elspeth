@@ -2008,6 +2008,14 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "version. Do not keep a stale hash or change unrelated graph structure.",
     ),
     DirectValidationGuidance(
+        "content_protection_error_route_shares_output",
+        "A content-protection step sends rejected rows to an output its successful rows can also reach.",
+        "Follow the refusal message: send rejected rows to a separate output or discard them. Remove the step only when "
+        "the message offers that choice. If the user requested the shared route, explain that it does not work and ask which "
+        "offered route they want; do not choose silently. If you introduced it, correct it with an offered route and say so. "
+        "Do not change a threshold or another control setting to preserve the shared route.",
+    ),
+    DirectValidationGuidance(
         "outputs_share_write_target",
         "Two outputs name the same file or object, and at least one of them would replace or refuse what the other wrote.",
         "Give each output named in the message its own options.path (key for aws_s3, blob_path for azure_blob). If the user wants one "

@@ -542,8 +542,8 @@ def test_current_schema_includes_coordination_hard_cut_tables_and_expiry_indexes
     # Epoch 82 persists independent shared import custody.
     # Epoch 83 changes the stored Composer hint and inventory contracts.
     # Epoch 84 distinguishes the admitted operation from received tool arguments.
-    # Epoch 87 publishes the session head separately from history.
-    assert SESSION_SCHEMA_EPOCH == 87
+    # Epoch 88 binds shield decisions to model inputs.
+    assert SESSION_SCHEMA_EPOCH == 88
     assert {"prompt_review_snapshots", "prompt_file_approvals"} <= set(inspector.get_table_names())
     approval_columns = {column["name"]: column for column in inspector.get_columns("prompt_file_approvals")}
     assert approval_columns["blob_id"]["nullable"] is False
@@ -730,7 +730,7 @@ def test_session_operation_authority_shape_retains_exact_nonnull_fields() -> Non
     assert session_operation_fences_table.primary_key.columns.keys() == ["session_id"]
 
 
-@pytest.mark.parametrize("previous", [72, 73])
+@pytest.mark.parametrize("previous", [72, 73, 87])
 def test_previous_epoch_rejection_does_not_rewrite_store(previous: int) -> None:
     eng = create_session_engine("sqlite:///:memory:")
     initialize_session_schema(eng)

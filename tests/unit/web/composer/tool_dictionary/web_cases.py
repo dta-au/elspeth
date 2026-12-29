@@ -34,6 +34,7 @@ from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
+from elspeth.web.interpretation_state import with_prompt_shield_reviews
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
 from tests.unit.web.composer._helpers import (
@@ -369,7 +370,10 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey, data_dir: Path) -> 
         _observe_schema_rejection(patch, outcomes)
         patch.setattr(tool_batch, "decode_wire_arguments", observe_decode)
         async with acquire_compose_context(sessions, session_id) as context:
-            before = await fill(sessions, sessions._engine, session_id, data_dir, context, draft_of(ref.case_id, ref.variant_id))
+            draft = draft_of(ref.case_id, ref.variant_id)
+            if name == "set_metadata":
+                draft = with_prompt_shield_reviews(draft, composer._policy_context.build("test-user")[0])
+            before = await fill(sessions, sessions._engine, session_id, data_dir, context, draft)
             if surface.lifecycle is Lifecycle.STAGE:
                 changed = await sessions.update_composer_preferences(
                     session_id, trust_mode="explicit_approve", density_default="high", actor="test-user"

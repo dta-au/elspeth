@@ -536,6 +536,56 @@ class TestForkSession:
         assert messages[3].role == "user"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("later", ["none", "same", "different", "model_id", "damaged"])
+    async def test_fork_reviews_the_chosen_inputs_and_keeps_only_matching_acknowledgement(self, service, later, monkeypatch) -> None:
+        from elspeth.web.composer.state import CompositionState
+        from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
+        from elspeth.web.sessions.converters import state_from_committed_record
+        from elspeth.web.sessions.graph_recovery import checkpoint_data
+        from tests.unit.web.composer.test_decision_rows_stay_owed import _decided, _shield_rows, _unshielded
+        from tests.unit.web.composer.test_planner_authoring_aids import _trained_view
+
+        _, snapshot = _trained_view()
+        service._plugin_snapshot_factory = lambda user_id: snapshot
+        session = await service.create_session("alice", "Parent", "local")
+        original = _unshielded(upstream="scraped")
+        state = await service.save_composition_state(session.id, checkpoint_data(original), provenance="session_seed")
+        message = await service.add_message(
+            session.id, "user", "Edit the draft", composition_state_id=state.id, writer_principal="route_user_message"
+        )
+        if later != "none":
+            target = _unshielded(upstream="passed") if later == "different" else original
+            accepted = _decided(target, "model", PROMPT_SHIELD_USER_TERM, accepted=True)
+            if later == "model_id":
+                raw = accepted.to_dict()
+                raw["nodes"][-1]["options"]["interpretation_requirements"][0]["id"] = "model_choice_of_id"
+                accepted = CompositionState.from_dict(raw)
+            head = await service.save_composition_state(session.id, checkpoint_data(accepted), provenance="session_seed")
+            if later == "damaged":
+
+                def read_record(record):
+                    if record.id == head.id:
+                        raise ValueError("Unreadable head")
+                    return state_from_committed_record(record)
+
+                monkeypatch.setattr("elspeth.web.sessions.service.state_from_committed_record", read_record)
+        _, _, copied = await _fork_session(
+            service,
+            source_session_id=session.id,
+            fork_message_id=message.id,
+            new_message_content="Edit again",
+            user_id="alice",
+            auth_provider_type="local",
+        )
+        child = state_from_committed_record(copied)
+        assert child.nodes[-1].input == "scraped"
+        [row] = _shield_rows(child)
+        if later in ("same", "model_id"):
+            assert [row] == _shield_rows(accepted)
+        else:
+            assert row["status"] == "pending" and "steer the model" in row["draft"]
+
+    @pytest.mark.asyncio
     async def test_fork_copies_composition_state_at_fork_point(self, service) -> None:
         """Fork copies the pre-send state from the forked message, not latest."""
         session = await service.create_session("alice", "Original", "local")

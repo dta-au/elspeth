@@ -2454,6 +2454,15 @@ sites:
   note: Spec §7 rule 4 forward walk, no-path-to-closer limb. Task 7's Stage-1 mirror covers the sink-inside
     limb only (see bound_region_sink_inside); a branch that dead-ends without ever reaching the sink OR
     the closer needs its own NodeSpec walk Stage-1 does not build. Deliberate abstention.
+- key: de32092ded0d0aef
+  path: src/elspeth/core/dag/builder.py
+  qualname: _blocking_capabilities
+  exception: FrameworkBugError
+  message: Transform plugin '{}' has an invalid policy_capabilities declaration
+  ordinal: 0
+  disposition: structural
+  note: The declaration is class-owned system code loaded from the plugin registry. Pipeline YAML and
+    Composer state select a registered plugin name and cannot supply or alter its capability declaration.
 - key: 6557fc89e6b5c8de
   path: src/elspeth/core/dag/builder.py
   qualname: _parse_contract_schema_config
@@ -2504,6 +2513,18 @@ sites:
     the comparison needs constructed outputs. The web validation and the preview refuse them with the
     code outputs_share_write_target. Recorded for 0.8.22: composer Stage 1 mirror of shared output targets;
     ratchet back to 12 when it lands.'
+- key: 383c8bbb1c5658f1
+  path: src/elspeth/core/dag/builder.py
+  qualname: _validate_blocking_control_routes
+  exception: BlockingControlSharedOutputError
+  message: <Subscript>
+  ordinal: 0
+  disposition: mirrored
+  counterpart:
+  - content_protection_error_route_shares_output
+  note: Stage 1 and the runtime builder call the same bounded route decision. The Web policy boundary
+    reports this code for authored state, including mutations, proposals and imports; runtime validation
+    also resolves instantiated output targets.
 - key: 562c0a28d56a6581
   path: src/elspeth/core/dag/builder.py
   qualname: _validate_output_schema_contract

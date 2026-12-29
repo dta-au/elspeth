@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import replace
 
 import pytest
-from tests.unit.web.plugin_policy.test_coverage import _llm, _node, _shield, _state
+from tests.unit.web.plugin_policy.test_coverage import _model, _node, _shield, _state
 
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.web.composer.state import NodeSpec
@@ -15,18 +15,18 @@ from elspeth.web.plugin_policy.validation import _control_coverage_finding
 
 
 def _with_image_inputs(value: object, *, prompt_fields: tuple[str, ...] = ("text",)) -> NodeSpec:
-    node = _llm(prompt_fields=prompt_fields)
+    node = _model(input_fields=prompt_fields)
     return replace(node, options={**node.options, "image_inputs": value})
 
 
 def _all_fields_shield() -> NodeSpec:
-    shield = _shield("shield", "llm_in", "shielded", fields=("text",))
+    shield = _shield("shield", "model_in", "shielded", fields=("text",))
     return replace(shield, options={**shield.options, "fields": "all"})
 
 
 @pytest.mark.parametrize("fields", [("text",), ("page",), "all"])
 def test_images_are_not_covered_by_a_text_prompt_shield(fields: tuple[str, ...] | str) -> None:
-    shield = _shield("shield", "llm_in", "shielded", fields=("text",))
+    shield = _shield("shield", "model_in", "shielded", fields=("text",))
     shield = replace(shield, options={**shield.options, "fields": fields})
     model = replace(_with_image_inputs([{"field": "page", "format": "png"}]), input="shielded")
 
@@ -43,7 +43,7 @@ def test_null_or_empty_image_inputs_do_not_change_text_coverage(image_inputs: ob
 
 
 def test_absent_image_inputs_do_not_change_text_coverage() -> None:
-    model = replace(_llm(prompt_fields=("text",)), input="shielded")
+    model = replace(_model(input_fields=("text",)), input="shielded")
 
     assert control_coverage_findings(_state(_all_fields_shield(), model), PluginCapability.PROMPT_SHIELD) == ()
 
@@ -73,12 +73,13 @@ def test_recommended_shield_warns_that_images_are_not_checked() -> None:
 
     assert (component, message) == (
         "node:judge",
-        "LLM node 'judge' has incomplete prompt-injection shield coverage. The images of this step are not checked by the prompt shield. ",
+        "LLM node 'judge' has incomplete prompt-injection shield coverage — a shield cannot read the image, "
+        "so whoever supplies the image could steer the model, but you can go on.",
     )
 
 
 def test_partial_shield_warning_also_names_unchecked_images() -> None:
-    shield = _shield("shield", "llm_in", "shielded", fields=("text",))
+    shield = _shield("shield", "model_in", "shielded", fields=("text",))
     model = replace(
         _with_image_inputs([{"field": "page", "format": "png"}], prompt_fields=("text", "other")),
         input="shielded",
@@ -88,10 +89,8 @@ def test_partial_shield_warning_also_names_unchecked_images() -> None:
 
     assert (component, message) == (
         "node:judge",
-        "LLM node 'judge' has incomplete prompt-injection shield coverage. "
-        "Shield 'shield' does not check 'other'. Include these fields in the check. "
-        "The shield is optional. You can continue without it. "
-        "The images of this step are not checked by the prompt shield. ",
+        "LLM node 'judge' has incomplete prompt-injection shield coverage — a shield cannot read the image, "
+        "so whoever supplies the text or image could steer the model, but you can go on.",
     )
 
 
@@ -101,9 +100,12 @@ def test_existing_recommendation_card_does_not_gain_a_second_warning() -> None:
         "id": "prompt-shield:judge",
         "kind": "pipeline_decision",
         "user_term": PROMPT_SHIELD_USER_TERM,
-        "status": "resolved",
-        "draft": "Use the prompt shield for untrusted text.",
-        "accepted_value": "Continue without it.",
+        "status": "pending",
+        "draft": "Whoever supplies the image could steer the answer.",
+        "event_id": None,
+        "accepted_value": None,
+        "accepted_artifact_hash": None,
+        "resolved_prompt_template_hash": None,
     }
     model = replace(model, options={**model.options, "interpretation_requirements": [requirement]})
 
@@ -134,11 +136,11 @@ def test_following_the_document_text_advice_is_accepted(reader_plugin: str, text
     reader = _node(
         "read_document",
         reader_plugin,
-        "llm_in",
+        "model_in",
         "document_text_ready",
         options={text_output_option: "text"},
     )
     shield = _shield("shield", "document_text_ready", "shielded", fields=("text",))
-    model = replace(_llm(prompt_fields=("text",)), input="shielded")
+    model = replace(_model(input_fields=("text",)), input="shielded")
 
     assert control_coverage_findings(_state(reader, shield, model), PluginCapability.PROMPT_SHIELD) == ()

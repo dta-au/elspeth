@@ -1090,7 +1090,7 @@ def test_web_scrape_untrusted_lead_uses_shared_provenance_neutral_wording() -> N
 
     assert (
         "consumes untrusted or externally controlled upstream content produced by web_scrape without an authorized "
-        "prompt-injection shield between them. " in message
+        "prompt-injection shield between them — " in message
     )
 
 
@@ -1105,6 +1105,24 @@ def test_shield_between_textract_and_llm_is_silent() -> None:
     )
 
     assert prompt_shield_recommendation_warning_pairs(state) == ()
+
+
+def test_prompt_shield_before_ordinary_step_uses_same_direct_gap_for_warning_and_card() -> None:
+    from elspeth.web.interpretation_state import prompt_shield_state_for_node
+
+    state = _state(
+        (
+            _shield("shield", input_stream="rows", on_success="checked"),
+            _passthrough("tidy", input_stream="checked", on_success="inbound"),
+            _llm(),
+        )
+    )
+
+    ((component, message),) = prompt_shield_recommendation_warning_pairs(state)
+    assert component == "node:classify"
+    assert "needs to stand directly before the model step" in message
+    assert "after 'tidy'" in message
+    assert prompt_shield_state_for_node(state.nodes[2], state, shield_available=True) == "B"
 
 
 def test_queue_fan_in_shield_authorized_only_when_all_predecessors_shielded() -> None:
@@ -1336,7 +1354,7 @@ def test_prompt_shield_warning_uses_available_draft_in_state_b() -> None:
     pairs_c = prompt_shield_recommendation_warning_pairs(state, shield_available=False)
     assert pairs_c
     assert any(PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT in message for _component, message in pairs_c)
-    assert any("Shield installation is optional and may be declined by the user." in message for _component, message in pairs_c)
+    assert any("could steer the model, but you can go on." in message for _component, message in pairs_c)
 
 
 @pytest.mark.parametrize("shield_available", [False, True])
@@ -1351,13 +1369,13 @@ def test_operator_upload_does_not_exempt_external_text_from_required_shield_reco
     warning = next(entry for entry in warnings if entry["component"] == "node:rate_node" and "prompt-injection shield" in entry["message"])
     message = warning["message"]
 
-    assert "Operator-supplied or uploaded data is not necessarily trusted." in message
-    assert "If this LLM consumes untrusted or externally controlled text" in message
-    assert "stage the required prompt-injection-shield recommendation decision card" in message
-    assert "Shield installation is optional and may be declined by the user." in message
-    assert "Trusted internal-only values do not require this recommendation." in message
-    assert "Continue authoring while review is pending" in message
-    assert "pending review does not approve or execute the pipeline" in message
+    assert "whoever wrote the text, even in an upload, could steer the model" in message
+    assert "no authorized prompt-injection shield" in message
+    assert message.count(".") == 1
+    assert ("consider the available shield" in message) == shield_available
+    assert ("you can go on" in message) != shield_available
+    assert "producer" not in message
+    assert "stage" not in message
     assert warning["severity"] == "medium"
 
 
@@ -2139,7 +2157,7 @@ def test_prompt_shield_warning_is_advisory_not_blocking() -> None:
     # structured user_term field, never the message body (elspeth-9665dcca32).
     assert "prompt-injection" in warning_text
     assert "prompt_injection_shield_recommendation" not in warning_text
-    assert "continuing without it is allowed" in warning_text
+    assert "the writer could steer the model, but you can go on." in warning_text
 
     materialized = materialize_state_for_execution(state)
     assert isinstance(materialized, CompositionState)

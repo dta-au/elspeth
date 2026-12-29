@@ -91,6 +91,7 @@ from elspeth.web.composer.turn_effects import AdvisorPublicationReview, TurnEvid
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
+    PROMPT_SHIELD_USER_TERM,
     PROMPT_TEMPLATE_PARTS_KEY,
     SOURCE_AUTHORING_KEY,
     InterpretationReviewPending,
@@ -1902,11 +1903,14 @@ async def test_staged_review_with_spent_budget_shows_cards_beside_graph_findings
     current = await sessions_service.get_current_state(session_id)
     assert current is not None
     events = await sessions_service.list_interpretation_events(session_id, status="pending")
-    assert len(events) == 2
+    assert len(events) == 3
     assert all(event.composition_state_id == current.id and event.affected_node_id == "rate_node" for event in events)
     assert {event.kind: event.llm_draft for event in events} == {
         InterpretationKind.LLM_MODEL_CHOICE: "openai/gpt-4o",
         InterpretationKind.LLM_PROMPT_TEMPLATE: "Rate how {{interpretation:cool}} this row is.",
+        InterpretationKind.PIPELINE_DECISION: (
+            "Whoever writes the text could steer the model toward a decision that benefits them. You can go on."
+        ),
     }
     assert all(event.tool_call_id.startswith("backend_auto_surface:") for event in events)
 
@@ -3214,6 +3218,7 @@ def test_pending_interpretation_repair_message_requires_one_call_per_site() -> N
     assert "checking their staging prerequisites" in message
     assert "author exactly the public shell fields kind, user_term, and draft" in message
     assert "status is 'pending'" not in message
+    assert PROMPT_SHIELD_USER_TERM not in message
 
 
 def test_pending_vague_term_repair_message_requires_structured_wiring() -> None:

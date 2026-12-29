@@ -45,10 +45,13 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import (
+    _ECHO_OMITTED_HINT,
+    ECHO_OMITTED_NO_EXACT_FORM,
     ReviewedSourceAuthority,
     RuntimePreflight,
     ToolContext,
     ToolResult,
+    _applied_component_echo,
     _composition_canonical_interpretation_requirement_error,
     _failure_result,
     _saved_graph_rejection_result,
@@ -81,8 +84,12 @@ from elspeth.web.composer.tools.sessions import (
     ADVISOR_TRIGGER_VALUES,
 )
 from elspeth.web.credential_guard import require_no_credential_material_for_tool
-from elspeth.web.interpretation_state import server_staged_review_preservation_error, source_demand_refusal
+from elspeth.web.interpretation_state import server_staged_review_preservation_error, source_demand_refusal, with_prompt_shield_reviews
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.plugin_policy.protection_routes import (
+    added_content_protection_shared_outputs,
+    authored_protection_route_message,
+)
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 
@@ -800,11 +807,29 @@ def _enforce_composition_interpretation_gate(
     tool_name: str,
     effects: ToolEffects,
     prior_state: CompositionState,
+    catalog: PolicyCatalogView,
 ) -> ToolResult:
     """Reject a successful public state mutation before its result is published."""
     if not result.success:
         return result
     if EffectDomain.GRAPH in effects.domains:
+        # An edit answers for the shared routes it adds. A draft that already
+        # holds one stays editable step by step. Validation and run start
+        # refuse every shared route.
+        shared_routes = added_content_protection_shared_outputs(
+            prior_state,
+            result.updated_state,
+            snapshot=catalog.snapshot,
+            catalog=catalog,
+        )
+        if shared_routes:
+            protection_finding = shared_routes[0]
+            return _saved_graph_rejection_result(
+                prior_state,
+                authored_protection_route_message(protection_finding, catalog.snapshot),
+                error_code="content_protection_error_route_shares_output",
+                rejected_component=f"node:{protection_finding.node_name}",
+            )
         if tool_name != "set_pipeline":
             refusal = source_demand_refusal(result.updated_state, result.validation)
             if refusal is not None:
@@ -990,8 +1015,8 @@ def execute_tool(
         raise_schema_argument_errors: Raise a typed refusal even when
             validate_arguments is set. Direct calls raise by default.
     """
-    reviewed = type(arguments) is ReviewedPipelineArguments
-    if reviewed and tool_name != "set_pipeline":
+    is_reviewed = type(arguments) is ReviewedPipelineArguments
+    if is_reviewed and tool_name != "set_pipeline":
         raise FrameworkBugError("Reviewed pipeline arguments can only be dispatched to set_pipeline")
     # The checks below read exact JSON containers, so they get one plain copy.
     plain = arguments.to_wire()
@@ -1064,7 +1089,7 @@ def execute_tool(
             tool_arguments_hash=tool_arguments_hash,
             reviewed_source_authority=reviewed_source_authority,
             effect_origin=effect_origin if type(effect_origin) is ProposalAcceptance else None,
-            _interpretation_requirements_are_internal=reviewed,
+            _interpretation_requirements_are_internal=is_reviewed,
         )
 
         received = arguments if isinstance(arguments, ReceivedToolArguments) else ReceivedToolArguments(arguments.value)
@@ -1086,11 +1111,28 @@ def execute_tool(
         if EffectDomain.BLOB_STORE in bound.effects.domains and callable(effect_origin):
             context = replace(context, effect_origin=effect_origin())
         result = bound.run(state, context)
+        if (
+            result.success
+            and result.updated_state is not state
+            and EffectDomain.GRAPH in bound.effects.domains
+            and tool_name != "set_pipeline"
+            and (session_id is not None or not context.plugin_snapshot.is_trained_operator)
+        ):
+            reviewed = with_prompt_shield_reviews(result.updated_state, context.plugin_snapshot)
+            if reviewed is not result.updated_state:
+                result = replace(result, updated_state=reviewed, _validation_snapshot_hash=None)
+                if result.applied_component is not None:
+                    echo = _applied_component_echo(reviewed, result.affected_nodes)
+                    if echo is None or echo == ECHO_OMITTED_NO_EXACT_FORM:
+                        result = replace(result, applied_component=None, post_call_hints=(*result.post_call_hints, _ECHO_OMITTED_HINT))
+                    else:
+                        result = replace(result, applied_component=echo)
         result = _enforce_composition_interpretation_gate(
             result,
             tool_name=tool_name,
             effects=bound.effects,
             prior_state=state,
+            catalog=catalog,
         )
 
         if session_id is not None and context.executing_proposal_id is None and result.success:

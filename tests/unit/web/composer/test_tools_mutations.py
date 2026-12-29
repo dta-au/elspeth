@@ -1369,7 +1369,7 @@ class TestUpsertNode:
         # never the warning body (user register, elspeth-9665dcca32).
         assert PROMPT_SHIELD_USER_TERM not in warning_text
         assert "prompt-injection" in warning_text
-        assert "continuing without it is allowed" in warning_text
+        assert "the writer could steer the model, but you can go on." in warning_text
 
     def test_replaces_existing_node(self) -> None:
         state = _empty_state()

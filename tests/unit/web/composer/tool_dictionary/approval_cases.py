@@ -33,6 +33,7 @@ from elspeth.web.composer.state import CompositionState, PipelineMetadata, seria
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.binding import BoundToolCall, ToolArgumentBinding
 from elspeth.web.coordination import repository
+from elspeth.web.interpretation_state import with_prompt_shield_reviews
 from elspeth.web.sessions import service
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.graph_recovery import checkpoint_data
@@ -436,7 +437,9 @@ class ApprovalSession:
 
 
 @asynccontextmanager
-async def approval_session(root: Path, dialect: ToolContractDialect, draft: CompositionState) -> AsyncIterator[ApprovalSession]:
+async def approval_session(
+    root: Path, dialect: ToolContractDialect, draft: CompositionState, *, metadata_only: bool = False
+) -> AsyncIterator[ApprovalSession]:
     async with AsyncExitStack() as stack:
         app, sessions = _make_app(root)
         # The route test module's engine disposal fixture is local to that module.
@@ -461,6 +464,8 @@ async def approval_session(root: Path, dialect: ToolContractDialect, draft: Comp
             f"/api/sessions/{sid}/composer/preferences", json={"trust_mode": "explicit_approve", "density_default": "high"}
         )
         assert preferences.status_code == 200 and preferences.json()["trust_mode"] == "explicit_approve"
+        if metadata_only:
+            draft = with_prompt_shield_reviews(draft, composer._policy_context.build("alice")[0])
         seed = checkpoint_data(draft)
         initial = await _save_test_composition_state(sessions, sid, seed, provenance="session_seed")
         with sessions._engine.begin() as connection:
@@ -477,7 +482,9 @@ async def run_waiting_case(snapshot: RegistrarSnapshot, root: Path, *, moved: bo
     for dialect in (ToolContractDialect.NONE, ToolContractDialect.OPENAI_STRICT):
         strict = dialect is ToolContractDialect.OPENAI_STRICT
         first, second = (_arguments(_TOOL.value, case, strict) for case in ("rename", "describe"))
-        async with approval_session(root / dialect.value, dialect, draft_of(case_id, f"staged.{dialect.value}")) as session:
+        async with approval_session(
+            root / dialect.value, dialect, draft_of(case_id, f"staged.{dialect.value}"), metadata_only=True
+        ) as session:
             waits = await session.turn(("call_0", first))
             assert_staged_meaning("rename", strict, session.base, waits)
             if moved:
@@ -512,7 +519,7 @@ async def run_staged_case(snapshot: RegistrarSnapshot, root: Path, case_id: str)
         if variant not in VARIANTS[_TOOL.value, case_id]:
             continue
         strict = dialect is ToolContractDialect.OPENAI_STRICT
-        async with approval_session(root / dialect.value, dialect, draft_of(case_id, variant)) as session:
+        async with approval_session(root / dialect.value, dialect, draft_of(case_id, variant), metadata_only=True) as session:
             first, *later = _sequence(_TOOL.value, case_id)
             sends = [_arguments(_TOOL.value, first, strict)]
             sends.extend(AS_TOLD if case_id == "root-repair" else _arguments(_TOOL.value, sent, strict) for sent in later)
@@ -585,7 +592,7 @@ async def run_approval_case(
     if refusal != "extra" and decision != "accept":
         raise ValueError("paired metadata refusal requires corrected acceptance")
     surface = _staging_surface(snapshot, dialect)
-    async with approval_session(root, dialect, complete()) as session:
+    async with approval_session(root, dialect, complete(), metadata_only=True) as session:
         sessions, sid, base = session.sessions, session.sid, session.base
         strict = dialect is ToolContractDialect.OPENAI_STRICT
         bad, corrected_arguments = _invalid_arguments(refusal, strict), _arguments("set_metadata", "rename", strict)

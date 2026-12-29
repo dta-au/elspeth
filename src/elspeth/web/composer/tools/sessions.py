@@ -221,6 +221,7 @@ from elspeth.web.interpretation_state import (
     transform_vague_term_site_tuples,
     vague_term_wiring_count,
     validate_pipeline_decision_node_semantics,
+    with_prompt_shield_reviews,
 )
 from elspeth.web.provider_config_policy import (
     web_aws_s3_endpoint_url_policy_error,
@@ -2238,6 +2239,8 @@ def _build_set_pipeline_candidate(
         return _failure_result(state, message, error_code=error_code, rejected_component=None)
     try:
         new_state = reconcile_authoritative_reviews(state, new_state, turn_start=context.turn_start_state)
+        if context.session_id is not None or not context.plugin_snapshot.is_trained_operator:
+            new_state = with_prompt_shield_reviews(new_state, context.plugin_snapshot)
     except UnknownInterpretationRequirementError as exc:
         # Only the proposed-node renderer stamps component_id. Unattributed
         # failures must not disclose an inventory from an unknown custodian.

@@ -696,6 +696,7 @@ def test_graph_phase_preserves_warning_order_and_first_node_attribution() -> Non
 
     result = validate_graph_structure(
         instantiated,
+        plugin_snapshot=_snapshot(),
         build_graph=build_graph,
         warning_to_validation_warning=_warning,
         edge_patch_target_for_node_id=_unexpected_edge_target,
@@ -717,6 +718,7 @@ def test_graph_phase_converts_graph_errors_and_propagates_unexpected_errors() ->
     graph_error = GraphValidationError("bad graph", component_id="gate_1", component_type="gate")
     failure = validate_graph_structure(
         _instantiated(),
+        plugin_snapshot=_snapshot(),
         build_graph=_autospec_callable(build_runtime_graph, side_effect=graph_error),
         warning_to_validation_warning=_warning,
         # The plain graph-error arm now routes its component id through the
@@ -733,6 +735,7 @@ def test_graph_phase_converts_graph_errors_and_propagates_unexpected_errors() ->
     with pytest.raises(RuntimeError, match="graph invariant"):
         validate_graph_structure(
             _instantiated(),
+            plugin_snapshot=_snapshot(),
             build_graph=_autospec_callable(build_runtime_graph, side_effect=RuntimeError("graph invariant")),
             warning_to_validation_warning=_warning,
             edge_patch_target_for_node_id=_unexpected_edge_target,
@@ -788,6 +791,7 @@ def test_graph_phase_routes_build_raised_edge_contract_error_to_rich_diagnostics
 
     failure = validate_graph_structure(
         _instantiated(_loaded(_materialized(policy_state=policy_state, materialized_state=_state(version=2)))),
+        plugin_snapshot=_snapshot(),
         build_graph=_autospec_callable(build_runtime_graph, side_effect=edge_error),
         warning_to_validation_warning=_warning,
         edge_patch_target_for_node_id=edge_target,

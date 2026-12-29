@@ -28,7 +28,7 @@ from elspeth.web.composer.tool_batch import (
 )
 from elspeth.web.composer.tools import build_set_pipeline_candidate
 from elspeth.web.composer.tools.admitted_arguments import project_admitted_arguments
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_SHIELD_USER_TERM
 from tests.helpers.tool_calls import open_call
 from tests.unit.web.composer.test_planner_authoring_aids import _custody_context, _guardrail_profile_view
 from tests.unit.web.composer.test_required_control_autowire import _INLINE_CONTENT, _bare_llm_candidate, _with_authored_controls
@@ -115,7 +115,10 @@ async def test_finalization_preserves_actual_candidate_reviews_and_other_authore
     assert _without_reviews(reviewed) == _without_reviews(before)
     node_rows = reviewed["nodes"][0]["options"][INTERPRETATION_REQUIREMENTS_KEY]
     assert node_rows == deep_thaw(public.result.updated_state.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY])
-    assert {row["kind"] for row in node_rows} == {"vague_term", "llm_prompt_template"}
+    assert {row["kind"] for row in node_rows} == {"vague_term", "llm_prompt_template", "pipeline_decision"}
+    (card,) = [row for row in node_rows if row["kind"] == "pipeline_decision"]
+    assert card["user_term"] == PROMPT_SHIELD_USER_TERM and card["status"] == "pending"
+    assert "steer the model" in card["draft"]
     source_name = "source" if container == "source" else "statements"
     source = reviewed["source"] if container == "source" else reviewed["sources"][source_name]
     assert source["options"][INTERPRETATION_REQUIREMENTS_KEY] == deep_thaw(

@@ -164,6 +164,7 @@ from elspeth.web.interpretation_state import (
     refuse_unregistered_stored_decision_review_refs,
     resolved_review_evidence_is_coherent,
     source_component_id,
+    with_prompt_shield_reviews,
 )
 from elspeth.web.plugin_policy.coverage import build_output_stream_graph
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -9203,6 +9204,7 @@ class SessionServiceImpl:
     ) -> CompositionStateRecord:
         """Append the requested recovery and settle its receipt in the same fenced transaction."""
         sid = str(fence.session_id)
+        snapshot = await self._plugin_snapshot_for_session(sid) if state_id != "empty" else None
         now = self._now()
 
         def _sync() -> CompositionStateRecord:
@@ -9234,6 +9236,18 @@ class SessionServiceImpl:
                         validation_errors=prior.validation_errors,
                         composer_meta=prior.composer_meta,
                     )
+                    if snapshot is not None:
+                        chosen = state_from_committed_record(prior)
+                        current = None
+                        if expected_current_state_id is not None and expected_current_state_id != prior.id:
+                            try:
+                                current = read_editable_checkpoint(conn, fence.session_id, expected_current_state_id)
+                            except (AuditIntegrityError, InconsistentSessionDataError, ValueError, KeyError, TypeError, RecursionError):
+                                # An unreadable head supplies no evidence and must never obstruct recovery.
+                                current = None
+                        reviewed = with_prompt_shield_reviews(chosen, snapshot, accepted_from=current)
+                        if reviewed is not chosen:
+                            data = replace(data, nodes=reviewed.to_dict()["nodes"])
                     target_state_id = str(prior.id)
                     destination = f"version {prior.version}"
 
@@ -9619,11 +9633,13 @@ class SessionServiceImpl:
 
         # Load source composition state if it exists (read-only)
         source_state_record: CompositionStateRecord | None = None
+        snapshot = None
         if pre_send_state_id is not None:
             source_state_record = await self.get_state_in_session(
                 pre_send_state_id,
                 source_session_id,
             )
+            snapshot = await self._plugin_snapshot_for_session(str(source_session_id))
 
         # Prepare IDs and timestamps upfront
         now = self._now()
@@ -9802,12 +9818,26 @@ class SessionServiceImpl:
             )
 
             if locked_source_state is not None and copied_state_id is not None:
+                nodes = locked_source_state.nodes
+                if snapshot is not None:
+                    chosen = state_from_committed_record(locked_source_state)
+                    current = None
+                    if parent_row.current_state_id is not None and parent_row.current_state_id != str(locked_source_state.id):
+                        try:
+                            head = transaction.read_parent_state(UUID(parent_row.current_state_id))
+                            if head is not None:
+                                current = state_from_committed_record(self._row_to_state_record(head))
+                        except (AuditIntegrityError, InconsistentSessionDataError, ValueError, KeyError, TypeError, RecursionError):
+                            current = None
+                    reviewed = with_prompt_shield_reviews(chosen, snapshot, accepted_from=current)
+                    if reviewed is not chosen:
+                        nodes = reviewed.to_dict()["nodes"]
                 transaction.child_mutations.insert_child_state(
                     SessionForkChildStateCreation(
                         id=copied_state_id,
                         data=CompositionStateData(
                             sources=locked_source_state.sources,
-                            nodes=locked_source_state.nodes,
+                            nodes=nodes,
                             edges=locked_source_state.edges,
                             outputs=locked_source_state.outputs,
                             metadata_=locked_source_state.metadata_,

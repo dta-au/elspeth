@@ -41,6 +41,7 @@ from elspeth.web.interpretation_state import (
     SOURCE_COMPONENT_ID,
     prompt_review_anchor_hash_from_options,
 )
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import (
     composition_states_table,
@@ -54,12 +55,14 @@ from elspeth.web.sessions.routes.composer.state import ImportStateYamlRequest, s
 from elspeth.web.sessions.routes.workflow import library as library_routes
 from elspeth.web.sessions.routes.workflow.library import create_library_router
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.worker_probe import WorkerProbe, answer_during_probe
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority, _seed_session_with_state
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.test_explicit_failure_choices import _ordinary_failure_yaml
 from tests.unit.web.coordination.test_ended_run_leases import damage_the_record
+from tests.unit.web.sessions.routes.composer.test_protection_route_import import _runtime_yaml
 
 
 @dataclass
@@ -878,6 +881,34 @@ def test_fork_passes_exact_frozen_yaml_and_provenance_to_seed_seam(
             "version": 1,
         }
     }
+
+
+def test_library_fork_rechecks_content_protection_routes(
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client, actor, _events = library_client
+    _, published = _publish(client)
+    actor.identity_id = "carol"
+    assert client.post(f"/api/library/{published['entry_id']}/accept", json={}).status_code == 200
+    actor.identity_id = "bob"
+    seed = seed_state_from_runtime_yaml
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(client.app.state.catalog_service)
+    resolver = create_autospec(WebSecretResolver, instance=True)
+    resolver.list_refs.return_value = []
+
+    async def seed_with_shared_route(**kwargs: Any) -> Any:
+        kwargs["body"] = kwargs["body"].model_copy(update={"yaml": _runtime_yaml(on_error="main")})
+        return await seed(**kwargs)
+
+    monkeypatch.setattr(client.app.state, "plugin_snapshot_factory", StaticPluginSnapshotFactory(snapshot))
+    client.app.state.scoped_secret_resolver = resolver
+    monkeypatch.setattr(client.app.state, "library_state_seeder", seed_with_shared_route, raising=False)
+
+    response = client.post(f"/api/library/{published['entry_id']}/fork")
+
+    assert response.status_code == 422, response.text
+    assert response.json()["detail"]["error_code"] == "content_protection_error_route_shares_output"
 
 
 @pytest.mark.parametrize("kind", ["transforms", "aggregations", "sinks"])

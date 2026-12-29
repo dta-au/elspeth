@@ -85,10 +85,7 @@ from elspeth.web.composer.tools.generation import get_expression_grammar
 # truth. The untrusted-producer vocabulary comes from plugin declarations via
 # the shared manager, so the taught row cannot drift from admission.
 from elspeth.web.interpretation_state import (
-    PROMPT_SHIELD_AVAILABLE_DRAFT,
-    PROMPT_SHIELD_IMAGE_WARNING,
     PROMPT_SHIELD_USER_TERM,
-    PROMPT_SHIELD_WARNING_DRAFT,
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
     REGISTERED_PIPELINE_DECISION_USER_TERMS,
@@ -542,29 +539,16 @@ _FORK_ROW_UNION_RULES: Final[tuple[str, ...]] = (
 
 def _prompt_shield_rules(*, shield_plugin: str | None, untrusted_producers: tuple[str, ...]) -> list[str]:
     """Teach the advisory shield review when the control is not required."""
-    producers = " or ".join(sorted(untrusted_producers))
-    draft = PROMPT_SHIELD_AVAILABLE_DRAFT if shield_plugin is not None else PROMPT_SHIELD_WARNING_DRAFT
-    availability = (
-        f"The selected deployment implementation is {shield_plugin}. "
-        if shield_plugin is not None
-        else "No deployment implementation is selected. "
-    )
     return [
-        availability,
-        f"When an llm transform consumes untrusted or externally controlled upstream content (any path from a {producers} "
-        "output reaches its input), stage the prompt-injection shield review ON THAT LLM NODE: "
-        "add one pending pipeline_decision entry to its options.interpretation_requirements "
-        "(a sibling of the node's other options).",
-        f'Use exactly: {{"kind": "pipeline_decision", "user_term": "{PROMPT_SHIELD_USER_TERM}", "draft": "{draft}"}} '
-        "— copy the user_term and draft strings verbatim.",
-        "The WARNING is advisory, but a staged row costs a mandatory operator acknowledgement "
-        "before /execute — stage it only when untrusted or externally controlled upstream content actually reaches the llm.",
-        "Never stage this untrusted-content draft on an llm fed only operator-supplied content; the "
-        "validator's warning already carries the correct local-content wording there.",
-        "Skip the row only when an authorized prompt-injection shield transform is already wired between that producer node and the llm node.",
-        "A prompt shield reads text only; it does not check image_inputs. Read the text out of the document first, "
-        "check it with the prompt shield, then give the text to the model. "
-        f"A recommendation card for that step must append exactly: {PROMPT_SHIELD_IMAGE_WARNING!r}",
+        f"Put {shield_plugin} directly before each llm you add or feed, without asking. Respect explicit refusal or removal."
+        if shield_plugin is not None
+        else "No prompt shield is selected. Continue without it.",
+        f"Check uploads and untrusted or externally controlled upstream content from {', '.join(untrusted_producers)}. "
+        "Cover every path to each llm. Route rejected rows to a separate output.",
+        "For uncovered llm text, any images or azure_content_understanding except prebuilt-read and prebuilt-layout, stage "
+        f"pipeline_decision {PROMPT_SHIELD_USER_TERM} in options.interpretation_requirements.",
+        "In draft use one or two plain sentences from user facts about who could steer the model, their gain and how the answer is used. "
+        "A person must acknowledge this before running.",
     ]
 
 
@@ -682,14 +666,14 @@ _LLM_ON_ERROR_QUARANTINE_RULE: Final[str] = (
 # Direct error-to-sink routes before the selected output control bypass it.
 # The enclosing-closer exception does not waive topology or control coverage.
 _LLM_ON_ERROR_CONTROLLED_RULE_TEMPLATE: Final[str] = (
-    "This deployment REQUIRES the {control} control on every path carrying llm "
-    "output. Before that control, use on_error='discard' rather than a direct "
+    "This deployment REQUIRES the {control} control directly after every llm "
+    "output. Use on_error='discard' rather than a direct "
     "quarantine sink: that sink would be an uncontrolled write path and is rejected. "
     "An arbitrary processing transform cannot consume an on_error route, so do not "
     "try to insert {control} directly on that route. In a group a transform or gate "
     "can name the step that closes it to count the row as lost. Topology and "
-    "required-control coverage still apply. No uncontrolled sink is allowed. This includes transforms "
-    "between the llm node and {control}. Downstream OF that control, or for "
+    "required-control coverage still apply. No uncontrolled sink is allowed. Only gates, queues, "
+    "row unions and pass-through check steps may stand between the llm node and {control}. Downstream OF that control, or for "
     "transforms that never carry llm output, a quarantine sink may be eligible."
 )
 
@@ -1038,18 +1022,28 @@ def required_control_authoring_instruction(catalog: PolicyCatalogView, capabilit
         )
     match capability:
         case PluginCapability.PROMPT_SHIELD:
+            field_guidance = (
+                "Name every row field each LLM prompt reads in required_input_fields, and put the same fields into the "
+                "prompt shield directly before it. "
+            )
+            if plugin == "azure_prompt_shield":
+                field_guidance += "This shield accepts fields: 'all' and can use that instead. "
+            elif plugin == "aws_bedrock_prompt_shield":
+                field_guidance += (
+                    "If one shield cannot name every field at once, use consecutive prompt shield steps directly before the model. "
+                )
             placement = (
-                "input control before every LLM transform input. Before a queue, every source and step that feeds it needs the "
-                "control; one control behind the queue covers them all. Cover every protected prompt field; "
-                "only fields: 'all' covers a step whose required_input_fields is empty or missing. "
-                "Where the control has no 'all', declare every field the prompt reads and name those fields in the control. "
+                "input control directly before every LLM transform input. Only gates, queues, row unions and pass-through "
+                f"check steps may stand between them, and every route must be covered. {field_guidance}"
                 "For image_inputs, read the text out of the document first, check it with the prompt shield, then give the text "
-                "to the model; a shield beside image_inputs is not coverage."
+                "to the model; a shield beside image_inputs is not coverage. "
             )
         case PluginCapability.CONTENT_SAFETY:
             placement = (
-                "output control after each LLM source or transform, before any sink on every path carrying its output. "
-                "Screen all protected output fields. Set an unscreened failure route to discard: "
+                "output control directly after each LLM source or transform. Only gates, queues, row unions and pass-through "
+                "check steps may stand between them, and every route must be covered. Screen the raw response and every "
+                "structured text field the model writes; use consecutive controls when one control cannot name them all. "
+                "Set an unscreened failure route to discard: "
                 "on_error on a transform, on_validation_failure on a source."
             )
         case _:
@@ -2516,71 +2510,72 @@ def fork_coalesce_exemplar_args(
         "guaranteed_fields": tidy_sources,
     }
 
-    # Required-control coverage is proved per LLM node: the shield must dominate
-    # the node's prompt inputs and content safety must dominate every one of its
-    # output streams. A forked exemplar that modelled two bare llm branches would
-    # therefore teach a topology this deployment's validator rejects, so the
-    # controls are wired here whenever the deployment selected one. Placement is
-    # chosen so ONE node covers both branches: the shield sits upstream of the
-    # fork, content safety downstream of the rejoin. Only the LLM-branch variant
-    # needs them — the non-LLM fallback has no LLM node to cover.
+    # Each required control is local to the model it protects. Routing steps may
+    # stand between a model and a control, but ordinary processing may not.
     gate_input = "rows"
     tidy_input = "merge_branches"
-    control_nodes_before: list[_ExemplarNode] = []
-    control_nodes_after: list[_ExemplarNode] = []
+    controlled_branch_nodes: list[_ExemplarNode] = []
     if profile_alias is not None:
         shield_control = _selected_control_profile(catalog, PluginCapability.PROMPT_SHIELD)
-        if shield_control is not None:
-            shield_plugin, shield_alias = shield_control
-            gate_input = "shielded_rows"
-            shield_options: dict[str, Any] = {
-                # Fields are exactly the branches' prompt inputs.
-                "fields": ["ticket_id", "body"],
-                "schema": {"mode": "observed"},
-            }
-            if shield_alias is not None:
-                # The operator-owned control binding stays behind the alias.
-                shield_options["profile"] = shield_alias
-            else:
-                shield_options.update(deep_thaw(direct_control_authoring(summaries, shield_plugin).options))
-            control_nodes_before.append(
-                {
-                    "id": "shield_ticket_text",
-                    "node_type": "transform",
-                    "plugin": shield_plugin,
-                    "input": "rows",
-                    "on_success": "shielded_rows",
-                    "on_error": "discard",
-                    "options": shield_options,
-                }
-            )
         safety_control = _selected_control_profile(catalog, PluginCapability.CONTENT_SAFETY)
-        if safety_control is not None:
+        for authored_node in branch_nodes:
+            model_node = cast(_ExemplarNode, dict(authored_node))
+            model_id = model_node["id"]
+            response_field = model_node["options"]["response_field"]
+            original_input = model_node["input"]
+            original_output = model_node["on_success"]
+            if shield_control is not None:
+                shield_plugin, shield_alias = shield_control
+                shield_options: dict[str, Any] = {
+                    "fields": ["ticket_id", "body"],
+                    "schema": {"mode": "observed"},
+                }
+                if shield_alias is not None:
+                    shield_options["profile"] = shield_alias
+                else:
+                    shield_options.update(deep_thaw(direct_control_authoring(summaries, shield_plugin).options))
+                checked_input = f"{model_id}_prompt_checked"
+                controlled_branch_nodes.append(
+                    {
+                        "id": f"shield_{model_id}",
+                        "node_type": "transform",
+                        "plugin": shield_plugin,
+                        "input": original_input,
+                        "on_success": checked_input,
+                        "on_error": "discard",
+                        "options": shield_options,
+                    }
+                )
+                model_node["input"] = checked_input
+            if safety_control is not None:
+                model_node["on_success"] = f"{response_field}_unchecked"
+            controlled_branch_nodes.append(model_node)
+            if safety_control is None:
+                continue
             safety_plugin, safety_alias = safety_control
-            tidy_input = "screened_rows"
             safety_options: dict[str, Any] = {
-                # Both branches' response fields — one node, both output streams.
-                "fields": ["sentiment", "urgency"],
+                "fields": [response_field],
                 "schema": {"mode": "observed"},
             }
             if safety_alias is not None:
-                # The operator-owned control binding stays behind the alias.
                 safety_options["profile"] = safety_alias
             else:
                 safety_options.update(deep_thaw(direct_control_authoring(summaries, safety_plugin).options))
             if _plugin_declares_field(summaries, safety_plugin, "source"):
                 safety_options["source"] = "OUTPUT"
-            control_nodes_after.append(
+            controlled_branch_nodes.append(
                 {
-                    "id": "screen_assessments",
+                    "id": f"screen_{model_id}",
                     "node_type": "transform",
                     "plugin": safety_plugin,
-                    "input": "merge_branches",
-                    "on_success": "screened_rows",
+                    "input": model_node["on_success"],
+                    "on_success": original_output,
                     "on_error": "discard",
                     "options": safety_options,
                 }
             )
+    else:
+        controlled_branch_nodes.extend(branch_nodes)
 
     exemplar: _SetPipelineExemplar = {
         "source": {
@@ -2602,7 +2597,6 @@ def fork_coalesce_exemplar_args(
             },
         },
         "nodes": [
-            *control_nodes_before,
             {
                 "id": "fan_out",
                 "node_type": "gate",
@@ -2612,7 +2606,7 @@ def fork_coalesce_exemplar_args(
                 "routes": {"true": "fork", "false": "fork"},
                 "fork_to": ["branch_a", "branch_b"],
             },
-            *branch_nodes,
+            *controlled_branch_nodes,
             {
                 "id": "merge_branches",
                 "node_type": "coalesce",
@@ -2628,7 +2622,6 @@ def fork_coalesce_exemplar_args(
                 # yaml_generator intentionally drops it at runtime lowering.
                 "options": {},
             },
-            *control_nodes_after,
             {
                 "id": "tidy_columns",
                 "node_type": "transform",
@@ -2974,7 +2967,7 @@ def _build_planner_authoring_aids(catalog: PolicyCatalogView) -> _PlannerAuthori
     visible_raw_html_producers = tuple(sorted(_RAW_HTML_CLEANUP_PRODUCER_PLUGINS & visible["transform"]))
     if required_shield is not None:
         aids["prompt_shield"] = required_shield
-    elif visible_untrusted_producers and "llm" in visible["transform"]:
+    elif {"llm", "azure_content_understanding"}.intersection(visible["transform"]):
         modes = dict(catalog.snapshot.control_modes)
         if PluginCapability.PROMPT_SHIELD not in modes or modes[PluginCapability.PROMPT_SHIELD] is not ControlMode.REQUIRED:
             selections = dict(catalog.snapshot.selected)
