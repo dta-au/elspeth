@@ -18,6 +18,7 @@ import httpx
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.call_data import HTTPCallRequest
+from elspeth.contracts.call_dispatch import InvalidCallRequest
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.contexts import RateLimitRegistryProtocol
 from elspeth.contracts.coordination import CoordinationToken
@@ -419,6 +420,8 @@ class PowerAutomateOperationClient:
                 before_send=self._guard,
             )
             status = response.status_code
+        except InvalidCallRequest:
+            raise PowerAutomateClientError("invalid_request") from None
         except HTTPPolicyError as exc:
             if exc.limiter_refusal is None:
                 raise

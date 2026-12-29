@@ -386,12 +386,21 @@ class CallType(StrEnum):
     FILESYSTEM = "filesystem"
 
 
+class CallEffect(StrEnum):
+    """Effect of an admitted request, independent of its outcome."""
+
+    READS = "reads"
+    CHANGES = "changes"
+    PAID = "paid"
+
+
 class CallStatus(StrEnum):
     """Status of an external call (Phase 6).
 
     Stored in database (calls.status).
     """
 
+    SENT = "sent"
     SUCCESS = "success"
     ERROR = "error"
 

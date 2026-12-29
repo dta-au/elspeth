@@ -2,6 +2,7 @@
 
 import time
 from datetime import UTC, datetime
+from functools import partial
 from unittest.mock import Mock
 
 import pytest
@@ -15,6 +16,7 @@ from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.limiter_wait import exclude_limiter_waits
 from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, CallTiming
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_audit_authority
 
 
@@ -58,6 +60,7 @@ def test_acquire_charges_only_local_wait_even_on_interruption(monkeypatch: pytes
 @pytest.mark.parametrize("header,wait_ms", [(False, 2000.0), (True, None), (True, 125.0)])
 def test_only_admitted_llm_attempts_are_settled(operation: bool, admitted: bool, header: bool, wait_ms: float | None) -> None:
     recorder = Mock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     record = recorder.record_operation_call if operation else recorder.record_call
     record.return_value.call_id = "outcome"
     observed: list[tuple[str, ...]] = []

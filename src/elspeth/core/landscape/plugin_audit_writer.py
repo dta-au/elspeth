@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Unpack
 
 from elspeth.contracts import (
     Call,
+    CallEffect,
     CallStatus,
     CallType,
     NodeState,
@@ -18,6 +19,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef, ValidationErrorSchemaMode
 from elspeth.contracts.call_data import CallPayload
+from elspeth.contracts.call_dispatch import CallAdmission, PendingCall
 from elspeth.contracts.errors import ContractViolation, RecordedReason, TransformErrorReason
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
@@ -54,11 +56,18 @@ class PluginAuditWriterAdapter:
 
     # ── ExecutionRepository delegation ───────────────────────────────────
 
-    def allocate_call_index(self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem) -> int:
-        return self._execution.allocate_call_index(state_id, member_token=member_token, work_item=work_item)
+    def allocate_call_index(
+        self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem, first_http_count: int = 0
+    ) -> int:
+        return self._execution.allocate_call_index(
+            state_id, member_token=member_token, work_item=work_item, first_http_count=first_http_count
+        )
 
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         return self._execution.allocate_operation_call_index(operation_id, coordination_token=coordination_token)
+
+    def begin_call(self, **admission: Unpack[CallAdmission]) -> PendingCall:
+        return self._execution.begin_call(**admission)
 
     def record_call(
         self,
@@ -71,6 +80,7 @@ class PluginAuditWriterAdapter:
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
@@ -91,6 +101,7 @@ class PluginAuditWriterAdapter:
             response_data,
             error,
             latency_ms=latency_ms,
+            effect_class=effect_class,
             limiter_wait_ms=limiter_wait_ms,
             member_token=member_token,
             work_item=work_item,
@@ -113,6 +124,7 @@ class PluginAuditWriterAdapter:
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         coordination_token: CoordinationToken,
         call_index: int | None = None,
@@ -132,6 +144,7 @@ class PluginAuditWriterAdapter:
             response_data,
             error,
             latency_ms=latency_ms,
+            effect_class=effect_class,
             limiter_wait_ms=limiter_wait_ms,
             coordination_token=coordination_token,
             call_index=call_index,

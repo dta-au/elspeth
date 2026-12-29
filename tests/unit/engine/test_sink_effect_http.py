@@ -12,7 +12,7 @@ from typing import cast
 import httpx
 import pytest
 import respx
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from elspeth.contracts import limiter_wait
 from elspeth.contracts.call_data import HTTPCallError
@@ -50,7 +50,7 @@ from elspeth.contracts.sink_effects import (
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution import sink_effect_lifecycle
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import sink_effects_table
+from elspeth.core.landscape.schema import calls_table, sink_effects_table
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.engine.executors import sink_effects as sink_effects_module
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam, SinkEffectInjectedFault
@@ -316,6 +316,11 @@ def test_each_member_gets_revocable_authority_and_scoped_lease_cancellation(boun
     initial = limiter_cancellations()
 
     class MemberProbe(_HTTPMemberSink):
+        def inspect_effect(self, request, ctx):
+            with db.read_only_connection() as conn:
+                assert conn.execute(select(calls_table)).first() is None
+            return super().inspect_effect(request, ctx)
+
         def _send(self, ctx: RestrictedSinkEffectContext, action: str) -> None:
             assert ctx.before_send is not None
             if guards:
@@ -325,10 +330,20 @@ def test_each_member_gets_revocable_authority_and_scoped_lease_cancellation(boun
             *enclosing, heartbeat = limiter_cancellations()
             assert enclosing == [*initial, outer]
             assert not heartbeat.is_set()
+            query = select(calls_table).where(calls_table.c.status == "sent")
+            with db.read_only_connection() as conn:
+                assert conn.execute(query).first() is None
             ctx.before_send()
+            ctx.before_send()
+            with db.read_only_connection() as conn:
+                row = conn.execute(query).one_or_none()
             if bound_http:
+                assert row is None
                 super()._send(ctx, action)
             else:
+                assert row is not None
+                assert row.effect_class == ("changes" if action == "commit" else "reads")
+                assert row.settled_at is None
                 assert ctx.http_post is None
 
     with closing(make_landscape_db()) as db:

@@ -1308,9 +1308,9 @@ def test_index_allocation_interrupted_before_it_returns_releases_its_reservation
         reserve_state = CallAuditRepository._allocate_call_index_on
 
         def reserve_state_then_interrupt(
-            self: CallAuditRepository, conn: Connection, state_id: str, *, reservation: list[tuple[str, int]]
+            self: CallAuditRepository, conn: Connection, state_id: str, *, reservation: list[tuple[str, int]], first_http_count: int
         ) -> int:
-            reserve_state(self, conn, state_id, reservation=reservation)
+            reserve_state(self, conn, state_id, reservation=reservation, first_http_count=first_http_count)
             raise interrupt
 
         monkeypatch.setattr(CallAuditRepository, "_allocate_call_index_on", reserve_state_then_interrupt)

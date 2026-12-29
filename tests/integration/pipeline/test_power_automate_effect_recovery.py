@@ -7,6 +7,7 @@ import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
+from typing import Never, Unpack
 from unittest.mock import patch
 
 import httpx
@@ -17,12 +18,13 @@ from sqlalchemy import select
 from typer.testing import CliRunner
 
 from elspeth.cli import app
-from elspeth.contracts.call_data import CallPayload, HTTPCallRequest
+from elspeth.contracts.call_data import HTTPCallRequest
+from elspeth.contracts.call_dispatch import CallAdmission, PendingCall
 from elspeth.contracts.enums import CallStatus, CallType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape import LandscapeDB, run_coordination_repository
 from elspeth.core.landscape.execution.calls import CallAuditRepository
-from elspeth.core.landscape.schema import runs_table, sink_effect_members_table, sink_effects_table, token_outcomes_table
+from elspeth.core.landscape.schema import calls_table, runs_table, sink_effect_members_table, sink_effects_table, token_outcomes_table
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam
 from elspeth.plugins.sources.power_automate import PowerAutomateSource
 from tests.e2e.recovery.harness import spawn_database_process_with_pause
@@ -207,30 +209,31 @@ def test_incomplete_streaming_source_refuses_resume_without_reloading(tmp_path: 
 
 def test_post_send_audit_failure_reconciles_without_republishing(tmp_path: Path) -> None:
     flow = DurablePowerAutomateFlow(tmp_path / "target.db", pages=[[{"record_id": "A", "result": "ok"}]])
-    original = CallAuditRepository.record_operation_call
+    original = CallAuditRepository.begin_call
     refused = False
 
-    def fail_write_audit(
-        self: CallAuditRepository,
-        operation_id: str,
-        call_type: CallType,
-        status: CallStatus,
-        request_data: CallPayload,
-        *args: object,
-        **kwargs: object,
-    ) -> object:
+    def fail_settlement(**outcome: object) -> Never:
         nonlocal refused
-        request = request_data
-        if isinstance(request, HTTPCallRequest) and request.json is not None and request.json.get("operation") == "write" and not refused:
-            refused = True
-            raise AuditIntegrityError("controlled post-send audit failure")
-        return original(self, operation_id, call_type, status, request_data, *args, **kwargs)
+        assert outcome["status"] is CallStatus.SUCCESS
+        refused = True
+        raise AuditIntegrityError("controlled post-send audit failure")
 
-    with flow.transport(), patch.object(CallAuditRepository, "record_operation_call", fail_write_audit):
+    def fail_write_audit(self: CallAuditRepository, **admission: Unpack[CallAdmission]) -> PendingCall:
+        pending = original(self, **admission)
+        request = admission["request_data"]
+        if isinstance(request, HTTPCallRequest) and request.json is not None and request.json.get("operation") == "write" and not refused:
+            return PendingCall(fail_settlement)
+        return pending
+
+    with flow.transport(), patch.object(CallAuditRepository, "begin_call", fail_write_audit):
         failed = invoke(tmp_path, pipeline_settings(tmp_path))
     assert failed.exit_code != 0, failed.output
     assert refused
     assert len(flow.actions()) == len(flow.requests("write")) == 1
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db, db.engine.connect() as connection:
+        [pending] = connection.execute(select(calls_table).where(calls_table.c.status == CallStatus.SENT)).mappings()
+        assert pending["call_type"] == CallType.HTTP
+        assert pending["request_ref"] and pending["settled_at"] is None
     with flow.transport():
         resumed = _resume(tmp_path, _run_id(tmp_path))
     assert resumed.exit_code == 0, resumed.output

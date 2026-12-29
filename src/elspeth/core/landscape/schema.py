@@ -530,7 +530,8 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        path wrote, is gone. An earlier store says ``exhausted`` for both.
 #   57 → Immutable payload uses, row refusals and missing or damaged file events. Requires newly paired stores.
 #   58 → The work journal records insertion order across claims and lease recovery.
-SQLITE_SCHEMA_EPOCH = 58
+#   59 → Calls record the admitted request, its effect and the time of settlement.
+SQLITE_SCHEMA_EPOCH = 59
 
 schema_identity_table = create_schema_identity_table(metadata)
 
@@ -3011,6 +3012,17 @@ calls_table = Table(
     Column("latency_ms", Float),
     Column("limiter_wait_ms", Float, nullable=True),
     CheckConstraint(_LimiterWaitCheck(), name="calls_limiter_wait_nonnegative"),
+    Column("effect_class", String(16), nullable=False),
+    Column("settled_at", DateTime(timezone=True)),
+    CheckConstraint("effect_class IN ('reads','changes','paid')", name="calls_effect_class"),
+    CheckConstraint(
+        "(status IN ('success','error') AND settled_at IS NOT NULL) OR "
+        "(status = 'sent' AND settled_at IS NULL AND response_hash IS NULL AND response_ref IS NULL "
+        "AND error_json IS NULL AND source_call_id IS NULL AND latency_ms IS NULL AND limiter_wait_ms IS NULL "
+        "AND prompt_tokens IS NULL AND completion_tokens IS NULL AND cached_prompt_tokens IS NULL "
+        "AND reasoning_tokens IS NULL AND returned_model IS NULL)",
+        name="calls_settlement",
+    ),
     Column("created_at", DateTime(timezone=True), nullable=False),
     # XOR constraint: exactly one parent (state OR operation)
     CheckConstraint(

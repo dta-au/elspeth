@@ -5,6 +5,7 @@ import gzip
 import zlib
 from collections.abc import Iterator
 from contextlib import closing
+from functools import partial
 from unittest.mock import MagicMock
 
 import httpx
@@ -21,6 +22,7 @@ from elspeth.plugins.infrastructure.clients.http import (
     HTTPResponseBodyRefused,
     _response_verdict,
 )
+from tests.fixtures.call_dispatch import begin_recording
 
 
 def _make_client(
@@ -31,6 +33,7 @@ def _make_client(
     max_decompression_ratio: int | None = None,
 ) -> AuditedHTTPClient:
     recorder = MagicMock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_call_index.return_value = 0
     return AuditedHTTPClient(
         execution=recorder,
@@ -132,6 +135,7 @@ def test_encoded_byte_cap_and_ratio_are_audited_failures() -> None:
     decoded = b"x" * 10_000
     compressed = gzip.compress(decoded)
     recorder = MagicMock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_call_index.return_value = 0
     for encoded_cap, ratio, expected in (
         (len(compressed) - 1, 1000, ResponseRefusedReason.SIZE_LIMIT),
@@ -261,6 +265,7 @@ def test_raw_deflate_stream_succeeds_with_encoded_and_decoded_limits() -> None:
     body = b"<html><body>raw deflate works</body></html>" * 20
     encoded = _raw_deflate(body)
     recorder = MagicMock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_call_index.return_value = 0
     client = AuditedHTTPClient(
         execution=recorder,

@@ -35,6 +35,8 @@ class ReplayCallEvidence:
     def __post_init__(self) -> None:
         if not self.source_call_id:
             raise ValueError("ReplayCallEvidence.source_call_id is required")
+        if self.status is not CallStatus.SUCCESS and self.status is not CallStatus.ERROR:
+            raise ValueError("ReplayCallEvidence requires a settled call")
         if type(self.token_usage) is not TokenUsage:
             raise TypeError("ReplayCallEvidence.token_usage must be TokenUsage")
         object.__setattr__(self, "response_data", deep_freeze(self.response_data))

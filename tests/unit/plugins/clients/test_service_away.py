@@ -5,6 +5,7 @@ below it, so the tests follow what an installed SDK really raises.
 """
 
 from collections.abc import Callable
+from functools import partial
 from typing import Any
 from unittest.mock import Mock
 
@@ -27,6 +28,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
     _provider_error,
 )
 from elspeth.plugins.transforms.llm.providers.bedrock import _redacted_bedrock_error
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context
 from tests.fixtures.mock_audit import mock_audit_authority
 from tests.unit.plugins.llm.test_transform import _make_config, _make_transform_with_mock_provider
@@ -79,6 +81,7 @@ def _failure(
         raise answer("no", request=request)
 
     execution = Mock(spec=ExecutionRepository)
+    execution.begin_call.side_effect = partial(begin_recording, execution)
     execution.allocate_call_index.return_value = 0
     execution.allocate_operation_call_index.return_value = 0
     authority = mock_audit_authority()

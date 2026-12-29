@@ -53,6 +53,7 @@ from elspeth.plugins.sources.llm.config import AzureOpenAILLMSourceConfig, Bedro
 from elspeth.plugins.transforms.llm.provider import LLMAuditParent
 from elspeth.plugins.transforms.llm.providers.azure import AzureLLMProvider, AzureOpenAIConfig
 from elspeth.plugins.transforms.llm.providers.bedrock import BedrockConfig, BedrockCredentials, BedrockLLMProvider
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_audit_authority, mock_item_audit_authority
 from tests.fixtures.provider_runs import make_comparison_run, make_provider_run
 
@@ -1322,6 +1323,8 @@ class FakeOpenAIClient:
 
 
 class FakeExecutionRepository:
+    begin_call = begin_recording
+
     def __init__(self) -> None:
         self._next_index = 0
         self.recorded_calls: list[dict[str, Any]] = []

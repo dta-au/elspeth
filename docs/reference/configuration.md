@@ -3154,9 +3154,11 @@ Keep the original table name in sink settings. In artifact locations,
 `db+quoted://sales%402026@sqlite:///out.db`. Decode the table component
 once for `db+quoted://`. The artifact metadata retains the original name.
 
-### Landscape schema epoch 58
+### Landscape schema epoch 59
 
-Epoch 58 records work item insertion order in `token_work_items.creation_seq`.
+Epoch 59 records call effects and settlement times in `calls`. An admitted
+request has status `sent` until a `success` or `error` sets `settled_at`.
+Work item insertion order is recorded in `token_work_items.creation_seq`.
 Workers use it to claim eligible siblings at the same step in emission order,
 including after a retry. See [scheduler ordering](../architecture/adr/026-durable-token-scheduler.md#identity-and-ordering)
 for the effect of concurrent workers on count windows.
@@ -3164,7 +3166,7 @@ for the effect of concurrent workers on count windows.
 Epoch 57 records each run's payload mode and, for runs with a payload
 store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)
 records file use and refusals. For Web, provision a fresh Sessions store
-at epoch 87 alongside Landscape epoch 58 and the new payload folder. The Sessions
+at epoch 87 alongside Landscape epoch 59 and the new payload folder. The Sessions
 store records the current pipeline version separately from history and records
 credential findings with detector version 4.
 
@@ -3211,7 +3213,7 @@ Preserve each database, its payload store and its compatible application.
 Provision an explicitly new, object-free target for a fresh installation.
 There is no in-place upgrade.
 Do not delete, recreate, restamp or downgrade an existing store, or roll an
-older application back over an epoch-58 store. PostgreSQL schema-owner and
+older application back over an epoch-59 store. PostgreSQL schema-owner and
 runtime/DML roles remain separate.
 
 #### Earlier Landscape schema epochs (26 to 51)
@@ -3391,7 +3393,7 @@ compatibility record rather than relying on a structural probe alone.
 `audit-export-v4` includes the decoded `rate_limit_policy` object on the run
 record. Both operation and state call records contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
-columns](#landscape-schema-epoch-58). The `sink_effect_stream` record has no
+columns](#landscape-schema-epoch-59). The `sink_effect_stream` record has no
 `role` field; the `sink_effect` and `sink_effect_member` records have it. These
 differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
@@ -3676,7 +3678,7 @@ Rate limits apply per-service across all uses in a pipeline. For example, if you
 The CLI announces the defaults and service count at run start when rate
 limiting is enabled. JSON mode includes a bounded `rate_limit_policy`
 summary in the `run_started` event.
-See [Landscape](#landscape-schema-epoch-58) for the complete policy.
+See [Landscape](#landscape-schema-epoch-59) for the complete policy.
 
 The request timeout covers the provider call. Waiting for capacity can
 extend wall time beyond that timeout. A run shutdown interrupts a pending
@@ -4156,7 +4158,7 @@ because unread source rows may exist. In that case, start a fresh run. See
 
 Configure storage for large binary payloads. When upgrading to 0.8.22,
 provision a new payload directory with the [new Landscape
-database](#landscape-schema-epoch-58). Preserve the old pair together.
+database](#landscape-schema-epoch-59). Preserve the old pair together.
 
 A payload directory belongs to one Landscape database. ELSPETH refuses it with
 any other database, and refuses a new database on the directory of a deleted one.

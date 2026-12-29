@@ -2,6 +2,7 @@
 """Tests for AuditedHTTPClient."""
 
 from collections.abc import Iterator
+from functools import partial
 from unittest.mock import NonCallableMagicMock, create_autospec, patch
 
 import httpx
@@ -11,6 +12,7 @@ from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport, GuardedClient
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_audit_authority
 
@@ -23,6 +25,7 @@ class TestAuditedHTTPClient:
         import itertools
 
         mock_execution = create_autospec(CallRecorder, instance=True)
+        mock_execution.begin_call.side_effect = partial(begin_recording, mock_execution)
         counter = itertools.count()
         mock_execution.allocate_call_index.side_effect = lambda _, *, member_token, work_item: next(counter)
         return mock_execution
@@ -1082,6 +1085,7 @@ class TestAuditedHTTPClientGet:
         import itertools
 
         mock_execution = create_autospec(CallRecorder, instance=True)
+        mock_execution.begin_call.side_effect = partial(begin_recording, mock_execution)
         counter = itertools.count()
         mock_execution.allocate_call_index.side_effect = lambda _, *, member_token, work_item: next(counter)
         return mock_execution

@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.formatters import (
     CSVFormatter,
@@ -741,6 +742,8 @@ class TestLineageTextFormatter:
             routing_events=(),
             calls=(
                 Call(
+                    effect_class=CallEffect.READS,
+                    settled_at=now,
                     call_id="call-1",
                     state_id="state-1",
                     call_index=0,
@@ -870,6 +873,8 @@ class TestLineageTextFormatter:
             ),
             calls=(
                 Call(
+                    effect_class=CallEffect.READS,
+                    settled_at=now,
                     call_id="call-1",
                     state_id="state-1",
                     call_index=0,

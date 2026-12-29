@@ -22,7 +22,7 @@ from hypothesis import strategies as st
 from elspeth.contracts import CallStatus, CallType, NodeType, TransformResult
 from elspeth.contracts.audit import Call
 from elspeth.contracts.audited_url import MAX_AUDIT_QUERY_CHARS, MAX_AUDIT_QUERY_FIELDS, fingerprint_url
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.http_policy import HTTPAuditPolicy
@@ -46,6 +46,7 @@ from elspeth.plugins.transforms.web_scrape_pagination import (
 )
 from elspeth.plugins.transforms.web_scrape_response import AdmittedResponseContent
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context, make_token_info
 from tests.fixtures.landscape import (
     RecorderSetup,
@@ -67,10 +68,14 @@ class _Recorder:
     def allocate_call_index(self, *_args: Any, **_kwargs: Any) -> int:
         return self.count
 
+    begin_call = begin_recording
+
     def record_call(self, *_args: Any, **_kwargs: Any) -> Call:
         self.count += 1
         self.recorded.append(_kwargs)
         return Call(
+            effect_class=CallEffect.READS,
+            settled_at=datetime.now(UTC),
             call_id=f"call-{self.count}",
             call_index=self.count - 1,
             call_type=CallType.HTTP,

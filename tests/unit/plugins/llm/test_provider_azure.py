@@ -49,6 +49,7 @@ from elspeth.plugins.transforms.llm.provider import (
     UnrecognizedFinishReason,
 )
 from elspeth.plugins.transforms.llm.providers.azure import AzureLLMProvider
+from tests.fixtures.call_dispatch import begin_recording
 
 
 def test_replay_client_does_not_construct_azure_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -130,6 +131,8 @@ class FakeAuditRecorder:
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         self.allocated_operation_ids.append(operation_id)
         return len(self.allocated_operation_ids) - 1
+
+    begin_call = begin_recording
 
     def record_call(self, **call: Any) -> SimpleNamespace:
         self.calls.append(call)

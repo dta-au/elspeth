@@ -45,6 +45,7 @@ from elspeth.contracts.audit import (
 )
 from elspeth.contracts.enums import (
     BatchStatus,
+    CallEffect,
     CallStatus,
     CallType,
     Determinism,
@@ -317,6 +318,8 @@ class CallLoader:
             call_index=row.call_index,
             call_type=CallType(row.call_type),  # Convert HERE
             status=CallStatus(row.status),  # Convert HERE
+            effect_class=CallEffect(row.effect_class),
+            settled_at=row.settled_at,
             request_hash=row.request_hash,
             created_at=row.created_at,
             state_id=row.state_id,  # NULL for operation calls

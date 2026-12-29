@@ -10,7 +10,7 @@ from unittest.mock import Mock
 import pytest
 
 from elspeth.contracts.audit import Call, NodeStateOpen, Operation
-from elspeth.contracts.enums import CallStatus, CallType, NodeStateStatus, RunMode
+from elspeth.contracts.enums import CallEffect, CallStatus, CallType, NodeStateStatus, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, VerificationMismatchError
 from elspeth.contracts.row_data import CallDataResult, CallDataState
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -26,6 +26,8 @@ _NOW = datetime(2026, 9, 30, tzinfo=UTC)
 def _archive(*, status: CallStatus = CallStatus.SUCCESS, error_json: str | None = None) -> tuple[Mock, Call]:
     factory, _ = _factory()
     call = Call(
+        effect_class=CallEffect.READS,
+        settled_at=_NOW,
         call_id="source-call",
         call_index=0,
         call_type=CallType.HTTP,
@@ -223,6 +225,17 @@ def test_replay_rechecks_error_evidence_without_consuming_refused_call(error_jso
     session.assert_complete()
 
 
+@pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+def test_superseded_open_call_is_not_required(mode: RunMode) -> None:
+    factory, call = _archive()
+    _calls(factory, replace(call, status=CallStatus.SENT, settled_at=None, latency_ms=None))
+    factory.execution.superseded_call_ids.return_value = frozenset({call.call_id})
+    _session(factory, mode).assert_complete()
+    factory.execution.get_call_request_data.assert_not_called()
+    factory.execution.get_call_response_data.assert_not_called()
+    factory.execution.record_verification_decision.assert_not_called()
+
+
 def test_missing_operation_refuses_preflight_before_request_archive_access() -> None:
     factory, call = _archive()
     _calls(factory, replace(call, state_id=None, operation_id="source-operation"))
@@ -367,6 +380,17 @@ def test_exact_verification_settles_once_and_refuses_repeated_admission(index: i
         coordination_token=_CURRENT_TOKEN,
     )
     assert factory.query.get_all_calls_for_run.return_value == [call]
+
+
+def test_open_live_call_preserves_verification_admission_until_settlement() -> None:
+    factory, call = _archive()
+    session = _session(factory, RunMode.VERIFY)
+    assert _admit(session) == call.call_id
+    with pytest.raises(AuditIntegrityError, match="settled"):
+        _verify(session, status=CallStatus.SENT, response=None)
+    factory.execution.record_verification_decision.assert_not_called()
+    assert _verify(session).is_match is True
+    session.assert_complete()
 
 
 @pytest.mark.parametrize("changed", [False, True])

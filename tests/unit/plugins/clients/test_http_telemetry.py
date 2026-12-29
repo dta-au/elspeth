@@ -18,6 +18,7 @@ from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_audit_authority
 
@@ -43,6 +44,8 @@ class _RecordingExecution:
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         return next(self._operation_call_counter)
 
+    begin_call = begin_recording
+
     def record_call(
         self,
         state_id: str,
@@ -54,6 +57,7 @@ class _RecordingExecution:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: object = None,
         limiter_wait_ms: float | None = None,
         request_ref: str | None = None,
         response_ref: str | None = None,
@@ -104,6 +108,7 @@ class _RecordingExecution:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: object = None,
         limiter_wait_ms: float | None = None,
         call_index: int | None = None,
         request_ref: str | None = None,

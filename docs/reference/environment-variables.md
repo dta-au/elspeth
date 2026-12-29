@@ -915,10 +915,11 @@ one is preserved verbatim, so a truncation or filter signal from the endpoint
 cannot arrive at review looking like a clean completion. The Composer call
 record stores `finish_reason` when supplied.
 
-**Each finished call is recorded with request and response hashes.** A call is
-recorded when it ends. A call that is open when its run is stopped can be
-missing from the record, although the provider may have processed and charged
-it. Each audited call row carries a stable hash of the request payload and, on
+**Each finished call is recorded with request and response hashes.** An
+admitted HTTP or LLM request with status `sent` may have reached its provider.
+Its outcome and usage remain unknown until settlement. See the
+[call recording guarantee](../release/guarantees.md#41-call-recording) for scope.
+Each audited call row carries a stable hash of the request payload and, on
 success, of the response payload, so a specific answer can be correlated back
 to the exact request that produced it. Composer calls hash the message history and the
 tool specification on the same basis.

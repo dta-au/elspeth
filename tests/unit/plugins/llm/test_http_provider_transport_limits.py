@@ -11,6 +11,7 @@ import zlib
 from collections.abc import Iterator
 from contextlib import closing, nullcontext
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -56,6 +57,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
 )
 from elspeth.plugins.transforms.llm.provider import LLMAuditParent, UnrecognizedFinishReason
 from elspeth.plugins.transforms.llm.providers import gateway, openrouter
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import RecorderSetup
 from tests.fixtures.mock_audit import mock_audit_authority
@@ -127,6 +129,7 @@ def _query(harness: _Harness, messages: list[ChatMessage]) -> None:
 @pytest.mark.parametrize("provider", ["openrouter", "gateway"])
 def test_http_provider_bearer_rejects_inadmissible_header_values(provider: str, api_key: str) -> None:
     recorder = Mock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     with pytest.raises(InvalidHTTPHeaderValue):
         if provider == "openrouter":
             openrouter.OpenRouterLLMProvider(api_key=api_key, recorder=recorder, run_id="run", telemetry_emit=lambda _: None)
@@ -1318,6 +1321,7 @@ def test_response_limit_error_cannot_retain_image_echo_in_headers(
 @respx.mock
 def test_admission_programming_error_propagates_without_audit_or_telemetry(outcome: str) -> None:
     recorder = Mock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_operation_call_index.return_value = 0
     events: list[TelemetryEvent] = []
     client = AuditedHTTPClient(
@@ -1536,6 +1540,7 @@ def test_http_audit_projection_also_binds_replay_verify_and_telemetry(
         latency_ms=0.1,
     )
     recorder = Mock(spec=CallRecorder)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_operation_call_index.return_value = 0
     call = Mock(spec=Call)
     call.call_id = "current-call"

@@ -22,6 +22,7 @@ from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.llm.providers.azure import AzureOpenAIConfig
 from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context
 from tests.fixtures.landscape import make_factory
 from tests.fixtures.mock_audit import mock_audit_authority
@@ -188,6 +189,8 @@ class _RecordCallSpy:
 
 class _FakeAuditWriter:
     """Minimal PluginAuditWriter fake for audited LLM client tests."""
+
+    begin_call = begin_recording
 
     def __init__(self) -> None:
         self.record_call = _RecordCallSpy()

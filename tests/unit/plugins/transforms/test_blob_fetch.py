@@ -14,7 +14,7 @@ import pytest
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import Call
 from elspeth.contracts.call_mode import ReplaySSRFRequest
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.uri import HttpTarget
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest
@@ -59,6 +59,8 @@ def _safe_request_for(url: str | HttpTarget, *, resolved_ip: str = "203.0.113.10
 
 def _call() -> Call:
     return Call(
+        effect_class=CallEffect.READS,
+        settled_at=datetime.now(UTC),
         call_id="test-call-id",
         call_index=0,
         call_type=CallType.HTTP,

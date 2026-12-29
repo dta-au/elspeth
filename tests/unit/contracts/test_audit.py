@@ -44,7 +44,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts import audit as audit_contracts
 from elspeth.contracts.audit import validate_token_outcome_persisted_fields
-from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, CallEffect, TerminalOutcome, TerminalPath
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 
 
@@ -180,6 +180,8 @@ class TestCall:
         """Can create Call with required fields and enum types."""
         now = datetime.now(UTC)
         call = Call(
+            effect_class=CallEffect.PAID,
+            settled_at=now,
             call_id="call-123",
             state_id="state-456",
             call_index=0,
@@ -198,6 +200,8 @@ class TestCall:
     def test_call_type_must_be_enum(self) -> None:
         """Call.call_type must be CallType enum, not string."""
         call = Call(
+            effect_class=CallEffect.READS,
+            settled_at=datetime.now(UTC),
             call_id="call-123",
             state_id="state-456",
             call_index=0,
@@ -214,6 +218,8 @@ class TestCall:
     def test_call_status_must_be_enum(self) -> None:
         """Call.status must be CallStatus enum, not string."""
         call = Call(
+            effect_class=CallEffect.READS,
+            settled_at=datetime.now(UTC),
             call_id="call-123",
             state_id="state-456",
             call_index=0,
@@ -230,6 +236,8 @@ class TestCall:
     def test_call_with_optional_fields(self) -> None:
         """Call can have optional response and error fields."""
         call = Call(
+            effect_class=CallEffect.PAID,
+            settled_at=datetime.now(UTC),
             call_id="call-123",
             state_id="state-456",
             call_index=0,
@@ -249,6 +257,8 @@ class TestCall:
     def test_llm_call_accepts_approved_prompt_artifact_hash(self) -> None:
         """LLM calls may carry the cross-DB resolved-prompt hash anchor."""
         call = Call(
+            effect_class=CallEffect.PAID,
+            settled_at=datetime.now(UTC),
             call_id="call-123",
             state_id="state-456",
             call_index=0,
@@ -265,6 +275,8 @@ class TestCall:
         """Only LLM calls may carry the resolved-prompt hash anchor."""
         with pytest.raises(ValueError, match=r"approved_prompt_artifact_hash.*CallType.LLM"):
             Call(
+                effect_class=CallEffect.READS,
+                settled_at=datetime.now(UTC),
                 call_id="call-123",
                 state_id="state-456",
                 call_index=0,
@@ -289,6 +301,8 @@ class TestCall:
         """Non-null approved_prompt_artifact_hash is a 64-character hex digest."""
         with pytest.raises(ValueError, match=r"approved_prompt_artifact_hash.*64.*hex"):
             Call(
+                effect_class=CallEffect.PAID,
+                settled_at=datetime.now(UTC),
                 call_id="call-123",
                 state_id="state-456",
                 call_index=0,
@@ -1494,6 +1508,8 @@ class TestHashFields:
     def test_call_request_response_hashes(self) -> None:
         """Call.request_hash and response_hash follow hash format."""
         call = Call(
+            effect_class=CallEffect.PAID,
+            settled_at=datetime.now(UTC),
             call_id="call-1",
             state_id="state-1",
             call_index=0,
@@ -1702,6 +1718,8 @@ class TestRequiredFieldValidation:
         """Call.request_hash is required for traceability."""
         with pytest.raises(TypeError, match="request_hash"):
             Call(  # type: ignore[call-arg]
+                effect_class=CallEffect.PAID,
+                settled_at=datetime.now(UTC),
                 call_id="c1",
                 state_id="s1",
                 call_index=0,
@@ -2487,6 +2505,8 @@ class TestRequireIntValidation:
         """Call.call_index must be int, not bool."""
         with pytest.raises(TypeError, match="call_index must be int"):
             Call(
+                effect_class=CallEffect.PAID,
+                settled_at=datetime.now(UTC),
                 call_id="call-1",
                 state_id="state-1",
                 call_index=False,
@@ -2500,6 +2520,8 @@ class TestRequireIntValidation:
         """Call.call_index must be >= 0."""
         with pytest.raises(ValueError, match="call_index must be >= 0"):
             Call(
+                effect_class=CallEffect.PAID,
+                settled_at=datetime.now(UTC),
                 call_id="call-1",
                 state_id="state-1",
                 call_index=-1,

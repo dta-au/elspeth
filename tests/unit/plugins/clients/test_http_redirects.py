@@ -38,6 +38,7 @@ from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients import http as http_client_module
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.fixtures.mock_audit import mock_audit_authority
@@ -133,6 +134,8 @@ class FakeCallRecorder:
 
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         raise AssertionError(f"Unexpected operation call index allocation for {operation_id}")
+
+    begin_call = begin_recording
 
     def record_call(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)

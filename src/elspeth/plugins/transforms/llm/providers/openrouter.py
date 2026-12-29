@@ -25,10 +25,12 @@ from pydantic import Field, field_validator
 
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_data import LLMCallRequest
+from elspeth.contracts.call_dispatch import InvalidCallRequest
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage, audit_messages, image_response_is_audit_safe, wire_messages
 from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
@@ -413,6 +415,7 @@ class OpenRouterLLMProvider:
                     "/chat/completions",
                     response_classifier=parser.transport.classify,
                     timing=audit.timing,
+                    begin_completion=audit.begin,
                     json=request_body,
                     audit_json={**request_body, "messages": audit_messages(messages)},
                     response_admission=lambda response, body: image_response_is_audit_safe(messages, response, body=body),
@@ -471,6 +474,9 @@ class OpenRouterLLMProvider:
                 finish_reason=finish_reason,
             )
             return audit.record_completion(result, data, completion_check)
+        except InvalidCallRequest as invalid:
+            primary_error = audit.record_invalid_request(invalid)
+            raise primary_error from None
         except InvalidHTTPHeaderValue:
             primary_error = audit.record_header_refusal()
             raise primary_error from None
@@ -547,6 +553,7 @@ class OpenRouterLLMProvider:
         with self._http_clients_lock:
             if cache_key not in self._http_clients:
                 self._http_clients[cache_key] = AuditedHTTPClient(
+                    post_effect=CallEffect.PAID,
                     execution=self._recorder,
                     run_id=self._run_id,
                     telemetry_emit=self._telemetry_emit,

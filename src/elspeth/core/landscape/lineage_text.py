@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from elspeth.contracts.enums import CallStatus
 from elspeth.contracts.identity import path_branch_name
 from elspeth.core.landscape.serialization import serialize_datetime
 
@@ -93,6 +94,9 @@ class LineageTextFormatter:
         if result.calls:
             lines.append("--- External Calls ---")
             for call in result.calls:
+                if call.status is CallStatus.SENT:
+                    lines.append(f"  {call.call_type.value}: sent, outcome unknown ({call.effect_class.value})")
+                    continue
                 latency_display = "N/A" if call.latency_ms is None else f"{call.latency_ms:.1f}ms"
                 wait_display = "N/A" if call.limiter_wait_ms is None else f"{call.limiter_wait_ms:.1f}ms"
                 lines.append(f"  {call.call_type.value}: {call.status.value} (provider {latency_display}, limiter wait {wait_display})")

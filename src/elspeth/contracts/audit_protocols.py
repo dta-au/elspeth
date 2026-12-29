@@ -11,10 +11,11 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, Unpack, runtime_checkable
 
 from elspeth.contracts import (
     Call,
+    CallEffect,
     CallStatus,
     CallType,
     NodeState,
@@ -25,6 +26,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef, ValidationErrorSchemaMode
 from elspeth.contracts.call_data import CallPayload
+from elspeth.contracts.call_dispatch import CallAdmission, PendingCall
 from elspeth.contracts.errors import ContractViolation, RecordedReason, TransformErrorReason
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
@@ -44,9 +46,13 @@ class CallRecorder(Protocol):
     for type: ignore[arg-type] at plugin call sites.
     """
 
-    def allocate_call_index(self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem) -> int: ...
+    def allocate_call_index(
+        self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem, first_http_count: int = 0
+    ) -> int: ...
 
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int: ...
+
+    def begin_call(self, **admission: Unpack[CallAdmission]) -> PendingCall: ...
 
     def record_call(
         self,
@@ -59,6 +65,7 @@ class CallRecorder(Protocol):
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         request_ref: str | None = None,
         response_ref: str | None = None,
@@ -81,6 +88,7 @@ class CallRecorder(Protocol):
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         call_index: int | None = None,
         request_ref: str | None = None,
@@ -107,9 +115,13 @@ class PluginAuditWriter(Protocol):
 
     # ── ExecutionRepository methods ──────────────────────────────────────
 
-    def allocate_call_index(self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem) -> int: ...
+    def allocate_call_index(
+        self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem, first_http_count: int = 0
+    ) -> int: ...
 
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int: ...
+
+    def begin_call(self, **admission: Unpack[CallAdmission]) -> PendingCall: ...
 
     def record_call(
         self,
@@ -122,6 +134,7 @@ class PluginAuditWriter(Protocol):
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         request_ref: str | None = None,
         response_ref: str | None = None,
@@ -144,6 +157,7 @@ class PluginAuditWriter(Protocol):
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         call_index: int | None = None,
         request_ref: str | None = None,

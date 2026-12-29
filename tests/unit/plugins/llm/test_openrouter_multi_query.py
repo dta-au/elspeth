@@ -32,6 +32,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
 from elspeth.plugins.transforms.llm.provider import FinishReason, LLMQueryResult
 from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context
 from tests.fixtures.mock_audit import mock_audit_authority
 
@@ -86,6 +87,8 @@ class _ProviderDouble:
 
 
 class _ExecutionRecorderDouble:
+    begin_call = begin_recording
+
     def __init__(self) -> None:
         self.record_call = _CallRecorder()
 

@@ -34,7 +34,7 @@ OperationTypeValue = OperationType
 OperationStatusValue = Literal["open", "completed", "failed", "pending"]
 OPERATION_STATUS_VALUES: tuple[OperationStatusValue, ...] = ("open", "completed", "failed", "pending")
 CallTypeValue = Literal["llm", "http", "http_redirect", "sql", "vector", "filesystem"]
-CallStatusValue = Literal["success", "error"]
+CallStatusValue = Literal["sent", "success", "error"]
 NodeStateStatusValue = Literal["open", "pending", "completed", "failed"]
 NodeTypeValue = Literal["source", "transform", "gate", "aggregation", "coalesce", "row_union", "collector", "queue", "sink"]
 RoutingModeValue = Literal["move", "copy", "divert"]
@@ -208,6 +208,8 @@ class OperationCallRecord(TypedDict):
     call_index: int
     call_type: CallTypeValue
     status: CallStatusValue
+    effect_class: str
+    settled_at: str | None
     latency_ms: float | None
     limiter_wait_ms: float | None
     request_hash: str
@@ -523,6 +525,7 @@ class LLMSummary(TypedDict):
     """Timing aggregates are null when their measurement is absent."""
 
     total_calls: int
+    sent: int
     total_latency_ms: float | None
     avg_latency_ms: float | None
     total_limiter_wait_ms: float | None

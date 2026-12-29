@@ -14,6 +14,7 @@ from elspeth.contracts import CallStatus, CallType, FrameworkBugError
 from elspeth.contracts.audit import Call, TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import RecordedReason
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.plugin_context import PluginContext, TransformErrorToken, ValidationErrorToken
@@ -60,6 +61,8 @@ class _FakePluginAuditWriter:
             }
         )
         return Call(
+            effect_class=CallEffect.READS,
+            settled_at=datetime(2026, 1, 1, tzinfo=UTC),
             call_id=f"operation-call-{call_index}",
             call_index=call_index,
             call_type=call_type,

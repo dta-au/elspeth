@@ -79,13 +79,13 @@ class _CallRecorder:
         assert self.calls == []
 
 
-def _pool_stats_double() -> dict[str, Any]:
+def _pool_stats_double(pool_size: int) -> dict[str, Any]:
     """A PooledExecutor.get_stats() shaped reply for executor doubles.
 
     _execute_parallel records it in context_after (sweep finding #100).
     """
     return {
-        "pool_config": {"pool_size": 4, "max_capacity_retry_seconds": 3600, "dispatch_delay_at_completion_ms": 0.0},
+        "pool_config": {"pool_size": pool_size, "max_capacity_retry_seconds": 3600, "dispatch_delay_at_completion_ms": 0.0},
         "pool_stats": {
             "capacity_retries": 0,
             "successes": 0,
@@ -98,11 +98,13 @@ def _pool_stats_double() -> dict[str, Any]:
 
 
 class _ExecutorDouble:
+    pool_size = 4
+
     def __init__(self) -> None:
         self.execute_batch = _CallRecorder()
 
     def get_stats(self) -> dict[str, Any]:
-        return _pool_stats_double()
+        return _pool_stats_double(self.pool_size)
 
     def execute_batch_with_context(self, *args: Any, **kwargs: Any) -> Any:
         from elspeth.contracts.node_state_context import PoolExecutionContext
@@ -3633,6 +3635,7 @@ class TestParallelAuditMetadataThreadSafety:
             result = strategy.execute(row, ctx, provider=mock_provider, tracer=_noop_tracer())
 
         assert result.status == "success"
+        assert [call.kwargs["audit_parent"].first_http_count for call in mock_provider.execute_query.call_args_list] == [2, 2]
         # Each successful query writes to audit_metadata_by_index under the lock.
         # 2 queries → lock acquired 2 times.
         assert lock_enter_count == len(query_specs), (
@@ -3726,6 +3729,9 @@ class TestParallelAuditMetadataThreadSafety:
         result = strategy.execute(row, ctx, provider=mock_provider, tracer=_noop_tracer())
 
         assert result.status == "success", f"Expected success, got error: {result.reason}"
+        assert [call.kwargs["audit_parent"].first_http_count for call in mock_provider.execute_query.call_args_list] == [
+            mock_executor.pool_size
+        ] * NUM_QUERIES
         # The key assertion: all 8 queries' audit metadata survived concurrent writes.
         # If the lock were missing, some entries could be lost under thread interleaving.
         assert result.success_reason is not None

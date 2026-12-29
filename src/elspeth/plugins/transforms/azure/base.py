@@ -24,8 +24,9 @@ from pydantic import Field, field_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.audit_protocols import PluginAuditWriter
+from elspeth.contracts.call_dispatch import InvalidCallRequest
 from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, TransformContext
-from elspeth.contracts.enums import CallType
+from elspeth.contracts.enums import CallEffect, CallType
 from elspeth.contracts.errors import (
     CapacityError,
     FrameworkBugError,
@@ -500,6 +501,8 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
             # TransformResult.error(retryable=True) was dead code: the engine
             # retries by catching PluginRetryableError, not by inspecting results.
             raise PluginRetryableError(f"Azure API network error: {safe_http_error_text(str(e))}", retryable=True) from e
+        except InvalidCallRequest:
+            return TransformResult.error({"reason": "api_error", "error_type": "invalid_request"}, retryable=False)
         except HTTPResponseBodyRefused as e:
             return TransformResult.error(e.as_transform_reason(), retryable=False)
         except ResponseAdmissionError as e:
@@ -646,6 +649,7 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
                 if self._recorder is None:
                     raise RuntimeError(f"{self.name}: recorder not initialized — call on_start() before processing")
                 self._http_clients[state_id] = AuditedHTTPClient(
+                    post_effect=CallEffect.PAID,
                     member_token=ctx.require_member_token(),
                     work_item=ctx.require_work_item(),
                     execution=self._recorder,

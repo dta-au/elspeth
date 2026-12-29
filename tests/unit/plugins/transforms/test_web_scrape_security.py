@@ -21,7 +21,7 @@ from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import Call
 from elspeth.contracts.call_mode import ReplaySSRFRequest
 from elspeth.contracts.coordination import WorkerMembershipToken
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow
@@ -29,6 +29,7 @@ from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
 
@@ -62,6 +63,7 @@ class _RecordCallRecorder:
         response_data: Any | None = None,
         error: Any | None = None,
         latency_ms: float | None = None,
+        effect_class: object = None,
         limiter_wait_ms: float | None = None,
         request_ref: str | None = None,
         response_ref: str | None = None,
@@ -92,6 +94,8 @@ class _RecordCallRecorder:
         }
         self.calls.append(_RecordedCall((), kwargs))
         return Call(
+            effect_class=CallEffect.READS,
+            settled_at=created_at if created_at is not None else datetime.now(UTC),
             call_id=call_id if call_id is not None else f"test-call-{len(self.calls)}",
             call_index=call_index,
             call_type=call_type,
@@ -112,6 +116,8 @@ class _AuditWriterDouble:
     def __init__(self) -> None:
         self._call_index = 0
         self.record_call = _RecordCallRecorder()
+
+    begin_call = begin_recording
 
     def allocate_call_index(self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem) -> int:
         call_index = self._call_index

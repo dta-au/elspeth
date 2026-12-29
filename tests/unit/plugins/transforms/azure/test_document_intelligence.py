@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Callable
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -28,6 +29,7 @@ from elspeth.plugins.transforms.azure.document_intelligence import (
     AzureDocumentIntelligence,
     AzureDocumentIntelligenceConfig,
 )
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context
 
 _ENDPOINT = "https://test.cognitiveservices.azure.com"
@@ -524,6 +526,7 @@ def test_operation_location_host_mismatch_suppresses_get() -> None:
 def test_two_operation_locations_suppress_get(values: tuple[str, ...]) -> None:
     transform = _t_for_lro()
     recorder = Mock(spec=ExecutionRepository)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.record_call = Mock(spec_set=lambda *args, **kwargs: None)
     transform._recorder, transform._run_id, transform._telemetry_emit = recorder, "run-1", lambda _: None
     transform._poll_interval_seconds = 0.0
@@ -804,6 +807,7 @@ def test_real_client_streaming_lro_sends_apikey_and_overload() -> None:
     the poll GET completes, and the real POST carried the api-key header and _overload param."""
     t = _t_for_lro(extract={"tables": "di_tables"})
     recorder = Mock(spec=ExecutionRepository)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.record_call = Mock(spec_set=lambda *args, **kwargs: None)
     t._recorder = recorder
     t._run_id = "run-1"
@@ -952,6 +956,7 @@ def test_real_client_records_fingerprinted_sas_and_sends_raw(monkeypatch: pytest
     monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
     t = _t_for_lro()
     recorder = Mock(spec=ExecutionRepository)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.record_call = Mock(spec_set=lambda *args, **kwargs: None)
     t._recorder = recorder
     t._run_id = "run-1"
@@ -968,6 +973,7 @@ def test_real_client_records_fingerprinted_sas_and_sends_raw(monkeypatch: pytest
         assert result.status == "success"
         assert json.loads(respx.calls[0].request.content) == {"urlSource": _SAS_URL}
         recorded = repr(recorder.record_call.call_args_list)
+        assert recorder.begin_call.call_count == recorder.record_call.call_count
         assert recorder.record_call.call_args_list
         assert "SECRETSIGVALUE" not in recorded
         assert "sv=2024-11-04" in recorded  # positive control: the request URL is in the record

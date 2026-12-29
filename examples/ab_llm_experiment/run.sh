@@ -115,6 +115,8 @@ if report["variant_field"] != variant_field:
 # 3. Row calls prove that each arm reached the provider. Runtime preflight
 #    calls are audited too, but do not assess a case study.
 conn = sqlite3.connect(db_path)
+if conn.execute("SELECT 1 FROM calls WHERE call_type = 'llm' AND status = 'sent' LIMIT 1").fetchone():
+    failures.append("Unsettled LLM call in audit")
 row_llm_calls = conn.execute(
     "SELECT COUNT(*) FROM calls WHERE call_type = 'llm' AND state_id IS NOT NULL"
 ).fetchone()[0]

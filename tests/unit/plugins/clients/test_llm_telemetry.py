@@ -13,6 +13,7 @@ from elspeth.contracts import Call, CallStatus, CallType, TokenUsage
 from elspeth.contracts.call_data import LLMCallRequest, LLMCallResponse
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE
@@ -20,6 +21,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
     LLMClientError,
 )
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_audit_authority
 
 
@@ -127,6 +129,8 @@ class FakeCallRecorder:
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         return next(self._operation_call_counter)
 
+    begin_call = begin_recording
+
     def record_call(
         self,
         state_id: str,
@@ -138,6 +142,7 @@ class FakeCallRecorder:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: object = None,
         limiter_wait_ms: float | None = None,
         request_ref: str | None = None,
         response_ref: str | None = None,
@@ -183,6 +188,7 @@ class FakeCallRecorder:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: object = None,
         limiter_wait_ms: float | None = None,
         call_index: int | None = None,
         request_ref: str | None = None,
@@ -221,6 +227,8 @@ class FakeCallRecorder:
 
     def _recorded_call(self, call_kwargs: dict[str, Any]) -> Call:
         return Call(
+            effect_class=CallEffect.PAID,
+            settled_at=call_kwargs["created_at"] if call_kwargs["created_at"] is not None else datetime.now(UTC),
             call_id=call_kwargs["call_id"] if call_kwargs["call_id"] is not None else f"call_{len(self.recorded_calls)}",
             call_index=call_kwargs["call_index"],
             call_type=call_kwargs["call_type"],

@@ -161,6 +161,7 @@ row_events = st.one_of(
 
 # External call events (emitted only at FULL)
 # ExternalCallCompleted has XOR constraint: exactly one of state_id or operation_id.
+settled_statuses = st.sampled_from([status for status in CallStatus if status is not CallStatus.SENT])
 external_call_events = st.one_of(
     # Transform context (has state_id, no operation_id)
     st.builds(
@@ -169,7 +170,7 @@ external_call_events = st.one_of(
         run_id=run_ids,
         call_type=st.sampled_from(list(CallType)),
         provider=st.sampled_from(["azure-openai", "openrouter", "litellm", "anthropic"]),
-        status=st.sampled_from(list(CallStatus)),
+        status=settled_statuses,
         latency_ms=st.floats(min_value=0.0, max_value=5000.0, allow_nan=False, allow_infinity=False),
         state_id=_short_ids,
         operation_id=st.none(),
@@ -181,7 +182,7 @@ external_call_events = st.one_of(
         run_id=run_ids,
         call_type=st.sampled_from(list(CallType)),
         provider=st.sampled_from(["azure-openai", "openrouter", "litellm", "anthropic"]),
-        status=st.sampled_from(list(CallStatus)),
+        status=settled_statuses,
         latency_ms=st.floats(min_value=0.0, max_value=5000.0, allow_nan=False, allow_infinity=False),
         state_id=st.none(),
         operation_id=_short_ids,

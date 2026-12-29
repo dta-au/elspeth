@@ -26,6 +26,7 @@ from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.core.canonical import stable_hash
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
@@ -47,6 +48,8 @@ class _HashingRecorder:
 
     def allocate_call_index(self, *_args: object, **_kwargs: object) -> int:
         return len(self.calls)
+
+    begin_call = begin_recording
 
     def record_call(self, **kwargs: Any) -> object:
         response_data = kwargs["response_data"]

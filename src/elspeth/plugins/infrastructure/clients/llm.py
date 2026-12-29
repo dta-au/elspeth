@@ -17,6 +17,7 @@ import structlog
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import CallStatus, CallType, RunMode
 from elspeth.contracts.call_data import CallPayload, LLMCallError, LLMCallRequest, LLMCallResponse, LLMErrorCategory, RawCallPayload
+from elspeth.contracts.call_dispatch import InvalidCallRequest, PendingCall
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage, audit_messages, image_response_is_audit_safe, wire_messages
 from elspeth.contracts.completion_verdict import (
@@ -28,6 +29,7 @@ from elspeth.contracts.completion_verdict import (
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.generation import LLMClientError as LLMClientError
@@ -940,6 +942,7 @@ class AuditedLLMClient(AuditedClientBase):
         llm_call_attempt: str | None = None,
         source_call_id: str | None = None,
         image_rejected: bool = False,
+        pending: PendingCall | None = None,
     ) -> Call:
         image_rejected = image_rejected or any(
             payload is not None and not image_response_is_audit_safe(messages, payload) for payload in (response_data, error)
@@ -963,6 +966,7 @@ class AuditedLLMClient(AuditedClientBase):
                 provider_cost_source="not_available" if pricing is None else pricing.provider_cost_source,
             )
         call = super()._record_call(
+            pending=pending,
             call_index=call_index,
             call_type=call_type,
             status=status,
@@ -1072,6 +1076,14 @@ class AuditedLLMClient(AuditedClientBase):
                 require_provider_headers(header_option)
         except InvalidHTTPHeaderValue:
             return False
+        return True
+
+    def _provider_headers_admissible(self) -> bool:
+        if self._provider_header_check is not None:
+            try:
+                self._provider_header_check()
+            except InvalidHTTPHeaderValue:
+                return False
         return True
 
     @classmethod
@@ -1192,6 +1204,7 @@ class AuditedLLMClient(AuditedClientBase):
             )
 
         llm_call_attempt: str | None = None
+        pending: PendingCall | None = None
         usage = TokenUsage.unknown()
 
         pricing_model = self._pricing_model or model
@@ -1201,6 +1214,7 @@ class AuditedLLMClient(AuditedClientBase):
         def record_sdk_attempt(payload: CallPayload | None, error: LLMCallError | None, *, image_rejected: bool = False) -> str:
             status = CallStatus.SUCCESS if error is None else CallStatus.ERROR
             call = self._record_image_call(
+                pending=pending,
                 messages=messages,
                 llm_call_attempt=llm_call_attempt,
                 call_index=call_index,
@@ -1264,13 +1278,8 @@ class AuditedLLMClient(AuditedClientBase):
         except contract_errors.LimiterWaitExceeded as refusal:
             record_sdk_attempt(None, LLMCallError.from_limiter_refusal(refusal))
             raise
-        if self._provider_header_check is not None:
-            try:
-                self._provider_header_check()
-            except InvalidHTTPHeaderValue:
-                header_refused = True
-            if header_refused:
-                raise record_header_refusal() from None
+        if not self._provider_headers_admissible():
+            raise record_header_refusal() from None
 
         # Materialize image bytes only after acquisition. Omit optional sampling
         # parameters when unset because providers may reject explicit JSON null.
@@ -1285,6 +1294,22 @@ class AuditedLLMClient(AuditedClientBase):
             sdk_kwargs[self._max_tokens_param] = max_tokens
 
         llm_call_attempt = self._before_llm_call()
+        # The host can change the provider environment during admission.
+        if llm_call_attempt is not None and not self._provider_headers_admissible():
+            raise record_header_refusal() from None
+        try:
+            pending = self._begin_call(
+                call_index=call_index,
+                call_type=CallType.LLM,
+                effect_class=CallEffect.PAID,
+                request_data=request_dto,
+                approved_prompt_artifact_hash=approved_prompt_artifact_hash,
+                llm_call_attempt=llm_call_attempt,
+            )
+        except InvalidCallRequest as invalid:
+            rejected = LLMClientError("LLM request cannot be serialized")
+            rejected.call_id = invalid.call_id
+            raise rejected from None
         try:
             with timing.provider_call():
                 response = self._client.chat.completions.create(**sdk_kwargs)

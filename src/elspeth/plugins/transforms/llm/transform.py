@@ -18,7 +18,7 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import reduce
 from operator import or_
 from types import MappingProxyType
@@ -1258,6 +1258,7 @@ class MultiQueryStrategy:
             raise RuntimeError("_execute_parallel called without executor")
         if call_mode_session is not None:
             raise FrameworkBugError("Replay and verify admit several queries only with pool_size=1")
+        audit_parent = replace(audit_parent, first_http_count=min(self.executor.pool_size, len(self.query_specs)))
 
         # Side channel for audit metadata — _process_fn writes here, outer scope reads after pool.
         # Protected by lock: PooledExecutor runs _process_fn across ThreadPoolExecutor
@@ -1465,7 +1466,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:3e9cb8243924283e"
+    source_file_hash: str | None = "sha256:7ac33e5617b3eb05"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True

@@ -27,6 +27,7 @@ from elspeth.plugins.transforms.aws.textract_result import (
     normalize_analyze_document_result,
 )
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context
 from tests.fixtures.mock_audit import mock_item_audit_authority
 from tests.unit.plugins.transforms.azure.test_document_intelligence import _FakeClient as _DIFakeClient
@@ -279,6 +280,8 @@ class _F50Execution:
 
     def allocate_call_index(self, state_id: str, *, member_token: Any, work_item: Any) -> int:
         return len(self.calls)
+
+    begin_call = begin_recording
 
     def record_call(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)

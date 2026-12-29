@@ -560,6 +560,8 @@ def test_state_lookup_binds_node_and_source_row_then_exposes_source_token() -> N
     with factory._db.write_connection() as conn:
         conn.execute(
             calls_table.insert().values(
+                effect_class="reads",
+                settled_at=datetime.now(UTC),
                 call_id="state-source-call",
                 state_id=source_state_id,
                 operation_id=None,
@@ -613,6 +615,8 @@ def test_exact_state_call_lookup_loads_only_requested_occurrence(monkeypatch: py
         for index in range(count):
             conn.execute(
                 calls_table.insert().values(
+                    effect_class="reads",
+                    settled_at=datetime.now(UTC),
                     call_id=f"source-call-{index}",
                     state_id="source-state",
                     operation_id=None,

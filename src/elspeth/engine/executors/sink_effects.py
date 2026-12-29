@@ -28,7 +28,7 @@ import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, TokenOutcome
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallType, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, LimiterWaitInterrupted, RunLeadershipLostError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stable_hash
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
@@ -809,6 +809,7 @@ class SinkEffectCoordinator:
 
     def _member_attempt_context(
         self,
+        attempt: SinkEffectAttempt,
         ctx: RestrictedSinkEffectContext,
         heartbeat: _SinkEffectLeaseHeartbeat,
         *,
@@ -816,13 +817,18 @@ class SinkEffectCoordinator:
     ) -> tuple[RestrictedSinkEffectContext, Callable[[], None]]:
         active = threading.Event()
         active.set()
+        admitted = False
 
         def before_send() -> None:
+            nonlocal admitted
             if not active.is_set():
                 raise FrameworkBugError("HTTP attempt authority was revoked")
             self._check_wait_interruptions()
             heartbeat.refresh_and_check(coordination_token=coordination_token)
             self._guard_external_effect()
+            if self._http_post_factory is None and attempt.call_kind == CallType.HTTP.value and not admitted:
+                self._effects.begin_attempt(attempt, coordination_token=coordination_token)
+                admitted = True
 
         try:
             if self._http_post_factory is None:
@@ -1312,12 +1318,14 @@ class SinkEffectCoordinator:
             cancel_limiter_waits_on(heartbeat.failure_event),
         ):
             try:
-                attempt_ctx, revoke = self._member_attempt_context(ctx, heartbeat, coordination_token=coordination_token)
+                attempt_ctx, revoke = self._member_attempt_context(attempt, ctx, heartbeat, coordination_token=coordination_token)
                 yield attempt_ctx, waits, measurements
-                heartbeat.refresh_and_check(coordination_token=coordination_token)
             except (InvalidHTTPHeaderValue, LimiterWaitExceeded, LimiterWaitInterrupted) as exc:
-                self._effects.record_attempt_result(
-                    SinkEffectAttemptRefusal(attempt.attempt_id, exc, measurements.total), coordination_token=coordination_token
+                self._record_returned(
+                    attempt,
+                    SinkEffectAttemptRefusal(attempt.attempt_id, exc, measurements.total),
+                    None,
+                    coordination_token=coordination_token,
                 )
                 raise
             except BaseException:
@@ -1395,7 +1403,7 @@ class SinkEffectCoordinator:
             coordination_token=coordination_token,
             member_timing=measurements.total,
         )
-        recorded = self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
+        recorded = self._record_returned(attempt, attempt_result, heartbeat, coordination_token=coordination_token)
         return result, recorded
 
     def _commit_member(
@@ -1449,7 +1457,7 @@ class SinkEffectCoordinator:
             member_timing=measurements.total,
             limiter_refusal=refusal,
         )
-        recorded = self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
+        recorded = self._record_returned(attempt, attempt_result, heartbeat, coordination_token=coordination_token)
         return result, recorded
 
     def _latest_exact_member_result(
@@ -1885,6 +1893,8 @@ class SinkEffectCoordinator:
                         action=SinkEffectAttemptAction.INSPECT,
                         call_kind=sink.effect_call_type,
                         request_hash=request_hash,
+                        local_inspection=sink.effect_call_type is CallType.HTTP
+                        and self._is_member_effect_adapter(sink, request.effect_input),
                     ),
                     coordination_token=coordination_token,
                 )
@@ -1906,8 +1916,13 @@ class SinkEffectCoordinator:
                     ),
                     coordination_token=coordination_token,
                 )
-                self._guard_export_result(request.reservation.input_kind)
-                self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
+                self._record_returned(
+                    inspection_attempt,
+                    attempt_result,
+                    None,
+                    coordination_token=coordination_token,
+                    input_kind=request.reservation.input_kind,
+                )
             self._fault(SinkEffectExecutionSeam.AFTER_INSPECTION)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
             first_publication = None
@@ -2053,7 +2068,6 @@ class SinkEffectCoordinator:
         started = time.monotonic()
         try:
             result = sink.reconcile_effect(plan, ctx)
-            heartbeat.refresh_and_check(coordination_token=coordination_token)
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
             raise
@@ -2071,8 +2085,7 @@ class SinkEffectCoordinator:
             )
 
         attempt_result = self._build_returned_record(attempt.attempt_id, build, coordination_token=coordination_token)
-        self._guard_export_result(plan.input_kind)
-        self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
+        self._record_returned(attempt, attempt_result, heartbeat, coordination_token=coordination_token, input_kind=plan.input_kind)
         # In particular an empty, recreated database ledger cannot prove
         # that a write never happened. Keep the answer, but do not commit.
         if had_unknown and result.kind is SinkEffectReconcileKind.NOT_APPLIED and not self._needs_new_plan(effect, plan, request, sink):
@@ -2139,7 +2152,6 @@ class SinkEffectCoordinator:
             with guard_publication_wait(check_wait):
                 result = sink.commit_effect(plan, ctx)
             self._fault(SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
-            heartbeat.refresh_and_check(coordination_token=coordination_token)
         except BaseException:
             self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token)
             raise
@@ -2155,9 +2167,40 @@ class SinkEffectCoordinator:
             ),
             coordination_token=coordination_token,
         )
-        self._guard_export_result(plan.input_kind)
-        self._effects.record_attempt_result(attempt_result, coordination_token=coordination_token)
+        self._record_returned(attempt, attempt_result, heartbeat, coordination_token=coordination_token, input_kind=plan.input_kind)
         return result, attempt.attempt_id
+
+    def _record_returned(
+        self,
+        attempt: SinkEffectAttempt,
+        result: SinkEffectAttemptResult | SinkEffectAttemptRefusal,
+        heartbeat: _SinkEffectLeaseHeartbeat | None,
+        *,
+        coordination_token: CoordinationToken,
+        input_kind: SinkEffectInputKind | None = None,
+    ) -> SinkEffectAttempt:
+        """Keep the caller's evidence when a new owner must resolve the intent."""
+        try:
+            if heartbeat is not None:
+                try:
+                    heartbeat.refresh_and_check(coordination_token=coordination_token)
+                except BaseException:
+                    self._effects.mark_response_lost(
+                        attempt.attempt_id, coordination_token=coordination_token, member_timing=result.member_timing
+                    )
+                    raise
+            if input_kind is not None:
+                self._guard_export_result(input_kind)
+            return self._effects.record_attempt_result(result, coordination_token=coordination_token)
+        except (RunLeadershipLostError, LandscapeRecordError) as failure:
+            if (
+                isinstance(failure, LandscapeRecordError)
+                and self._require_effect(attempt.effect_id).generation == attempt.generation
+                and self._effects.lease_validity_seconds(attempt.effect_id) is not None
+            ):
+                raise
+            self._effects.record_attempt_result(result, coordination_token=coordination_token, late_return=attempt)
+            raise
 
     @staticmethod
     def _reconcile_request_hash(plan: SinkEffectPlan) -> str:
@@ -2190,8 +2233,7 @@ class SinkEffectCoordinator:
     ) -> SinkEffectAttemptResult:
         """Validate a returned provider result into its attempt record.
 
-        Runs only after the call returned (and, at the sites that have them,
-        its fault seam and the lease heartbeat; the inspect site has neither),
+        Runs only after the call returned and passed its fault seam,
         so the provider's answer is held here. A refusal of that answer's
         content, the external system's Tier 3 data (a ValueError or a
         LandscapeRecordError), is recorded as RESULT_REFUSED with its closed

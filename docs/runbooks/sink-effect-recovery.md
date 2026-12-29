@@ -2,7 +2,7 @@
 
 Use this runbook when a run has durable sink debt, an effect lease expired, or
 an external call may have completed without its response reaching ELSPETH. It
-applies to Landscape schema epoch 58 and the `sink-effect-v1` protocol.
+applies to Landscape schema epoch 59 and the `sink-effect-v1` protocol.
 Keep the payload store with its Landscape database for recovery.
 Recovery refuses to retry delivery if the decision and the original
 scheduler event disagree. A limiter refusal with

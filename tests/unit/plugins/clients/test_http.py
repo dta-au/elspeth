@@ -50,6 +50,7 @@ from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport, DeadlineHTTPTransport, GuardedClient
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused, ResponseParse, _is_same_address
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import make_recorder_with_run, register_test_node
 from tests.fixtures.mock_audit import mock_audit_authority
@@ -258,6 +259,8 @@ class _ExecutionRepositoryFake:
         call_index = self._next_call_index
         self._next_call_index += 1
         return call_index
+
+    begin_call = begin_recording
 
     def record_operation_call(self, **kwargs: Any) -> Any:
         return self.record_call(**kwargs)

@@ -66,6 +66,17 @@ class InvalidRedirectURL(httpx.RemoteProtocolError):
     """The ``Location`` of an answer gives no address that HTTPX can request."""
 
 
+@dataclass(slots=True)
+class _RequestClock:
+    """Measure the provider's budget independently of local audit writes."""
+
+    now: Callable[[], float]
+    publication_seconds: float = 0.0
+
+    def __call__(self) -> float:
+        return self.now() - self.publication_seconds
+
+
 @dataclass(frozen=True)
 class HTTPDeadline:
     """One absolute expiration, shared by dispatch and body decoding."""
@@ -76,6 +87,19 @@ class HTTPDeadline:
     def __post_init__(self) -> None:
         if not math.isfinite(self.expires_at) or self.expires_at <= 0:
             raise ValueError("deadline expiration must be finite and positive")
+
+    @contextmanager
+    def publishing_request(self) -> Iterator[None]:
+        """Exclude the request file and its fenced commit from a scoped HTTP timeout."""
+        clock = self.clock
+        if not isinstance(clock, _RequestClock):
+            yield
+            return
+        start = clock.now()
+        try:
+            yield
+        finally:
+            clock.publication_seconds += clock.now() - start
 
     def remaining(self, phase_timeout: float | None = None) -> float:
         remaining = self.expires_at - self.clock()
@@ -347,7 +371,8 @@ def http_deadline_scope(total_seconds: float) -> Iterator[HTTPDeadline]:
         if outer is not None and outer.expires_at - outer.clock() <= total_seconds:
             deadline = outer
         else:
-            deadline = HTTPDeadline(waits.monotonic() + total_seconds, clock=waits.monotonic)
+            clock = _RequestClock(waits.monotonic)
+            deadline = HTTPDeadline(clock() + total_seconds, clock=clock)
         token = _ACTIVE_HTTP_DEADLINE.set(deadline)
         try:
             yield deadline

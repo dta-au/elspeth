@@ -1362,26 +1362,26 @@ _RUN_RESULT_STATUS_TO_SESSION_STATUS: dict[RunStatus, SessionRunStatus] = {
 def _run_token_usage_entries(
     landscape_db: LandscapeDB, *, landscape_run_id: str, call_id: str | None = None
 ) -> tuple[TokenUsageEntry, ...]:
-    """The run's LLM calls in creation order, as token-ledger entries (Task I1 run adapter).
+    """The run's settled LLM calls in creation order, as token-ledger entries.
 
-    Reads the Landscape ``calls`` token columns (epoch 40): ``call_type='llm'``
+    Reads the Landscape ``calls`` token columns. Settled ``call_type='llm'``
     rows are the logical LLM calls, parented by a node state or by an operation;
     transport rows never carry the charge (sso-design.md:855). Prefer the
     provider-returned model persisted with the outcome. Calls without a
     returned model use node configuration, then plugin name. Missing usage stays
     unknown even for errors: a dispatched timeout may already have been billed.
-    Call identity and creation time preserve replay and UTC-day attribution.
+    Call identity preserves replay. The outcome time determines the UTC day.
 
     With ``call_id`` only that call is read, so settling a call as it returns
     costs the same however many calls the run has already made.
     """
-    wanted = [calls_table.c.call_type == CallType.LLM.value]
+    wanted = [calls_table.c.call_type == CallType.LLM.value, calls_table.c.settled_at.is_not(None)]
     if call_id is not None:
         wanted.append(calls_table.c.call_id == call_id)
     measures = (
         calls_table.c.call_id,
         calls_table.c.created_at,
-        calls_table.c.status,
+        calls_table.c.settled_at,
         calls_table.c.prompt_tokens,
         calls_table.c.completion_tokens,
         calls_table.c.cached_prompt_tokens,
@@ -1429,7 +1429,7 @@ def _run_token_usage_entries(
                 cached_prompt_tokens=row.cached_prompt_tokens,
                 reasoning_tokens=row.reasoning_tokens,
                 call_id=row.call_id,
-                recorded_at=row.created_at.replace(tzinfo=UTC) if row.created_at.tzinfo is None else row.created_at,
+                recorded_at=row.settled_at.replace(tzinfo=UTC) if row.settled_at.tzinfo is None else row.settled_at,
             )
         )
     return tuple(entries)

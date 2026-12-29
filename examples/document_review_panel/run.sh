@@ -108,6 +108,8 @@ else:
 
 # Row-level provider calls prove the reviews happened. Runtime preflight calls
 # are audited separately and do not review a page.
+if conn.execute("SELECT 1 FROM calls WHERE call_type = 'llm' AND status = 'sent' LIMIT 1").fetchone():
+    failures.append("Unsettled LLM call in audit")
 row_llm_calls = conn.execute(
     "SELECT COUNT(*) FROM calls WHERE call_type = 'llm' AND state_id IS NOT NULL"
 ).fetchone()[0]

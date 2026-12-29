@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -22,6 +23,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
     ServerError,
     _classify_llm_error,
 )
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_audit_authority
 
 _RETRYABLE_CLASSES = {"rate_limit", "server", "network"}
@@ -156,6 +158,7 @@ class TestLLMClientExceptionTypes:
     def mock_execution(self) -> Mock:
         """Create a mock ExecutionRepository."""
         execution = Mock(spec=ExecutionRepository)
+        execution.begin_call.side_effect = partial(begin_recording, execution)
         return execution
 
     @pytest.fixture

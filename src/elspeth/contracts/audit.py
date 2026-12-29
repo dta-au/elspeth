@@ -28,6 +28,7 @@ from elspeth.contracts.enums import (
     _LEGAL_TERMINAL_PAIRS,
     _NON_TERMINAL_PATHS,
     BatchStatus,
+    CallEffect,
     CallStatus,
     CallType,
     Determinism,
@@ -707,6 +708,8 @@ class Call:
     call_index: int
     call_type: CallType  # Strict: enum only
     status: CallStatus  # Strict: enum only
+    effect_class: CallEffect = field(kw_only=True)
+    settled_at: datetime | None = field(kw_only=True)
     request_hash: str
     created_at: datetime
     # Parent context - exactly one must be set (XOR)
@@ -740,6 +743,28 @@ class Call:
         require_int(self.call_index, "call_index", min_value=0)
         _validate_enum(self.call_type, CallType, "call_type")
         _validate_enum(self.status, CallStatus, "status")
+        _validate_enum(self.effect_class, CallEffect, "effect_class")
+        if self.status is CallStatus.SENT:
+            if any(
+                value is not None
+                for value in (
+                    self.settled_at,
+                    self.response_hash,
+                    self.response_ref,
+                    self.error_json,
+                    self.source_call_id,
+                    self.latency_ms,
+                    self.limiter_wait_ms,
+                    self.prompt_tokens,
+                    self.completion_tokens,
+                    self.cached_prompt_tokens,
+                    self.reasoning_tokens,
+                    self.returned_model,
+                )
+            ):
+                raise ValueError("A sent call cannot have outcome evidence")
+        elif not isinstance(self.settled_at, datetime):
+            raise ValueError("A finished call requires settled_at")
         validate_approved_prompt_artifact_hash(self.call_type, self.approved_prompt_artifact_hash)
         validate_call_admission_outcome(
             call_type=self.call_type,
@@ -1184,7 +1209,7 @@ class SinkEffectExportSnapshotAssociation:
             raise ValueError("export snapshot associations require audit_export_snapshot input kind and slot zero")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class SinkEffectAttempt:
     """Durable intent/result row for one effect-side external call."""
 
