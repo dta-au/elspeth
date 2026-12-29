@@ -50,7 +50,7 @@
         "tier": "common"
       },
       {
-        "description": "Input row fields whose text is evaluated by the Guardrail.",
+        "description": "Input row fields whose text is evaluated in overlapping parts by the Guardrail; every part must pass.",
         "item_kind": "text",
         "kind": "string-list",
         "label": "Fields",
@@ -61,7 +61,7 @@
       },
       {
         "default": 300,
-        "description": "Seconds after a row starts within which each further field call must start; fields left unscanned at the deadline fail the row as row_deadline_exceeded.",
+        "description": "Seconds after a row starts within which each further field or text-part call must start; text left unscanned at the deadline fails the row as row_deadline_exceeded.",
         "kind": "number-int",
         "label": "Row Deadline Seconds",
         "name": "row_deadline_seconds",

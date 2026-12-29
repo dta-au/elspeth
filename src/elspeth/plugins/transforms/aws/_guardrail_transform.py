@@ -31,7 +31,6 @@ from elspeth.plugins.transforms.aws.guardrail_profiles import (
 )
 from elspeth.plugins.transforms.aws.guardrails_client import (
     LONGEST_GUARDRAIL_CALL_SECONDS,
-    MAX_REQUEST_TEXT_CHARS,
     BedrockGuardrailsClient,
     GuardrailPartialCoverageError,
     GuardrailResponseError,
@@ -40,7 +39,7 @@ from elspeth.plugins.transforms.aws.guardrails_client import (
     build_bedrock_runtime_client,
 )
 from elspeth.plugins.transforms.aws.replay_sdk import DeferredAWSClient, ReplayOnlySDK
-from elspeth.plugins.transforms.safety_utils import validate_fields_not_empty
+from elspeth.plugins.transforms.safety_utils import iter_safety_text_slices, validate_fields_not_empty
 
 # Default row-scoped budget for STARTING field calls (config: row_deadline_seconds).
 # One ApplyGuardrail call is bounded by botocore at about 3 x (5 s connect + 15 s
@@ -72,14 +71,14 @@ class BedrockGuardrailTransformConfig(TransformDataConfig):
     fields: list[str] = Field(
         min_length=1,
         max_length=32,
-        description="Input row fields whose text is evaluated by the Guardrail.",
+        description="Input row fields whose text is evaluated in overlapping parts by the Guardrail; every part must pass.",
     )
     row_deadline_seconds: int = Field(
         GUARDRAIL_ROW_DEADLINE_SECONDS,
         gt=0,
         description=(
-            "Seconds after a row starts within which each further field call must start; "
-            "fields left unscanned at the deadline fail the row as row_deadline_exceeded."
+            "Seconds after a row starts within which each further field or text-part call must start; "
+            "text left unscanned at the deadline fails the row as row_deadline_exceeded."
         ),
     )
 
@@ -239,6 +238,28 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
         """The last field call starts before the row deadline."""
         return float(self._row_deadline_seconds) + LONGEST_GUARDRAIL_CALL_SECONDS
 
+    @staticmethod
+    def _with_request_coordinates(
+        result: TransformResult,
+        *,
+        field_name: str,
+        slice_index: int,
+        slice_count: int,
+        slice_start: int,
+        slice_end: int,
+    ) -> TransformResult:
+        if slice_count > 1:
+            assert result.reason is not None
+            result.reason = {
+                **result.reason,
+                "field": field_name,
+                "slice_index": slice_index,
+                "slice_count": slice_count,
+                "slice_start": slice_start,
+                "slice_end": slice_end,
+            }
+        return result
+
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         if self._recorder is None or self._sdk_client is None or not self._run_id:
             raise FrameworkBugError("Bedrock Guardrail transform used before on_start")
@@ -283,103 +304,120 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
                     {"reason": "non_string_field", "field": field_name, "actual_type": type(value).__name__},
                     retryable=False,
                 )
-            # The client refuses empty and over-long text before allocating a
-            # call; reject it here as row data so it is never reported as a
-            # Guardrail service failure with no call behind it.
+            # The client refuses empty text before allocating a call; reject it
+            # here as row data so it is never reported as a service failure.
             if not value:
                 return TransformResult.error({"reason": "invalid_input", "field": field_name, "error_type": "empty_field"}, retryable=False)
-            if len(value) > MAX_REQUEST_TEXT_CHARS:
-                return TransformResult.error(
-                    {"reason": "invalid_input", "field": field_name, "error_type": "field_too_long"}, retryable=False
-                )
             texts.append((field_name, value))
         for field_name, value in texts:
-            # Shutdown and row-deadline checks precede every call. The deadline
-            # bounds when a call may START, not the in-flight call itself
-            # (botocore's own timeouts bound that), mirroring azure/base.py.
-            # Both end the row in an error, never a validated success.
-            if self._shutdown.is_set() or (ctx.shutdown_event is not None and ctx.shutdown_event.is_set()):
-                return TransformResult.error(
-                    {
-                        "reason": "shutdown_requested",
-                        "field": field_name,
-                        "error": "Bedrock Guardrail scan stopped because shutdown was requested",
-                        "elapsed_seconds": self._monotonic() - row_started_at,
-                        "max_seconds": self._row_deadline_seconds,
-                    },
-                    retryable=False,
-                )
-            if limit.reached(self._row_deadline_seconds):
-                return limit.confirm(
-                    TransformResult.error(
+            for text_slice, slice_index, slice_count, slice_start, slice_end in iter_safety_text_slices(value):
+                # Shutdown and row-deadline checks precede every call. The
+                # deadline bounds when a call may START, not the in-flight call.
+                result: TransformResult | None = None
+                if self._shutdown.is_set() or (ctx.shutdown_event is not None and ctx.shutdown_event.is_set()):
+                    result = TransformResult.error(
                         {
-                            "reason": "retry_timeout",
+                            "reason": "shutdown_requested",
                             "field": field_name,
-                            "error": "Bedrock Guardrail row deadline passed before this field was scanned",
-                            "error_type": "row_deadline_exceeded",
-                            "elapsed_seconds": limit.spent(),
+                            "error": "Bedrock Guardrail scan stopped because shutdown was requested",
+                            "elapsed_seconds": self._monotonic() - row_started_at,
                             "max_seconds": self._row_deadline_seconds,
                         },
                         retryable=False,
                     )
-                )
-            try:
-                decision = client.apply_guardrail(
-                    text=value,
-                    source=self._guardrail_source,
-                    required_filters=self._required_filters,
-                )
-            except GuardrailPartialCoverageError as error:
-                # Fail-closed with a distinct reason (operator decision
-                # 2026-07-17): the guardrail scanned only part of the input,
-                # so the row must not pass — but operators need to see the
-                # coverage gate, not a service error.
-                return TransformResult.error(
-                    {
-                        "reason": "guardrail_partial_coverage",
-                        "field": field_name,
-                        "error_type": "partial_coverage",
-                        "coverage_key": error.coverage_key,
-                        "guarded_units": error.guarded,
-                        "total_units": error.total,
-                    },
-                    retryable=False,
-                )
-            except GuardrailResponseError:
-                # The parser refused the provider's response; a retry would get
-                # the same shape, so this is terminal for the row.
-                return TransformResult.error(
-                    {"reason": "api_call_failed", "field": field_name, "error_type": "malformed_response"},
-                    retryable=False,
-                )
-            except GuardrailServiceError as error:
-                # Only sanitized provider failures. A ValueError from the client
-                # is an internal invariant (source / required_filters ClassVars)
-                # and must crash, not become a per-row error.
-                if error.retryable:
-                    # Throttling / 5xx / transport after botocore's own retries:
-                    # hand the row to the engine's RetryManager, which re-runs
-                    # every field under a new attempt (TransformResult.error
-                    # retryable=True is not read by the engine). Without a retry
-                    # policy the engine records transient_error_no_retry.
-                    raise PluginRetryableError(
-                        f"Bedrock Guardrail service error on field {field_name!r} is retryable",
-                        retryable=True,
-                    ) from error
-                return TransformResult.error(
-                    {"reason": "api_call_failed", "field": field_name, "error_type": "service_error"},
-                    retryable=False,
-                )
-            if decision.detected:
-                return TransformResult.error(
-                    {
-                        "reason": self._detected_reason,
-                        "field": field_name,
-                        "categories": list(decision.matched_filters),
-                        "error_type": "intervened" if decision.intervened else "detect_only",
-                    },
-                    retryable=False,
-                )
+                elif limit.reached(self._row_deadline_seconds):
+                    result = limit.confirm(
+                        TransformResult.error(
+                            {
+                                "reason": "retry_timeout",
+                                "field": field_name,
+                                "error": "Bedrock Guardrail row deadline passed before this text slice was scanned",
+                                "error_type": "row_deadline_exceeded",
+                                "elapsed_seconds": limit.spent(),
+                                "max_seconds": self._row_deadline_seconds,
+                            },
+                            retryable=False,
+                        )
+                    )
+                else:
+                    try:
+                        decision = client.apply_guardrail(
+                            text=text_slice,
+                            source=self._guardrail_source,
+                            required_filters=self._required_filters,
+                        )
+                    except GuardrailPartialCoverageError as error:
+                        # The service reports that it checked only part of this
+                        # slice, so the whole row fails closed.
+                        partial_result = TransformResult.error(
+                            {
+                                "reason": "guardrail_partial_coverage",
+                                "field": field_name,
+                                "error_type": "partial_coverage",
+                                "coverage_key": error.coverage_key,
+                                "guarded_units": error.guarded,
+                                "total_units": error.total,
+                            },
+                            retryable=False,
+                        )
+                        return self._with_request_coordinates(
+                            partial_result,
+                            field_name=field_name,
+                            slice_index=slice_index,
+                            slice_count=slice_count,
+                            slice_start=slice_start,
+                            slice_end=slice_end,
+                        )
+                    except GuardrailResponseError:
+                        malformed_result = TransformResult.error(
+                            {"reason": "api_call_failed", "field": field_name, "error_type": "malformed_response"},
+                            retryable=False,
+                        )
+                        return self._with_request_coordinates(
+                            malformed_result,
+                            field_name=field_name,
+                            slice_index=slice_index,
+                            slice_count=slice_count,
+                            slice_start=slice_start,
+                            slice_end=slice_end,
+                        )
+                    except GuardrailServiceError as error:
+                        if error.retryable:
+                            location = (
+                                f" on field {field_name!r}, slice {slice_index} of {slice_count}, characters [{slice_start}, {slice_end})"
+                                if slice_count > 1
+                                else f" on field {field_name!r}"
+                            )
+                            # Botocore has already performed its normal retries;
+                            # the engine retry repeats the row under a new attempt.
+                            raise PluginRetryableError(
+                                f"Bedrock Guardrail service error{location} is retryable",
+                                retryable=True,
+                            ) from error
+                        result = TransformResult.error(
+                            {"reason": "api_call_failed", "field": field_name, "error_type": "service_error"},
+                            retryable=False,
+                        )
+                    else:
+                        if decision.detected:
+                            result = TransformResult.error(
+                                {
+                                    "reason": self._detected_reason,
+                                    "field": field_name,
+                                    "categories": list(decision.matched_filters),
+                                    "error_type": "intervened" if decision.intervened else "detect_only",
+                                },
+                                retryable=False,
+                            )
+                if result is not None:
+                    return self._with_request_coordinates(
+                        result,
+                        field_name=field_name,
+                        slice_index=slice_index,
+                        slice_count=slice_count,
+                        slice_start=slice_start,
+                        slice_end=slice_end,
+                    )
 
         # Pass through unchanged, under the node's declared contract: the ONE
         # stamp writes the operator's declared fields onto it (ADR-050 Decision 2).

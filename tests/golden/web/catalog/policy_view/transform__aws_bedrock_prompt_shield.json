@@ -3,6 +3,8 @@
   "composer_hints": [
     "Select only an opaque operator profile in web-authored pipelines.",
     "List every untrusted prompt field that must be checked before an LLM call.",
+    "Long text is checked in overlapping parts, and every part must pass.",
+    "This control reads text fields only, not image bytes. Extract document text first and shield that text before the model step.",
     "A field-scoped shield proves coverage only for declared model inputs; required_input_fields omitted or [] is unprovable unless a dominating all-fields shield scans every field.",
     "Both detect-only positives and Guardrail interventions are blocked."
   ],
@@ -135,7 +137,7 @@
     "additionalProperties": false,
     "properties": {
       "fields": {
-        "description": "Input row fields whose text is evaluated by the Guardrail.",
+        "description": "Input row fields whose text is evaluated in overlapping parts by the Guardrail; every part must pass.",
         "items": {
           "type": "string"
         },
@@ -179,7 +181,7 @@
         "type": "string"
       },
       {
-        "description": "Input row fields whose text is evaluated by the Guardrail.",
+        "description": "Input row fields whose text is evaluated in overlapping parts by the Guardrail; every part must pass.",
         "name": "fields",
         "required": true,
         "tier": "common",
@@ -204,6 +206,6 @@
     }
   ],
   "secret_requirements": [],
-  "usage_when_not_to_use": "Not for post-LLM harmful content moderation. Use aws_bedrock_content_safety with source: OUTPUT for that output-control role.",
+  "usage_when_not_to_use": "Not for image bytes or post-LLM harmful content moderation. Extract document text first and shield that text before a model step; use aws_bedrock_content_safety with source: OUTPUT for the output-control role.",
   "web_config_authority": "operator_profiled"
 }

@@ -266,6 +266,11 @@ the example links contain complete settings files and prerequisite notes.
 | Reports and local output | Batch transform `report_assemble`; sinks `csv`, `json`, `text`, `document` | File path, schema, collision policy; text/document select one string field. `text` writes LF-delimited records; `document` writes one whole field value. The Web Composer refuses `report_assemble` feeding a `text` sink directly; add `line_explode` between them. [Report assembly](../../examples/report_assemble/README.md). |
 | Database, cloud, or integration output | Sinks `database`, `aws_s3`, `azure_blob`, `dataverse`, `power_automate` | Table/object/flow identity and credentials. Check the plugin's execution and resume contracts. [Database sink](../../examples/database_sink/README.md), [Power Automate](../../examples/power_automate/README.md). |
 
+The four content-control transforms check long text in overlapping parts of at
+most 10,000 characters, with a 1,000-character overlap. Every part must pass.
+An instruction spread across places more than the overlap apart is never read
+in one piece.
+
 For a small mapping node, this fragment consumes `selected_in` and sends a
 record containing only `transaction_id` and `amount` to an existing `output` sink:
 

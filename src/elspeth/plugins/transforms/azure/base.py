@@ -54,7 +54,7 @@ from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
-from elspeth.plugins.transforms.safety_utils import unscanned_value_warning, value_text
+from elspeth.plugins.transforms.safety_utils import iter_safety_text_slices, unscanned_value_warning, value_text
 from elspeth.plugins.transforms.safety_utils import validate_fields_not_empty as _validate_fields
 
 logger = structlog.get_logger(__name__)
@@ -63,9 +63,9 @@ _CAPACITY_RETRY_INITIAL_DELAY_SECONDS = 0.05
 _CAPACITY_RETRY_MAX_DELAY_SECONDS = 1.0
 # The batch deadline excludes limiter admission and covers one final HTTP call.
 _AZURE_HTTP_TIMEOUT_SECONDS = 30.0
-# Content Safety API 2024-09-01 sets AnalyzeTextOptions.text to at most 10,000
-# Unicode code points; Prompt Shields publishes a 10K-character limit.
-MAX_AZURE_SAFETY_TEXT_CHARS = 10_000
+# Leave the same fixed scheduling headroom as the Azure document steps so a
+# waiter cannot expire while the final in-flight request is being published.
+_HTTP_TIMEOUT_HEADROOM_SECONDS = 30.0
 _AZURE_CONTENT_SAFETY_ENDPOINT_SUFFIXES = (
     ".cognitiveservices.azure.com",
     ".api.cognitive.microsoft.com",
@@ -118,7 +118,7 @@ class BaseAzureSafetyConfig(TransformDataConfig):
         ...,
         description=(
             "Field name(s) to analyze, or 'all' for all text in the row, including keys and text inside objects and lists. "
-            "A text over 10,000 characters fails its row."
+            "Longer text is checked in overlapping parts, and every part must pass."
         ),
     )
     max_capacity_retry_seconds: int = Field(3600, gt=0, description="Max seconds to retry capacity errors")
@@ -189,7 +189,7 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         self._batch_wait_timeout_seconds = cfg.batch_wait_timeout_seconds
         self._effective_batch_wait_timeout_seconds = max(
             float(self._batch_wait_timeout_seconds),
-            float(self._max_capacity_retry_seconds) + _AZURE_HTTP_TIMEOUT_SECONDS,
+            float(self._max_capacity_retry_seconds) + _AZURE_HTTP_TIMEOUT_SECONDS + _HTTP_TIMEOUT_HEADROOM_SECONDS,
         )
 
         schema = create_schema_from_config(cfg.schema_config, schema_name, allow_coercion=False)
@@ -419,19 +419,6 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
 
                 validated_fields.append((field_name, value))
 
-        # Before the first call, so that a row which cannot be checked whole sends nothing.
-        for field_name, text in validated_fields:
-            if len(text) > MAX_AZURE_SAFETY_TEXT_CHARS:
-                return TransformResult.error(
-                    {
-                        "reason": "invalid_input",
-                        "field": field_name,
-                        "error_type": "field_too_long",
-                        "field_length": len(text),
-                    },
-                    retryable=False,
-                )
-
         if not validated_fields:
             return TransformResult.error(
                 {"reason": "no_scannable_fields"},
@@ -446,13 +433,43 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
 
             limit = RowTimeLimit(elapsed, session=ctx.call_mode_session, state_id=state_id, call_type=CallType.HTTP)
             for field_name, value in validated_fields:
-                # All fields share one row budget. Only the last in-flight call
-                # may run beyond it, up to its own HTTP timeout.
-                if limit.reached(self._max_capacity_retry_seconds):
-                    return self._row_deadline_result(field_name, limit)
-                violation = self._analyze_field_with_capacity_retry(value, field_name, state_id, token_id=token_id, limit=limit, ctx=ctx)
-                if violation is not None:
-                    return violation
+                for text_slice, slice_index, slice_count, slice_start, slice_end in iter_safety_text_slices(value):
+                    # All fields and slices share one row budget. Only the last
+                    # in-flight call may run beyond it, up to its HTTP timeout.
+                    violation: TransformResult | None
+                    if limit.reached(self._max_capacity_retry_seconds):
+                        violation = self._row_deadline_result(field_name, limit)
+                    else:
+                        try:
+                            violation = self._analyze_field_with_capacity_retry(
+                                text_slice,
+                                field_name,
+                                state_id,
+                                token_id=token_id,
+                                limit=limit,
+                                ctx=ctx,
+                            )
+                        except PluginRetryableError as error:
+                            if slice_count == 1:
+                                raise
+                            raise PluginRetryableError(
+                                f"{error}; field {field_name!r}, slice {slice_index} of {slice_count}, "
+                                f"characters [{slice_start}, {slice_end})",
+                                retryable=error.retryable,
+                                status_code=error.status_code,
+                            ) from error
+                    if violation is not None:
+                        if slice_count > 1:
+                            assert violation.reason is not None
+                            violation.reason = {
+                                **violation.reason,
+                                "field": field_name,
+                                "slice_index": slice_index,
+                                "slice_count": slice_count,
+                                "slice_start": slice_start,
+                                "slice_end": slice_end,
+                            }
+                        return violation
 
         # Pass through unchanged, under the node's declared contract. In
         # "all" mode, name only values or parts of values that were not sent.

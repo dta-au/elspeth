@@ -1303,7 +1303,7 @@ class TestPromptShieldInternalProcessing:
 
     def test_connect_output_covers_capacity_and_http_budgets(self) -> None:
         """The batch wait covers row retries and the final HTTP dispatch."""
-        from elspeth.plugins.transforms.azure.base import _AZURE_HTTP_TIMEOUT_SECONDS
+        from elspeth.plugins.transforms.azure.base import _AZURE_HTTP_TIMEOUT_SECONDS, _HTTP_TIMEOUT_HEADROOM_SECONDS
         from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
 
         transform = AzurePromptShield(
@@ -1320,7 +1320,7 @@ class TestPromptShieldInternalProcessing:
         collector = CollectorOutputPort()
         transform.connect_output(collector, max_pending=1)
         try:
-            assert transform._batch_wait_timeout == 1.0 + _AZURE_HTTP_TIMEOUT_SECONDS
+            assert transform._batch_wait_timeout == 1.0 + _AZURE_HTTP_TIMEOUT_SECONDS + _HTTP_TIMEOUT_HEADROOM_SECONDS
         finally:
             transform.close()
 

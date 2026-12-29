@@ -2,13 +2,34 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from itertools import chain
 from numbers import Number
 from types import MappingProxyType
 from typing import NamedTuple
 
 from elspeth.contracts.freeze import FrozenJsonArray
+
+MAX_SAFETY_TEXT_SLICE_CHARS = 10_000
+SAFETY_TEXT_SLICE_OVERLAP_CHARS = 1_000
+
+
+def iter_safety_text_slices(text: str) -> Iterator[tuple[str, int, int, int, int]]:
+    """Yield text, one-based index, total, start and exclusive end for each request.
+
+    The fixed 1,000-character overlap keeps a boundary-spanning instruction of
+    that length whole while aligning the extra AWS work with one text unit.
+    Python slices Unicode code points; neither service documents a different
+    count for non-BMP text, so a service refusal still fails the row closed.
+    """
+    text_length = len(text)
+    step = MAX_SAFETY_TEXT_SLICE_CHARS - SAFETY_TEXT_SLICE_OVERLAP_CHARS
+    slice_count = max(1, 1 + max(0, text_length - MAX_SAFETY_TEXT_SLICE_CHARS + step - 1) // step)
+    start = 0
+    for slice_index in range(1, slice_count + 1):
+        end = min(start + MAX_SAFETY_TEXT_SLICE_CHARS, text_length)
+        yield text[start:end], slice_index, slice_count, start, end
+        start += step
 
 
 class ValueText(NamedTuple):

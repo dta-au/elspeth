@@ -25,6 +25,7 @@ from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.canonical import stable_hash
 from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, CallTiming, TelemetryEmitCallback
 from elspeth.plugins.transforms.aws.replay_sdk import DeferredAWSClient, require_replay_fields
+from elspeth.plugins.transforms.safety_utils import MAX_SAFETY_TEXT_SLICE_CHARS
 
 if TYPE_CHECKING:
     from elspeth.contracts.audit_protocols import CallRecorder
@@ -65,9 +66,8 @@ _FILTER_CONFIDENCE = frozenset({"NONE", "LOW", "MEDIUM", "HIGH"})
 _MAX_USAGE_UNITS = 2**31 - 1
 _MAX_OUTPUTS = 8
 _MAX_OUTPUT_TEXT = 4096
-# ApplyGuardrail text bound; the transform checks it per field so an over-long
-# field is a row-data error, not a client-side refusal reported as a service failure.
-MAX_REQUEST_TEXT_CHARS = 1_000_000
+# One cross-region request bound shared with the Azure safety transforms.
+MAX_REQUEST_TEXT_CHARS = MAX_SAFETY_TEXT_SLICE_CHARS
 _MAX_ACTION_REASON = 4096
 _MAX_LONG = 2**63 - 1
 _APPLIED_GUARDRAIL_ID = re.compile(r"[a-z0-9]+\Z")

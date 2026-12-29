@@ -3,7 +3,8 @@
   "composer_hints": [
     "Use OUTPUT after an LLM or INPUT when screening inbound content.",
     "AWS categories do not include Azure Content Safety self_harm parity.",
-    "Both detect-only positives and Guardrail interventions are blocked."
+    "Both detect-only positives and Guardrail interventions are blocked.",
+    "Long text is checked in overlapping parts, and every part must pass."
   ],
   "description": "Block configured harmful-content categories through Bedrock Guardrails.",
   "json_schema": {
@@ -134,7 +135,7 @@
     "additionalProperties": false,
     "properties": {
       "fields": {
-        "description": "Input row fields whose text is evaluated by the Guardrail.",
+        "description": "Input row fields whose text is evaluated in overlapping parts by the Guardrail; every part must pass.",
         "items": {
           "type": "string"
         },
@@ -188,7 +189,7 @@
         "type": "string"
       },
       {
-        "description": "Input row fields whose text is evaluated by the Guardrail.",
+        "description": "Input row fields whose text is evaluated in overlapping parts by the Guardrail; every part must pass.",
         "name": "fields",
         "required": true,
         "tier": "common",
