@@ -927,6 +927,10 @@ class TransformErrorReason(TypedDict):
     match_position: NotRequired[int]  # Start offset of match in field value
     match_length: NotRequired[int]  # Length of matched substring
     field_length: NotRequired[int]  # Total length of scanned field value
+    part_index: NotRequired[int]  # One-based request part containing the failure
+    part_count: NotRequired[int]  # Total request parts for this field
+    part_start: NotRequired[int]  # Inclusive character offset in the field
+    part_end: NotRequired[int]  # Exclusive character offset in the field
     categories: NotRequired[list[str] | dict[str, dict[str, Any]]]  # List of names OR detailed severity/threshold map
     attacks: NotRequired[dict[str, bool]]  # Prompt shield attack flags (user_prompt_attack, document_attack)
     coverage_key: NotRequired[str]  # Guardrail coverage bucket that was partial (textCharacters | images)

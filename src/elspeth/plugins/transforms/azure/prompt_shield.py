@@ -48,8 +48,8 @@ class AzurePromptShieldConfig(BaseAzureSafetyConfig):
         endpoint: Azure Content Safety endpoint URL
         api_key: Azure Content Safety API key
         fields: Field name(s) to analyze, or 'all' for all text in the row,
-            including keys and text inside objects and lists. A text over
-            10,000 characters fails its row.
+            including keys and text inside objects and lists. Longer text is
+            checked in overlapping parts, and every part must pass.
         schema: Schema configuration
 
     Optional:
@@ -141,19 +141,20 @@ class AzurePromptShield(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:971965c02d6008fc"
+    source_file_hash: str | None = "sha256:8b5165193cbdba5f"
     config_model = AzurePromptShieldConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "prompt-shield", "security")
 
     usage_when_to_use = (
         "Use as a pre-LLM jailbreak and prompt injection control. Select user_prompt for direct user "
-        "text, document for retrieved context, or both when the same fields need both analyses."
+        "text, document for retrieved context, or both when the same fields need both analyses. Long text is checked "
+        "in overlapping parts."
     )
     usage_when_not_to_use = (
-        "Not for harmful-content moderation after generation; use azure_content_safety for category "
-        "threshold enforcement. Avoid both when one analysis type is sufficient: it requests two analyses "
-        "and may incur both analysis costs, but sends one audited HTTP call."
+        "Not for image bytes or harmful-content moderation after generation. Extract document text first and shield that text "
+        "before a model step; use azure_content_safety for category threshold enforcement. Avoid both when one analysis type is "
+        "sufficient: each request part sends one audited HTTP call carrying two analyses and may incur both analysis costs."
     )
     example_use = (
         "transform:\n"
@@ -175,7 +176,8 @@ class AzurePromptShield(BaseAzureSafetyTransform):
                 summary="Uses Azure Prompt Shield to detect jailbreak and prompt-injection attacks.",
                 composer_hints=(
                     ComposerHint(
-                        "Choose analysis_type deliberately: both requests two analyses and may incur both analysis costs, but sends one audited HTTP call.",
+                        "Choose analysis_type deliberately: both sends one audited HTTP call carrying two analyses for each "
+                        "request part and may incur both analysis costs.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
@@ -184,7 +186,11 @@ class AzurePromptShield(BaseAzureSafetyTransform):
                     ),
                     ComposerHint(
                         "Set fields to the string fields to inspect, or 'all' to inspect all text in the row, including "
-                        "keys and text inside objects and lists. A text over 10,000 characters fails its row.",
+                        "keys and text inside objects and lists. Longer text is checked in overlapping parts, and every part must pass.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "This control reads text fields only, not image bytes. Extract document text first and shield that text before the model step.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(

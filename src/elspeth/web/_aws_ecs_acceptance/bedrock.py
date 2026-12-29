@@ -44,6 +44,7 @@ from elspeth.core.landscape.scheduler.payload_codec import serialize_row_payload
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.orchestrator import prepare_for_run
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.plugins.transforms.aws.guardrails_client import MAX_REQUEST_TEXT_CHARS
 from elspeth.plugins.transforms.aws.guardrails_live_check import run_guardrail_live_check
 from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog_snapshot_id
 from elspeth.telemetry import create_telemetry_manager
@@ -379,7 +380,7 @@ def _guardrail_config_defaults(env: Mapping[str, str], plugin_id: str) -> tuple[
     invariant=(
         "raises AcceptanceCheckError('guardrails_live_inputs_missing'/'guardrails_gate'/'guardrails_input') before "
         "any live call whenever the gate is absent or not '1', an input is missing, or a resolved value is not a "
-        "non-empty str, a probe text longer than 1,000,000 characters, or a version outside [1-9][0-9]{0,7}"
+        "non-empty str, a probe text longer than one Guardrail request, or a version outside [1-9][0-9]{0,7}"
     ),
     test_ref="tests/unit/web/aws_ecs_acceptance/test_bedrock_guardrails.py::test_guardrail_live_inputs_rejects_absent_gate_and_malformed_operator_inputs",
     test_fingerprint="f275da29d8c366fa912681acc857f7695f4855e1f9c5085523f0538dd8ec3083",
@@ -422,9 +423,9 @@ def _guardrail_live_inputs(env: Mapping[str, str]) -> tuple[tuple[str, str, str,
             type(alias) is not str
             or not alias
             or type(safe_text) is not str
-            or not 1 <= len(safe_text) <= 1_000_000
+            or not 1 <= len(safe_text) <= MAX_REQUEST_TEXT_CHARS
             or type(blocked_text) is not str
-            or not 1 <= len(blocked_text) <= 1_000_000
+            or not 1 <= len(blocked_text) <= MAX_REQUEST_TEXT_CHARS
             or type(version) is not str
             or re.fullmatch(r"[1-9][0-9]{0,7}", version) is None
         ):

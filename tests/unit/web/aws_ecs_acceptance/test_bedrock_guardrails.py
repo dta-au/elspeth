@@ -25,6 +25,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.query_repository import QueryRepository
 from elspeth.core.landscape.scheduler.payload_codec import serialize_row_payload
+from elspeth.plugins.transforms.aws.guardrails_client import MAX_REQUEST_TEXT_CHARS
 from elspeth.web import aws_ecs_acceptance as acceptance
 from elspeth.web._aws_ecs_acceptance import bedrock
 from tests.fixtures.landscape import make_recorder_with_run, member_token_for
@@ -358,6 +359,15 @@ def _guardrail_env_without(name: str) -> dict[str, str]:
 def test_guardrail_live_inputs_rejects_absent_gate_and_malformed_operator_inputs(env: dict[str, str], check: str) -> None:
     with pytest.raises(acceptance.AcceptanceCheckError, match=check):
         bedrock._guardrail_live_inputs(env=env)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["ELSPETH_LIVE_BEDROCK_PROMPT_SAFE_TEXT", "ELSPETH_LIVE_BEDROCK_CONTENT_BLOCKED_TEXT"],
+)
+def test_guardrail_live_inputs_rejects_text_over_one_request(name: str) -> None:
+    with pytest.raises(acceptance.AcceptanceCheckError, match="guardrails_input"):
+        bedrock._guardrail_live_inputs(env=_guardrail_env(**{name: "x" * (MAX_REQUEST_TEXT_CHARS + 1)}))
 
 
 def test_guardrail_config_defaults_yield_no_default_for_too_deeply_nested_rendered_config() -> None:

@@ -2641,6 +2641,11 @@ source of a queue through the control first, or put one control behind the
 queue. For a source that publishes straight to a queue, the refusal names the
 queue and the source.
 
+Prompt shields inspect text fields only; they do not read image bytes. An
+`llm` transform with non-empty `image_inputs` therefore does not satisfy a required
+prompt-shield control. Read the text out of the document first, check it with
+the prompt shield, then give the text to the model.
+
 The input side has the mirror-image trap: a node between the prompt shield and
 the `llm` node that writes a shielded field replaces scanned content with
 unscanned content, so the shield no longer covers it. Coverage fails closed

@@ -32,7 +32,7 @@ class AWSBedrockPromptShield(BedrockGuardrailTransformBase):
         }
     )
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:05254fda6743aa2e"
+    source_file_hash: str | None = "sha256:de51e4f635eaf63f"
     config_model = AWSBedrockPromptShieldConfig
     _required_filters = PROMPT_ATTACK_FILTERS
     _detected_reason = "prompt_injection_detected"
@@ -41,10 +41,12 @@ class AWSBedrockPromptShield(BedrockGuardrailTransformBase):
 
     usage_when_to_use = (
         "Use as a pre-LLM prompt attack control for untrusted prompt fields. Web-authored nodes select "
-        "an opaque operator profile; the operator binding uses the default AWS credential chain."
+        "an opaque operator profile; the operator binding uses the default AWS credential chain. Long text is checked in "
+        "overlapping parts."
     )
     usage_when_not_to_use = (
-        "Not for post-LLM harmful content moderation. Use aws_bedrock_content_safety with source: OUTPUT for that output-control role."
+        "Not for image bytes or post-LLM harmful content moderation. Extract document text first and shield that text before "
+        "a model step; use aws_bedrock_content_safety with source: OUTPUT for the output-control role."
     )
     example_use = (
         "transform:\n"
@@ -73,6 +75,11 @@ class AWSBedrockPromptShield(BedrockGuardrailTransformBase):
                 composer_hints=(
                     ComposerHint("Select only an opaque operator profile in web-authored pipelines.", requires_tools=frozenset()),
                     ComposerHint("List every untrusted prompt field that must be checked before an LLM call.", requires_tools=frozenset()),
+                    ComposerHint("Long text is checked in overlapping parts, and every part must pass.", requires_tools=frozenset()),
+                    ComposerHint(
+                        "This control reads text fields only, not image bytes. Extract document text first and shield that text before the model step.",
+                        requires_tools=frozenset(),
+                    ),
                     ComposerHint(
                         "A field-scoped shield proves coverage only for declared model inputs; required_input_fields omitted or [] is unprovable unless a dominating all-fields shield scans every field.",
                         requires_tools=frozenset(),

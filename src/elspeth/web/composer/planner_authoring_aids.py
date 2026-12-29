@@ -86,6 +86,7 @@ from elspeth.web.composer.tools.generation import get_expression_grammar
 # the shared manager, so the taught row cannot drift from admission.
 from elspeth.web.interpretation_state import (
     PROMPT_SHIELD_AVAILABLE_DRAFT,
+    PROMPT_SHIELD_IMAGE_WARNING,
     PROMPT_SHIELD_USER_TERM,
     PROMPT_SHIELD_WARNING_DRAFT,
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
@@ -561,6 +562,9 @@ def _prompt_shield_rules(*, shield_plugin: str | None, untrusted_producers: tupl
         "Never stage this untrusted-content draft on an llm fed only operator-supplied content; the "
         "validator's warning already carries the correct local-content wording there.",
         "Skip the row only when an authorized prompt-injection shield transform is already wired between that producer node and the llm node.",
+        "A prompt shield reads text only; it does not check image_inputs. Read the text out of the document first, "
+        "check it with the prompt shield, then give the text to the model. "
+        f"A recommendation card for that step must append exactly: {PROMPT_SHIELD_IMAGE_WARNING!r}",
     ]
 
 
@@ -1038,7 +1042,9 @@ def required_control_authoring_instruction(catalog: PolicyCatalogView, capabilit
                 "input control before every LLM transform input. Before a queue, every source and step that feeds it needs the "
                 "control; one control behind the queue covers them all. Cover every protected prompt field; "
                 "only fields: 'all' covers a step whose required_input_fields is empty or missing. "
-                "Where the control has no 'all', declare every field the prompt reads and name those fields in the control."
+                "Where the control has no 'all', declare every field the prompt reads and name those fields in the control. "
+                "For image_inputs, read the text out of the document first, check it with the prompt shield, then give the text "
+                "to the model; a shield beside image_inputs is not coverage."
             )
         case PluginCapability.CONTENT_SAFETY:
             placement = (

@@ -24,11 +24,13 @@ from elspeth.web.composer.error_codes import REQUIRED_CONTROL_MODE_FACT
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.interpretation_state import AUTHORING_METADATA_OPTION_KEYS
 from elspeth.web.plugin_policy.coverage import (
+    IMAGE_INPUT_REPAIR,
     ControlCoverageFinding,
     _source_component_id,
     _stable_source_items,
     control_coverage_findings,
     direct_queue_sources_text,
+    image_input_refusal_message,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import LoweredPluginConfig
@@ -357,6 +359,7 @@ _CONTROL_COVERAGE_SUGGESTIONS: dict[str, str] = {
         "reads (the template sees exactly those fields) and then protect those exact fields. "
         "Validate again."
     ),
+    "input_media_unsupported": IMAGE_INPUT_REPAIR,
     "output_not_post_dominated": (
         "Wire the required control transform so it sits on every path that carries the "
         "named node's output before any sink, then validate again. If a conforming "
@@ -411,7 +414,9 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
     requirement is a bug. See ``docs/reference/configuration.md`` — "Required
     controls and error routing".
     """
-    if coverage.reason == "output_error_route_not_post_dominated" and coverage.uncovered_stream is not None:
+    if coverage.reason == "input_media_unsupported":
+        message = image_input_refusal_message(coverage.component_id)
+    elif coverage.reason == "output_error_route_not_post_dominated" and coverage.uncovered_stream is not None:
         message = (
             f"Node '{coverage.component_id}' routes its on_error rows to the "
             f"'{coverage.uncovered_stream}' sink, which is an independent output path: those rows "
@@ -476,7 +481,8 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
                 + copy_text
                 + f" Use fields: 'all' there, or add the named fields if they still exist at the control{alternative}."
             )
-    message += direct_queue_sources_text(coverage.direct_queue_sources)
+    if coverage.reason != "input_media_unsupported":
+        message += direct_queue_sources_text(coverage.direct_queue_sources)
     # A way past the control is a matter of wiring, whatever the fields say.
     suggestion = _CONTROL_COVERAGE_SUGGESTIONS["input_not_dominated" if coverage.open_way else coverage.reason]
     if coverage.reason == "input_not_dominated" and coverage.protected_fields and coverage.scanned_fields:

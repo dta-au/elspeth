@@ -454,7 +454,7 @@ def test_document_intelligence_key_value_example_enables_the_required_analyze_fe
         transform.close()
 
 
-def test_prompt_shield_both_documents_two_analyses_but_one_audited_http_call() -> None:
+def test_prompt_shield_both_documents_two_analyses_in_one_call_per_request_part() -> None:
     from tests.fixtures.factories import make_context, make_streaming_response, mock_http_stream
 
     reference = EXTERNAL_BY_NAME["azure_prompt_shield"]
@@ -490,7 +490,7 @@ def test_prompt_shield_both_documents_two_analyses_but_one_audited_http_call() -
 
         guidance = (f"{reference.plugin_cls.usage_when_not_to_use} {_composer_hints('azure_prompt_shield')}").casefold()
         assert "two analyses" in guidance
-        assert "one audited http call" in guidance
+        assert "each request part sends one audited http call" in guidance
         assert "two calls" not in guidance
     finally:
         transform.close()
