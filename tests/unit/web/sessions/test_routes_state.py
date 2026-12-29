@@ -333,7 +333,7 @@ class TestRevertEndpoint:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("head_damage", ["none", "null_metadata"])
     async def test_revert_creates_new_version(self, tmp_path, head_damage: str) -> None:
-        """For a NULL head, pins current behaviour: unhandled corruption on the version being replaced."""
+        """Revert restores the chosen version and reports an unreadable decision note only on a damaged head."""
         app, service = _make_app(tmp_path)
         client = TestClient(app)
 
@@ -396,9 +396,10 @@ class TestRevertEndpoint:
                 str(versions[2].id),
             )
         messages = await service.get_messages(session.id, limit=None)
-        assert [message.content for message in messages] == [
-            f"Pipeline reverted to version 1. Replaced version 2 ({v2.id}) remains in history."
-        ]
+        expected = f"Pipeline reverted to version 1. Replaced version 2 ({v2.id}) remains in history."
+        if head_damage == "null_metadata":
+            expected += " The decision note on the draft you left could not be read. Only the restored draft's own note was kept."
+        assert [message.content for message in messages] == [expected]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -873,7 +874,12 @@ transforms:
             CompositionStateData(metadata_={"name": "Draft", "description": ""}, is_valid=True),
             provenance="session_seed",
         )
-        head = await _save_test_composition_state(service, session.id, CompositionStateData(is_valid=True), provenance="session_seed")
+        head = await _save_test_composition_state(
+            service,
+            session.id,
+            CompositionStateData(metadata_={"name": "Updated draft", "description": ""}, is_valid=True),
+            provenance="session_seed",
+        )
 
         client.post(
             f"/api/sessions/{session.id}/state/revert",

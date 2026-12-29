@@ -36,9 +36,26 @@ class _DraftScript:
         self.responses = iter(responses)
         self.states: list[CompositionState] = []
         self.tails: list[dict[str, Any]] = []
+        self.replies: list[dict[str, dict[str, Any]]] = []
 
     async def complete(self, **kwargs: Any) -> litellm.ModelResponse:
-        self.tails.append(dict(kwargs["messages"][-1]))
+        messages = kwargs["messages"]
+        pending: list[str] = []
+        replies: dict[str, dict[str, Any]] = {}
+        for row in messages:
+            if pending:
+                assert row["role"] == "tool"
+                call_id = pending.pop(0)
+                assert row["tool_call_id"] == call_id
+                assert call_id not in replies
+                replies[call_id] = dict(row)
+            else:
+                assert row["role"] != "tool"
+                if row["role"] == "assistant":
+                    pending = [call["id"] for call in row.get("tool_calls") or ()]
+        assert not pending
+        self.replies.append(replies)
+        self.tails.append(dict(messages[-1]))
         message = next(self.responses, _DONE).choices[0].message
         calls = [
             {"id": call.id, "type": "function", "function": {"name": call.function.name, "arguments": call.function.arguments}}
@@ -56,9 +73,7 @@ class _DraftScript:
         )
 
     def edge_reply(self) -> dict[str, Any]:
-        reply = self.tails[1]
-        assert reply["role"] == "tool"
-        assert reply["tool_call_id"] == "call_edge"
+        reply = self.replies[1]["call_edge"]
         payload = json.loads(reply["content"])
         assert type(payload) is dict
         return payload
@@ -127,6 +142,9 @@ async def test_impossible_final_draft_does_not_converge(
     assert recorded == call_ids
     if budget > 1:
         script.assert_repair_request()
+    else:
+        assert script.tails[1]["role"] == "system"
+        assert "Editing has ended" in script.tails[1]["content"]
 
 
 @pytest.mark.asyncio
@@ -198,7 +216,7 @@ async def test_only_corrected_edge_can_be_staged_for_explicit_approval(
     proposals = await sessions.list_composition_proposals(session_id)
     assert [proposal.tool_call_id for proposal in proposals] == ["call_corrected"]
     assert script.edge_reply()["success"] is False
-    assert "checkpoint_ineligible" in script.tails[1]["content"]
-    assert "edge_unknown_node" in script.tails[1]["content"]
+    assert "checkpoint_ineligible" in script.replies[1]["call_edge"]["content"]
+    assert "edge_unknown_node" in script.replies[1]["call_edge"]["content"]
     assert script.states[0] == script.states[1] == result.state
     assert not result.state.edges

@@ -777,6 +777,13 @@ def _six_schema_lookup() -> _Response:
     return lookup
 
 
+def _copy_fit_request(request: dict[str, Any]) -> dict[str, Any]:
+    # CompositionState is deeply frozen. Share it, but snapshot the mutable
+    # messages and earlier calls before the next planner round extends them.
+    state = request["current_state"]
+    return deepcopy(request, {id(state): state})
+
+
 def _without_producer_labels(messages: list[ComposerMessage]) -> list[ComposerMessage]:
     unlabelled = [
         ToolResultMessage(
@@ -806,7 +813,7 @@ async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_chan
     original_fit = pipeline_planner._fit_planner_context_budget
 
     def capture_fit(**kwargs: Any) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord]:
-        captured.append(deepcopy(kwargs))
+        captured.append(_copy_fit_request(kwargs))
         return original_fit(**kwargs)
 
     with patch.object(pipeline_planner, "_fit_planner_context_budget", capture_fit):
@@ -840,7 +847,7 @@ async def test_six_producer_schema_results_fit_the_budget_and_labels_do_not_chan
     # Was: removing provenance from the same protected results cost more and was refused.
     # Now the labels do not enter the price: the same estimate, and no refusal.
     assert len(captured) == 2
-    foreign = deepcopy(captured[1])
+    foreign = _copy_fit_request(captured[1])
     foreign["messages"] = _without_producer_labels(foreign["messages"])
     _messages, foreign_budget = original_fit(**foreign)
     assert foreign_budget.estimated_tokens_after == budget.estimated_tokens_after
@@ -862,7 +869,7 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
     original_fit = pipeline_planner._fit_planner_context_budget
 
     def capture_fit(**kwargs: Any) -> tuple[list[ComposerMessage], ComposerContextBudgetRecord]:
-        captured.append(deepcopy(kwargs))
+        captured.append(_copy_fit_request(kwargs))
         return original_fit(**kwargs)
 
     with patch.object(pipeline_planner, "_fit_planner_context_budget", capture_fit):
@@ -881,21 +888,20 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
             raise AssertionError(f"protected producer schema batch was refused: {error}") from error
     assert len(completion.requests) == 2
     assert len(captured) == 2
-    foreign = deepcopy(captured[1])
+    foreign = _copy_fit_request(captured[1])
     foreign["messages"] = _without_producer_labels(foreign["messages"])
-    _labelled_messages, labelled_budget = original_fit(**deepcopy(captured[1]))
+    _labelled_messages, labelled_budget = original_fit(**_copy_fit_request(captured[1]))
     _foreign_messages, foreign_budget = original_fit(**foreign)
     assert foreign_budget.estimated_tokens_after == labelled_budget.estimated_tokens_after
     assert foreign_budget.estimated_tokens_after <= policy.max_prompt_tokens
 
 
 @pytest.mark.asyncio
-# At a fixed token count, shorter shared text lowers the measured bytes per token.
-# The same 17,662 extra bytes then cost more. At 40,000 tokens the byte estimate wins.
-# ceil(163,966 / (0.9 * 146,304 / 40,000)) = 49,810. At 100,000 the anchored estimate wins at 117,688.
-@pytest.mark.parametrize(("anchor_tokens", "minimum"), [(100_000, 100_000), (40_000, 49_810)])
+# The byte estimate is ceil(164,009 / (0.9 * 146,347 / 40,000)).
+# At 100,000 tokens the anchored estimate wins, adding 164,009 - 146,321.
+@pytest.mark.parametrize(("anchor_tokens", "estimate", "mode"), [(100_000, 117_688, "anchored"), (40_000, 49_809, "authored_prefix")])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
-    tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, minimum: int
+    tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, estimate: int, mode: str
 ) -> None:
     lookup = _response_with_call_id("schema", "get_plugin_schema", {"plugin_type": "transform", "name": "web_scrape"})
     lookup.usage = {"prompt_tokens": anchor_tokens, "completion_tokens": 5, "total_tokens": anchor_tokens + 5, "cost": 0.01}
@@ -913,11 +919,10 @@ async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_
     assert len(completion.requests) == 2
     budget = recorder.llm_calls[1].context_budget
     assert budget is not None
-    if anchor_tokens == 100_000:
-        assert budget.estimated_tokens_after >= minimum
-    else:
-        assert budget.estimated_tokens_after == minimum == _repriced_estimate(budget, recorder.llm_calls[0])
-        assert budget.pricing_mode == "authored_prefix"
+    assert budget.anchor_prompt_tokens == anchor_tokens
+    assert budget.estimated_tokens_after >= anchor_tokens
+    assert budget.estimated_tokens_after == estimate == _repriced_estimate(budget, recorder.llm_calls[0])
+    assert budget.pricing_mode == mode
 
 
 @pytest.mark.asyncio
