@@ -331,19 +331,8 @@ def _is_structural_blob_rows_guarantee(source: SourceSpec, field_path: str) -> b
     )
 
 
-def _acknowledged_guarantee_fields(source: SourceSpec, field_path: str) -> frozenset[str]:
-    """Return the coherent subset stamped by a data-contract answer.
-
-    The structural marker is the resolved ``source_data_contract``
-    interpretation requirement the resolve arm upserts beside the stamp
-    (sessions/service.py::_resolve_source_data_contract): the user
-    acknowledged the graph's demanded field set as a forward-looking promise
-    about rows that will arrive (elspeth-da68332faf work item 2). Checked
-    before the content arm — an acknowledged uploaded source never carries
-    ``source_authoring``, so the two markers are disjoint today, but the
-    ordering keeps the USER ANSWER attribution authoritative if that ever
-    changes.
-    """
+def _contract_guarantee_fields(source: SourceSpec, field_path: str, *, automatic: bool) -> frozenset[str]:
+    """Return only the subset supported by the requested form of settlement."""
     if field_path not in ("schema.guaranteed_fields", "schema_config.guaranteed_fields"):
         return frozenset()
     requirements = parse_interpretation_requirements(source.options)
@@ -351,6 +340,8 @@ def _acknowledged_guarantee_fields(source: SourceSpec, field_path: str) -> froze
         return frozenset()
     for row in requirements:
         if InterpretationKind(row["kind"]) is not InterpretationKind.SOURCE_DATA_CONTRACT:
+            continue
+        if row["status"] != "resolved" or row["settled_by_opt_out"] is not automatic:
             continue
         acknowledged = resolved_source_data_contract_fields(row)
         if acknowledged is not None:
@@ -373,7 +364,7 @@ def _string_field_set(value: object) -> frozenset[str] | None:
 
 
 def _is_user_acknowledged_guarantee(source: SourceSpec, field_path: str, value: object) -> bool:
-    acknowledged = _acknowledged_guarantee_fields(source, field_path)
+    acknowledged = _contract_guarantee_fields(source, field_path, automatic=False)
     declared = _string_field_set(value)
     return bool(acknowledged) and declared == acknowledged
 
@@ -381,6 +372,9 @@ def _is_user_acknowledged_guarantee(source: SourceSpec, field_path: str, value: 
 def _source_provenance(source: SourceSpec, field_path: str, value: object) -> DecisionProvenance:
     if _is_user_acknowledged_guarantee(source, field_path, value):
         return "user_acknowledged"
+    automatic = _contract_guarantee_fields(source, field_path, automatic=True)
+    if automatic and automatic == _string_field_set(value):
+        return "server_stamped"
     if _is_content_derived_guarantee(source, field_path) or _is_structural_blob_rows_guarantee(source, field_path):
         return "derived_from_content"
     return _provenance_for_path(f"source.{field_path}", value)
@@ -393,8 +387,14 @@ def _note_for_source_option(source: SourceSpec, field_path: str, value: object) 
             "acknowledgement — the user's answer, not the planner, is the "
             "evidence for this claim; enforced per-row at runtime (ADR-016)."
         )
-    acknowledged = _acknowledged_guarantee_fields(source, field_path)
+    acknowledged = _contract_guarantee_fields(source, field_path, automatic=False)
     declared = _string_field_set(value)
+    automatic = _contract_guarantee_fields(source, field_path, automatic=True)
+    if automatic and declared is not None and automatic <= declared:
+        note = f"ELSPETH applied these guarantees without review because session review was off: {', '.join(sorted(automatic))}."
+        if automatic < declared:
+            note += f" Independently composer-authored guarantees: {', '.join(sorted(declared - automatic))}."
+        return note
     if acknowledged and declared is not None and acknowledged < declared:
         acknowledged_text = ", ".join(sorted(acknowledged))
         authored_text = ", ".join(sorted(declared - acknowledged))

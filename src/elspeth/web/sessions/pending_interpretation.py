@@ -26,6 +26,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
+from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
 from elspeth.web.composer.source_demand import (
     build_source_data_contract_draft,
     parse_source_data_contract_accepted_fields,
@@ -238,6 +239,7 @@ def _find_llm_transform_node(
     *,
     affected_node_id: str,
     context: str,
+    model_choice: bool = False,
 ) -> Mapping[str, Any]:
     state = stored.record
     if state.nodes is None:
@@ -262,7 +264,7 @@ def _find_llm_transform_node(
             node["options"] if "options" in node else None,
             message=f"{context}: node {affected_node_id!r} has no options mapping",
         )
-        refusal = llm_prompt_review_refusal(options)
+        refusal = llm_prompt_review_refusal(options, model_choice=model_choice)
         if refusal is not None:
             raise InterpretationPlaceholderConsumedError(f"{context}: node {affected_node_id!r} {refusal}")
         return node
@@ -609,6 +611,7 @@ def _reviewed_content_identity(
             stored,
             affected_node_id=affected_node_id,
             context=context,
+            model_choice=kind is InterpretationKind.LLM_MODEL_CHOICE,
         )
     options = _require_mapping(
         node["options"] if "options" in node else None,
@@ -1644,6 +1647,7 @@ def _resolve_model_choice_review(
 def _resolve_source_data_contract(
     state_record: CompositionStateRecord,
     *,
+    settled_by_opt_out: bool,
     event_id: str,
     affected_node_id: str,
     user_term: str,
@@ -1714,6 +1718,7 @@ def _resolve_source_data_contract(
         "accepted_value": accepted_value,
         "accepted_artifact_hash": source_data_contract_artifact_hash(demand),
         "resolved_prompt_template_hash": None,
+        "settled_by_opt_out": settled_by_opt_out,
     }
     # Validated accessor, not a hand walk: a malformed persisted row is a
     # Tier-1 audit anomaly and crashes here rather than being coerced.
@@ -2074,6 +2079,7 @@ class _SessionPendingInterpretationPlanner:
                 anchor,
                 affected_node_id=affected_node_id,
                 context="create_pending_interpretation_event",
+                model_choice=kind is InterpretationKind.LLM_MODEL_CHOICE,
             )
             options = _require_mapping(
                 node["options"],
@@ -2295,6 +2301,7 @@ class _SessionPendingInterpretationPlanner:
         elif kind is InterpretationKind.SOURCE_DATA_CONTRACT:
             final_sources, final_nodes, resolved_hash = _resolve_source_data_contract(
                 live_state,
+                settled_by_opt_out=True,
                 event_id=str(event_id),
                 affected_node_id=affected_node_id,
                 user_term=user_term,
@@ -2332,7 +2339,12 @@ class _SessionPendingInterpretationPlanner:
             metadata_=live_state.metadata_,
             is_valid=False,
             validation_errors=None,
-            composer_meta=reviewed_live_state.composer_meta,
+            composer_meta=merge_implicit_decisions_meta(
+                reviewed_live_state.composer_meta,
+                state_from_record(replace(live_state, source=None, sources=final_sources, nodes=final_nodes)),
+            )
+            if kind is InterpretationKind.SOURCE_DATA_CONTRACT
+            else reviewed_live_state.composer_meta,
         )
         candidate = SessionPendingInterpretationValidationCandidate(
             digest=_pending_interpretation_validation_candidate_digest(live_state, patched_state),

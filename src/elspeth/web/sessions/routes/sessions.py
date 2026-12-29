@@ -34,7 +34,7 @@ from elspeth.web.coordination.contracts import (
 )
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, reopen_prompt_terms
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, parse_interpretation_requirements, reopen_prompt_terms
 from elspeth.web.paths import locate_in_session_folder, session_folder_path
 from elspeth.web.session_operation_handlers import record_session_operation_fence_loss
 from elspeth.web.sessions.converters import composition_payload_from_columns, require_readable_stored_state
@@ -256,8 +256,8 @@ def _rewrite_inline_content_blob_refs(
     return False
 
 
-def _reopen_rebased_prompt_file_reviews(nodes: Any) -> None:
-    """Stage the fork's own reviews for each file-backed prompt and its terms."""
+def _reopen_fork_prompt_reviews(nodes: Any) -> None:
+    """Give the child its own evidence for rebased files and settled definitions."""
     if nodes is None:
         return
     if type(nodes) is not list:
@@ -266,8 +266,12 @@ def _reopen_rebased_prompt_file_reviews(nodes: Any) -> None:
         if type(node) is not dict:
             raise AuditIntegrityError(f"Tier 1 audit anomaly: nodes[{index}] must be an exact dict")
         options = node["options"]
-        needs_fork_reviews = node["plugin"] == "llm" and options is not None and bool(prompt_file_binding_paths(options))
-        if not needs_fork_reviews:
+        if node["plugin"] != "llm" or options is None:
+            continue
+        if not prompt_file_binding_paths(options) and not any(
+            row["kind"] == InterpretationKind.VAGUE_TERM.value and row["status"] == "resolved"
+            for row in parse_interpretation_requirements(options) or ()
+        ):
             continue
         requirements, rendered = reopen_prompt_terms(options)
         cleared = dict(options)
@@ -555,7 +559,7 @@ def _rewrite_fork_state_blob_custody(
             or rewritten
         )
     # Runs after the rebase so each reopened draft names the child's blobs.
-    _reopen_rebased_prompt_file_reviews(nodes)
+    _reopen_fork_prompt_reviews(nodes)
     # ``implicit_decisions`` is not authored state: it is a pure PROJECTION of the
     # composition state, regenerated unconditionally on every save via
     # ``merge_implicit_decisions_meta``. A fork mints a NEW state row, so carrying
@@ -1074,8 +1078,7 @@ def register_session_routes(router: APIRouter) -> None:
             raise HTTPException(status_code=404, detail=f"Message {body.from_message_id} not found")
         if fork_target.role != "user":
             raise HTTPException(status_code=422, detail=str(InvalidForkTargetError(str(fork_target.id), fork_target.role)))
-        # A fork-point checkpoint holding a decision review this release does
-        # not register is an earlier release's session. Refuse it before any
+        # Refuse an unregistered decision at the fork point before any
         # operation is reserved: the checkpoint is immutable, so a repeat of
         # the same operation id re-reads it and answers the same 409. An
         # unreadable or foreign checkpoint fails closed here the same way.

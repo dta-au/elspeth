@@ -285,7 +285,7 @@ export function AcknowledgementStack({
           title="Stop reviewing interpretations"
           message={
             "For the rest of this session, I'll bake interpretations in " +
-            "automatically without asking you to review each one.  I'll still " +
+            "automatically without asking you to review each one. Your next message settles eligible open cards. I'll still " +
             "ask about the identity of web requests, an LLM step without a " +
             "prompt shield, and a prompt read from a file.  You can " +
             "audit what was baked from the session's audit-readiness panel."

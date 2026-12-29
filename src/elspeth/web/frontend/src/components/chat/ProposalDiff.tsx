@@ -37,10 +37,13 @@ import {
   nodeSummary,
   outputSummary,
   sourceEntrySummary,
+  sourceOrderEntries,
   stableStringify,
   type DiffEntry,
   type DiffSection,
 } from "@/components/recovery/RecoveryDiff";
+import { branchChange, compareNames, type OrderChange } from "@/utils/declaredOrder";
+import type { DeclaredOrder } from "@/types/index";
 import { plural } from "@/utils/plural";
 import {
   decodeMetadataPatchSummary,
@@ -114,6 +117,7 @@ function outputSummaryFromArgs(args: Record<string, unknown>): string | null {
  * contract (top of file) applied to the empty-list case.
  */
 interface ComparisonLedger {
+  order: DeclaredOrder;
   skippedRedactedOptions: boolean;
   replacementScope: ProposalDiffResult["replacementScope"];
 }
@@ -310,7 +314,7 @@ function setPipelineEntries(
 ): DiffEntry[] {
   const entries: DiffEntry[] = [];
 
-  // Sources: named map (args.sources) or the legacy single source (args.source).
+  // A pipeline supplies either named sources or a single source.
   const proposedSources = new Map<string, Record<string, unknown>>();
   const namedSources = asRecord(args.sources);
   if (namedSources !== null) {
@@ -319,15 +323,15 @@ function setPipelineEntries(
       if (record !== null) proposedSources.set(name, record);
     }
   }
-  const legacySource = asRecord(args.source);
-  if (legacySource !== null && !proposedSources.has("source")) {
-    proposedSources.set("source", legacySource);
+  const singleSource = asRecord(args.source);
+  if (singleSource !== null) {
+    proposedSources.set("source", singleSource);
   }
 
   const currentSources = current.sources ?? {};
   const sourceNames = Array.from(
     new Set([...Object.keys(currentSources), ...proposedSources.keys()]),
-  ).sort((left, right) => left.localeCompare(right));
+  ).sort(compareNames);
   for (const name of sourceNames) {
     const before: SourceSpec | undefined = currentSources[name];
     const after = proposedSources.get(name);
@@ -348,6 +352,7 @@ function setPipelineEntries(
   }
 
   entries.push(
+    ...sourceOrderEntries(current.declared_order.sources, ledger.order.sources),
     ...replaceCollectionEntries<NodeSpec>(
       "node",
       current.nodes,
@@ -358,6 +363,7 @@ function setPipelineEntries(
       (item) => nodeSummaryFromArgs(item) ?? "node",
       new Map([["id", "id"]]),
       ledger,
+      (id, node) => branchChange(current.declared_order, ledger.order, id, node.node_type),
     ),
     ...replaceCollectionEntries<EdgeSpec>(
       "edge",
@@ -442,9 +448,7 @@ function providedKeysDiffer(
 
   // PASS 2 — the ledger is already complete, so short-circuiting here cannot
   // suppress a skip. That safety is the whole reason for the split.
-  return comparable.some(
-    ([beforeKey, value]) => stableStringify(before[beforeKey]) !== stableStringify(value),
-  );
+  return comparable.some(([beforeKey, value]) => stableStringify(before[beforeKey]) !== stableStringify(value));
 }
 
 function replaceCollectionEntries<T>(
@@ -457,6 +461,7 @@ function replaceCollectionEntries<T>(
   proposedSummarize: (item: Record<string, unknown>) => string,
   keyAliases: Map<string, string>,
   ledger: ComparisonLedger,
+  orderFor?: (id: string, node: Record<string, unknown>) => OrderChange | null,
 ): DiffEntry[] {
   const entries: DiffEntry[] = [];
   const proposedById = new Map<string, Record<string, unknown>>();
@@ -471,7 +476,7 @@ function replaceCollectionEntries<T>(
   const currentById = new Map(currentItems.map((item) => [identityOf(item), item]));
   const identities = Array.from(
     new Set([...currentById.keys(), ...proposedById.keys()]),
-  ).sort((left, right) => left.localeCompare(right));
+  ).sort(compareNames);
 
   for (const identity of identities) {
     const before = currentById.get(identity);
@@ -486,10 +491,12 @@ function replaceCollectionEntries<T>(
       entries.push(upsertEntry(section, identity, undefined, null, proposedSummarize(after), after));
       continue;
     }
-    if (providedKeysDiffer(before as Record<string, unknown>, after, keyAliases, ledger)) {
-      entries.push(
-        upsertEntry(section, identity, before, summarize(before), proposedSummarize(after), after),
-      );
+    const orderChange = orderFor?.(identity, after);
+    if (providedKeysDiffer(before as Record<string, unknown>, after, keyAliases, ledger) || orderChange) {
+      entries.push({
+        ...upsertEntry(section, identity, before, summarize(before), proposedSummarize(after), after),
+        orderChange,
+      });
     }
   }
   return entries;
@@ -524,8 +531,9 @@ export function buildProposalDiff(
   toolName: string,
   args: Record<string, unknown>,
   currentState: CompositionState | null,
+  order: DeclaredOrder,
 ): ProposalDiffResult | null {
-  const ledger: ComparisonLedger = { skippedRedactedOptions: false, replacementScope: null };
+  const ledger: ComparisonLedger = { order, skippedRedactedOptions: false, replacementScope: null };
   const entries = projectEntries(toolName, args, currentState, ledger);
   if (entries === null) return null;
   return {
@@ -600,16 +608,11 @@ export const TOOL_PROJECTORS = {
     const afterSummary = nodeSummaryFromArgs(args);
     if (id === null || afterSummary === null) return null;
     const before = currentState.nodes.find((node) => node.id === id);
-    return [
-      upsertEntry(
-        "node",
-        id,
-        before,
-        before === undefined ? null : nodeSummary(before),
-        afterSummary,
-        args,
-      ),
-    ];
+    if (before === undefined) return [upsertEntry("node", id, undefined, null, afterSummary, args)];
+    return [{
+      ...upsertEntry("node", id, before, nodeSummary(before), afterSummary, args),
+      orderChange: branchChange(currentState.declared_order, ledger.order, id, args.node_type),
+    }];
   },
   remove_node: (args, currentState) => {
     const id = asString(args.id);

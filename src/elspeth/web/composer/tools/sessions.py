@@ -3309,8 +3309,7 @@ def _assert_affected_component(
 
     options = node.options
     if kind in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
-        # The writer of either review requires the step's prompts.
-        if llm_prompt_review_refusal(options) is not None:
+        if llm_prompt_review_refusal(options, model_choice=kind is InterpretationKind.LLM_MODEL_CHOICE) is not None:
             # Query names belong in the draft diagnostic, not the tool response.
             if llm_queries_without_prompt(options):
                 expectation = LLM_QUERY_PROMPT_EXPECTATION

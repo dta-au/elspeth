@@ -65,6 +65,8 @@ _stub_advisor_end_gate_clean = composer_helpers._stub_advisor_end_gate_clean
         ("x" * 1_000, (1, 1_000)),
         ("x" * 1_001, (1, 1_001)),
         ("{{ row.text }} " + "word " * 100, (100, 499)),
+        ("{{" * 4000 + " {% hidden %} {{ still open", (2, 8014)),
+        ("{{{# hidden #} word", (1, 7)),
     ],
 )
 def test_prompt_counts(text: str, expected: tuple[int, int]) -> None:

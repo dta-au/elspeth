@@ -47,6 +47,30 @@ def test_each_option_is_named_as_what_it_sends(options: dict[str, Any], lines: l
     assert _lines(**options) == lines
 
 
+@pytest.mark.parametrize(
+    "pair",
+    [
+        ({"a": 1}, {"a": 1.0}),
+        ({"a": {"x": 1, "y": 2}}, {"a": {"y": 2, "x": 1}}),
+        ({"a": 1, "b": 2}, {"b": 2, "a": 1}),
+    ],
+)
+def test_lookup_review_follows_rendered_values(pair: tuple[dict[str, Any], dict[str, Any]]) -> None:
+    before, after = [{"prompt_template": "{{ lookup }}", "lookup": value} for value in pair]
+    assert prompt_review_draft_from_options(before) != prompt_review_draft_from_options(after)
+    assert prompt_review_anchor_hash_from_options(before) != prompt_review_anchor_hash_from_options(after)
+
+
+def test_query_variables_keep_their_declared_order_in_text_and_review() -> None:
+    before, after = [
+        {"queries": {"q": {"input_fields": fields, "template": "{{ row }}"}}}
+        for fields in ({"a": "first", "b": "second"}, {"b": "second", "a": "first"})
+    ]
+    assert prompt_review_anchor_hash_from_options(before) != prompt_review_anchor_hash_from_options(after)
+    draft = prompt_review_draft_from_options(after)
+    assert draft and draft.index("row.b") < draft.index("row.a")
+
+
 def test_lookup_line_shows_short_values_and_identifies_omitted_contents() -> None:
     [line] = _lines(lookup={"a": "low", "b": "top", "long": "z" * 10000})
     assert '"a" = "low", "b" = "top", "long" = 10000 characters (contents not shown)' in line

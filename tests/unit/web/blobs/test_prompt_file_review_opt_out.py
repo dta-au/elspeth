@@ -223,7 +223,7 @@ def _approve_and_admit(client: Any, service: Any, blob_service: Any, session_id:
         json={"choice": "accepted_as_drafted", "reviewed_anchor": review["anchor"]},
     )
     assert resolved.status_code == 200, resolved.text
-    assert [snapshot.node_id for snapshot in _admit(service, blob_service, session_id)] == ["first"]
+    assert [snapshot.node_id for snapshot in _admit(service, blob_service, session_id)] == (["first"] if review["bindings"] else [])
     surface: dict[str, Any] = review["authored_surface"]
     return surface
 
@@ -335,9 +335,10 @@ def _parent_reviews(engine: Engine, parent: str) -> tuple[object, ...]:
 
 
 @pytest.mark.parametrize("case", ["opt_out", "accepted", "amended", "mixed"])
-def test_forked_session_reviews_its_file_prompt_and_terms(tmp_path: Path, case: str) -> None:
+@pytest.mark.parametrize("inline", [False, True])
+def test_forked_session_reviews_its_prompt_and_terms(tmp_path: Path, case: str, inline: bool) -> None:
     client, service, blobs, parent, initial, blob_id = _prompt_session(
-        tmp_path, vague_term=True, opt_out=case == "opt_out", mixed=case == "mixed"
+        tmp_path, vague_term=True, opt_out=case == "opt_out", mixed=case == "mixed", inline=inline
     )
     engine = blobs._engine
     _surface(service, engine, parent)
@@ -369,7 +370,10 @@ def test_forked_session_reviews_its_file_prompt_and_terms(tmp_path: Path, case: 
     assert rows["model_choice_review:first"] == old["model_choice_review:first"]
     prompt = rows["prompt_template_review:first"]
     assert prompt["status"] == "pending" and prompt["event_id"] is None
-    assert options["system_prompt"]["blob_ref"] != blob_id
+    if inline:
+        assert options["system_prompt"] == initial_options["system_prompt"]
+    else:
+        assert options["system_prompt"]["blob_ref"] != blob_id
     assert options[PROMPT_TEMPLATE_PARTS_KEY] == initial_options[PROMPT_TEMPLATE_PARTS_KEY]
     assert options["prompt_template"] == initial_options["prompt_template"]
     assert "approved_prompt_artifact_hash" not in options
@@ -419,11 +423,11 @@ def test_forked_session_waits_for_its_term_after_prompt_approval(tmp_path: Path)
     assert [(site.kind, site.user_term) for site in admission.sites] == [(InterpretationKind.VAGUE_TERM, "cool")]
 
 
-def test_forked_session_keeps_inline_reviews(tmp_path: Path) -> None:
-    client, service, blobs, parent, _, _ = _prompt_session(tmp_path, vague_term=True, inline=True)
+def test_forked_session_keeps_pending_inline_terms(tmp_path: Path) -> None:
+    client, service, blobs, parent, _, _ = _prompt_session(tmp_path, vague_term=True, inline=True, opt_out=False)
     _surface(service, blobs._engine, parent)
     original = state_from_record(_current(service, parent)).nodes[0].options
-    assert all(row["status"] == "resolved" for row in original[INTERPRETATION_REQUIREMENTS_KEY])
+    assert all(row["status"] == "pending" for row in original[INTERPRETATION_REQUIREMENTS_KEY])
     child = _fork(client, service, blobs._engine, parent)
     assert state_from_record(_current(service, child)).nodes[0].options == original
 

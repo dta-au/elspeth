@@ -326,7 +326,7 @@
       "Recorded, not proved"
     ],
     [
-      "Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, status.",
+      "Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, settled_by_opt_out, status.",
       "open",
       "Recorded, not proved"
     ],
@@ -441,7 +441,7 @@
       "Recorded, not proved"
     ],
     [
-      "Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, status.",
+      "Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, settled_by_opt_out, status.",
       "open",
       "Recorded, not proved"
     ],
@@ -631,7 +631,7 @@
       "Recorded, not proved"
     ],
     [
-      "Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, status.",
+      "Resolver-owned fields are not settable: accepted_artifact_hash, accepted_value, event_id, id, resolved_prompt_template_hash, settled_by_opt_out, status.",
       "open",
       "Recorded, not proved"
     ],

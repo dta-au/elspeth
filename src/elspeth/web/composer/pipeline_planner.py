@@ -974,7 +974,7 @@ def _planner_error(
 def _carries_hatch_passthrough_failure(exc: BaseException) -> bool:
     """Preserve the failure type through the escape-hatch fallback on every turn.
 
-    This covers integrity failures, stored data from an earlier release, lost
+    This covers integrity failures, inconsistent stored records, lost
     ownership, and committed admission refusals.
     """
     return isinstance(
@@ -2273,7 +2273,7 @@ PLANNER_TERMINAL_INSTRUCTION: Final[str] = (
     "applied_component echo: skip any step that calls one, and do not look for it. Author vague_term and "
     "registered pipeline_decision rows inside the proposal's node options; never author invented_source, "
     "llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. Acceptance "
-    "applies review preferences. Argument refusals carry error and error_code. Candidate and schema refusals carry validation.errors. "
+    "raises their cards. Argument refusals carry error and error_code. Candidate and schema refusals carry validation.errors. "
     "Each entry names its component and error_code and may carry explanation, suggested_fix, detail and "
     "plugin_contracts. Repair from those fields."
 )

@@ -90,6 +90,7 @@ class _MalformedLLMResponseError(ComposerServiceError):
         text_received: bool = False,
         credential_surface: CredentialScanSurface = "composer_provider_response",
         rerequest_reason: str | None = None,
+        rejected_reply_calls: int = 0,
     ) -> None:
         provider_metadata = _require_no_credential_material_in_completion_fields(
             content=None,
@@ -103,6 +104,7 @@ class _MalformedLLMResponseError(ComposerServiceError):
         # Set when asking the model again can repair the response. It never
         # repeats a submitted value, so the compose loop may show it to the model.
         self.rerequest_reason = rerequest_reason
+        self.rejected_reply_calls = rejected_reply_calls
 
 
 def advisor_provider_failure_types() -> tuple[type[Exception], ...]:
@@ -925,6 +927,7 @@ class ProviderGateway:
                 raise _MalformedLLMResponseError(
                     "Reply stage requires text or a terminal recovery control",
                     provider_metadata=completion.provider_metadata,
+                    rejected_reply_calls=len(completion.tool_batch.calls),
                 )
             if not offer.names and (completion.tool_batch.calls or not (completion.message.content or "").strip()):
                 raise _MalformedLLMResponseError(

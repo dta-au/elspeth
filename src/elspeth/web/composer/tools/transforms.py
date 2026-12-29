@@ -2811,7 +2811,7 @@ _CHANGE_SUBSTRING_DECLARATION = ToolDeclaration(
         effects=_substring_target_effects,
     ),
     kind=ToolKind.MUTATION,
-    description="Edit one LLM prompt. Inspect its hash and state ID first. Match old once (count overlapping starts) or use replace_all for one or more non-overlapping matches, left to right without rematching inserted text. Changes need review, possibly automatic or deferred. Resolved terms keep their definitions. Applied `target` names the text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Once applied, inspect in a later batch for the revision ID.",
+    description="Edit one LLM prompt. Inspect its hash and state ID first. Match old once (count overlapping starts) or use replace_all for one or more non-overlapping matches, left to right without rematching inserted text. Edits reopen prompt review on a fresh card. Resolved terms keep their definitions. Applied `target` names the text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Once applied, inspect in a later batch for the revision ID.",
     json_schema={
         "type": "object",
         "properties": {
@@ -2916,7 +2916,7 @@ _PATCH_NODE_OPTIONS_DECLARATION = ToolDeclaration(
     "To REPLACE the whole prompt, send new prompt_template text with prompt_template_parts: null "
     "and no interpretation_requirements key. Identical text keeps its parts. Changed text removes parts and all old vague-term reviews. "
     "After application, `superseded_review_ids` lists removed reviews. "
-    "Changed prompt context requires fresh review, possibly automatic or deferred. "
+    "Changed prompt context reopens prompt review on a fresh card. "
     "Do not use this for node routing fields such as on_success/on_error/input/routes; "
     "use upsert_edge or upsert_node (routing_only=true for a transform) for routing edits. "
     "Gate on_error is node-level and must use upsert_node.",

@@ -237,7 +237,7 @@ Detail on roles and account lifecycle is in
 
 ### 1.4 Session, composer and workflow audit
 
-In 0.8.22, Sessions epoch 86 records the current pipeline version on the session.
+In 0.8.22, Sessions epoch 87 records the current pipeline version on the session.
 The 0.8.21 sessions database (57 tables at schema epoch 85)
 holds the authoring record ([guarantees § 13.3](../release/guarantees.md#133-session-mutation-is-audited),
 [§ 14.2](../release/guarantees.md#142-composer-transcript-is-preserved))

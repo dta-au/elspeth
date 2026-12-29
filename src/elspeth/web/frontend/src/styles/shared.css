@@ -750,6 +750,7 @@
    to sit on top of the controls that authorise the run. */
 .confirm-dialog-actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--space-sm);
   padding-top: var(--space-lg);
@@ -757,6 +758,7 @@
 }
 
 .confirm-dialog-btn {
+  white-space: normal;
   min-width: 80px;
   min-height: var(--size-control);
 }

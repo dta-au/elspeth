@@ -80,18 +80,28 @@ async def test_what_is_sent_beside_the_text_opens_the_prompt_card(
     assert await _run_is_open(harness)
 
 
+@pytest.mark.parametrize(
+    ("before", "after", "display"),
+    [
+        ("low", "top", '"top"'),
+        (1, 1.0, "1.0"),
+        ({"low": 1, "top": 2}, {"top": 2, "low": 1}, '{"top": 2, "low": 1}'),
+    ],
+)
 @pytest.mark.asyncio
-async def test_other_lookup_data_under_the_same_name_opens_the_prompt_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    harness = await _harness(tmp_path, monkeypatch, "auto_commit", seed=_approved(**ONE_PROMPT, lookup={"rate": "low"}))
+async def test_other_lookup_data_under_the_same_name_opens_the_prompt_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: object, after: object, display: str
+) -> None:
+    harness = await _harness(tmp_path, monkeypatch, "auto_commit", seed=_approved(**ONE_PROMPT, lookup={"rate": before}))
     assert await _run_is_open(harness)
 
-    await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": {"lookup": {"rate": "top"}}}, "edit-1")
+    await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": {"lookup": {"rate": after}}}, "edit-1")
 
     [card] = await _prompt_cards(harness)
     assert not await _run_is_open(harness)
     shown = await _approve(harness, card)
     [lookup] = shown["authored_surface"]["prompt_request"]
-    assert lookup["line"] == 'Lookup data the prompt can use: "rate" = "top".'
+    assert lookup["line"] == f'Lookup data the prompt can use: "rate" = {display}.'
     assert lookup["line"] in card.llm_draft
     assert await _run_is_open(harness)
 

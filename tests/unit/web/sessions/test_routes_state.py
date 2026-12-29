@@ -1308,11 +1308,8 @@ transforms:
 
     @pytest.mark.asyncio
     async def test_repairing_an_earlier_release_revert_result_refuses_before_any_surfacing(self, tmp_path: Path) -> None:
-        # The replay repair reads the revert's stored result and writes review
-        # cards from it. A result an earlier release stored holds a decision
-        # review this release does not register: the repair refuses it as an
-        # earlier release's session before it computes any debt, takes any
-        # writer authority or writes any event.
+        # Refuse an unregistered decision in the stored revert result before
+        # computing debt, taking writer authority or writing any event.
         from elspeth.web.composer import interpretation_surfacing
         from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
         from elspeth.web.sessions.routes.composer import state as state_routes
@@ -2084,7 +2081,8 @@ sinks:
         assert await service.list_interpretation_events(session.id, status="pending") == []
 
     @pytest.mark.asyncio
-    async def test_post_state_yaml_surfaces_source_data_contract_review(self, tmp_path: Path) -> None:
+    @pytest.mark.parametrize("automatic", [False, True])
+    async def test_post_state_yaml_surfaces_source_data_contract_review(self, tmp_path: Path, automatic: bool) -> None:
         """A YAML-bound uploaded source uses the same source-site surfacer as
         Composer settlement, so its derived contract debt is visible and
         resolvable instead of blocking execution behind an empty card list."""
@@ -2095,6 +2093,8 @@ sinks:
         app, service = _make_app(tmp_path)
         client = TestClient(app)
         session = await service.create_session("alice", "Source contract import", "local")
+        if automatic:
+            assert client.post(f"/api/sessions/{session.id}/interpretations/opt_out").status_code == 200
         blob_id = uuid.uuid4()
         blob_path = tmp_path / "blobs" / str(session.id) / f"{blob_id}_input.csv"
         blob_path.parent.mkdir(parents=True)
@@ -2149,6 +2149,14 @@ sinks:
         assert reimported.status_code == 200, reimported.text
         record = await service.get_current_state(session.id)
         assert record is not None
+        if automatic:
+            assert record.composer_meta is not None
+            entries = record.composer_meta["implicit_decisions"]["entries"]
+            [guarantee] = [entry for entry in entries if entry["path"] == "source.schema.guaranteed_fields"]
+            assert guarantee["provenance"] == "server_stamped"
+            assert "without review" in guarantee["note"]
+            assert not isinstance(materialize_state_for_execution(_state_from_record(record)), InterpretationReviewPending)
+            return
         blocked = materialize_state_for_execution(_state_from_record(record))
         assert isinstance(blocked, InterpretationReviewPending)
         assert [(site.component_id, site.kind) for site in blocked.sites] == [("source", InterpretationKind.SOURCE_DATA_CONTRACT)]

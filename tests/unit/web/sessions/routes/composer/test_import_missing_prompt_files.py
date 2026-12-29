@@ -146,6 +146,31 @@ async def _import(env: _Env, session_id: uuid.UUID, yaml: str, **fields: Any) ->
     return env.import_yaml(session_id, {"yaml": yaml, "source_blob_ids": {"source": str(csv.id)}, "sink_path_bindings": SINKS, **fields})
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preview", [True, False])
+@pytest.mark.parametrize("field", ["prompt_template", "system_prompt", "queries.q01.template"])
+async def test_import_inline_prompt_limits(tmp_path: Path, preview: bool, field: str) -> None:
+    env = _Env(tmp_path)
+    session_id = await env.session()
+    document = _yaml(MAPPING_ONE_INLINE + COMMON, marker="")
+    target = {"prompt_template": "COMMON", "system_prompt": "You rate reviews.", "queries.q01.template": "ONE"}[field]
+    long_text = "x" * 1001 if field == "system_prompt" else " ".join(["word"] * 101)
+
+    async def submit(text: str) -> Any:
+        yaml = document.replace(target, text)
+        if preview:
+            return env.client.post(f"/api/sessions/{session_id}/state/yaml/missing-files", json={"yaml": yaml})
+        return await _import(env, session_id, yaml)
+
+    refused = await submit(long_text)
+    assert refused.status_code == 400
+    detail = refused.json()["detail"]
+    assert all(part in detail for part in (NODE, field, "100 words", "1000", "Shorten"))
+    assert await env.service.get_current_state(session_id) is None
+    accepted = await submit(" ".join(["word"] * 100))
+    assert accepted.status_code == 200, accepted.text
+
+
 async def _prompt_cards(env: _Env, session_id: uuid.UUID) -> list[Any]:
     return [event for event in await env.pending(session_id) if event.kind is InterpretationKind.LLM_PROMPT_TEMPLATE]
 

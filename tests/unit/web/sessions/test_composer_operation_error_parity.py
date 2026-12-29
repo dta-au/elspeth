@@ -102,8 +102,7 @@ async def test_projector_matches_real_registered_handler(parity_app, exc) -> Non
 
 @pytest.mark.asyncio
 async def test_earlier_release_review_answers_the_earlier_release_conversation_409(parity_app) -> None:
-    # The same code and message the messages route answers for a conversation
-    # an earlier release recorded, plus the request id every envelope carries.
+    # The same code and message as the messages route, plus the request ID.
     request = Request(
         {
             "type": "http",
@@ -120,8 +119,8 @@ async def test_earlier_release_review_answers_the_earlier_release_conversation_4
     assert response.status_code == 409
     assert json.loads(response.body) == {
         "detail": {
-            "code": "session_conversation_earlier_release",
-            "message": "This session was recorded by an earlier release. Start a new session to continue in this release.",
+            "code": "session_conversation_inconsistent",
+            "message": "This session contains inconsistent records. Start a new session to continue.",
             "request_id": "parity-request",
         }
     }
@@ -145,7 +144,7 @@ async def test_existing_earlier_release_errors_keep_their_public_409(
         from tests.unit.web.sessions.test_messages_route_tool_outcomes import _get, _seed_compose_turn_with_outcomes
 
         test_client.app.add_exception_handler(HTTPException, parity_app.exception_handlers[HTTPException])
-        # A previous release recorded this refusal as a successful dispatch.
+        # The stored dispatch status contradicts its result.
         result = {"success": False}
         invocation = finish_success(
             begin_dispatch("call_read", "list_transforms", {}, version_before=2, actor="compose_loop"),
@@ -172,7 +171,7 @@ async def test_existing_earlier_release_errors_keep_their_public_409(
         from tests.integration.web.composer.test_freeform_planner_failure_translation import _build_app
 
         async def unexpected_completion(**_kwargs):
-            pytest.fail("An earlier-release decision review must be refused before provider dispatch")
+            pytest.fail("An unregistered decision must be refused before provider dispatch")
 
         client, engine, sessions = _build_app(tmp_path, monkeypatch, unexpected_completion)
         async with AsyncClient(transport=ASGITransport(app=client.app), base_url="http://test") as compose_client:
@@ -205,8 +204,8 @@ async def test_existing_earlier_release_errors_keep_their_public_409(
     assert status == 409
     assert body == {
         "detail": {
-            "code": "session_conversation_earlier_release",
-            "message": "This session was recorded by an earlier release. Start a new session to continue in this release.",
+            "code": "session_conversation_inconsistent",
+            "message": "This session contains inconsistent records. Start a new session to continue.",
             "request_id": request_id,
         }
     }

@@ -11,14 +11,31 @@ from elspeth.web.execution._validation_materialization import llm_prompt_file_sc
 INLINE_PROMPT_MAX_WORDS = 100
 INLINE_PROMPT_MAX_CHARACTERS = 1_000
 
-_JINJA_TAG = re.compile(r"\{\{.*?\}\}|\{%.*?%\}|\{#.*?#\}", re.DOTALL)
+_JINJA_OPEN = re.compile(r"\{[{%#]")
+_CLOSERS = {"{{": "}}", "{%": "%}", "{#": "#}"}
 _AUTHORED_TOKEN = re.compile(r"[^\W_]", re.UNICODE)
 _WHITESPACE = re.compile(r"\s+")
 
 
 def inline_prompt_counts(value: str) -> tuple[int, int]:
     """Count prose after removing Jinja tags and collapsing whitespace."""
-    prose = _WHITESPACE.sub(" ", _JINJA_TAG.sub("", value)).strip()
+    # Match the first complete tag, including when openers overlap. Once
+    # a closer is absent, never search the same suffix for it again.
+    missing: set[str] = set()
+    parts: list[str] = []
+    start = cursor = 0
+    while match := _JINJA_OPEN.search(value, cursor):
+        closer = _CLOSERS[match.group()]
+        if closer not in missing:
+            end = value.find(closer, match.end())
+            if end != -1:
+                parts.append(value[start : match.start()])
+                start = cursor = end + len(closer)
+                continue
+            missing.add(closer)
+        cursor = match.start() + 1
+    parts.append(value[start:])
+    prose = _WHITESPACE.sub(" ", "".join(parts)).strip()
     return sum(bool(_AUTHORED_TOKEN.search(token)) for token in prose.split()), len(prose)
 
 
@@ -52,9 +69,9 @@ def _prompt_values(node: NodeSpec) -> dict[str, str]:
     return values
 
 
-def new_long_inline_prompt(prior: CompositionState, proposed: CompositionState) -> tuple[str, str, int, int] | None:
+def new_long_inline_prompt(prior: CompositionState | None, proposed: CompositionState) -> tuple[str, str, int, int] | None:
     """Find the first changed covered prompt whose compiled value exceeds either cap."""
-    previous = {node.id: node for node in prior.nodes}
+    previous = {node.id: node for node in prior.nodes} if prior is not None else {}
     for node in proposed.nodes:
         old_node = previous.get(node.id)
         old_values = _prompt_values(old_node) if old_node is not None else {}

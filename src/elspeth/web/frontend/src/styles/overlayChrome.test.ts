@@ -53,6 +53,11 @@ function rulesFor(selector: string): Rule[] {
   return rules.filter((rule) => rule.selectors.includes(selector));
 }
 
+it("wraps long confirmation actions and lets each label fit a narrow dialog", () => {
+  expect(rulesFor(".confirm-dialog-actions").map((rule) => rule.declarations).join(" ")).toMatch(/flex-wrap:\s*wrap;/);
+  expect(rulesFor(".confirm-dialog-btn").map((rule) => rule.declarations).join(" ")).toMatch(/white-space:\s*normal;/);
+});
+
 /**
  * The LAST value declared for `property` by a rule listing `selector`
  * verbatim, in barrel order — the declaration that reaches the element among

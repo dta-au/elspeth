@@ -1634,7 +1634,7 @@ def _structured_prompt_template_refusal(
         return (
             f"Node '{node_id}' has a structured prompt with interpretation slots, and this path cannot put a file on it. "
             f"To replace the whole prompt with a file, call wire_blob_inline_ref on node:{node_id}.options.prompt_template: "
-            "it removes the structured parts and the old prompt's term reviews, and the file needs approval. "
+            "it removes the structured parts and the old prompt's term reviews, and the file gets its own approval card. "
             "To keep the structured prompt, edit its text parts in place with change_substring or patch_node_options on "
             "prompt_template_parts, preserving interpretation_ref entries."
         )
@@ -1666,7 +1666,7 @@ def _structured_prompt_template_refusal(
             "alone, or send the node whole and unedited if get_pipeline_state(component='set_pipeline_arguments') returns "
             "it. To keep the term, edit the text in prompt_template_parts and preserve its interpretation_ref entries. "
             "Only to REPLACE the whole prompt with new text, send prompt_template together with "
-            "prompt_template_parts: null; the old prompt's term reviews are removed and the new text needs review."
+            "prompt_template_parts: null; the old prompt's term reviews are removed and the new text gets a review card."
         )
     return None
 
@@ -1884,9 +1884,9 @@ _WIRE_BLOB_INLINE_REF_DECLARATION = ToolDeclaration(
         "Composer pins sha256 from blob metadata; callers must not pass content bytes. "
         "Only inline-text MIME is accepted; upload or create a plain-text .txt or .md file for a prompt. "
         f"Each prompt file must fit {BLOB_INLINE_PER_REF_BYTE_CAP} bytes. Templates must also fit {MAX_JINJA_TEMPLATE_BYTES} bytes. "
-        "User and agent UTF-8 prompt files need full-content llm_prompt_template approval after binding or changes. Cards can be delayed or unavailable. "
+        "User and agent UTF-8 prompt files get a full-content llm_prompt_template approval card after binding or changes. "
         "Only prompt_template, system_prompt, and individual query templates accept prompt files, never model or whole queries. "
-        "Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and the file needs approval. "
+        "Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own approval card. "
         "Wiring a file onto system_prompt or one query template replaces only that text and removes no term review. "
         "A query template is refused (vague_term_query_override) if the wire would strand pending node-level term reviews. "
         "The refusal names the repairs. "

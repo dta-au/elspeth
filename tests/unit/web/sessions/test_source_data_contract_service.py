@@ -260,6 +260,7 @@ def test_resolution_replaces_the_contract_row_and_keeps_its_identity_and_neighbo
 
     sources, _nodes, _prompt_hash = _resolve_source_data_contract(
         record,
+        settled_by_opt_out=False,
         event_id="review-one",
         affected_node_id="source",
         user_term=SOURCE_DATA_CONTRACT_USER_TERM,
@@ -277,6 +278,7 @@ def test_resolution_replaces_the_contract_row_and_keeps_its_identity_and_neighbo
         "accepted_value": draft,
         "accepted_artifact_hash": source_data_contract_artifact_hash(["colour"]),
         "resolved_prompt_template_hash": None,
+        "settled_by_opt_out": False,
         "display_title": "Title of chosen-id",
     }
     assert json.dumps(sources["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY]) == json.dumps([before, resolved, after])

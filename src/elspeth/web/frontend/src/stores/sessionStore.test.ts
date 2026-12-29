@@ -187,6 +187,7 @@ function makeCompositionProposal(
     summary: "Replace the current pipeline.",
     rationale: "The user asked for a new pipeline.",
     affects: ["source", "transforms", "outputs"],
+    declared_order: { sources: ["source"], branches: {} },
     arguments_redacted_json: { source: { plugin: "csv" } },
     base_state_id: "10000000-0000-4000-8000-000000000001",
     committed_state_id: null,
@@ -3766,13 +3767,13 @@ describe("sessionStore", () => {
       forked_from_session_id: parentId,
     };
 
-    it("surfaces an earlier-release child refusal without activating the fork", async () => {
+    it("surfaces an inconsistent child refusal without activating the fork", async () => {
       const apiClient = await import("@/api/client");
-      const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+      const message = "This session contains inconsistent records. Start a new session to continue.";
       vi.mocked(apiClient.forkFromMessage).mockResolvedValueOnce({ session_id: childId });
       vi.mocked(apiClient.fetchSessions).mockResolvedValueOnce([child]);
       vi.mocked(apiClient.fetchMessages).mockImplementationOnce(() => apiClient.parseResponse(new Response(
-        JSON.stringify({ detail: { code: "session_conversation_earlier_release", message } }),
+        JSON.stringify({ detail: { code: "session_conversation_inconsistent", message } }),
         { status: 409 },
       )));
       vi.mocked(apiClient.fetchCompositionState).mockResolvedValueOnce(null);
@@ -3789,7 +3790,7 @@ describe("sessionStore", () => {
       await useSessionStore.getState().forkFromMessage("message-1", "edited");
 
       const state = useSessionStore.getState();
-      expect(state.earlierReleaseConversation).toBe(message);
+      expect(state.inconsistentConversation).toBe(message);
       expect(state.error).toBeNull();
       expect(state.activeSessionId).toBe(parentId);
       expect(state.compositionStateLoaded).toBe(true);

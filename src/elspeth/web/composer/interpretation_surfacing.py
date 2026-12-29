@@ -393,11 +393,7 @@ def _backend_surface_args_for_site(
         model = options["model"] if "model" in options else None
         if type(model) is not str or not model:
             return None
-        # The site arises from `model` alone, but the writer
-        # (_find_llm_transform_node) also requires the step's prompts. Ask the
-        # writer's own condition; without them the site stays fail-closed at
-        # the run-time gate.
-        if llm_prompt_review_refusal(options) is not None:
+        if llm_prompt_review_refusal(options, model_choice=True) is not None:
             return None
         draft = _matching_requirement_draft(options, kind=site.kind, user_term=site.user_term)
         if draft is None or draft != model:
@@ -444,7 +440,7 @@ def _site_waits_for_prompt(state: CompositionState, site: InterpretationReviewSi
     what is missing (``llm_user_prompt_missing``). The card follows with the
     version that holds the last missing prompt.
     """
-    if site.kind not in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
+    if site.kind is not InterpretationKind.LLM_PROMPT_TEMPLATE:
         return False
     return any(
         node.id == site.component_id and node.node_type == "transform" and node.plugin == "llm" and llm_prompt_missing(node)
@@ -960,7 +956,7 @@ class InterpretationSurfacing:
         out. The accepted state may carry such a site from before the
         proposal, and refusing here would make every later accept fail on it.
         A decision review whose term this release does not register is not
-        such a site: it refuses the session as recorded by an earlier release.
+        such a site. Its presence invalidates the session.
         """
         refuse_unregistered_stored_decision_reviews(state)
         return prepare_pending_interpretation_event_drafts_for_state(
@@ -1046,9 +1042,7 @@ class InterpretationSurfacing:
         status — untouched, so re-running it over a partially reviewed state
         neither duplicates live cards nor resurrects resolved ones.
 
-        The state is persisted, so a decision review in it whose term this
-        release does not register refuses the session as recorded by an
-        earlier release instead of being skipped as unsurfaceable.
+        An unregistered decision term in stored state invalidates the session.
         """
 
         if session_id is None or current_state_id is None:

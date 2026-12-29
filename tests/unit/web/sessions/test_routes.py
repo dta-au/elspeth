@@ -1847,9 +1847,7 @@ async def test_accepting_a_stored_proposal_with_an_earlier_release_review_answer
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The stored proposal carries the review row an earlier release wrote,
-    # whose decision term this release does not register. Accepting it is
-    # refused as an earlier release's session; the proposal stays pending.
+    # An unregistered decision makes acceptance fail. The proposal stays pending.
     from dataclasses import replace
 
     from elspeth.web.composer.pipeline_proposal import AbsentBase, PipelineProposal
@@ -1896,9 +1894,7 @@ async def test_accepting_a_pipeline_proposal_refuses_a_damaged_head(
     monkeypatch: pytest.MonkeyPatch,
     damage: str,
 ) -> None:
-    # The proposal itself is clean; the head it is bound to is the state an
-    # earlier release wrote. Replacing that head is refused as an earlier
-    # release's session, and the head and proposal stay as they were.
+    # The proposal is clean but its base is damaged. Both must remain unchanged.
     from dataclasses import replace
 
     from sqlalchemy import null, select, update
@@ -2014,7 +2010,7 @@ async def test_replaying_a_canonical_pipeline_proposal_with_null_metadata(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("damage", ["earlier_release", "null_metadata"])
 async def test_accepting_a_tool_proposal_on_a_damaged_head(tmp_path: Path, damage: str) -> None:
-    """Distinguish corruption from an earlier release before replaying a tool."""
+    """Distinguish an unknown decision term from malformed storage before replay."""
     from sqlalchemy import null, select, update
 
     from elspeth.web.sessions.models import composition_states_table, proposal_events_table, session_operation_receipts_table
@@ -6485,8 +6481,8 @@ class TestMessageRoutes:
             assert response.status_code == 409, response.text
             assert response.json() == {
                 "detail": {
-                    "code": "session_conversation_earlier_release",
-                    "message": "This session was recorded by an earlier release. Start a new session to continue in this release.",
+                    "code": "session_conversation_inconsistent",
+                    "message": "This session contains inconsistent records. Start a new session to continue.",
                 }
             }
         else:

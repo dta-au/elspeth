@@ -182,7 +182,7 @@ component; `row_union` requires an explicit `on_success` connection.
   requirement on that gate node. Where your palette carries
   `request_interpretation_review`, also call it with
   `kind="pipeline_decision"`; where it does not, the staged requirement rides
-  in that gate node's own options. Review may be automatic or deferred. A gate is not an `llm` node, so
+  in that gate node's own options. Acceptance raises its card. A gate is not an `llm` node, so
   every other review kind (including `vague_term`) is dropped there and never
   surfaces.
 - [capability-node:aggregation] An `aggregation` applies a batch-aware plugin

@@ -36,6 +36,7 @@ function graph(scoreFile = "file-a"): CompositionState {
       { id: "other", node_type: "transform", plugin: "llm", input: "rows", on_success: "out", on_error: null, options: { prompt_template: marker("file-c") } },
     ],
     metadata: { name: "drafts", description: "" }, is_valid: true, validation_errors: null, validation_warnings: null,
+    declared_order: { sources: [], branches: {} },
     validation_suggestions: null, derived_from_state_id: null, created_at: "2026-01-01T00:00:00Z", composer_meta: null, plugin_policy_findings: [],
   } as unknown as CompositionState;
 }

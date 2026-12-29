@@ -64,6 +64,7 @@ from elspeth.web.async_workers import (
 from elspeth.web.composer.advisor_audit import ADVISOR_GRAPH_REVIEW_AUDIT_KIND, AdvisorGraphReviewFact
 from elspeth.web.composer.authority_hashing import composer_authority_hash
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent, GraphRecoveryPark
+from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
 from elspeth.web.composer.no_tool_policy import visible_message_segments
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
@@ -4614,9 +4615,10 @@ class SessionServiceImpl:
                 if produced_row is None or produced_row.provenance != "interpretation_resolve":
                     raise AuditIntegrityError("pipeline replay bound derived state missing or misattributed")
                 produced = self._row_to_state_record(produced_row)
-                if composition_content_hash(state_from_committed_record(produced)) != member.produced_state_content_hash:
+                produced_graph = state_from_committed_record(produced)
+                if composition_content_hash(produced_graph) != member.produced_state_content_hash:
                     raise AuditIntegrityError("pipeline replay derived content mismatch")
-                verify_opt_out_transformation(member, previous=previous, produced=produced)
+                verify_opt_out_transformation(member, previous=previous, produced=produced, produced_graph=produced_graph)
                 previous = produced
         if (
             str(previous.id) != accepted.final_state_id
@@ -5811,7 +5813,7 @@ class SessionServiceImpl:
                 if live_state_row is None:
                     raise AuditIntegrityError(f"resolve_interpretation_event: session {sid!r} has no composition state to patch")
                 state_record = self._effective_state_record_on_connection(conn, live_state_row)
-                # Refuse earlier-release reviews before patching the stored head.
+                # Refuse unregistered reviews before patching the stored head.
                 refuse_unregistered_stored_decision_record(state_record)
                 surfacing_state_record: CompositionStateRecord | None = None
                 if event_row.composition_state_id is not None:
@@ -5965,6 +5967,7 @@ class SessionServiceImpl:
                 elif kind is InterpretationKind.SOURCE_DATA_CONTRACT:
                     final_sources, final_nodes, approved_prompt_artifact_hash = _resolve_source_data_contract(
                         state_record,
+                        settled_by_opt_out=False,
                         event_id=eid,
                         affected_node_id=event_row.affected_node_id,
                         user_term=event_row.user_term,
@@ -6013,16 +6016,17 @@ class SessionServiceImpl:
                     is_valid=False,
                     validation_errors=None,
                 )
+                patched_graph = state_from_record(patched_state_record)
                 if inline_blob_snapshot is None:
                     patched_validation = self._validate_patched_composition_state(
-                        state_from_record(patched_state_record),
+                        patched_graph,
                         validation_inputs=validation_inputs,
                         session_id=sid,
                         user_id=principal_user_id,
                     )
                 else:
                     patched_validation = self._validate_patched_composition_state(
-                        state_from_record(patched_state_record),
+                        patched_graph,
                         validation_inputs=validation_inputs,
                         session_id=sid,
                         user_id=principal_user_id,
@@ -6111,7 +6115,9 @@ class SessionServiceImpl:
                             metadata_=final_metadata,
                             is_valid=patched_validation.is_valid,
                             validation_errors=patched_validation_errors,
-                            composer_meta=state_record.composer_meta,
+                            composer_meta=merge_implicit_decisions_meta(state_record.composer_meta, patched_graph)
+                            if kind is InterpretationKind.SOURCE_DATA_CONTRACT
+                            else state_record.composer_meta,
                         ),
                         derived_from_state_id=str(state_record.id),
                     ),
@@ -7422,7 +7428,7 @@ class SessionServiceImpl:
                 interpretation_events_table.c.kind == InterpretationKind.PIPELINE_DECISION.value,
             )
         ).all()
-        # Validate the whole set before classifying earlier-release terms.
+        # Validate the whole set before classifying unregistered terms.
         if any(type(event.user_term) is not str for event in events):
             raise AuditIntegrityError("Saved pending decision event has no text user term")
         return tuple(StoredDecisionReviewRef(component_id=event.affected_node_id, user_term=event.user_term) for event in events)

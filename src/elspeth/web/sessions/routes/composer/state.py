@@ -32,6 +32,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginKind
 from elspeth.web.compartments import CompositionIngressRecord, compartment_ingress_record, compartment_marking_header
 from elspeth.web.composer.graph_recovery import checkpoint_identity_problems, qualify_editable_checkpoint
+from elspeth.web.composer.inline_prompt_limit import INLINE_PROMPT_MAX_CHARACTERS, INLINE_PROMPT_MAX_WORDS, new_long_inline_prompt
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.state import (
     CompositionRestoreError,
@@ -1877,6 +1878,17 @@ def require_draft_that_can_be_opened(
         problems = []
     else:
         if qualify_editable_checkpoint(stored).eligible:
+            excess = new_long_inline_prompt(None, stored)
+            if excess is not None:
+                node_id, field, words, characters = excess
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Step {node_id}, {field} has {words} words and {characters} prose characters. "
+                        f"Shorten the inline prompt to at most {INLINE_PROMPT_MAX_WORDS} words and "
+                        f"{INLINE_PROMPT_MAX_CHARACTERS} prose characters. {remedy}"
+                    ),
+                )
             return stored
         problems = [f"{sentence.removesuffix('.')}." for _, sentence in checkpoint_identity_problems(stored)]
         queues = [node.id for node in stored.nodes if node.node_type == "queue"]

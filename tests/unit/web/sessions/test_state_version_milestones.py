@@ -174,7 +174,9 @@ async def test_revert_carries_saved_verdict_without_revalidation(tmp_path: Path,
 def test_revert_receipt_hash_stays_in_original_response_domain() -> None:
     response = _state_response(fixed_receipt_record())
     digest = operation_receipt_response_hash(response)
-    assert digest == "c57873f3d21902ede6f7076a0c84ef63fe76ea9835203d2927fc21251bd0429b"
+    assert response.declared_order.sources == []
+    assert response.declared_order.branches == {}
+    assert digest == "65e023c13b13485def98cf52b88961e407c9fb6e800191a6480b895bd37f3d5a"
     widened = create_model("WidenedReceiptControl", __base__=CompositionStateResponse, is_milestone=(bool, True))
     assert operation_receipt_response_hash(widened(**response.model_dump())) != digest
     assert "is_milestone" not in response.model_dump()

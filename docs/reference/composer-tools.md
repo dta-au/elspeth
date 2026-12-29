@@ -540,7 +540,7 @@ Apply a shallow merge-patch to a node's options.
 
 **Replacing an LLM prompt with new text.** A patch that carries changed `prompt_template` text together with `prompt_template_parts: null` replaces the node's whole prompt. A structured prompt's `prompt_template_parts` and every vague-term review of the old text (pending or accepted) are removed, the applied result lists them in `superseded_review_ids`, and the new text gets its own pending `llm_prompt_template` review card. Old approvals do not apply. Other reviews on the node (model choice, pipeline decisions) are kept. Leave `interpretation_requirements` out of the patch; sent as `null` it is refused. Text exactly equal to the node's existing prompt (the stored text, or the text `get_pipeline_state` returns for it; the same characters, whitespace and line endings included) preserves the prompt's structure when `prompt_template_parts` is absent or null and in all three tools; the applied result lists these nodes in `prompt_unchanged_node_ids`, and never also in `superseded_review_ids`. `upsert_node` and `set_pipeline` accept the explicit pair in a node's `options`, and refuse a changed `prompt_template` on a structured prompt without `prompt_template_parts: null` (`prompt_template_parts_required`), because a whole node re-sent with stale text must not flatten a reviewed prompt. A file marker is never accepted this way: bind a file with `wire_blob_inline_ref`.
 
-**Not yet met in 0.8.22:** in a session that opted out of reviews, an inline prompt is approved without a card. Other validation errors can delay the card.
+**Not yet met in 0.8.22:** in a session that opted out of reviews, an inline prompt is approved without a card.
 
 ---
 
@@ -625,7 +625,7 @@ Change exact text in one inline prompt of an LLM node.
 
 **Once applied:** `target`, `changed`, `replacement_count`, `length_chars`, `size_bytes` and `sha256`. The prompt review reopens after a change.
 
-**Not yet met in 0.8.22:** in a session that opted out of reviews, an inline prompt is approved without a card. Other validation errors can delay the card.
+**Not yet met in 0.8.22:** in a session that opted out of reviews, an inline prompt is approved without a card.
 
 **When to use:** For partial edits. Inspect first, edit in another batch and inspect after application for the revision ID.
 
@@ -744,13 +744,11 @@ Wire a ready blob into a plugin option as audited inline content.
 
 Binary MIME, `model`, whole `queries` and malformed markers are refused. `wire_blob_inline_ref` onto `prompt_template` replaces the whole prompt, including a structured one: its `prompt_template_parts` and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card, which supersedes them. Onto `system_prompt` or one query template it replaces only that text and removes no term review. A query template is refused with `vague_term_query_override` while the node-level prompt has a pending term review; approve that review first, then wire again. Bind the file to `prompt_template` instead only if it is meant to be the prompt for every query: that replaces the whole node-level prompt and retires its term reviews. To keep a structured prompt, edit its text parts in place with `change_substring` or `patch_node_options`, preserving `interpretation_ref` entries; the prompt review card reopens, and a term whose row is still `resolved` kept its definition. To replace it with new text rather than a file, see `patch_node_options`. A file marker written straight onto a structured prompt by `patch_node_options`, `upsert_node`, `set_pipeline` or imported YAML is refused (`prompt_template_parts_required`) and the refusal points at `wire_blob_inline_ref`. `change_substring` accepts only inline prompt options (`node_option`) and structured prompt text parts (`prompt_part`), not files.
 
-**Not yet met in 0.8.22:** one card can cover several files. A card can be delayed or unavailable, even when approval is required.
+**Not yet met in 0.8.22:** one card can cover several files.
 
 YAML import (`POST /api/sessions/{id}/state/yaml`) imports nothing when a prompt file's review card cannot be prepared. `malformed_inline_blob_content` (400, the validation code, here raised before anything is saved) names the option fields whose `blob_ref` mapping is not a complete file marker: at most five field paths, each shown whole with characters outside letters, digits and `_ . : -` shown as `?`, then the exact count of the rest (import again after fixing those to see the next); values are never echoed. `import_prompt_file_unverified` (409) means a referenced prompt file is missing, not ready, or differs from the `sha256` in the YAML; it names the file-backed prompt fields of the first step that could not be verified: remove the reference and import again, then attach the file in the session, or bind it by id in `inline_blob_bindings`.
 
 `import_prompt_files_missing` (400) means that the export's comment lines say a step lost prompt files and a query of it would now use the step's common `prompt_template`: bind the query's file in `inline_blob_bindings`, or list the query in `common_prompt_queries`. Without a common prompt the import saves a draft, and `llm_user_prompt_missing` names each query that needs a prompt; the step's review card appears when the last one has it.
-
-**Not yet met in 0.8.22:** other validation errors can delay the prompt review card even after the last prompt is supplied.
 
 A source bound by `source_blob_ids` stores `path` and `blob_ref` without `mode`; that is a source binding, not a file marker.
 
@@ -944,8 +942,6 @@ Submit one assumption for review before it becomes part of the pipeline. Chat on
 
 **When to use:** When the user's review is what still stands in the way. Prompt template reviews appear by themselves and are never requested here.
 
-**Not yet met in 0.8.22:** the server can defer the card while other validation errors remain.
-
 **Decisions and kinds of step.** `gate_condition_authored` belongs on a gate, `web_scrape_http_identity` on a `web_scrape` step and `prompt_injection_shield_recommendation` on an LLM step. A write that puts the entry on another kind of step is refused (`review_reconciliation_failed`), also when `upsert_node` or `set_pipeline` makes another kind of step out of the one that carries it. Send the step again without the entry. An entry that already stands on another kind of step does not stop other changes; the pipeline runs once it is removed.
 
 ---
@@ -1011,8 +1007,6 @@ Return one complete pipeline proposal for validation by the server. Offered to t
 **Not yet met in 0.8.22:** the graph waits for acceptance, but files and evidence can persist after rejection or replacement.
 
 The rows you staged ride inside the proposal and their cards are raised when the user accepts the proposal.
-
-**Not yet met in 0.8.22:** even with reviews enabled, a card can be delayed or absent after acceptance.
 
 Check `validation.errors` for candidate or schema issues, `error_code` with `error` for arguments or `message` for mixed calls. Resubmit in full.
 

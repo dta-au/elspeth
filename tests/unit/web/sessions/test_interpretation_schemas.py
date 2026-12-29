@@ -39,6 +39,7 @@ from elspeth.contracts.composer_interpretation import (
 )
 from elspeth.web.sessions.schemas import (
     CompositionStateResponse,
+    DeclaredOrder,
     InterpretationEventResponse,
     InterpretationOptOutResponse,
     InterpretationResolveRequest,
@@ -400,6 +401,7 @@ class TestInterpretationResolveResponse:
     def test_constructs_and_is_strict(self) -> None:
         event = InterpretationEventResponse(**_valid_event_kwargs())  # type: ignore[arg-type]
         state = CompositionStateResponse(
+            declared_order=DeclaredOrder(sources=[], branches={}),
             id=str(uuid4()),
             session_id=str(event.session_id),
             version=2,
@@ -413,6 +415,7 @@ class TestInterpretationResolveResponse:
     def test_rejects_extra_field(self) -> None:
         event = InterpretationEventResponse(**_valid_event_kwargs())  # type: ignore[arg-type]
         state = CompositionStateResponse(
+            declared_order=DeclaredOrder(sources=[], branches={}),
             id=str(uuid4()),
             session_id=str(event.session_id),
             version=2,

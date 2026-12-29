@@ -191,6 +191,7 @@ _RESOLVER_OWNED_INTERPRETATION_REQUIREMENT_FIELDS: Final[frozenset[str]] = froze
         "accepted_value",
         "accepted_artifact_hash",
         "resolved_prompt_template_hash",
+        "settled_by_opt_out",
     }
 )
 _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELD_ORDER: Final[tuple[str, ...]] = (
@@ -3362,7 +3363,7 @@ def _canonical_interpretation_requirement_error(
     for requirement in requirements_value:
         if not isinstance(requirement, Mapping):
             return error
-        if set(requirement) - {"display_title"} != _CANONICAL_INTERPRETATION_REQUIREMENT_FIELDS:
+        if set(requirement) - {"display_title", "settled_by_opt_out"} != _CANONICAL_INTERPRETATION_REQUIREMENT_FIELDS:
             return error
         if type(requirement["id"]) is not str or not requirement["id"].strip():
             return error

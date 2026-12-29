@@ -1,7 +1,7 @@
 """Closed inventory of every reader that loads a stored composition head or a stored review event.
 
-A stored decision review whose term this release does not register refuses
-the session as recorded by an earlier release. That rule only holds if every
+A stored decision review with an unregistered term makes the session
+inconsistent. That rule only holds if every
 reader of stored data meets it, so this gate enumerates, by AST, every site in
 ``src/elspeth`` that loads a stored head or reads stored review events, and
 requires each to carry a pinned disposition that the gate then proves:
@@ -328,8 +328,9 @@ def _reviewed_modules(src: Path) -> Iterator[tuple[str, ast.Module]]:
     expected = {
         "web/sessions/converters.py": 4,  # definition, committed adapter, copy check, import preview
         "web/composer/turn_effects.py": 2,  # import and guarded comparison
-        "web/sessions/pending_interpretation.py": 2,  # import and unsaved candidate
-        "web/sessions/service.py": 5,  # import, two fresh rows, two patch paths
+        "web/coordination/repository.py": 2,  # import and verification of the proposed source settlement
+        "web/sessions/pending_interpretation.py": 3,  # import, unsaved candidate and source settlement report
+        "web/sessions/service.py": 4,  # import, two fresh rows and the shared patch candidate
     }
     for parsed in iter_gate_sources(src):
         module = parsed.path.relative_to(src).as_posix()
@@ -515,7 +516,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         ReadOnlyRender("reads an active run's blob references to decide whether a blob may be deleted; writes nothing from them"),
     ),
     "web/coordination/repository.py:_RepositoryInterpretationMutations._create_pending": (
-        frozenset({_EVENT_TARGET}),
+        frozenset({_EVENT_TARGET, "state_from_record"}),
         Refuses(),
     ),
     "web/coordination/repository.py:_RepositoryInterpretationMutations.record_auto_interpreted_no_surfaces_event": (
@@ -532,7 +533,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
     ),
     "web/execution/service.py:ExecutionServiceImpl._approval_inputs_from_frozen": (
         frozenset({"state_from_committed_record", "get_state_in_session"}),
-        Behind((_RUN_START,), "reads the run's frozen state after the run start has refused an earlier release's head"),
+        Behind((_RUN_START,), "reads the run's frozen state after the run start has checked the head"),
     ),
     "web/execution/service.py:ExecutionServiceImpl.compile_approval_binding": (
         frozenset({"get_state", "state_from_committed_record"}),
@@ -603,7 +604,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         Behind((_TURN,), _IN_TURN),
     ),
     "web/sessions/pending_interpretation.py:_SessionPendingInterpretationPlanner.plan": (
-        frozenset({"state_from_committed_record"}),
+        frozenset({"state_from_committed_record", "state_from_record"}),
         Behind((_EVENT_WRITER,), "plans inside the event writer's transaction, which the dead-site sweep refuses before commit"),
     ),
     "web/sessions/pending_interpretation.py:_SessionPendingInterpretationValidator.__call__": (
@@ -1415,7 +1416,7 @@ class _ChangeRouteRefusal(ast.NodeTransformer):
         return node
 
     def visit_ExceptHandler(self, node: ast.ExceptHandler) -> ast.ExceptHandler:
-        # Leave the earlier-release arm intact when removing the live check.
+        # Leave the inconsistent-record handler intact when removing the live check.
         if self.target != _PENDING_EVENT_REFUSAL:
             self.generic_visit(node)
         return node

@@ -210,6 +210,7 @@ from elspeth.web.sessions.schemas import (
     CreateSessionRequest,
     DecisionFactResponse,
     DecisionMatterResponse,
+    DeclaredOrder,
     ForkSessionRequest,
     ForkSessionResponse,
     InterpretationEventResponse,
@@ -452,7 +453,7 @@ class _ToolCallOutcomeKind(StrEnum):
 
 
 class EarlierReleaseConversationError(EarlierReleaseStoredDataError):
-    """This conversation contains a tool receipt from an earlier release."""
+    """The tool receipt contradicts the recorded result."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1070,12 +1071,14 @@ def _state_response(
     if type(metadata) is dict and "owed_decisions" in metadata:
         del metadata["owed_decisions"]
 
+    nodes = deep_thaw(state.nodes)
     return CompositionStateResponse(
         id=str(state.id),
         session_id=str(state.session_id),
         version=state.version,
         sources=sources_data,
-        nodes=deep_thaw(state.nodes),
+        declared_order=DeclaredOrder.from_graph(sources_data, nodes),
+        nodes=nodes,
         edges=deep_thaw(state.edges),
         outputs=deep_thaw(state.outputs),
         metadata=metadata,
