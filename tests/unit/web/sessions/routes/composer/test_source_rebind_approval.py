@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -60,21 +60,51 @@ async def _source_options(harness: _Harness) -> dict[str, Any]:
     return dict(deep_thaw(source.options))
 
 
-async def _rebind_turn(harness: _Harness, blob_id: UUID, options: Mapping[str, Any] | None = None) -> dict[str, Any]:
+async def _rebind_turn(
+    harness: _Harness, blob_id: UUID, options: Mapping[str, Any] | None = None, *, plugin: str | None = None
+) -> dict[str, Any]:
     """One turn that rebinds the source. Returns what the tool answered."""
     head = await harness.service.get_current_state(harness.session_id)
     ((name, source),) = state_from_record(head).sources.items()
     arguments = {"blob_id": str(blob_id), "source_name": name, "on_success": source.on_success, "on_validation_failure": "discard"}
+    if plugin is not None:
+        arguments["plugin"] = plugin
     if options is not None:
         arguments["options"] = dict(options)
     seen: dict[str, Any] = {}
 
     def after(messages: list[dict[str, Any]]) -> Any:
         seen.update(_last_tool_payload(messages))
-        return _call("get_pipeline_state", {}, f"read-{blob_id}")
+        return _call("get_pipeline_state", {}, f"read-{uuid4()}")
 
-    await _compose_turn(harness, lambda _state, _state_id: (_call(_TOOL, arguments, f"bind-{blob_id}"), after), "Use the new file")
+    await _compose_turn(harness, lambda _state, _state_id: (_call(_TOOL, arguments, f"bind-{uuid4()}"), after), "Use the new file")
     return seen
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+@pytest.mark.parametrize(("plugin", "content"), [("csv", "text\nhi\n"), ("json", '[{"text":"hi"}]'), ("text", "hi\nho\n")])
+async def test_missing_byte_order_mark_refuses_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoding: str, plugin: str, content: str
+) -> None:
+    harness = await _harness(tmp_path, monkeypatch, "auto_commit")
+    options = {"schema": {"mode": "observed"}, **({"column": "text"} if plugin == "text" else {})}
+    first = await _upload(harness, "first.csv", content.encode(encoding))
+    assert (await _rebind_turn(harness, first, {**options, "encoding": encoding}, plugin=plugin))["success"]
+    before = await _source_options(harness)
+    assert before["encoding"] == encoding
+    second = await _upload(harness, "second.csv", content.encode())
+    answer = await _rebind_turn(harness, second, plugin=plugin)
+    assert not answer["success"] and await _source_options(harness) == before
+    (error,) = [entry for entry in answer["validation"]["errors"] if entry["error_code"] == "source_options_file_mismatch"]
+    assert error["message"] == (
+        "The kept encoding cannot read the new file. Nothing was changed. "
+        "Retry with all source options, including schema, and set encoding to 'utf-8'. "
+        "If the encoding is right and the file is damaged, send the same encoding."
+    )
+    assert (await _rebind_turn(harness, second, {**options, "encoding": "utf-8"}, plugin=plugin))["success"]
+    saved = await _source_options(harness)
+    assert saved["blob_ref"] == str(second) and saved["encoding"] == "utf-8"
 
 
 async def _bound(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: str) -> _Harness:

@@ -160,7 +160,7 @@ def test_a_kept_format_is_refused_with_a_complete_retry(blob_env: dict[str, Any]
     rebound = _bind(blob_env, way, lines, options=None, state=bound)
     assert not rebound.success and rebound.updated_state is bound
     assert rebound.validation.errors[0].message == (
-        "The new file contains JSON Lines. Nothing was changed. "
+        "The file contains JSON Lines. Nothing was changed. "
         "Retry with all source options, including schema, set format to 'jsonl' and omit data_key."
     )
     assert _format(_bind(blob_env, way, lines, options={"format": "jsonl"}, state=bound)) == "jsonl"
@@ -174,9 +174,22 @@ def test_a_format_the_server_set_needs_an_explicit_replacement(blob_env: dict[st
     refused = _bind(blob_env, way, document, options=None, state=bound)
     assert not refused.success and refused.updated_state is bound
     assert refused.validation.errors[0].message == (
-        "The new file is one JSON document. Nothing was changed. Retry with all source options, including schema, and set format to 'json'."
+        "The file is one JSON document. Nothing was changed. Retry with all source options, including schema, and set format to 'json'."
     )
     assert _format(_bind(blob_env, way, document, options={"format": "json"}, state=bound)) == "json"
+
+
+def test_same_file_kept_jsonl_without_a_list_has_no_rows(blob_env: dict[str, Any]) -> None:
+    way = "set_source_from_blob"
+    file = _file(blob_env, way, "one.json", '{\n"id": 1\n}', "application/json")
+    bound = _bind(blob_env, way, file, options={"format": "jsonl"})
+    assert bound.success
+    refused = _bind(blob_env, way, file, options=None, state=bound.updated_state)
+    assert not refused.success and refused.updated_state is bound.updated_state
+    assert refused.validation.errors[0].message == (
+        "The file is one JSON object. Nothing was changed. Retry with all source options, including schema, "
+        "and set format to 'json'. Send data_key for the list of rows. If it holds none, this source cannot read it as rows."
+    )
 
 
 def test_explicit_jsonl_keeps_a_single_row_under_another_type(blob_env: dict[str, Any]) -> None:

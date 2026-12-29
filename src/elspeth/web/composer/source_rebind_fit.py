@@ -86,7 +86,10 @@ def encoding_fit(encoding: str, sample: FileSample) -> RebindFit:
     while the text is ASCII. UTF-8 refuses the text of other encodings.
     """
     complete = len(sample.content) == sample.size_bytes
-    text = decode_leading_text(sample.content, encoding, complete=complete, errors=BYTE_ESCAPE_ERRORS)
+    try:
+        text = decode_leading_text(sample.content, encoding, complete=complete, errors=BYTE_ESCAPE_ERRORS)
+    except UnicodeError:
+        return RebindFit(checked=True, misfits=("encoding",))
     if contains_escaped_bytes(text):
         return RebindFit(checked=True, misfits=("encoding",))
     return _FITS if text.isascii() or codecs.lookup(encoding).name in ("utf-8", "utf-8-sig") else _UNCHECKED
@@ -106,6 +109,12 @@ def _only_the_header_splits(config: CSVSourceConfig, sample: FileSample, delimit
 def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
     layout = _csv_layout_fit(config, sample)
     encoding = encoding_fit(config.encoding, sample)
+    if "schema" in layout.misfits and encoding != _FITS:
+        utf8 = config.model_copy(update={"encoding": "utf-8"})
+        if encoding_fit("utf-8", sample) == _FITS and _csv_layout_fit(utf8, sample) == _FITS:
+            return RebindFit(checked=True, misfits=("encoding",))
+    if "delimiter" in layout.misfits and encoding.misfits:
+        return RebindFit(checked=True, misfits=(*layout.misfits, "encoding"))
     return encoding if layout == _FITS or (layout == _UNCHECKED and encoding.misfits) else layout
 
 

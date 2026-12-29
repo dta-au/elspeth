@@ -1132,8 +1132,9 @@ def test_rebind_table(blob_env: Any, setting: str, derived: bool, second: bytes,
             assert facts._options(retry)[setting] == new
         elif expected == "Send data_key":
             assert error.message == (
-                "The new file is one JSON object. Nothing was changed. "
+                "The file is one JSON object. Nothing was changed. "
                 "Retry with all source options, including schema, and set format to 'json'. Send data_key for the list of rows."
+                " If it holds none, this source cannot read it as rows."
             )
             options = edits.OBSERVED | {"format": "json", "data_key": next(iter(json.loads(second)))}
             retry = facts._bind(blob_env, ONE, TABLE, bound.updated_state, options=options)
@@ -1157,6 +1158,34 @@ def test_rebind_unreadable_encoding(blob_env: Any, codec: str, advice: str) -> N
     assert result.validation.errors[0].message == (
         "The kept encoding cannot read the new file. Nothing was changed. "
         f"Retry with all source options, including schema, and set encoding to {advice}."
+        " If the encoding is right and the file is damaged, send the same encoding."
     )
     retry = facts._bind(blob_env, ONE, TABLE, bound.updated_state, options=edits.OBSERVED | {"encoding": codec})
     assert facts._options(retry)["encoding"] == codec
+
+
+def test_explicit_encoding_can_confirm_damaged_data(blob_env: Any) -> None:
+    with blob_env["engine"].begin() as c:
+        for key, data in ((ORIGINAL, b"name\nAmy\n"), (TABLE, b"name\nAmy\n\xff\nSam\n")):
+            upload(c, Path(blob_env["data_dir"]), blob_env["session_id"], key, f"{key}.csv", "text/csv", data)
+    options = edits.OBSERVED | {"encoding": "utf-8"}
+    state = facts._bind(blob_env, ONE, ORIGINAL, inline._empty_state(), options=options).updated_state
+    refused = _execute(ONE, {"blob_id": TABLE, "on_success": "rows"}, state, blob_env)
+    assert not refused.success and refused.updated_state is state
+    assert refused.validation.errors[0].message.endswith("If the encoding is right and the file is damaged, send the same encoding.")
+    retry = facts._bind(blob_env, ONE, TABLE, state, options=options)
+    assert facts._options(retry)["encoding"] == "utf-8" and facts._options(retry)["blob_ref"] == TABLE
+
+
+@pytest.mark.parametrize("content", [b"id,qty\n2,30\n", b"id,qty\n2,3\n"])
+def test_fixed_byte_order_misfit_is_not_a_schema_error(blob_env: Any, content: bytes) -> None:
+    with blob_env["engine"].begin() as c:
+        for key, data in ((ORIGINAL, "id,qty\n1,2\n".encode("utf-16-le")), (TABLE, content)):
+            upload(c, Path(blob_env["data_dir"]), blob_env["session_id"], key, f"{key}.csv", "text/csv", data)
+    options = {"schema": {"mode": "flexible", "fields": ["id: int", "qty: int"]}, "encoding": "utf-16-le"}
+    state = facts._bind(blob_env, ONE, ORIGINAL, inline._empty_state(), options=options).updated_state
+    refused = _execute(ONE, {"blob_id": TABLE, "on_success": "rows"}, state, blob_env)
+    assert not refused.success and refused.updated_state is state
+    assert refused.validation.errors[0].message.startswith("The kept encoding cannot read the new file.")
+    retry = facts._bind(blob_env, ONE, TABLE, state, options=options | {"encoding": "utf-8"})
+    assert facts._options(retry)["encoding"] == "utf-8" and facts._options(retry)["schema"] == options["schema"]

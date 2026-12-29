@@ -516,6 +516,15 @@ class TestCsvInspection:
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+def test_missing_byte_order_mark_leaves_the_csv_header_unknown(encoding: str) -> None:
+    facts = inspect_csv_source_content(
+        content=b"id,name\n1,Sam\n", filename="a.csv", mime_type="text/csv", delimiter=",", skip_rows=0, encoding=encoding
+    )
+    assert facts.observed_headers is None and facts.runtime_headers is None and facts.sample_row_count == 0
+    assert facts.warnings == ("CSV header decoding failed.",)
+
+
 class TestCsvSampleRecordBoundaries:
     def test_valid_multiline_csv_cut_at_byte_limit_is_not_jagged(self) -> None:
         body = b'first,second,third\nalpha,beta,gamma\ndelta,"' + b"ordinary multiline field\n" * 400 + b'",epsilon\nzeta,eta,theta\n'

@@ -72,6 +72,7 @@ _MISFITS = [
     ),
     pytest.param({"schema": _ORDERS}, "b.csv", "order_id,email\n1,y\n", ("schema",), id="one-column-gone"),
     pytest.param({"delimiter": ";", **_OBSERVED}, "b.csv", "order_id,total\n1,2\n", ("delimiter",), id="other-delimiter"),
+    pytest.param({"delimiter": ";", **_OBSERVED}, "b.csv", "City, region\nBrisbane, QLD\n", ("delimiter",), id="one-column-of-text"),
     pytest.param({"delimiter": ";", **_OBSERVED}, "b.tsv", "order_id\ttotal\n1\t2\n", ("delimiter",), id="other-delimiter-tsv"),
     # The declared fields are there once the file is split, so only the delimiter is wrong.
     pytest.param({"delimiter": ";", "schema": _ORDERS}, "b.csv", "order_id,total\n1,2\n", ("delimiter",), id="delimiter-hides-columns"),
@@ -115,8 +116,7 @@ def test_a_kept_setting_that_does_not_fit_the_new_file_is_refused(
     separator = "\t" if filename.endswith(".tsv") else ","
     if misfits == ("delimiter",):
         assert error.message == (
-            "The kept delimiter does not split the new file. Nothing was changed. "
-            f"Retry with all source options, including schema, and set delimiter to {separator!r}."
+            f"Nothing was changed. To split the columns, send all options with schema and set delimiter to {separator!r}."
         )
     else:
         assert f"kept settings ({', '.join(misfits)})" in error.message
@@ -256,16 +256,30 @@ def test_kept_encoding_retry(blob_env: dict[str, Any], plugin: str, content: str
     assert result.validation.errors[0].error_code == _CODE
     assert result.validation.errors[0].message == (
         "The kept encoding cannot read the new file. Nothing was changed. "
-        "Retry with all source options, including schema, and set encoding to 'utf-8'."
+        "Retry with all source options, including schema, and set encoding to 'utf-8'. "
+        "If the encoding is right and the file is damaged, send the same encoding."
     )
     retry = _call(blob_env, state, new, {**options, "encoding": "utf-8"}, plugin=plugin)
     assert retry.success and retry.updated_state.sources["source"].options["encoding"] == "utf-8"
 
 
+def test_delimiter_and_encoding_are_both_named_and_repaired_together(blob_env: dict[str, Any]) -> None:
+    state = _bound(blob_env, "a.csv", "id;name\n1;Amy\n", {**_OBSERVED, "delimiter": ";", "encoding": "ascii"})
+    new = _upload_csv(blob_env, "b.csv", "id,name\n2,Zoë\n")
+    refused = _call(blob_env, state, new)
+    assert not refused.success and refused.updated_state is state
+    (error,) = [entry for entry in refused.validation.errors if entry.error_code == _CODE]
+    assert "set encoding to 'utf-8'" in error.message and "To split the columns, set delimiter to ','." in error.message
+    options = {**_OBSERVED, "encoding": "utf-8", "delimiter": ","}
+    retry = _call(blob_env, state, new, options)
+    assert retry.success and options.items() <= deep_thaw(retry.updated_state.sources["source"].options).items()
+
+
 def test_bytes_the_kept_encoding_cannot_read_are_distinct_from_a_cut_character() -> None:
-    def fit(content: bytes, **options: Any) -> RebindFit:
+    def fit(content: bytes, *, complete: bool = False, **options: Any) -> RebindFit:
         config = {"path": "b.csv", "on_validation_failure": "discard", "schema": _ORDERS, **options}
-        return csv_rebind_fit(CSVSourceConfig.from_dict(config), FileSample(content, "b.csv", "text/csv", len(content) + 100))
+        size = len(content) if complete else len(content) + 100
+        return csv_rebind_fit(CSVSourceConfig.from_dict(config), FileSample(content, "b.csv", "text/csv", size))
 
     table = "order_id,total\n1,caf\u00e9"
     assert fit(table.encode()) == RebindFit(checked=True)
@@ -275,6 +289,10 @@ def test_bytes_the_kept_encoding_cannot_read_are_distinct_from_a_cut_character()
     # A proven misfit is still refused.
     assert fit(b"name,email\ncaf\xe9,y\n") == RebindFit(checked=True, misfits=("schema",))
     assert fit("name,email\ncaf\u00e9,y\n".encode(), encoding="latin-1") == RebindFit(checked=True, misfits=("schema",))
+    # No complete header in this reading until EOF. UTF-8 cannot restore the declared fields either.
+    other = b"name,email\nxy,y\n"
+    assert fit(other, encoding="utf-16-le") == RebindFit(checked=False)
+    assert fit(other, complete=True, encoding="utf-16-le") == RebindFit(checked=True, misfits=("schema",))
 
 
 @pytest.mark.parametrize(("encoding", "checked"), [("latin-1", False), ("utf-8", True)])

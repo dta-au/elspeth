@@ -623,7 +623,10 @@ def _inspect_csv(
             text = decode_leading_text(sample, codec, complete=not sample_truncated)
         except UnicodeDecodeError:
             # A bad byte in a data row does not invalidate an earlier header.
-            text = decode_leading_text(sample, codec, complete=not sample_truncated, errors="replace")
+            try:
+                text = decode_leading_text(sample, codec, complete=not sample_truncated, errors="replace")
+            except UnicodeError:
+                return SourceInspectionFacts("csv", redacted_identity, byte_range, 0, None, None, (), ("CSV header decoding failed.",))
         bom_encoding = None
     decode_replacements = _count_replacement_chars(text)
     stream = io.StringIO(text, newline="")

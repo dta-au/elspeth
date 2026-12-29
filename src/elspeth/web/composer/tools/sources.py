@@ -1082,11 +1082,12 @@ def _json_format_error(options: PluginOptions, data: bytes, *, on_validation_fai
     misfit = json_format_misfit(config, data, kept=kept)
     if kept:
         if misfit == "not_one_document":
-            return f"The new file contains JSON Lines. {_RETRY_OPTIONS} set format to 'jsonl' and omit data_key."
+            return f"The file contains JSON Lines. {_RETRY_OPTIONS} set format to 'jsonl' and omit data_key."
         if misfit == "one_document":
-            return f"The new file is one JSON document. {_RETRY_OPTIONS} and set format to 'json'."
+            return f"The file is one JSON document. {_RETRY_OPTIONS} and set format to 'json'."
         if misfit == "one_object":
-            return f"The new file is one JSON object. {_RETRY_OPTIONS} and set format to 'json'. Send data_key for the list of rows."
+            message = f"The file is one JSON object. {_RETRY_OPTIONS} and set format to 'json'. Send data_key for the list of rows."
+            return message + " If it holds none, this source cannot read it as rows."
     if misfit is None:
         return None
     if type(misfit) is DamagedDocument:
@@ -1446,16 +1447,19 @@ def _check_kept_options(
         fit = encoding_fit(TextSourceConfig.from_dict(config).encoding, sample)
     else:
         fit = json_rebind_fit(JSONSourceConfig.from_dict(config), sample)
-    if fit.misfits == ("encoding",):
+    if fit.misfits in (("encoding",), ("delimiter", "encoding")):
         encoding = "the file's encoding" if encoding_fit("utf-8", sample).misfits else "'utf-8'"
         message = f"The kept encoding cannot read the new file. {_RETRY_OPTIONS} and set encoding to {encoding}."
+        message += " If the encoding is right and the file is damaged, send the same encoding."
+        if "delimiter" in fit.misfits:
+            message += f" To split the columns, set delimiter to {delimiter_for_filename(sample.filename) or ','!r}."
         return refuse(message, "source_options_file_mismatch")
     if fit.misfits:
         advice = ""
         if "delimiter" in fit.misfits:
             delimiter = delimiter_for_filename(sample.filename) or ","
             if fit.misfits == ("delimiter",):
-                message = f"The kept delimiter does not split the new file. {_RETRY_OPTIONS} and set delimiter to {delimiter!r}."
+                message = f"Nothing was changed. To split the columns, send all options with schema and set delimiter to {delimiter!r}."
                 return refuse(message, "source_options_file_mismatch")
             advice = f" To split the columns, send options with delimiter {delimiter!r}."
         return refuse(
