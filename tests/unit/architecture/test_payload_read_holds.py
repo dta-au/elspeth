@@ -39,6 +39,10 @@ _NO_HOLD = {
     ("core/landscape/execution/operation_payloads.py", "_require_non_snapshot"): "The caller checked the operation input site.",
     ("core/landscape/factory.py", "PayloadStoreReadRepository.retrieve"): "An inspection view over a store that needs no hold.",
     ("core/landscape/journal_payloads.py", "prepare_field"): "The filesystem reader is used only without a RUN hold.",
+    ("core/landscape/step_verification.py", "_data_hash"): (
+        "_resolve checks RUN read authority and both tokens' recorded sites, then holds reading_page across both reads. "
+        "Ephemeral stores need no hold."
+    ),
     ("core/payload_ledger/inspection.py", "DiagnosticPayloadStore.exists"): "The bounded reader checks run membership.",
     ("core/replay_payload_store.py", "SourceBoundPayloadStore.restore_output"): "The output reader checks the source allowlist.",
     ("core/replay_payload_store.py", "SourceBoundPayloadStore.read_output"): "The output reader checks the source allowlist.",

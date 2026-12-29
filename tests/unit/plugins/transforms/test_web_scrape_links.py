@@ -73,7 +73,7 @@ def test_discovered_href_requires_declared_origin() -> None:
 
 
 def test_discovered_href_uses_the_address_and_raw_value_rule() -> None:
-    key_core = ("aB3-" * 13) + "xy"
+    key_core = ("aB3-" * 11) + "AzFu" + "b1234Q"
     assert len(key_core) == 54
     cases = [
         ("https://app.azurewebsites.net/run?code=x", "https://app.azurewebsites.net", False),
