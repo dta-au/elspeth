@@ -80,6 +80,16 @@ def test_runbook_uses_current_landscape_schema_epoch() -> None:
     assert _runbook_applicability_epoch(content) == SQLITE_SCHEMA_EPOCH
 
 
+def test_runbook_gives_the_steps_exercised_by_the_uncertain_output_commands() -> None:
+    text = " ".join(RUNBOOK.read_text(encoding="utf-8").split())
+    assert "A resume checks again without repeating confirmed writes." in text
+    assert "Without proof, resuming cannot finish this write." in text
+    assert "For a separate repair run, include only the rows you verified are missing." in text
+    assert "verify the changes with the record owner and leave exactly one record with the planned key and values." in text
+    assert "Removing both matches or leaving one different record cannot finish this write." in text
+    assert "Resume the same run. An exact match finishes the row without another update." in text
+
+
 def test_configuration_uses_current_landscape_schema_epoch() -> None:
     content = CONFIGURATION.read_text(encoding="utf-8")
     assert _configuration_current_landscape_epoch(content) == SQLITE_SCHEMA_EPOCH

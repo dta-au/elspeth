@@ -480,6 +480,7 @@ def get_sink_effect_history(
     return {
         "effect": history.effect,
         "members": list(history.members),
+        "uncertain_member_ordinals": list(history.uncertain_member_ordinals),
         "attempts": list(history.attempts),
         "member_progress": dict(history.member_progress),
         "response_lost_attempts": history.response_lost_attempts,

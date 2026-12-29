@@ -193,6 +193,7 @@ class SinkEffectHistoryReport(TypedDict):
 
     effect: SinkEffectExportRecord
     members: list[SinkEffectMemberExportRecord]
+    uncertain_member_ordinals: list[int]
     attempts: list[SinkEffectAttemptExportRecord]
     member_progress: dict[str, int]
     response_lost_attempts: int

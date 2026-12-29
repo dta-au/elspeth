@@ -260,7 +260,8 @@ def test_a_server_error_at_an_existing_record_stays_undecided(tmp_path: Path, mo
 
     code, output = _command(monkeypatch, tmp_path, settings, resume=True)
 
-    assert (code, _sent(tmp_path)) == (4, ["a", "b"]), output
+    assert (code, _sent(tmp_path)) == (4, list(_ROWS)), output
     assert "SinkEffectUnknownError" in output
-    assert "start a new run" in " ".join(output.split())
+    assert "start a new run" not in " ".join(output.split())
+    assert "person must check" in " ".join(output.split())
     assert json.loads((tmp_path / "table.json").read_text())["b"] == _KEPT

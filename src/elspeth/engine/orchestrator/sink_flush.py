@@ -14,7 +14,9 @@ Dependencies held by the coordinator:
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
+from contextlib import closing
+from itertools import batched, groupby
 from typing import TYPE_CHECKING
 
 from elspeth.contracts.coordination import CoordinationToken
@@ -23,13 +25,17 @@ from elspeth.contracts.errors import (
     OrchestrationInvariantError,
 )
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.sink_effects import UncertainWrite
 from elspeth.contracts.types import (
     NodeID,
     SinkName,
 )
 from elspeth.core.clock import Clock
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.sink_effect_diagnostics import OutputRowRanges
+from elspeth.engine.admission import user_stop_requested
 from elspeth.engine.clock import DEFAULT_CLOCK
+from elspeth.engine.executors.sink_effects import SinkEffectUnknownError, SinkOutputHeldError, note_uncertain_outputs
 from elspeth.engine.orchestrator.outcomes import (
     reconcile_sink_write_diversions,
 )
@@ -42,6 +48,7 @@ if TYPE_CHECKING:
     )
     from elspeth.contracts.coordination import CoordinationToken
     from elspeth.engine.admission import WorkPrevented
+    from elspeth.engine.executors.sink import SinkExecutor
     from elspeth.engine.orchestrator.checkpointing import CheckpointCoordinator
     from elspeth.engine.orchestrator.ports import (
         CheckpointAfterSinkCallback,
@@ -108,6 +115,35 @@ class _CompositeAfterSinkCallback:
             callback.flush()
 
 
+class _WaitingRows:
+    """Count waiting output rows separately from rows whose write needs proof."""
+
+    def __init__(self, factory: RecorderFactory, run_id: str) -> None:
+        self._factory = factory
+        self._run_id = run_id
+        self._by_output: dict[str, OutputRowRanges] = {}
+
+    def record(self, output: str, row_ids: Iterable[str]) -> None:
+        # Read just a callback batch at a time. Several output rows can
+        # descend from one input row and share its displayed number.
+        for batch in batched(row_ids, 64, strict=False):
+            ids = set(batch)
+            rows = self._factory.query.get_rows_by_ids(tuple(ids))
+            if {row.row_id for row in rows} != ids or any(row.run_id != self._run_id for row in rows):
+                raise OrchestrationInvariantError("Waiting rows disagree with the run's input")
+            numbers = {row.row_id: row.ingest_sequence for row in rows}
+            ranges = self._by_output.setdefault(output, OutputRowRanges())
+            for row_id in batch:
+                ranges.add(numbers[row_id])
+
+    def describe(self) -> str:
+        parts = []
+        for output, ranges in self._by_output.items():
+            count = ranges.count
+            parts.append(f"Waiting for output {output!r} ({count} {'row' if count == 1 else 'rows'}): {ranges.describe(whole=False)}.")
+        return " ".join(parts)
+
+
 class SinkFlushCoordinator:
     """Owns the sink-write cluster of an Orchestrator run.
 
@@ -132,7 +168,10 @@ class SinkFlushCoordinator:
         factory: RecorderFactory,
         run_id: str,
         pending_tokens: PendingTokenMap,
-    ) -> Iterator[tuple[str, list[tuple[TokenInfo, PendingOutcome | None]]]]:
+        name_by_node: Mapping[str, str],
+        fallbacks: set[str],
+        held_outputs: set[str],
+    ) -> Generator[tuple[str, str, list[tuple[TokenInfo, PendingOutcome | None]]]]:
         """Yield the rows of each write a cut left open, then every sink's remaining rows.
 
         The writes to one output form a chain, and only this thread finishes
@@ -141,24 +180,46 @@ class SinkFlushCoordinator:
         exactly the rows it was reserved for. An open fallback write is
         finished by writing the rows of the output that refused them.
 
-        The caller writes the yielded rows before it asks for the next item,
-        so they leave ``pending_tokens`` only once they are written.
+        Yield (owner, route, rows). A fallback only accepts diversions and
+        direct rows, never diverts again. Visit those streams first, in
+        repository sequence order within each stream. Thus even a primary
+        recovered with NEW diversions meets a drained or held destination.
+        Replaying an open fallback only reads its already finalized primary.
+
+        The caller consumes the rows it writes. Keep an unresolved group
+        pending, but do not offer it twice in this flush.
         """
-        if any(pending_tokens.values()):
+        deferred: PendingTokenMap = {}
+        if not any(pending_tokens.values()):
+            return
+        try:
             open_effects = factory.execution.sink_effects.get_open_pipeline_effects(run_id)
             if open_effects:
                 sink_name_by_token = {token.token_id: name for name, pairs in pending_tokens.items() for token, _pending in pairs}
-                for effect in open_effects:
+                for effect in sorted(open_effects, key=lambda e: name_by_node[e.sink_node_id] not in fallbacks):
+                    owner = name_by_node[effect.sink_node_id]
                     token_ids = {member.token_id for member in factory.execution.sink_effects.get_members(effect.effect_id)}
                     if not token_ids <= sink_name_by_token.keys():
-                        # Not all of its rows are here, so it cannot be finished
-                        # now. The write that meets it below refuses by name.
+                        # No successor can be reserved while the owner lacks
+                        # part of its oldest write, even via another route.
+                        held_outputs.add(owner)
+                        for route in {sink_name_by_token[t] for t in token_ids if t in sink_name_by_token}:
+                            pairs = pending_tokens[route]
+                            deferred.setdefault(route, []).extend(p for p in pairs if p[0].token_id in token_ids)
+                            pairs[:] = [p for p in pairs if p[0].token_id not in token_ids]
                         continue
                     [sink_name] = {sink_name_by_token[token_id] for token_id in token_ids}
                     pairs = pending_tokens[sink_name]
-                    yield sink_name, [pair for pair in pairs if pair[0].token_id in token_ids]
+                    group = [pair for pair in pairs if pair[0].token_id in token_ids]
+                    yield owner, sink_name, group
+                    if group:
+                        deferred.setdefault(sink_name, []).extend(group)
                     pairs[:] = [pair for pair in pairs if pair[0].token_id not in token_ids]
-        yield from pending_tokens.items()
+            for name, pairs in pending_tokens.items():
+                yield name, name, pairs
+        finally:
+            for name, waiting in deferred.items():
+                pending_tokens[name][:0] = waiting
 
     def write_pending_to_sinks(
         self,
@@ -208,8 +269,6 @@ class SinkFlushCoordinator:
                 for a processor that holds no seat; the effect path then fails
                 closed inside SinkExecutor rather than writing unfenced.
         """
-        from itertools import groupby
-
         from elspeth.engine.executors.sink import SinkExecutor
 
         def _shutdown_during_sink_effect_wait() -> GracefulShutdownError:
@@ -234,6 +293,11 @@ class SinkFlushCoordinator:
         if set(effect_modes) != set(config.sinks):
             raise OrchestrationInvariantError("Pipeline sink effect modes must exactly cover the runtime sink names")
 
+        # One ordered stream per output, shared by direct and fallback
+        # writes. Never wait for a predecessor this flush just left open.
+        blocked: dict[str, UncertainWrite] = {}
+        held_outputs: set[str] = set()
+        waiting = _WaitingRows(factory, run_id)
         sink_executor = SinkExecutor(
             factory.execution,
             factory.data_flow,
@@ -248,11 +312,65 @@ class SinkFlushCoordinator:
             make_shutdown_error=_shutdown_during_sink_effect_wait,
             sink_effect_bindings=config.sink_effect_bindings,
             declared_input_proof=declared_input_proof,
+            blocked_outputs=held_outputs,
         )
-        step = sink_step
+        fallbacks = {dest for s in config.sinks.values() if (dest := s._on_write_failure) is not None and dest != "discard"}
+        batches = self._open_writes_first(
+            factory, run_id, pending_tokens, {str(node): str(name) for name, node in sink_id_map.items()}, fallbacks, held_outputs
+        )
+        try:
+            with closing(batches):
+                self._write_batches(
+                    batches,
+                    sink_executor,
+                    run_id,
+                    config,
+                    ctx,
+                    counters,
+                    sink_id_map,
+                    edge_map,
+                    sink_step,
+                    on_token_written_factory,
+                    scheduler_terminalizer,
+                    blocked,
+                    held_outputs,
+                    waiting,
+                )
+            incomplete = held_outputs.difference(blocked)
+            if incomplete:
+                raise OrchestrationInvariantError(f"Missing rows for an open write to {sorted(incomplete)!r}")
+            if blocked and user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch):
+                raise _shutdown_during_sink_effect_wait()
+        except BaseException as exc:
+            if blocked:
+                note_uncertain_outputs(exc, tuple(blocked.values()), waiting.describe())
+            raise
+        if blocked:
+            raise SinkEffectUnknownError(tuple(blocked.values()), finished=True, waiting=waiting.describe())
 
-        for sink_name, token_outcome_pairs in self._open_writes_first(factory, run_id, pending_tokens):
+    def _write_batches(
+        self,
+        batches: Generator[tuple[str, str, list[tuple[TokenInfo, PendingOutcome | None]]]],
+        sink_executor: SinkExecutor,
+        run_id: str,
+        config: PipelineConfig,
+        ctx: PluginContext,
+        counters: ExecutionCounters,
+        sink_id_map: dict[SinkName, NodeID],
+        edge_map: Mapping[tuple[NodeID, str], str],
+        step: int,
+        on_token_written_factory: _CheckpointFactory | None,
+        scheduler_terminalizer: SchedulerTerminalizer | None,
+        blocked: dict[str, UncertainWrite],
+        held_outputs: set[str],
+        waiting: _WaitingRows,
+    ) -> None:
+        effect_modes = config.sink_effect_modes
+        for owner, sink_name, token_outcome_pairs in batches:
             if not token_outcome_pairs:
+                continue
+            if owner in held_outputs:
+                waiting.record(owner, (token.row_id for token, _ in token_outcome_pairs))
                 continue
             if sink_name not in config.sinks:
                 raise OrchestrationInvariantError(
@@ -307,10 +425,19 @@ class SinkFlushCoordinator:
 
             sorted_pairs = sorted(token_outcome_pairs, key=pending_sort_key)
 
-            consumed_count = 0
+            # A fallback can hold a middle group. Record successful slices,
+            # building a set of identities only on a partial drain.
+            consumed: list[slice] = []
+            offset = 0
+            on_token_written: CheckpointAfterSinkCallback | None = None
             try:
                 for _group_key, group in groupby(sorted_pairs, key=pending_sort_key):
                     group_pairs = list(group)
+                    group_slice = slice(offset, offset + len(group_pairs))
+                    offset += len(group_pairs)
+                    if owner in held_outputs:
+                        waiting.record(owner, (token.row_id for token, _ in group_pairs))
+                        continue
                     pending_outcome = group_pairs[0][1]
                     group_tokens = [token for token, _pending in group_pairs]
                     join_group_id_by_token = {
@@ -337,37 +464,55 @@ class SinkFlushCoordinator:
                         after_sink_callbacks.append(on_token_written_factory(sink_node_id))
                     if terminalize_scheduler and scheduler_terminalizer is not None:
                         after_sink_callbacks.append(_SchedulerTerminalizationCallback(scheduler_terminalizer))
-                    on_token_written: CheckpointAfterSinkCallback | None = (
-                        _CompositeAfterSinkCallback(tuple(after_sink_callbacks)) if after_sink_callbacks else None
-                    )
+                    on_token_written = _CompositeAfterSinkCallback(tuple(after_sink_callbacks)) if after_sink_callbacks else None
                     failsink_effect_mode = None
                     if failsink_config_name is not None:
                         failsink_effect_mode = effect_modes[failsink_config_name]
-                    with self._span_factory.sink_span(
-                        sink_name,
-                        node_id=sink_node_id,
-                        token_ids=tuple(token.token_id for token in group_tokens),
-                        run_id=run_id,
-                    ):
-                        _, diversion_counts = sink_executor.write(
-                            sink=sink,
-                            tokens=group_tokens,
-                            ctx=ctx,
-                            step_in_pipeline=step,
-                            sink_name=sink_name,
-                            pending_outcome=pending_outcome,
-                            join_group_id_by_token=join_group_id_by_token,
-                            error_hash_by_token=error_hash_by_token,
-                            effect_mode=effect_modes[sink_name],
-                            failsink=failsink,
-                            failsink_name=failsink_config_name,
-                            failsink_effect_mode=failsink_effect_mode,
-                            failsink_edge_id=failsink_edge_id,
-                            on_token_written=on_token_written,
-                        )
+                    try:
+                        with self._span_factory.sink_span(
+                            sink_name,
+                            node_id=sink_node_id,
+                            token_ids=tuple(token.token_id for token in group_tokens),
+                            run_id=run_id,
+                        ):
+                            _, diversion_counts = sink_executor.write(
+                                sink=sink,
+                                tokens=group_tokens,
+                                ctx=ctx,
+                                step_in_pipeline=step,
+                                sink_name=sink_name,
+                                pending_outcome=pending_outcome,
+                                join_group_id_by_token=join_group_id_by_token,
+                                error_hash_by_token=error_hash_by_token,
+                                effect_mode=effect_modes[sink_name],
+                                failsink=failsink,
+                                failsink_name=failsink_config_name,
+                                failsink_effect_mode=failsink_effect_mode,
+                                failsink_edge_id=failsink_edge_id,
+                                on_token_written=on_token_written,
+                            )
+                    except SinkEffectUnknownError as uncertain:
+                        for write in uncertain.writes:
+                            if write.output != sink_name and write.output != failsink_config_name:
+                                raise OrchestrationInvariantError(
+                                    f"Sink {sink_name!r} reported an unrelated output {write.output!r}"
+                                ) from uncertain
+                            blocked[write.output] = write
+                            held_outputs.add(write.output)
+                        if on_token_written is not None:
+                            on_token_written.flush()
+                        continue
+                    except SinkOutputHeldError as held:
+                        if held.output != failsink_config_name or held.output not in held_outputs:
+                            raise OrchestrationInvariantError("Unexpected held fallback") from held
+                        if on_token_written is not None:
+                            on_token_written.flush()
+                        held_ids = set(held.tokens)
+                        waiting.record(held.output, (t.row_id for t in group_tokens if t.token_id in held_ids))
+                        continue
                     if on_token_written is not None:
                         on_token_written.flush()
-                    consumed_count += len(group_pairs)
+                    consumed.append(group_slice)
                     reconcile_sink_write_diversions(
                         counters=counters,
                         sink_name=sink_name,
@@ -380,11 +525,10 @@ class SinkFlushCoordinator:
                     counters.rows_diverted += diversion_counts.total
                     counters.rows_failed += diversion_counts.discard_mode
             finally:
-                if consumed_count == len(sorted_pairs):
-                    del token_outcome_pairs[:consumed_count]
-                elif consumed_count:
-                    # Preserve intake order among the unwritten groups on failure.
-                    consumed_ids = {id(pair) for pair in sorted_pairs[:consumed_count]}
+                if sum(part.stop - part.start for part in consumed) == len(sorted_pairs):
+                    token_outcome_pairs.clear()
+                elif consumed:
+                    consumed_ids = {id(pair) for part in consumed for pair in sorted_pairs[part]}
                     token_outcome_pairs[:] = [pair for pair in token_outcome_pairs if id(pair) not in consumed_ids]
 
     def flush_and_write_sinks(

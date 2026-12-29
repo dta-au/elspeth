@@ -106,6 +106,7 @@ from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.core.secrets import SecretResolutionError, collect_secret_ref_marker_sites, refuse_deferred_secret_validation_in_run
 from elspeth.engine._tier_1_chain import raise_keeping_own_links, tier_1_error_in_chain
+from elspeth.engine.executors.sink_effects import SinkEffectUnknownError, output_notes
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.preflight import (
     SinkEffectCapabilityError,
@@ -1107,6 +1108,10 @@ def _sanitize_error_for_client(exc: BaseException) -> str:
     by :func:`_operator_failure_diagnostic` and persisted to ``runs.error``
     by _run_pipeline's except-BaseException block.
     """
+    if isinstance(exc, SinkEffectUnknownError):
+        return exc.web_message
+    if notes := output_notes(exc):
+        return f"Pipeline execution failed ({type(exc).__name__}). {notes}"
     if isinstance(exc, SecretResolutionError):
         return "One or more secret references could not be resolved. Check the Secrets panel."
     if isinstance(exc, InvalidDatabaseURL):
@@ -6070,7 +6075,7 @@ class ExecutionServiceImpl:
                     self._session_service.update_run_status(
                         run_uuid,
                         status="cancelled",
-                        error=str(gse) if isinstance(gse, ModelCheckStopped) else None,
+                        error=str(gse) if isinstance(gse, ModelCheckStopped) else output_notes(gse) or None,
                         rows_processed=gse.rows_processed,
                         rows_succeeded=gse.rows_succeeded,
                         rows_failed=gse.rows_failed,
@@ -6349,7 +6354,9 @@ class ExecutionServiceImpl:
                             status_update_exc_class = self._persist_failed_run_status(
                                 run_uuid,
                                 landscape_db=landscape_db,
-                                error=_operator_failure_diagnostic(
+                                error=client_msg
+                                if isinstance(exc, SinkEffectUnknownError) or output_notes(exc)
+                                else _operator_failure_diagnostic(
                                     class_chain=_exception_class_chain(exc),
                                     exc_message=_operator_exc_message(exc),
                                     node_id=failed_node_id,

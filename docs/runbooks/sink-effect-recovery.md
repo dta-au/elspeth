@@ -2,38 +2,15 @@
 
 Use this runbook when a run has durable sink debt, an effect lease expired, or
 an external call may have completed without its response reaching ELSPETH. It
-applies to Landscape schema epoch 58 and the `sink-effect-v1` protocol. A
-Landscape store still at epoch 31 or below predates aggregation result
-receipts, any store below epoch 33 predates the composite token-outcome
-access path, any store below epoch 34 predates the unified-lineage
-groundwork tables, and any store below epoch 35 predates the unified-lineage
-flip (tri-column lineage retirement — `token_lineage_frames`/`lineage_path_json`
-are the sole lineage truth). Any store below epoch 36 also lacks the required
-non-null lineage-group binding on coalesce effects, and any store below epoch
-37 predates the widened auth provider CHECK constraints on `auth_events` and
-`run_attributions`, and any store below epoch 38 predates the
-`scheduler_events.seq` replay key that orders scheduler transitions. Any store
-below epoch 39 also lacks immutable web run-start permit binding and recoverable
-pre-effect admission state. Epoch 40 adds nullable call token measures and
-quota-policy/secret-wiring admission evidence. Epoch 41 replaces the fallback
-prompt digest with the approved prompt artifact anchor. Epoch 50 records durable
-provider-attempt identity on run calls. Epoch 51 records the approved prompt
-file each Web run read. Epoch 52 records the run's rate limit policy and each
-call's wait separately from provider latency. Epoch 53 introduced the payload
-ledger. Keep the payload store with its Landscape database for recovery.
-Epoch 54 records the decision behind each failed row awaiting sink delivery.
+applies to Landscape schema epoch 58 and the `sink-effect-v1` protocol.
+Keep the payload store with its Landscape database for recovery.
 Recovery refuses to retry delivery if the decision and the original
-scheduler event disagree. Epoch 56 records a source that was not read to
-its end as `cut_short`. Epoch 57 records payload uses and refusals.
-The sink-effect protocol is unchanged. A limiter refusal with
+scheduler event disagree. A limiter refusal with
 `request_sent=false` means that particular request never left the client.
 It tells you nothing about an earlier attempt.
 Use the coordinator's reconciliation decision for the effect.
 
-Preserve older stores and use the compatible prior application for recovery,
-including completion of pending `audit-export-v3` exports. This release
-accepts only `audit-export-v4`. Separately provisioned new stores do not
-reconstruct old runs. The current
+This release accepts only `audit-export-v4`. The
 [schema compatibility runbook](staging-session-db-recreation.md) authorizes no
 automatic migration, reset, restamping or downgrade.
 
@@ -62,8 +39,9 @@ Effects targeting a replacing or append stream have a predecessor chain. A
 new effect is a **blocked successor** until its predecessor is `FINALIZED`;
 this prevents a later generation from overtaking uncertain earlier work.
 An output has one such chain in a run, also when it receives rows directly and
-as another output's fallback. A resumed run first finishes the writes that were
-left open and then writes its new rows.
+as another output's fallback. A resumed run checks open writes before new
+ones. A held fallback delays only rows that need that output. The primary
+continues its other groups.
 
 Inspection and reconciliation answer different questions. `inspect_effect`
 runs before a plan exists and describes the current target so preparation can
@@ -72,16 +50,23 @@ bind the correct predecessor. An adapter may explicitly return
 exists, `reconcile_effect` asks whether that exact plan was applied and returns
 one of three closed results:
 
-- `NOT_APPLIED`: exact absence is proven. The coordinator may commit once.
+- `NOT_APPLIED` reports absence. The coordinator may commit once if the
+  history also proves this is safe.
 - `APPLIED_WITH_EXACT_DESCRIPTOR`: exact application is proven. The
   coordinator finalizes from the returned descriptor without another commit.
-- `UNKNOWN`: neither exact absence nor exact application can be proven. The
-  coordinator stops. This is an operator boundary, not a retry hint.
+- `UNKNOWN` means the target cannot prove whether the write happened.
+  The coordinator leaves that write open and continues independent work.
 
 There is no safe speculative commit after `UNKNOWN`.
 
-An answer that contradicts the plan is recorded as `UNKNOWN` and kept; a resume
-does not ask again. A target that could not be asked gives no verdict: restore
+Dataverse and Power Automate check each row. The other outputs check the
+whole write together. Later writes in the same output chain wait for the
+open write. Independent outputs go ahead. The run ends as failed and
+resumable with one report of the uncertain writes. Web recovery leaves a
+failed run alone. A resume checks the open writes again and can finish them
+when the target proves exact application.
+
+A target that could not be asked gives no verdict. Restore
 access and resume. This covers a refused connection, a timeout, refused access,
 a busy service, a locked database and a missing folder. The attempt is recorded
 as `response_lost`, no commit follows that refusal, and the command ends with exit code 1
@@ -106,13 +91,13 @@ is not written again.
    worker identities, and the external target's own immutable version or
    transaction identity when available.
 3. Load the history for this `effect_id` through MCP `get_sink_effect_history`. It reports safe effect, member, and attempt
-   records without exposing raw target, plan, or evidence JSON. MCP as the only
-   way is the state of 0.8.21 and falls short of the promise that the web
-   interface shows this history too.
+   records without exposing raw target, plan, or evidence JSON. The web
+   interface must show this history too. Its current diagnostic shows the
+   attempts and member counts. Use MCP for individual member records.
 4. Check the durable state, lease owner/generation/expiry, predecessor ID, and
    ordered attempts. A commit attempt left at `intent` after process loss is
-   converted to `response_lost` only under recovery authority — since 0.8.0
-   that means **leader-token authority**: `mark_response_lost` is leader-fenced
+   converted to `response_lost` only under **leader-token authority**.
+   `mark_response_lost` is leader-fenced
    like every other sink-effect verb (ADR-048). Read the attempts by
    `generation` first and `started_at` within it: `started_at` is a process
    wall-clock and attempts change hands between workers on takeover, so across
@@ -128,13 +113,13 @@ is not written again.
 | `RESERVED` | Resume normally. The adapter reuses a durable returned inspection or performs inspection, then persists the plan. |
 | `PREPARED`, no live lease | Resume normally. The coordinator acquires the lease and reconciles before any commit. |
 | `IN_FLIGHT`, lease live | Leave it alone. A second worker must not steal a live generation. |
-| `IN_FLIGHT`, lease expired | Resume through the coordinator. Lease takeover increments the generation and gives the new worker recovery authority. Since 0.8.0 the takeover is leader-fenced *before* it reads lease state (`sink_effect_lifecycle.py:708-722`), so "the new worker" is necessarily the run's new **leader**; a follower is refused with `RunLeadershipLostError` whatever the lease says. Sink effects are leader-only work by design — ADR-030 D2 puts the sink-write phase among the roles belonging to a single elected leader — so the fence makes an existing rule enforceable rather than narrowing who may recover. "Expired" is judged on the Landscape database's clock, not the operator's host. |
+| `IN_FLIGHT`, lease expired | Resume through the coordinator. Only the run's leader may take over the lease (ADR-030 D2). Takeover checks expiry on the Landscape database clock and increments the generation. |
 | A commit returned and its result is durable | Resume normally. The coordinator reuses the returned result and finalizes without another commit. |
 | Commit outcome is `response_lost` | Reconcile the exact stored plan. Continue only from the closed result below. |
-| Reconcile says `NOT_APPLIED` | The coordinator may make the one planned commit and finalize its exact result. |
+| Reconcile says `NOT_APPLIED` | The coordinator may make the one planned commit when the history permits it. Absence alone cannot settle an earlier contradiction. |
 | Reconcile says `APPLIED_WITH_EXACT_DESCRIPTOR` | Finalize from the exact descriptor; do not commit again. |
 | Reconcile gave no verdict (`response_lost`) | Restore access to the target and resume. The coordinator asks again. |
-| Reconcile says `UNKNOWN` | Keep the effect and its successor blocked; do not commit or manually finalize. A resume does not ask again. [Finish the work with a new run](#finish-the-work-after-unknown). |
+| Reconcile says `UNKNOWN` | Keep the uncertain write and its successors blocked. Do not commit or manually finalize. [Check the target](#finish-the-work-after-unknown). |
 | `FINALIZED` | Reuse the durable finalization. Scheduler repair may close remaining pending-sink work without re-publication. |
 
 Lease takeover is a fencing operation, not permission to guess. The new owner
@@ -150,16 +135,28 @@ lease to expire. Let it wait.
 
 ### Finish the work after `UNKNOWN`
 
-The blocked run cannot be finished. Its audit trail shows confirmed
-deliveries. The outcome of the blocked write is unknown.
+1. Check the uncertain rows at each named target. Preserve the target's
+   evidence. Rows listed as waiting have a different status. They still
+   need their turn at that output. Independent writes may already be complete.
+2. If the target can prove the write, resume the same run with
+   `elspeth resume <run_id> --settings <settings.yaml> --execute`. A resume
+   checks again without repeating confirmed writes. For Dataverse, follow
+   the [record check](#dataverse) below.
+3. Without proof, resuming cannot finish this write. This also applies when
+   the contradiction came before the first attempt to write. Restoring the
+   earlier append file alone cannot prove the new rows arrived.
+4. For a separate repair run, include only the rows you verified are missing.
+   Exclude rows already present and outputs that already received them.
+   Keep the original run and its evidence. Use a separate destination or
+   append safely so the repair preserves completed rows. Account separately
+   for waiting rows in their original order. If you cannot tell whether a
+   row arrived, leave it out until its owner can resolve it.
 
-1. Compare the output with the run's rows and keep the result with the
-   incident.
-2. Decide what the output must hold. A new run writes all its rows again. An
-   output that appends would then hold the delivered rows twice: remove them
-   from the output first, or give the new run only the rows that are missing.
-   An output that replaces its content or updates by key needs no such step.
-3. Start a new run of the pipeline.
+Row numbers count from one across sources in ingestion order. For more than
+64 separate ranges, give the reference to the operator. It is the effect ID
+for `get_sink_effect_history`. Match `uncertain_member_ordinals` to each
+member's `ordinal` and add one to `ingest_sequence`. A lookup that received
+no answer alone does not put a member on this list.
 
 ## Target-specific checks
 
@@ -175,12 +172,15 @@ about to replace is the exception described under "Mental model".
 Before you resume a run whose output is on a network share, check that the
 share is mounted: a run that was cut after its write and is resumed while the
 folder exists but the share is not mounted finds neither the output nor its
-staged file, records `UNKNOWN` and stays blocked.
+staged file and records `UNKNOWN`. Remount the share and resume. If the
+file was swapped in and proves the planned write, the run finishes that
+write without replacing the file again. Otherwise follow the
+[recovery steps](#finish-the-work-after-unknown).
 
 Leave **staging cleanup** to the adapter. In the target directory it removes
 up to 16 matching temporary `.building` files at least an hour old per sweep.
-These fixed limits are the state of 0.8.21 and fall short of the promised
-configured age, byte and count budgets.
+Cleanup must respect configured age, byte and count budgets. The current
+sweep uses the fixed limits above.
 
 ### Object stores
 
@@ -207,7 +207,7 @@ the database schema-owner role before deployment. The runtime role remains
 DML-only and must not create or alter the ledger. The data mutation and ledger
 claim must share the target transaction. Missing ledger DDL, insufficient
 permissions, or a transaction boundary that cannot prove the effect ID is a
-preflight failure; it is not a reason to fall back to legacy writes.
+preflight failure.
 
 A ledger that is missing next to an existing target table is `UNKNOWN`: the
 record of the write is gone. If the target table is missing too, the
@@ -225,10 +225,11 @@ This adapter reconciles durable member sub-effects. Recovery is per member;
 one uncertain member must not cause already proven members to be submitted
 again.
 
-`elspeth resume` finishes a run that writes to Dataverse. A row with a recorded
+`elspeth resume` can finish a run that writes to Dataverse. A row with a recorded
 result is not sent again. A row without one is looked up first: an exact record
 means it was stored, and no record means it is sent, also when Dataverse
-refused it before. For a record that differs from the row, the record of the
+refused it before, unless a lookup already returned `UNKNOWN`. Before such
+a contradiction, for a record that differs from the row, the record of the
 earlier writes decides:
 
 | What the audit trail holds for this row's writes | A differing record |
@@ -257,11 +258,11 @@ refuses changed settings. Two records for one key, and after a write that may
 have arrived a differing record or such an answer, are recorded as `UNKNOWN` and
 kept.
 
-To finish the work after `UNKNOWN`, look at the record in Dataverse. If two
-records share the key, remove one or make their keys different. If another user
-changed the record and that change must stay, take the row out of the new run's
-input. Then start a new run of the pipeline: it updates each record to its row
-again, and records that already hold the planned values are not written.
+After `UNKNOWN`, verify the changes with the record owner and leave exactly
+one record with the planned key and values. With the owner's agreement,
+enter the mapped values in Dataverse by hand if necessary. Removing both
+matches or leaving one different record cannot finish this write. Resume
+the same run. An exact match finishes the row without another update.
 
 A row whose alternate key is missing, empty or not text, that lacks a mapped
 field, or whose lookup value is not a record reference is refused before any
@@ -278,6 +279,14 @@ the one sent, so a resumed run refuses the same rows. If Dataverse then
 rejects the first row, the later ones stay refused. Rows that share an
 alternate key in two separate writes are written in order, each write is
 recorded, and the last row's values remain.
+
+### Power Automate
+
+The flow checks the same delivery ID again. An applied receipt completes
+the member. The [flow contract](../reference/power-automate.md) also lets
+the flow prove safe absence or a durable rejection. Only those two status
+answers authorize a write with that ID. A durable rejection returns the
+same refusal for routing.
 
 ### Audit exports
 

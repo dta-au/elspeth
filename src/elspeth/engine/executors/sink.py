@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence, Set
 from dataclasses import dataclass, replace
 from functools import reduce
 from types import MappingProxyType
@@ -94,6 +94,7 @@ from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
     SinkEffectExecutionRequest,
     SinkEffectExecutionSeam,
+    SinkOutputHeldError,
     _SinkEffectAdapter,
 )
 from elspeth.engine.executors.sink_refusal import refusal_context, schema_refusal, verify_recorded_refusal
@@ -346,6 +347,7 @@ class SinkExecutor:
         make_shutdown_error: Callable[[], BaseException] | None = None,
         sink_effect_bindings: Mapping[str, SinkEffectRuntimeBinding] | None = None,
         declared_input_proof: Mapping[NodeID, frozenset[str]] = MappingProxyType({}),
+        blocked_outputs: Set[str] = frozenset(),
     ) -> None:
         """Initialize executor.
 
@@ -380,6 +382,7 @@ class SinkExecutor:
         self._make_shutdown_error = make_shutdown_error
         self._sink_effect_bindings = MappingProxyType(dict(sink_effect_bindings or {}))
         self._declared_input_proof = declared_input_proof
+        self._blocked_outputs = blocked_outputs
 
     def _http_factory_for_sink(self, sink_name: str, sink: SinkProtocol, ctx: PluginContext) -> SinkEffectHTTPPostFactory | None:
         binding = self._sink_effect_bindings.get(sink_name)
@@ -1700,6 +1703,8 @@ class SinkExecutor:
         ctx: PluginContext,
     ) -> tuple[_DurablePartition, list[tuple[TokenInfo, NodeState]]]:
         """Write the refused rows to the failsink as one effect; return what it accepted and the rows' states there."""
+        if failsink_name in self._blocked_outputs:
+            raise SinkOutputHeldError(failsink_name, [entry.enriched.token.token_id for entry in fallback_rows])
         if self._factory is None:
             raise OrchestrationInvariantError("linked failsink effects require an owning factory")
         diverted_tokens = [entry.enriched.token for entry in fallback_rows]

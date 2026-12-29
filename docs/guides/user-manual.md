@@ -274,7 +274,7 @@ result:
 | 1 | Completed with failures — at least one row failed or was quarantined (including a run where every row was quarantined). |
 | 2 | Failed — no row reached success or quarantine. |
 | 3 | Interrupted or evicted before completion. |
-| 4 | Framework or audit-integrity error. |
+| 4 | Framework or audit-integrity error, or an output write that still needs proof. For an uncertain write, [check the listed rows at the target](../runbooks/sink-effect-recovery.md#finish-the-work-after-unknown). |
 
 Rows a source drops via a configured `on_validation_failure: discard` never
 enter the pipeline: the validation error is still recorded in the audit

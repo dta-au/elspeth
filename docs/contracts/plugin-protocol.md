@@ -1126,9 +1126,9 @@ ordinals. Reconciliation returns a value from a closed result set:
 
 | Result | Meaning | Coordinator action |
 |---|---|---|
-| `NOT_APPLIED` | The exact plan is proven absent. | Commit once, then finalize the returned descriptor. |
+| `NOT_APPLIED` | The target proves the exact plan is absent. | Commit once only if the recorded history also permits it, then finalize the returned descriptor. |
 | `APPLIED_WITH_EXACT_DESCRIPTOR` | The exact plan is proven applied. | Finalize from that descriptor without committing again. |
-| `UNKNOWN` | Exact absence and exact application are both unprovable. | Stop; keep the effect and successors blocked for operator diagnosis. |
+| `UNKNOWN` | Exact absence and exact application are both unprovable. | Hold that write and its successors. Continue independent outputs and other members of a row-by-row write. |
 
 `NO_INSPECTION_REQUIRED` is an inspection mode, not a reconcile result. It is
 valid only where the adapter does not need target state to prepare an exact
@@ -1192,9 +1192,9 @@ acquire lease               ← IN_FLIGHT, generation-fenced
     │
     ▼
 reconcile_effect()
-    ├── NOT_APPLIED ───────► commit_effect()
+    ├── NOT_APPLIED ───────► commit_effect() only with proof
     ├── APPLIED_WITH_EXACT_DESCRIPTOR ──► finalize
-    └── UNKNOWN ───────────► stop; no speculative commit
+    └── UNKNOWN ───────────► hold this write, continue independent work
     │
     ▼
 finalize                    ← Artifact + member outcomes, FINALIZED
@@ -1209,13 +1209,18 @@ close()                     ← Release resources
 The durable sequence is `RESERVED -> PREPARED -> IN_FLIGHT -> FINALIZED`.
 Every inspect, commit, and reconcile call records intent before external I/O.
 After a response-lost commit or expired-lease takeover, recovery reuses the
-stored plan and reconciles before it may commit.
+stored plan and reconciles before it may commit. A whole-file or batch write
+cannot be split. Direct writes and diversions to the same output share one
+order. A held fallback delays the rows that need it. The primary continues
+its other groups.
 
 Sinks with `MemberSinkEffectCapability` reconcile and commit each member
 separately. For sinks that also opt into `FreshMemberReconcileCapability`, the
 coordinator calls `reconcile_fresh_member_effect()` instead of
 `reconcile_member_effect()` for a member with no recorded commit attempt and no
-recorded reconcile verdict; a recorded verdict is reused as it stands. The
+recorded reconcile verdict. An exact result is reused. A pipeline resume
+asks again after `UNKNOWN`, using ordinary reconciliation for that member
+even when no commit was attempted. The
 fresh method returns `NOT_APPLIED` for a single differing record to permit the
 declared first write, returns `APPLIED_WITH_EXACT_DESCRIPTOR` for an exact
 match, and leaves two matching records `UNKNOWN`. An answer that says nothing
@@ -1223,7 +1228,7 @@ about the member raises `SinkEffectTargetUnavailableError` with `answer`, the
 adapter's own name for it; the next resume asks again. Once a commit
 attempt is recorded, the coordinator uses ordinary member reconciliation when
 a new lookup is needed, with one exception: the record proves that no attempt
-was applied. For that, every commit attempt of the member must either have sent
+was applied and no lookup contradicted the plan. For that, every commit attempt of the member must either have sent
 nothing or have an HTTP error answer for every request it sent, and
 `write_was_refused(statuses)` of the adapter must confirm that these answers
 mean nothing was applied. The default says no. Confirm only statuses with which
@@ -1240,8 +1245,12 @@ timeout, no access, a busy or locked target), reconciliation raises
 target was reached but answered with an error that says nothing about the write
 (no such table, no right to read), it adds `answer`. The
 coordinator records the attempt as `response-lost`, the run ends resumable, and
-the next resume asks again. `UNKNOWN` is for an answer that contradicts the plan;
-it is kept.
+the next resume asks again. `UNKNOWN` records a contradiction for this plan.
+A later missing file, ledger entry or Dataverse record alone cannot settle it.
+Exact proof can. Power Automate can also prove safe absence or durable rejection
+for the same delivery ID. A first replacing file write proven unpublished can
+be planned again against changed contents. Audit export recovery retains a
+recorded `UNKNOWN` and does not repeat publication.
 
 #### Effect identity and target authority
 

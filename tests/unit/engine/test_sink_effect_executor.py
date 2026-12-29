@@ -53,6 +53,7 @@ from elspeth.engine.executors.sink_effects import (
     SinkEffectInjectedFault,
     SinkEffectLeaseHeld,
     SinkEffectPredecessorPending,
+    SinkEffectUnknownError,
 )
 from elspeth.plugins.sinks import _local_file_effects as local_effects
 from elspeth.plugins.sinks.csv_sink import CSVSink
@@ -2148,10 +2149,12 @@ def test_unknown_reconciliation_never_commits() -> None:
             ),
         )
         target = DuplicateObservableTarget(publication_count=1, effect_id="f" * 64)
-        with pytest.raises(Exception, match=r"UNKNOWN|unknown|divergent"):
+        with pytest.raises(SinkEffectUnknownError, match="It is uncertain whether these rows were written") as caught:
             SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id)).execute(
                 request, DuplicateObservableSink(target)
             )
+        assert "Output 'duplicate-observable'" in str(caught.value)
+        assert "A person must check these rows at the target." in str(caught.value)
         assert target.publication_count == 1
     finally:
         db.close()
