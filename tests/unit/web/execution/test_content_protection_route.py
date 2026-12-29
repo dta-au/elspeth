@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 from uuid import UUID, uuid4
@@ -7,13 +8,19 @@ from uuid import UUID, uuid4
 import pytest
 from pydantic import SecretBytes
 
+from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.config import WebSettings
+from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.errors import PipelineValidationError
 from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.execution.validation import (
+    validate_pipeline,
+    validate_pipeline_for_trained_operator,
+)
 from elspeth.web.execution.validation import validate_pipeline as real_validate_pipeline
-from elspeth.web.execution.validation import validate_pipeline_for_trained_operator
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.unit.web.execution import test_service as service_tests
 from tests.unit.web.execution.test_service import _execute
@@ -86,6 +93,25 @@ def _settings(tmp_path: Path) -> WebSettings:
     )
 
 
+def _same_target_state(tmp_path: Path, session_id: UUID) -> CompositionState:
+    state = _state(tmp_path, session_id)
+    shared_options = {
+        "path": "outputs/shared.jsonl",
+        "format": "jsonl",
+        "mode": "append",
+        "collision_policy": "append_or_create",
+        "schema": {"mode": "observed"},
+    }
+    return replace(
+        state,
+        nodes=(replace(state.nodes[0], on_success="main", on_error="errors"),),
+        outputs=(
+            OutputSpec(name="main", plugin="json", options=shared_options, on_write_failure="discard"),
+            OutputSpec(name="errors", plugin="json", options=shared_options, on_write_failure="discard"),
+        ),
+    )
+
+
 def test_validate_route_preflight_shows_the_shared_graph_refusal(tmp_path: Path) -> None:
     session_id = uuid4()
 
@@ -98,6 +124,37 @@ def test_validate_route_preflight_shows_the_shared_graph_refusal(tmp_path: Path)
 
     assert not result.is_valid
     assert [error.error_code for error in result.errors] == ["content_protection_error_route_shares_output"]
+
+
+def test_required_validate_message_never_offers_to_remove_the_step_for_one_physical_target(tmp_path: Path) -> None:
+    session_id = uuid4()
+    catalog = create_catalog_service()
+    trained = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    snapshot = PluginAvailabilitySnapshot.create(
+        policy_hash="required-protection-route-test",
+        principal_scope="user:test",
+        available=trained.available,
+        unavailable=(),
+        selected=trained.selected,
+        usable_profile_aliases=(),
+        selected_profile_aliases=(),
+        control_modes=((PluginCapability.CONTENT_SAFETY, ControlMode.REQUIRED),),
+        binding_generation_fingerprint="required-protection-route-test",
+    )
+
+    result = validate_pipeline(
+        _same_target_state(tmp_path, session_id),
+        _settings(tmp_path),
+        yaml_generator,
+        plugin_snapshot=snapshot,
+        profile_registry=None,
+        catalog=catalog,
+        session_id=str(session_id),
+    )
+
+    matches = [error for error in result.errors if error.error_code == "content_protection_error_route_shares_output"]
+    assert len(matches) == 1
+    assert "Remove the step" not in matches[0].message
 
 
 @pytest.mark.asyncio

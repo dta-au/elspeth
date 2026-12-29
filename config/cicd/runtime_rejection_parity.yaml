@@ -2513,17 +2513,18 @@ sites:
     the comparison needs constructed outputs. The web validation and the preview refuse them with the
     code outputs_share_write_target. Recorded for 0.8.22: composer Stage 1 mirror of shared output targets;
     ratchet back to 12 when it lands.'
-- key: 4b2878f443e71242
+- key: 383c8bbb1c5658f1
   path: src/elspeth/core/dag/builder.py
   qualname: _validate_blocking_control_routes
-  exception: GraphValidationError
-  message: <call:blocking_control_shared_output_message>
+  exception: BlockingControlSharedOutputError
+  message: <Subscript>
   ordinal: 0
   disposition: mirrored
   counterpart:
   - content_protection_error_route_shares_output
-  note: Stage 1 and the runtime builder call the same finite success-route decision. The Web policy boundary
-    reports this code for authored state, including every mutation, full proposal and import.
+  note: Stage 1 and the runtime builder call the same bounded route decision. The Web policy boundary
+    reports this code for authored state, including mutations, proposals and imports; runtime validation
+    also resolves instantiated output targets.
 - key: 562c0a28d56a6581
   path: src/elspeth/core/dag/builder.py
   qualname: _validate_output_schema_contract

@@ -1106,6 +1106,24 @@ def test_shield_between_textract_and_llm_is_silent() -> None:
     assert prompt_shield_recommendation_warning_pairs(state) == ()
 
 
+def test_prompt_shield_before_ordinary_step_uses_same_direct_gap_for_warning_and_card() -> None:
+    from elspeth.web.interpretation_state import prompt_shield_state_for_node
+
+    state = _state(
+        (
+            _shield("shield", input_stream="rows", on_success="checked"),
+            _passthrough("tidy", input_stream="checked", on_success="inbound"),
+            _llm(),
+        )
+    )
+
+    ((component, message),) = prompt_shield_recommendation_warning_pairs(state)
+    assert component == "node:classify"
+    assert "does not stand directly before the model step" in message
+    assert "Move 'tidy' before the shield." in message
+    assert prompt_shield_state_for_node(state.nodes[2], state, shield_available=True) == "B"
+
+
 def test_queue_fan_in_shield_authorized_only_when_all_predecessors_shielded() -> None:
     """A shield on one predecessor is not enough: an unshielded path still warns (ALL-path rule)."""
     # Order: shield_a registers LAST, so the pre-fix single-producer map would

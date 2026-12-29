@@ -40,7 +40,7 @@ class AWSBedrockContentSafety(BedrockGuardrailTransformBase):
         }
     )
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:fd36231a0a410715"
+    source_file_hash: str | None = "sha256:a35697773c7c8408"
     config_model = AWSBedrockContentSafetyConfig
     _required_filters = HARMFUL_CONTENT_FILTERS
     _detected_reason = "content_safety_violation"
@@ -97,7 +97,10 @@ class AWSBedrockContentSafety(BedrockGuardrailTransformBase):
                 issue_code=None,
                 summary="Block harmful text using an operator-approved Bedrock Guardrail profile.",
                 composer_hints=(
-                    ComposerHint("Use OUTPUT after an LLM or INPUT when screening inbound content.", requires_tools=frozenset()),
+                    ComposerHint(
+                        "For a required output control, use OUTPUT directly after the model and list its raw response plus every structured text field. Use consecutive controls when more than 32 fields are written.",
+                        requires_tools=frozenset(),
+                    ),
                     ComposerHint("AWS categories do not include Azure Content Safety self_harm parity.", requires_tools=frozenset()),
                     ComposerHint("Both detect-only positives and Guardrail interventions are blocked.", requires_tools=frozenset()),
                 ),

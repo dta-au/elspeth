@@ -6,7 +6,10 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
-from elspeth.cli import app
+from elspeth.cli import _build_resume_graph, app
+from elspeth.cli_helpers import instantiate_plugins_from_config
+from elspeth.core.config import ElspethSettings
+from elspeth.core.dag.models import GraphErrorCode, GraphValidationError
 
 _MESSAGE = (
     'The step "protect" checks content, but the rows it rejects go to the same output as the rows that pass '
@@ -80,3 +83,35 @@ def test_cli_validate_and_run_use_the_shared_graph_rule(shared_route_settings: P
     assert result.exit_code == 1
     body = " ".join(line.strip().strip("│").strip() for line in result.output.splitlines() if line.strip())
     assert _MESSAGE in body
+
+
+def test_cli_validate_treats_append_outputs_with_one_target_as_one_output(
+    shared_route_settings: Path,
+) -> None:
+    document = yaml.safe_load(shared_route_settings.read_text())
+    document["transforms"][0]["on_error"] = "errors"
+    shared_options = document["sinks"]["main"]["options"]
+    shared_options.update(mode="append", collision_policy="append_or_create")
+    document["sinks"]["errors"] = {
+        "plugin": "json",
+        "on_write_failure": "discard",
+        "options": dict(shared_options),
+    }
+    shared_route_settings.write_text(yaml.safe_dump(document))
+
+    result = CliRunner().invoke(app, ["validate", "--settings", str(shared_route_settings)])
+
+    assert result.exit_code == 1
+    body = " ".join(line.strip().strip("│").strip() for line in result.output.splitlines() if line.strip())
+    assert '"errors" writes to the same place as "main"' in body
+
+
+def test_resume_graph_uses_the_shared_route_rule(shared_route_settings: Path) -> None:
+    settings = ElspethSettings.model_validate(yaml.safe_load(shared_route_settings.read_text()))
+    plugins = instantiate_plugins_from_config(settings)
+
+    with pytest.raises(GraphValidationError) as caught:
+        _build_resume_graph(settings, plugins)
+
+    assert caught.value.code is GraphErrorCode.CONTENT_PROTECTION_ERROR_ROUTE_SHARES_OUTPUT
+    assert str(caught.value) == _MESSAGE

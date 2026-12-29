@@ -348,6 +348,7 @@ files:
   src/elspeth/plugins/infrastructure/base.py:
     Mapping[str, Any]: 1
     Mapping[str, object]: 5
+    PluginOptions: 1
     dict[str, Any]: 17
   src/elspeth/plugins/infrastructure/batching/mixin.py:
     dict[str, Any]: 1
@@ -485,6 +486,7 @@ files:
     Mapping[str, object]: 1
     dict[str, Any]: 2
   src/elspeth/plugins/transforms/aws/_guardrail_transform.py:
+    PluginOptions: 1
     dict[str, Any]: 2
     dict[str, object]: 1
   src/elspeth/plugins/transforms/aws/bedrock_content_safety.py:
@@ -524,6 +526,7 @@ files:
     boundary: 2
     dict[str, Any]: 3
   src/elspeth/plugins/transforms/azure/base.py:
+    PluginOptions: 1
     dict[str, Any]: 2
   src/elspeth/plugins/transforms/azure/content_safety.py:
     Mapping[str, object]: 1
@@ -611,6 +614,7 @@ files:
   src/elspeth/plugins/transforms/line_explode.py:
     dict[str, Any]: 3
   src/elspeth/plugins/transforms/llm/__init__.py:
+    PluginOptions: 1
     dict[str, object]: 1
   src/elspeth/plugins/transforms/llm/base.py:
     dict[str, Any]: 1
@@ -1077,7 +1081,7 @@ files:
     dict[str, Any]: 6
     mapping[str, JsonValue]: 1
   src/elspeth/web/plugin_policy/coverage.py:
-    Mapping[str, object]: 3
+    Mapping[str, object]: 1
   src/elspeth/web/plugin_policy/profiles.py:
     Mapping[str, object]: 2
     dict[str, Any]: 16
@@ -1179,13 +1183,13 @@ files:
 totals:
   JsonSchemaNode: 5
   Mapping[str, Any]: 625
-  Mapping[str, object]: 359
+  Mapping[str, object]: 357
   MutableMapping[str, Any]: 9
-  PluginOptions: 12
+  PluginOptions: 16
   UnparsedObject: 10
   boundary: 69
   dict[str, Any]: 788
   dict[str, object]: 387
   mapping[str, JsonValue]: 212
   mapping[str, wider Any]: 17
-  soft: 2212
+  soft: 2214

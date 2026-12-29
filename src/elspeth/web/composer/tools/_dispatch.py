@@ -83,7 +83,10 @@ from elspeth.web.composer.tools.sessions import (
 from elspeth.web.credential_guard import require_no_credential_material_for_tool
 from elspeth.web.interpretation_state import server_staged_review_preservation_error, source_demand_refusal
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
-from elspeth.web.plugin_policy.protection_routes import authored_protection_route_message, content_protection_shared_outputs
+from elspeth.web.plugin_policy.protection_routes import (
+    added_content_protection_shared_outputs,
+    authored_protection_route_message,
+)
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 
@@ -810,10 +813,12 @@ def _enforce_composition_interpretation_gate(
         # An edit answers for the shared routes it adds. A draft that already
         # holds one stays editable step by step. Validation and run start
         # refuse every shared route.
-        shared_routes = content_protection_shared_outputs(result.updated_state, snapshot=catalog.snapshot, catalog=catalog)
-        if shared_routes:
-            kept = frozenset(content_protection_shared_outputs(prior_state, snapshot=catalog.snapshot, catalog=catalog))
-            shared_routes = tuple(finding for finding in shared_routes if finding not in kept)
+        shared_routes = added_content_protection_shared_outputs(
+            prior_state,
+            result.updated_state,
+            snapshot=catalog.snapshot,
+            catalog=catalog,
+        )
         if shared_routes:
             protection_finding = shared_routes[0]
             return _saved_graph_rejection_result(

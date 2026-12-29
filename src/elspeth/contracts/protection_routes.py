@@ -15,6 +15,7 @@ class BlockingControlRoute:
     node_name: str
     capabilities: frozenset[PluginCapability]
     error_sink_id: str | None
+    node_position: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,3 +25,7 @@ class BlockingControlSharedOutput:
     node_name: str
     output_name: str
     capabilities: frozenset[PluginCapability]
+    rejection_path: tuple[str, ...] = ()
+    node_position: int | None = None
+    output_position: int | None = None
+    rejection_positions: tuple[int, ...] = ()

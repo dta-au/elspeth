@@ -34,7 +34,6 @@ from elspeth.web.plugin_policy.coverage import (
     _node_output_streams,
     build_output_stream_graph,
     control_coverage_findings,
-    direct_queue_sources_text,
     producers_into,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -184,15 +183,15 @@ TRIMMED_BY_A_RUN = pytest.mark.parametrize(
 
 
 @pytest.mark.parametrize(
-    "behind",
+    ("behind", "through_covered"),
     [
-        pytest.param((_llm("q"),), id="llm_reads_the_queue"),
-        pytest.param((_plain("between", "q", "x"), _llm("x")), id="step_between"),
-        pytest.param((_plain("between", "q", "p"), _queue("p"), _llm("p")), id="second_queue"),
-        pytest.param((_gate("q", routes={"true": "x", "false": "discard"}), _llm("x")), id="gate_between"),
+        pytest.param((_llm("q"),), True, id="llm_reads_the_queue"),
+        pytest.param((_plain("between", "q", "x"), _llm("x")), False, id="step_between"),
+        pytest.param((_plain("between", "q", "p"), _queue("p"), _llm("p")), False, id="second_queue"),
+        pytest.param((_gate("q", routes={"true": "x", "false": "discard"}), _llm("x")), True, id="gate_between"),
     ],
 )
-def test_a_source_straight_into_a_queue_counts(behind: tuple[NodeSpec, ...]) -> None:
+def test_a_source_straight_into_a_queue_counts(behind: tuple[NodeSpec, ...], through_covered: bool) -> None:
     direct = _draft({"checked": "rows", "direct": "q"}, SHIELDED, _queue("q"), *behind)
     through = _draft({"checked": "rows", "other": "rows2"}, SHIELDED, _shield("shield2", "rows2", "q"), _queue("q"), *behind)
 
@@ -200,8 +199,8 @@ def test_a_source_straight_into_a_queue_counts(behind: tuple[NodeSpec, ...]) -> 
     assert _wiring_errors(through) == []
     [finding] = _shield_findings(direct)
     assert (finding.component_id, finding.reason) == ("model", "input_not_dominated")
-    assert finding.direct_queue_sources == (("q", "direct"),)
-    assert _shield_findings(through) == ()
+    assert ("source:direct" in finding.neighbor_streams) or bool(finding.neighbor_steps)
+    assert (_shield_findings(through) == ()) is through_covered
 
 
 @TRIMMED_BY_A_RUN
@@ -218,7 +217,10 @@ def test_a_name_counts_as_a_run_reads_it(written: str, producer: str) -> None:
     assert written_in_a_run["direct" if producer == "source" else "plain"] == "q"
 
     [finding] = _shield_findings(state)
-    assert finding.direct_queue_sources == ((("q", "direct"),) if producer == "source" else ())
+    if producer == "source":
+        assert finding.neighbor_streams == ("source:direct",)
+    else:
+        assert finding.neighbor_steps == ("plain",)
 
 
 @TRIMMED_BY_A_RUN
@@ -423,7 +425,9 @@ def test_an_output_written_in_capitals_counts_under_the_name_a_run_gives_it(prod
     assert set(_run_settings(state).sinks) == {"main", "discard"}
     [finding] = control_coverage_findings(state, SAFETY)
     assert finding.component_type == ("source" if producer == "source" else "transform")
-    assert control_coverage_findings(replace(state, outputs=state.outputs[:1]), SAFETY) == ()
+    assert [item.component_id for item in control_coverage_findings(replace(state, outputs=state.outputs[:1]), SAFETY)] == [
+        finding.component_id
+    ]
 
 
 def test_an_output_written_in_capitals_counts_as_written_too() -> None:
@@ -449,7 +453,7 @@ def test_the_loader_and_the_check_give_an_output_the_same_name(written: str) -> 
 @pytest.mark.parametrize("name", ["stop", "discard", "fork", "nowhere"])
 @pytest.mark.parametrize("way", ["on_success", "on_error", "gate_route", "fork_branch"])
 def test_rows_count_as_dropped_only_where_a_run_drops_them(way: str, name: str) -> None:
-    dropped = name == "discard" and way in ("on_error", "gate_route")
+    dropped = name == "discard" and way == "on_error"
 
     assert (control_coverage_findings(_answers_sent_to(name, way), SAFETY) == ()) is dropped
 
@@ -465,7 +469,12 @@ def test_a_reserved_output_name_is_refused_by_a_run_and_by_the_check(way: str) -
 
 def test_the_route_fork_stands_for_the_branches() -> None:
     """The route itself needs no control; each branch does."""
-    covered = _draft({"source": "rows"}, _llm("rows", "answers"), _gate("answers", fork_to=("safe_in",)), _safety("safe_in", "main"))
+    covered = _draft(
+        {"source": "rows"},
+        _llm("rows", "answers"),
+        _gate("answers", fork_to=("safe_in",), routes={"true": "fork", "false": "fork"}),
+        _safety("safe_in", "main"),
+    )
 
     assert control_coverage_findings(covered, SAFETY) == ()
     assert control_coverage_findings(_answers_sent_to("side", "fork_branch", "side"), SAFETY) != ()
@@ -480,10 +489,10 @@ def test_an_error_route_discard_drops_the_rows_beside_any_output(written: str, o
     assert control_coverage_findings(state, SAFETY) == ()
 
 
-def test_a_gate_whose_every_route_drops_needs_no_control() -> None:
+def test_every_gate_route_counts_even_when_it_drops_the_row() -> None:
     state = _draft({"source": "rows"}, _llm("rows", "answers"), _gate("answers", routes={"true": "discard", "false": "discard"}))
 
-    assert control_coverage_findings(state, SAFETY) == ()
+    assert [finding.component_id for finding in control_coverage_findings(state, SAFETY)] == ["model"]
 
 
 def test_an_entry_routes_at_the_llm_step_itself_sends_no_rows_where_it_names_discard() -> None:
@@ -566,7 +575,7 @@ def test_the_check_before_a_run_refuses_the_uncovered_route(name: str, tmp_path:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-fingerprint-key")
 
     assert _errors_before_a_run(_answers_sent_to(name, "gate_route", name), tmp_path) == ["model"]
-    assert _errors_before_a_run(_answers_sent_to("discard", "gate_route"), tmp_path) == []
+    assert _errors_before_a_run(_answers_sent_to("discard", "gate_route"), tmp_path) == ["model"]
 
 
 @pytest.mark.parametrize("name", ["stop", "discard"])
@@ -644,9 +653,10 @@ def test_failed_rows_that_end_at_the_closer_of_their_branch_need_no_control(
 ) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-fingerprint-key")
     state = _failed_rows_to_the_closer(kind, closer, at=at)
+    covered = kind == "row_union" and at == "llm"
 
-    assert control_coverage_findings(state, SAFETY) == ()
-    assert _errors_of_a_ready_draft(state, tmp_path) == []
+    assert (control_coverage_findings(state, SAFETY) == ()) is covered
+    assert (_errors_of_a_ready_draft(state, tmp_path) == []) is covered
     assert _ways_into(closer, state) == ["model" if at == "llm" else "later", "plain_b"]
     assert _ways_into("safety", state) == [closer]
     # The answers themselves still need it, and so do failed rows that reach an output.
@@ -663,18 +673,19 @@ def test_the_name_of_the_closer_counts_without_blanks_around_it(kind: JoinKind, 
     node_id, fields = changed[blank_in]
     nodes = tuple(replace(node, **fields) if node.id == node_id else node for node in state.nodes)
 
-    assert control_coverage_findings(replace(state, nodes=nodes), SAFETY) == ()
+    assert (control_coverage_findings(replace(state, nodes=nodes), SAFETY) == ()) is (kind == "row_union")
 
 
 @JOINS
-def test_failed_rows_sent_to_a_closer_from_outside_its_branches_are_refused_by_the_graph(
+def test_failed_rows_sent_to_a_closer_from_outside_its_branches_do_not_bypass_adjacent_control(
     kind: JoinKind, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-fingerprint-key")
 
-    [message] = _errors_of_a_ready_draft(_failed_rows_to_the_closer(kind, "union", inside=False), tmp_path)
+    messages = _errors_of_a_ready_draft(_failed_rows_to_the_closer(kind, "union", inside=False), tmp_path)
 
-    assert "'model' is not inside that closer's bound region" in message
+    assert any("directly after 'model'" in message for message in messages)
+    assert any("'plain_a', 'plain_b'" in message for message in messages)
 
 
 @pytest.mark.parametrize(("node_type", "may_end_there"), [("transform", True), ("gate", True), ("aggregation", False)])
@@ -688,7 +699,8 @@ def test_a_step_and_a_gate_may_name_a_closer_and_an_aggregation_may_not(node_typ
 def test_a_queue_fed_by_sources_alone_is_not_covered() -> None:
     [finding] = _shield_findings(_draft({"one": "q", "two": "q"}, _queue("q"), _llm("q")))
 
-    assert finding.direct_queue_sources == (("q", "one"), ("q", "two"))
+    assert finding.neighbor_steps == ("q",)
+    assert finding.neighbor_streams == ("source:one", "source:two")
 
 
 def test_a_control_behind_the_queue_covers_every_source() -> None:
@@ -709,7 +721,8 @@ def test_only_the_queue_past_the_control_is_named() -> None:
     )
 
     [finding] = _shield_findings(state)
-    assert finding.direct_queue_sources == (("late", "direct"),)
+    assert finding.neighbor_steps == ("late",)
+    assert finding.neighbor_streams == ("source:direct",)
 
 
 @FIRST
@@ -843,7 +856,7 @@ def test_content_safety_with_a_step_that_has_several_inputs(kind: JoinKind, firs
     )
 
     assert _wiring_errors(state) == []
-    assert (control_coverage_findings(state, SAFETY) == ()) is (safety_at == "behind_the_join")
+    assert (control_coverage_findings(state, SAFETY) == ()) is (safety_at == "behind_the_join" and kind == "row_union")
 
 
 def test_the_finding_names_the_queue_and_the_source() -> None:
@@ -851,9 +864,10 @@ def test_the_finding_names_the_queue_and_the_source() -> None:
 
     message = _control_coverage_finding(finding).message
 
-    assert "Node 'model' is not covered by the required 'prompt_shield' input control." in message
-    assert "source 'direct' into queue 'q'" in message
-    assert "'checked'" not in message
+    assert "directly before 'model'" in message
+    assert "move 'q' before it" in message
+    assert "'source:direct'" in message
+    assert "source:checked" not in message
 
 
 def test_a_step_that_reads_the_whole_row_gets_the_wiring_as_the_reason() -> None:
@@ -864,10 +878,13 @@ def test_a_step_that_reads_the_whole_row_gets_the_wiring_as_the_reason() -> None
     shown = _control_coverage_finding(finding)
 
     assert finding.reason == "input_fields_unprovable"
-    assert "required_input_fields" not in shown.message
+    assert "required_input_fields" in shown.message
+    assert "fields: 'all'" in shown.message
     assert shown.suggestion is not None
-    assert "Interpose the required control" in shown.suggestion
-    assert "required_input_fields" not in shown.suggestion
+    assert "directly before 'model'" in shown.suggestion
+    assert "fields: 'all'" in shown.suggestion
+    assert "required_input_fields" in shown.suggestion
+    assert "Move 'q' before the prompt shield step" in shown.suggestion
 
 
 def test_a_step_past_the_control_gets_the_wiring_as_the_reason() -> None:
@@ -879,10 +896,10 @@ def test_a_step_past_the_control_gets_the_wiring_as_the_reason() -> None:
     shown = _control_coverage_finding(finding)
 
     assert _wiring_errors(past) == []
-    assert "is not covered by the required 'prompt_shield' input control" in shown.message
+    assert "directly before 'model'" in shown.message
     assert shown.suggestion is not None
-    assert "Interpose the required control" in shown.suggestion
-    assert "fields" not in shown.message + shown.suggestion
+    assert "Move 'plain' before the prompt shield step" in shown.suggestion
+    assert "fields: 'all'" in shown.message + shown.suggestion
     assert _shield_findings(through) == ()
 
 
@@ -898,7 +915,7 @@ def test_a_step_that_reads_the_whole_row_gets_the_fields_as_the_reason_without_a
     whole_row = replace(_llm("x"), options={**_llm("x").options, "required_input_fields": []})
     [finding] = _shield_findings(_draft({"source": "rows"}, *steps, whole_row))
 
-    assert "required_input_fields" in _control_coverage_finding(finding).message
+    assert "fields: 'all'" in _control_coverage_finding(finding).message
 
 
 def test_the_message_speaks_of_the_way_before_the_queue_only() -> None:
@@ -910,7 +927,8 @@ def test_the_message_speaks_of_the_way_before_the_queue_only() -> None:
     message = _control_coverage_finding(finding).message
 
     assert _wiring_errors(state) == []
-    assert "source 'direct' into queue 'early', with no control before the queue" in message
+    assert "move 'late' before it" in message
+    assert "'source:direct'" in message
 
 
 def test_the_finding_names_a_few_sources_and_counts_the_rest() -> None:
@@ -918,15 +936,8 @@ def test_the_finding_names_a_few_sources_and_counts_the_rest() -> None:
 
     message = _control_coverage_finding(finding).message
 
-    assert message.count("into queue 'q'") == 3
+    assert message.count("'source:s") == 3
     assert "and 6 more" in message
-
-
-def test_a_queue_and_source_that_two_steps_report_are_named_once() -> None:
-    text = direct_queue_sources_text([("q", "direct"), ("q", "other"), ("q", "direct")])
-
-    assert text.count("source 'direct' into queue 'q'") == text.count("source 'other' into queue 'q'") == 1
-    assert "more" not in text
 
 
 def test_an_edit_that_adds_such_a_source_is_refused_with_both_names() -> None:
@@ -938,7 +949,8 @@ def test_an_edit_that_adds_such_a_source_is_refused_with_both_names() -> None:
     refusal = required_control_refusal(before, after, snapshot, view)
 
     assert refusal is not None
-    assert "source 'direct' into queue 'q'" in refusal.message
+    assert "move 'q' before it" in refusal.message
+    assert "'source:direct'" in refusal.message
     assert required_control_refusal(before, replace(before, version=2), snapshot, view) is None
 
 

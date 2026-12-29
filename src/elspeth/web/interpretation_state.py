@@ -1204,7 +1204,7 @@ class _ShieldWalk:
 
 
 def _shield_scope_detail(walk: _ShieldWalk) -> str:
-    """Explain partial coverage without changing the steps and links a decision binds."""
+    """Explain the same adjacent-coverage result used by REQUIRED policy."""
     gap = walk.gap
     if gap is None or not walk.shielding_steps:
         return ""
@@ -1213,16 +1213,14 @@ def _shield_scope_detail(walk: _ShieldWalk) -> str:
         reason = f"Shield {gap.step_id!r} does not check {names}. Include these fields in the check."
     elif gap.step_id in walk.shielding_steps:
         reason = f"Shield {gap.step_id!r} cannot be confirmed to cover this prompt. Set it to check every field."
-    elif gap.written_fields:
-        names = ", ".join(repr(field) for field in gap.written_fields)
-        reason = f"Step {gap.step_id!r} writes {names}. Check the text after that step."
     elif walk.untrusted_plugins:
         # The producer-specific advisory already names the source of the new text.
         return ""
-    elif gap.step_id is not None:
-        reason = f"Composer cannot confirm that step {gap.step_id!r} preserves the checked text. Check it after that step."
+    elif gap.neighbor_steps:
+        names = ", ".join(repr(step) for step in gap.neighbor_steps)
+        reason = f"The shield does not stand directly before the model step. Move {names} before the shield."
     else:
-        reason = "Composer cannot confirm a check on every input path. Check the text on each path."
+        reason = "The shield does not stand directly before the model step on every input path."
     return f"{reason} The shield is optional. You can continue without it."
 
 
@@ -1250,7 +1248,7 @@ def _shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> _ShieldWalk:
 
 
 def _llm_has_authorized_shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> bool:
-    """State A requires an effective prompt shield on every way in."""
+    """State A uses the same adjacent prompt-shield proof as REQUIRED mode."""
     return node_has_capability(node, PluginCapability.LLM) and prompt_shield_input_gap(node, graph) is None
 
 

@@ -7,7 +7,7 @@ import threading
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from typing import Any, ClassVar, Self
+from typing import Any, ClassVar, Literal, Self
 
 from pydantic import Field, field_validator, model_validator
 
@@ -17,6 +17,7 @@ from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.errors import FrameworkBugError, PluginRetryableError, TransformErrorCategory
 from elspeth.contracts.events import TelemetryEvent
+from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
@@ -124,6 +125,18 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
     _required_filters: ClassVar[tuple[str, ...]]
     _detected_reason: ClassVar[TransformErrorCategory]
     _probe_field: ClassVar[str]
+
+    @classmethod
+    def control_scan_scope(cls, options: PluginOptions) -> Literal["all"] | frozenset[str] | None:
+        """Parse the scan scope with Bedrock's bounded field-list contract."""
+        configured = options["fields"] if "fields" in options else None
+        if not isinstance(configured, (list, tuple)) or not 1 <= len(configured) <= 32:
+            return None
+        try:
+            validated = BedrockGuardrailTransformConfig._fields(list(configured))
+        except (TypeError, ValueError):
+            return None
+        return frozenset(validated)
 
     @classmethod
     def check_web_local_requirements(cls) -> bool:

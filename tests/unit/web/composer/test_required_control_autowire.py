@@ -17,7 +17,7 @@ from elspeth.web.composer.planner_authoring_aids import build_planner_authoring_
 from elspeth.web.composer.prompts import CATALOG_CONTEXT_PREFIX
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.plugin_policy.coverage import ControlCoverageFinding, control_coverage_findings
-from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from tests.unit.web.composer.test_planner_authoring_aids import _guardrail_profile_view
 
 _INLINE_CONTENT = "ticket_id,body\nT-1001,Cannot log in since the update\n"
@@ -37,9 +37,10 @@ CONTENT_SAFETY_ENTRY = {
 }
 
 
-# The model-facing refusal stays within 500 bytes. It is bounded by the number of controls,
-# never by the number of steps: the per-step count rides in the typed missing_controls entry.
-REFUSAL_MESSAGE_CAP_BYTES = 500
+# The two-capability, one-reason-each refusal measures 663 bytes after each
+# reason gained its required first-step repair. Keep headroom bounded without
+# making the message grow with the number of model steps.
+REFUSAL_MESSAGE_CAP_BYTES = 768
 
 
 def assert_bounded_refusal_naming(message: str, capabilities: Iterable[str]) -> None:
@@ -414,9 +415,105 @@ def test_a_refusal_naming_both_controls_names_aids_the_planner_receives(tmp_path
     refusal = required_control_refusal(before, after, snapshot, view)
     assert refusal is not None
     assert [control.to_dict() for control in refusal.missing_controls] == [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY]
-    # Naming every capability is the worst case: the message interpolates only capability values.
+    # Both capabilities exercise the measured one-reason-each message bound.
     assert_bounded_refusal_naming(refusal.message, ["content_safety", "prompt_shield"])
     # The message sends the planner to authoring_aids.<capability>: every one it names is built for this policy.
     aids = build_planner_authoring_aids(view)
     assert {control.capability.value for control in refusal.missing_controls} <= set(aids)
     assert "no_such_aid" not in aids
+
+
+@pytest.mark.parametrize("content_plugin", ["aws_bedrock_content_safety", "azure_content_safety"])
+def test_one_refusal_names_every_distinct_repair_reason(tmp_path: Path, content_plugin: str) -> None:
+    from elspeth.web.composer.required_controls import required_control_refusal
+
+    selected_view, selected_snapshot = _guardrail_profile_view(tmp_path)
+    selected_id = PluginId("transform", content_plugin)
+    snapshot = PluginAvailabilitySnapshot.create(
+        policy_hash=selected_snapshot.policy_hash,
+        principal_scope=selected_snapshot.principal_scope,
+        available=selected_snapshot.available | {selected_id},
+        unavailable=tuple(entry for entry in selected_snapshot.unavailable if entry.plugin_id != selected_id),
+        selected=tuple(
+            (capability, selected_id if capability is PluginCapability.CONTENT_SAFETY else plugin)
+            for capability, plugin in selected_snapshot.selected
+        ),
+        usable_profile_aliases=selected_snapshot.usable_profile_aliases,
+        selected_profile_aliases=selected_snapshot.selected_profile_aliases,
+        binding_generation_fingerprint=selected_snapshot.binding_generation_fingerprint,
+        control_modes=((PluginCapability.CONTENT_SAFETY, ControlMode.REQUIRED),),
+    )
+    view = PolicyCatalogView(selected_view._full, snapshot, selected_view._profiles)
+    source = SourceSpec(plugin="csv", on_success="first_in", options={"schema": {"mode": "observed"}}, on_validation_failure="discard")
+    move_control = NodeSpec.from_dict(
+        {
+            **_bare_llm_candidate()["nodes"][0],
+            "id": "move_check",
+            "input": "first_in",
+            "on_success": "move_done",
+        }
+    )
+    discard_control = replace(move_control, id="discard_error", input="second_in", on_success="checked", on_error="errors")
+    safety_options: dict[str, object] = {
+        "fields": ["assessment"],
+        "schema": {"mode": "observed"},
+    }
+    if content_plugin == "aws_bedrock_content_safety":
+        safety_options.update({"profile": "content-approved", "source": "OUTPUT"})
+    else:
+        safety_options.update(
+            {
+                "endpoint": "https://safety.example.test",
+                "api_key": {"secret_ref": "AZURE_CONTENT_SAFETY_KEY"},
+                "thresholds": {"hate": 2, "violence": 2, "sexual": 2, "self_harm": 0},
+            }
+        )
+    safety = NodeSpec.from_dict(
+        {
+            "id": "check_discard_error",
+            "node_type": "transform",
+            "plugin": content_plugin,
+            "input": "checked",
+            "on_success": "main",
+            "on_error": "discard",
+            "options": safety_options,
+        }
+    )
+    second_source = replace(source, on_success="second_in")
+    before = CompositionState(sources={}, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1)
+    after = CompositionState(
+        sources={"first": source, "second": second_source},
+        nodes=(move_control, discard_control, safety),
+        edges=(),
+        outputs=(
+            OutputSpec(
+                name="move_done", plugin="json", options={"path": "move.json", "schema": {"mode": "observed"}}, on_write_failure="discard"
+            ),
+            OutputSpec(
+                name="main", plugin="json", options={"path": "main.json", "schema": {"mode": "observed"}}, on_write_failure="discard"
+            ),
+            OutputSpec(
+                name="errors", plugin="json", options={"path": "errors.json", "schema": {"mode": "observed"}}, on_write_failure="discard"
+            ),
+        ),
+        metadata=PipelineMetadata(),
+        version=2,
+    )
+
+    refusal = required_control_refusal(before, after, snapshot, view)
+    assert refusal is not None
+    assert "1 model step has output_not_post_dominated; first 'move_check'" in refusal.message
+    assert "1 model step has output_error_route_not_post_dominated; first 'discard_error'" in refusal.message
+    assert "Put the content safety step directly after 'move_check', with fields [assessment]" in refusal.message
+    assert "Set 'discard_error' on_error to 'discard'." in refusal.message
+
+    repaired_move = replace(move_control, on_success="move_check_output")
+    repaired_safety = replace(
+        safety,
+        id="check_move",
+        input="move_check_output",
+        on_success="move_done",
+    )
+    repaired_discard = replace(discard_control, on_error="discard")
+    repaired = replace(after, nodes=(repaired_move, repaired_safety, repaired_discard, safety), version=3)
+    assert required_control_refusal(before, repaired, snapshot, view) is None

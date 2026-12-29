@@ -15,7 +15,7 @@ from elspeth.web.composer.planner_authoring_aids import (
 )
 from elspeth.web.composer.state import CompositionState, MissingRequiredControl
 from elspeth.web.composer.tools._common import ToolResult, _candidate_rejection_result
-from elspeth.web.plugin_policy.coverage import ControlCoverageFinding, control_coverage_findings, direct_queue_sources_text
+from elspeth.web.plugin_policy.coverage import ControlCoverageFinding, control_coverage_findings, control_coverage_repair
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
 # Severity of each coverage diagnosis, compared only within one site (one
@@ -161,17 +161,19 @@ def required_control_refusal(
         if plugin is None:
             raise ValueError("Required-control coverage finding lacks a selected plugin")
         missing.append(MissingRequiredControl(capability=capability, role=role, plugin=plugin.name, uncovered_llm_steps=count))
-    aids = ", ".join(f"authoring_aids.{control.capability.value}" for control in missing)
-    repair = f"Add each control as {aids} describes, in this edit or before it, then try again."
-    # An output finding names fields only when its path already meets a control.
-    present = [gap.finding for gap in gaps if gap.finding.role is ControlRole.OUTPUT and gap.finding.protected_fields]
-    if present:
-        fields = ", ".join(sorted({field for finding in present for field in finding.protected_fields}))
-        extend = f"An output control already in the draft does not scan [{fields}]. Use fields: 'all' there, or add the named fields if they still exist at the control"
-        repair = f"{extend}, then try again." if len(present) == len(gaps) else f"{extend}. {repair}"
-    message = (
-        "Nothing was changed. This edit would leave LLM steps without controls this deployment requires; "
-        "missing_controls lists each control, its role, its plugin and how many LLM steps are uncovered where this edit opens or widens a gap. "
-        f"{repair}"
-    ) + direct_queue_sources_text([pair for gap in gaps for pair in gap.finding.direct_queue_sources])
+    gaps_by_reason: dict[tuple[PluginCapability, str], list[RequiredControlGap]] = {}
+    for gap in gaps:
+        key = gap.finding.capability, gap.finding.reason
+        gaps_by_reason.setdefault(key, []).append(gap)
+    instructions = []
+    for (capability, reason), reason_gaps in sorted(gaps_by_reason.items(), key=lambda item: (item[0][0].value, item[0][1])):
+        first = reason_gaps[0].finding
+        count = len(reason_gaps)
+        subject = "model step has" if count == 1 else "model steps have"
+        repair = control_coverage_repair(first)
+        repeated = f" Apply this repair to all {count} steps with this reason." if count > 1 else ""
+        instructions.append(
+            f"Follow authoring_aids.{capability.value}. {count} {subject} {reason}; first {first.component_id!r}: {repair}{repeated}"
+        )
+    message = "Nothing changed; missing_controls counts every new or widened gap. " + " ".join(instructions)
     return RequiredControlRefusal(message, tuple(missing))

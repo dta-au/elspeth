@@ -1465,7 +1465,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:3e9cb8243924283e"
+    source_file_hash: str | None = "sha256:4291d73791e0420f"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -2491,6 +2491,10 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                     ),
                     ComposerHint(
                         "The plugin derives generated outputs from response_field and output_fields; pass-through guarantees come from upstream.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "When controls are required, put the prompt shield directly before this node and content safety directly after it; scan every declared input and every generated text field.",
                         frozenset(),
                     ),
                     ComposerHint(

@@ -8,11 +8,13 @@ from __future__ import annotations
 import pytest
 from pydantic import ValidationError
 
+from elspeth.plugins.transforms.aws.bedrock_prompt_shield import AWSBedrockPromptShield
 from elspeth.plugins.transforms.aws.guardrail_profiles import BedrockGuardrailProfileSettings
 from elspeth.plugins.transforms.aws.guardrails_client import BedrockGuardrailsClient, GuardrailDecision
 from elspeth.plugins.transforms.aws.textract_client import InlineAnalysisResult
 from elspeth.plugins.transforms.aws.textract_config_shared import TextractQueryConfig
 from elspeth.plugins.transforms.azure.content_safety import AzureContentSafety
+from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
 from elspeth.testing import make_pipeline_row
 from tests.unit.plugins.transforms.aws import test_textract_document_analysis as doc_analysis
 from tests.unit.plugins.transforms.aws import test_textract_inline_analysis as inline_analysis
@@ -84,6 +86,23 @@ def test_content_safety_hint_does_not_claim_a_default_threshold() -> None:
     assert "required" in hints
     assert "no default" in hints
     assert "stricter" in hints
+
+
+def test_prompt_shield_hints_give_only_supported_field_repairs() -> None:
+    aws = AWSBedrockPromptShield.get_agent_assistance()
+    azure = AzurePromptShield.get_agent_assistance()
+    assert aws is not None
+    assert azure is not None
+    aws_hints = " ".join(hint.text for hint in aws.composer_hints)
+    azure_hints = " ".join(hint.text for hint in azure.composer_hints)
+
+    shared = "Name every row field each LLM prompt reads in required_input_fields"
+    assert shared in aws_hints
+    assert shared in azure_hints
+    assert "consecutive prompt shield steps" in aws_hints
+    assert "fields: 'all'" not in aws_hints
+    assert "fields: 'all'" in azure_hints
+    assert "consecutive prompt shield steps" not in azure_hints
 
 
 # --- #145: every configured field is validated before the first Bedrock call ---

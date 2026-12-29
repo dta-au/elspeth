@@ -589,7 +589,9 @@ required control is refused and changes nothing; add each control the
 refusal names first, or in the same edit as the LLM step. A step that already
 lacked a control does not block other edits unless the edit widens that gap;
 its `required_control_coverage` finding names the step, and the run is refused
-until you fix it.
+until you fix it. Put a required prompt shield directly before its model and a
+required content-safety check directly after it. Only gates, queues, row unions
+and pass-through check steps may stand between the model and its control.
 
 <!-- taught:begin failure-data * data.repair.post_hoc_form.tool_sequence -->
 Under a credential failure's `repair` → `post_hoc_form`, `tool_sequence` is
@@ -1461,10 +1463,11 @@ prompt-injection protection unless live assistance proves the selected control
 provides the required capability.
 
 A field-scoped prompt-injection control proves coverage from a model node's
-declared `required_input_fields` and each query's `input_fields`. With an omitted
-declaration or `[]`, coverage is unprovable unless a dominating control scans
-`fields: all`. Where the control takes only a list of names, declare every field
-the prompt reads and name the same fields in the control.
+declared `required_input_fields` and each query's `input_fields`. Name every row
+field each model prompt reads in `required_input_fields`, and put the same fields
+into the prompt shield directly before it. A shield that accepts `fields: 'all'`
+can use that instead. If one shield cannot name every field at once, use
+consecutive prompt shield steps directly before the model.
 
 ### Required failure retention
 

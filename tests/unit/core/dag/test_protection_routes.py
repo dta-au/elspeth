@@ -11,8 +11,11 @@ from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, Control
 from elspeth.contracts.protection_routes import BlockingControlRoute
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import OutputFieldDeclaration
+from elspeth.contracts.sink import SinkWriteTarget
+from elspeth.contracts.tier_registry import FrameworkBugError
 from elspeth.core.config import SourceSettings, TransformSettings
 from elspeth.core.dag import ExecutionGraph
+from elspeth.core.dag.builder import _blocking_capabilities
 from elspeth.core.dag.models import GraphErrorCode, GraphValidationError
 from elspeth.core.dag.protection_routes import find_blocking_control_shared_outputs
 from elspeth.core.dag.wiring import WiredTransform
@@ -112,12 +115,15 @@ class _Sink:
     name = "sink"
     input_schema = None
     config: ClassVar[dict[str, object]] = {}
-    _on_write_failure = "discard"
     declared_required_fields: ClassVar[frozenset[str]] = frozenset()
     declared_read_fields: ClassVar[frozenset[str]] = frozenset()
 
-    def write_target(self) -> None:
-        return None
+    def __init__(self, *, target: SinkWriteTarget | None = None, on_write_failure: str = "discard") -> None:
+        self._target = target
+        self._on_write_failure = on_write_failure
+
+    def write_target(self) -> SinkWriteTarget | None:
+        return self._target
 
     def _reset_diversion_log(self) -> None:
         return None
@@ -192,6 +198,158 @@ def test_builder_refuses_a_blocking_control_whose_routes_share_an_output() -> No
     )
 
 
+def test_builder_refuses_distinct_outputs_that_append_to_one_physical_target() -> None:
+    shared = SinkWriteTarget(
+        location="file:/outputs/shared.jsonl",
+        display="outputs/shared.jsonl",
+        on_existing="append",
+        file_format="jsonl",
+    )
+    source = _Source()
+
+    with pytest.raises(GraphValidationError) as caught:
+        ExecutionGraph.from_plugin_instances(
+            sources={"source": source},
+            source_settings_map={"source": SourceSettings(plugin=source.name, on_success="rows", options={})},
+            transforms=(
+                WiredTransform(
+                    plugin=_BlockingTransform(),
+                    settings=TransformSettings(
+                        name="protect",
+                        plugin=_BlockingTransform.name,
+                        input="rows",
+                        on_success="main",
+                        on_error="errors",
+                        options={},
+                    ),
+                ),
+            ),
+            sinks={"main": _Sink(target=shared), "errors": _Sink(target=shared)},
+        )
+
+    assert caught.value.code is GraphErrorCode.CONTENT_PROTECTION_ERROR_ROUTE_SHARES_OUTPUT
+    assert str(caught.value) == (
+        'The step "protect" sends rejected rows to "errors", but "errors" writes to the same place as "main", '
+        "where the rows that pass go. Send them to a separate output or discard them."
+    )
+
+
+def test_builder_accepts_distinct_auto_increment_targets_with_one_requested_path() -> None:
+    separate = SinkWriteTarget(
+        location="file:/outputs/shared.jsonl",
+        display="outputs/shared.jsonl",
+        on_existing="separate",
+        file_format="jsonl",
+    )
+    source = _Source()
+
+    graph = ExecutionGraph.from_plugin_instances(
+        sources={"source": source},
+        source_settings_map={"source": SourceSettings(plugin=source.name, on_success="rows", options={})},
+        transforms=(
+            WiredTransform(
+                plugin=_BlockingTransform(),
+                settings=TransformSettings(
+                    name="protect",
+                    plugin=_BlockingTransform.name,
+                    input="rows",
+                    on_success="main",
+                    on_error="errors",
+                    options={},
+                ),
+            ),
+        ),
+        sinks={"main": _Sink(target=separate), "errors": _Sink(target=separate)},
+    )
+
+    assert graph.node_count >= 4
+
+
+def test_builder_refuses_when_the_reject_output_fails_into_the_good_output() -> None:
+    source = _Source()
+
+    with pytest.raises(GraphValidationError) as caught:
+        ExecutionGraph.from_plugin_instances(
+            sources={"source": source},
+            source_settings_map={"source": SourceSettings(plugin=source.name, on_success="rows", options={})},
+            transforms=(
+                WiredTransform(
+                    plugin=_BlockingTransform(),
+                    settings=TransformSettings(
+                        name="protect",
+                        plugin=_BlockingTransform.name,
+                        input="rows",
+                        on_success="main",
+                        on_error="errors",
+                        options={},
+                    ),
+                ),
+            ),
+            sinks={"main": _Sink(), "errors": _Sink(on_write_failure="main")},
+        )
+
+    assert caught.value.code is GraphErrorCode.CONTENT_PROTECTION_ERROR_ROUTE_SHARES_OUTPUT
+    assert str(caught.value) == (
+        'The step "protect" sends rejected rows to "errors", but "errors" passes rows it cannot write on to "main", '
+        "where the rows that pass go. Send them to a separate output or discard them."
+    )
+
+
+def test_builder_follows_every_reject_output_failure_route() -> None:
+    source = _Source()
+
+    with pytest.raises(GraphValidationError) as caught:
+        ExecutionGraph.from_plugin_instances(
+            sources={"source": source},
+            source_settings_map={"source": SourceSettings(plugin=source.name, on_success="rows", options={})},
+            transforms=(
+                WiredTransform(
+                    plugin=_BlockingTransform(),
+                    settings=TransformSettings(
+                        name="protect",
+                        plugin=_BlockingTransform.name,
+                        input="rows",
+                        on_success="main",
+                        on_error="errors",
+                        options={},
+                    ),
+                ),
+            ),
+            sinks={
+                "main": _Sink(),
+                "errors": _Sink(on_write_failure="retry"),
+                "retry": _Sink(on_write_failure="main"),
+            },
+        )
+
+    assert caught.value.code is GraphErrorCode.CONTENT_PROTECTION_ERROR_ROUTE_SHARES_OUTPUT
+    assert str(caught.value) == (
+        'The step "protect" sends rejected rows through "errors" then "retry" then "main", where the rows that pass go. '
+        "Send them to a separate output or discard them."
+    )
+
+
+def test_builder_ends_a_reject_output_failure_cycle() -> None:
+    control = BlockingControlRoute(
+        node_id="control",
+        node_name="protect",
+        capabilities=frozenset({PluginCapability.CONTENT_SAFETY}),
+        error_sink_id="sink:errors",
+    )
+    failures = {"sink:errors": ("sink:retry",), "sink:retry": ("sink:errors",)}
+    visits: list[str] = []
+
+    findings = find_blocking_control_shared_outputs(
+        (control,),
+        success_targets=lambda node_id: ("sink:main",) if node_id == "control" else (),
+        failure_targets=lambda sink_id: visits.append(sink_id) or failures.get(sink_id, ()),
+        sink_names={"sink:main": "main", "sink:errors": "errors", "sink:retry": "retry"},
+    )
+
+    assert findings == ()
+    assert visits == ["sink:errors", "sink:retry"]
+
+
 @pytest.mark.parametrize(
     ("transform", "on_success", "on_error", "include_error_sink"),
     [
@@ -252,6 +410,22 @@ def test_builder_does_not_follow_a_later_steps_error_route() -> None:
     )
 
     assert graph.node_count >= 5
+
+
+def test_blocking_capability_reader_preserves_undeclared_and_malformed_cases() -> None:
+    class Undeclared:
+        name = "undeclared"
+
+    class Malformed:
+        name = "malformed"
+        policy_capabilities: ClassVar[list[CapabilityDeclaration]] = []
+
+    undeclared = Undeclared()
+    undeclared.policy_capabilities = _BLOCKING_CONTENT_SAFETY
+
+    assert _blocking_capabilities(undeclared) == frozenset()
+    with pytest.raises(FrameworkBugError, match="invalid policy_capabilities declaration"):
+        _blocking_capabilities(Malformed())
 
 
 def test_registry_blocking_controls_are_found_from_their_capability_declarations() -> None:

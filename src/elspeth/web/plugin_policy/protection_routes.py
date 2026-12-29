@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable
 from typing import Protocol
 
-from elspeth.contracts.plugin_capabilities import ControlMode
+from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.protection_routes import BlockingControlRoute, BlockingControlSharedOutput
 from elspeth.core.dag.protection_routes import (
     blocking_control_shared_output_message,
@@ -58,9 +59,11 @@ def content_protection_shared_outputs(
 
     output_vertices = {output.name: f"sink:{output.name}" for output in state.outputs}
     sink_names = {vertex: name for name, vertex in output_vertices.items()}
+    sink_positions = {output_vertices[output.name]: position for position, output in enumerate(state.outputs)}
+    output_by_vertex = {output_vertices[output.name]: output for output in state.outputs}
     controls: list[BlockingControlRoute] = []
 
-    for node in state.nodes:
+    for position, node in enumerate(state.nodes):
         if node.plugin is None or node.on_error is None or node.on_error.strip() not in output_vertices:
             continue
         plugin_id = PluginId("transform", node.plugin)
@@ -77,6 +80,7 @@ def content_protection_shared_outputs(
                 node_name=node.id,
                 capabilities=capabilities,
                 error_sink_id=output_vertices[error_name] if error_name in output_vertices else None,
+                node_position=position,
             )
         )
 
@@ -97,8 +101,44 @@ def content_protection_shared_outputs(
             targets.extend(f"node:{consumer.id}" for consumer in consumers)
         return tuple(dict.fromkeys(targets))
 
+    def failure_targets(vertex: str) -> Iterable[str]:
+        if vertex not in output_by_vertex:
+            return ()
+        destination = output_by_vertex[vertex].on_write_failure
+        return (output_vertices[destination],) if destination in output_vertices else ()
+
     return find_blocking_control_shared_outputs(
         controls,
         success_targets=success_targets,
+        failure_targets=failure_targets,
         sink_names=sink_names,
+        sink_positions=sink_positions,
     )
+
+
+def _authored_route_identity(
+    finding: BlockingControlSharedOutput,
+) -> tuple[int | None, int | None, tuple[int, ...], frozenset[PluginCapability]]:
+    """Identify one authored route by topology positions, not display names."""
+    return finding.node_position, finding.output_position, finding.rejection_positions, frozenset(finding.capabilities)
+
+
+def added_content_protection_shared_outputs(
+    before: CompositionState,
+    after: CompositionState,
+    *,
+    snapshot: PluginAvailabilitySnapshot,
+    catalog: ProtectionRouteCatalog,
+) -> tuple[BlockingControlSharedOutput, ...]:
+    """Return route faults added by an edit, with pure renames treated as old."""
+    existing = Counter(
+        _authored_route_identity(finding) for finding in content_protection_shared_outputs(before, snapshot=snapshot, catalog=catalog)
+    )
+    added: list[BlockingControlSharedOutput] = []
+    for finding in content_protection_shared_outputs(after, snapshot=snapshot, catalog=catalog):
+        identity = _authored_route_identity(finding)
+        if existing[identity] > 0:
+            existing[identity] -= 1
+        else:
+            added.append(finding)
+    return tuple(added)

@@ -817,12 +817,9 @@ class TestForkCoalesceExemplar:
     def test_forked_exemplar_still_builds_with_controls_inserted(self, tmp_path: Path) -> None:
         """Inserting the control nodes must not break the exemplar's topology.
 
-        Scope: this proves the bytes still construct a valid pipeline with two
-        extra nodes spliced into the stream chain. It does NOT prove control
-        coverage — ``build_set_pipeline_candidate`` does not run the plugin-policy
-        coverage check (an uncovered fork is accepted here and rejected later, at
-        completion validation). The dominance relationships that satisfy coverage
-        are asserted structurally in the next test.
+        Scope: this proves the bytes still construct a valid pipeline with four
+        controls spliced into the two branch chains. Completion validation is
+        checked separately below.
         """
         (tmp_path / "outputs").mkdir(exist_ok=True)
         view, snapshot = _guardrail_profile_view(tmp_path)
@@ -837,16 +834,7 @@ class TestForkCoalesceExemplar:
         assert candidate.acceptable is True, f"control-required fork exemplar rejected: {rejection}"
 
     def test_selected_controls_are_wired_into_the_forked_llm_exemplar(self, tmp_path: Path) -> None:
-        """A control-required deployment must not be taught two bare llm branches.
-
-        ``control_coverage_findings`` proves coverage per LLM node: the shield
-        must dominate the node's prompt inputs and content safety must dominate
-        every one of its output streams. An exemplar modelling an uncovered fork
-        would teach exactly the topology this deployment's validator rejects, so
-        the controls are wired — one shield upstream of the fork covering both
-        branches' prompt fields, one safety node downstream of the rejoin
-        covering both branches' response fields.
-        """
+        """Each model branch carries its own adjacent input and output controls."""
         view, _snapshot = _guardrail_profile_view(tmp_path)
         args = fork_coalesce_exemplar_args(view)
         assert args is not None
@@ -854,39 +842,30 @@ class TestForkCoalesceExemplar:
         nodes = {node["id"]: node for node in args["nodes"]}
         llms = [node for node in nodes.values() if node.get("plugin") == "llm"]
         assert len(llms) == 2
-        gate = next(node for node in nodes.values() if node["node_type"] == "gate")
         coalesce = next(node for node in nodes.values() if node["node_type"] == "coalesce")
 
-        shield = next(node for node in nodes.values() if node.get("plugin") == "aws_bedrock_prompt_shield")
-        safety = next(node for node in nodes.values() if node.get("plugin") == "aws_bedrock_content_safety")
-
-        # The shield dominates the fork, so one node covers both branches, and it
-        # covers exactly the row fields the branch prompts interpolate.
-        assert shield["input"] == args["source"]["on_success"]
-        assert gate["input"] == shield["on_success"]
-        prompt_fields = {"ticket_id", "body"}
-        assert prompt_fields <= set(shield["options"]["fields"])
-
-        # Safety dominates the rejoin, covering both branches' response fields.
-        assert safety["input"] == coalesce["id"]
-        assert {llm["options"]["response_field"] for llm in llms} <= set(safety["options"]["fields"])
+        shields = {node["id"]: node for node in nodes.values() if node.get("plugin") == "aws_bedrock_prompt_shield"}
+        safeties = {node["id"]: node for node in nodes.values() if node.get("plugin") == "aws_bedrock_content_safety"}
+        assert len(shields) == len(safeties) == 2
+        for llm in llms:
+            shield = shields[f"shield_{llm['id']}"]
+            safety = safeties[f"screen_{llm['id']}"]
+            assert llm["input"] == shield["on_success"]
+            assert set(shield["options"]["fields"]) == {"ticket_id", "body"}
+            assert safety["input"] == llm["on_success"]
+            assert safety["options"]["fields"] == [llm["options"]["response_field"]]
+            assert safety["on_success"] in coalesce["branches"].values()
         cleanup = next(node for node in nodes.values() if node.get("plugin") == "field_mapper")
-        assert cleanup["input"] == safety["on_success"]
+        assert cleanup["input"] == coalesce["id"]
 
         # Operator-owned bindings stay behind the alias — never modelled inline.
-        for control in (shield, safety):
+        for control in (*shields.values(), *safeties.values()):
             assert control["options"]["profile"] in {"prompt-approved", "content-approved"}
             assert "guardrail_identifier" not in control["options"]
             assert "guardrail_version" not in control["options"]
 
     def test_forked_exemplar_passes_required_control_coverage_at_completion(self, tmp_path: Path) -> None:
-        """The accepted exemplar must clear the completion-validation coverage gate.
-
-        ``build_set_pipeline_candidate`` does not run required-control
-        coverage — completion validation does. The exemplar's
-        one-shield-above-the-fork placement is only teachable if that gate
-        accepts a shield dominating both branches through the fan-out gate.
-        """
+        """The accepted exemplar clears completion validation with local controls."""
         (tmp_path / "outputs").mkdir(exist_ok=True)
         view, snapshot = _guardrail_profile_view(tmp_path)
         args = fork_coalesce_exemplar_args(view)
@@ -934,24 +913,21 @@ class TestForkCoalesceExemplar:
         assert args is not None
 
         nodes = {node["id"]: node for node in args["nodes"]}
-        shield = next(node for node in nodes.values() if node.get("plugin") == "azure_prompt_shield")
-        safety = next(node for node in nodes.values() if node.get("plugin") == "azure_content_safety")
-        gate = next(node for node in nodes.values() if node["node_type"] == "gate")
-        coalesce = next(node for node in nodes.values() if node["node_type"] == "coalesce")
+        llms = [node for node in nodes.values() if node.get("plugin") == "llm"]
+        shields = {node["id"]: node for node in nodes.values() if node.get("plugin") == "azure_prompt_shield"}
+        safeties = {node["id"]: node for node in nodes.values() if node.get("plugin") == "azure_content_safety"}
+        assert len(llms) == len(shields) == len(safeties) == 2
+        for llm in llms:
+            assert llm["input"] == shields[f"shield_{llm['id']}"]["on_success"]
+            assert safeties[f"screen_{llm['id']}"]["input"] == llm["on_success"]
 
-        # Same dominance wiring as the profiled variant.
-        assert shield["input"] == args["source"]["on_success"]
-        assert gate["input"] == shield["on_success"]
-        assert safety["input"] == coalesce["id"]
-
-        for control in (shield, safety):
+        for control in (*shields.values(), *safeties.values()):
             assert "profile" not in control["options"]
             assert "endpoint" not in control["options"]
             assert control["options"]["fields"]
             assert control["options"]["api_key"] == {"secret_ref": "AZURE_CONTENT_SAFETY_KEY"}
         # Effective blocking posture — all-6 thresholds are a coverage no-op.
-        thresholds = safety["options"]["thresholds"]
-        assert any(value < 6 for value in thresholds.values())
+        assert all(any(value < 6 for value in safety["options"]["thresholds"].values()) for safety in safeties.values())
 
 
 class TestGateRoutingExemplar:
@@ -1162,12 +1138,13 @@ class TestForkRowUnionExemplar:
         candidate = build_set_pipeline_candidate(args, _empty_state(), context)
         assert candidate.acceptable is False
         option_errors = [error for error in candidate.result.validation.errors if error.error_code == "plugin_options_invalid"]
-        assert len(option_errors) == 2
+        assert len(option_errors) == 4
         assert all(error.component == "rejected_mutation" for error in option_errors)
         assert all("endpoint: Field required" in error.message for error in option_errors)
-        assert all(name in " ".join(error.message for error in option_errors) for name in ("shield_ticket_text", "screen_assessments")), [
-            (error.component, error.error_code, error.message) for error in candidate.result.validation.errors
-        ]
+        assert all(
+            name in " ".join(error.message for error in option_errors)
+            for name in ("shield_assess_sentiment", "screen_assess_sentiment", "shield_assess_urgency", "screen_assess_urgency")
+        ), [(error.component, error.error_code, error.message) for error in candidate.result.validation.errors]
 
         for node in args["nodes"]:
             if node.get("plugin") in {"azure_prompt_shield", "azure_content_safety"}:
@@ -2353,7 +2330,10 @@ class TestRequiredControlAuthoringAids:
         assert aids["prompt_shield"]["rules"][0] == required_control_authoring_instruction(view, PluginCapability.PROMPT_SHIELD)
         assert aids["content_safety"]["rules"][0] == required_control_authoring_instruction(view, PluginCapability.CONTENT_SAFETY)
         # The selected shield takes a list of names only, so the aid names the way that works with one.
-        assert "declare every field the prompt reads and name those fields in the control" in aids["prompt_shield"]["rules"][0]
+        shield_rule = aids["prompt_shield"]["rules"][0]
+        assert "Name every row field each LLM prompt reads in required_input_fields" in shield_rule
+        assert "consecutive prompt shield steps" in shield_rule
+        assert "fields: 'all'" not in shield_rule
         assert aids["review_registry"]["registered_pipeline_decision_user_terms"] == sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS)
         assert "required_control_auto_wired" not in aids["review_registry"]["registered_pipeline_decision_user_terms"]
         # An aliased control is configured through its profile alone.
@@ -2383,6 +2363,10 @@ class TestRequiredControlAuthoringAids:
             assert aids[capability.value]["direct_options"] == expected_options[capability]
             assert aids[capability.value]["deployment_fields"] == ["endpoint"]
             assert set(aids[capability.value]) == {"rules", "direct_options", "deployment_fields"}
+        shield_rule = aids["prompt_shield"]["rules"][0]
+        assert "Name every row field each LLM prompt reads in required_input_fields" in shield_rule
+        assert "fields: 'all'" in shield_rule
+        assert "consecutive prompt shield steps" not in shield_rule
 
     def test_direct_control_rules_do_not_depend_on_option_values(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """Option values travel only in the typed keys: changing them leaves every rule as it was."""
@@ -2848,9 +2832,10 @@ class TestRun2PackEdits:
         from elspeth.web.composer.skills import load_skill
 
         skill = " ".join(load_skill("pipeline_composer").split())
-        assert (
-            "Where the control takes only a list of names, declare every field the prompt reads and name the same fields in the control."
-        ) in skill
+        assert "Name every row field each model prompt reads in `required_input_fields`" in skill
+        assert "put the same fields into the prompt shield directly before it" in skill
+        assert "A shield that accepts `fields: 'all'` can use that instead" in skill
+        assert "use consecutive prompt shield steps directly before the model" in skill
 
 
 class TestRun3PackEdits:

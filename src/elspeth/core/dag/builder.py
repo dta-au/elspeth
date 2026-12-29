@@ -59,7 +59,7 @@ from elspeth.core.dag.models import (
     _suggest_similar,
 )
 from elspeth.core.dag.protection_routes import (
-    blocking_control_shared_output_message,
+    BlockingControlSharedOutputError,
     find_blocking_control_shared_outputs,
 )
 from elspeth.core.dag.schema_validation import compute_declared_input_proof
@@ -145,19 +145,9 @@ _APPENDABLE_FILE_FORMATS: Final = frozenset({"csv", "jsonl", "text"})
 
 
 def _blocking_capabilities(plugin: TransformProtocol) -> frozenset[PluginCapability]:
-    """Read the nearest class-owned capability declaration nominally.
+    """Read the plugin class's owned blocking-capability declaration."""
 
-    Production plugins inherit this field from their owned base class and may
-    replace it on a subclass. Protocol-only test doubles that predate the
-    declaration carry no class field and therefore declare no capability.
-    """
-
-    declarations: object = frozenset()
-    for plugin_type in type(plugin).__mro__:
-        namespace = plugin_type.__dict__
-        if "policy_capabilities" in namespace:
-            declarations = namespace["policy_capabilities"]
-            break
+    declarations: object = type(plugin).__dict__.get("policy_capabilities", frozenset())
     if type(declarations) is not frozenset or any(type(item) is not CapabilityDeclaration for item in declarations):
         raise FrameworkBugError(f"Transform plugin '{plugin.name}' has an invalid policy_capabilities declaration")
     return frozenset(item.capability for item in declarations if item.blocks_positive_detection)
@@ -168,8 +158,7 @@ def _validate_blocking_control_routes(
     *,
     transforms: Sequence[WiredTransform],
     transform_ids_by_name: Mapping[str, NodeID],
-    aggregations: Mapping[str, tuple[TransformProtocol, AggregationSettings]],
-    aggregation_ids: Mapping[AggregationName, NodeID],
+    sinks: Mapping[str, SinkProtocol],
     sink_ids: Mapping[SinkName, NodeID],
 ) -> None:
     """Refuse a blocking control whose error sink is success-reachable."""
@@ -190,38 +179,27 @@ def _validate_blocking_control_routes(
                     error_sink_id=error_sink_id,
                 )
             )
-    for aggregation_name, (plugin, settings) in aggregations.items():
-        error_sink_name = SinkName(settings.on_error)
-        error_sink_id = sink_ids[error_sink_name] if error_sink_name in sink_ids else None
-        if error_sink_id is None:
-            continue
-        capabilities = _blocking_capabilities(plugin)
-        if capabilities:
-            controls.append(
-                BlockingControlRoute(
-                    node_id=aggregation_ids[AggregationName(aggregation_name)],
-                    node_name=aggregation_name,
-                    capabilities=capabilities,
-                    error_sink_id=error_sink_id,
-                )
-            )
-
     if not controls:
         return
+
+    sink_names: dict[str, str] = {str(node_id): str(name) for name, node_id in sink_ids.items()}
+    sink_locations: dict[str, str] = {}
+    for name, sink in sinks.items():
+        target = sink.write_target()
+        if target is not None and target.on_existing != "separate":
+            sink_locations[sink_ids[SinkName(name)]] = target.location
 
     findings = find_blocking_control_shared_outputs(
         controls,
         success_targets=lambda node_id: (edge.to_node for edge in graph.get_outgoing_edges(node_id) if edge.mode is not RoutingMode.DIVERT),
-        sink_names={node_id: str(name) for name, node_id in sink_ids.items()},
+        failure_targets=lambda node_id: (
+            edge.to_node for edge in graph.get_outgoing_edges(node_id) if edge.mode is RoutingMode.DIVERT and edge.to_node in sink_names
+        ),
+        sink_names=sink_names,
+        sink_locations=sink_locations,
     )
     if findings:
-        finding = findings[0]
-        raise GraphValidationError(
-            blocking_control_shared_output_message(finding, allow_remove=True),
-            component_id=finding.node_name,
-            component_type="aggregation" if finding.node_name in aggregations else "transform",
-            code=GraphErrorCode.CONTENT_PROTECTION_ERROR_ROUTE_SHARES_OUTPUT,
-        )
+        raise BlockingControlSharedOutputError(findings[0], component_type="transform")
 
 
 def _refuse_shared_write_targets(sinks: Mapping[str, SinkProtocol]) -> None:
@@ -2394,8 +2372,7 @@ def build_execution_graph(
         graph,
         transforms=transforms,
         transform_ids_by_name=transform_ids_by_name,
-        aggregations=aggregations,
-        aggregation_ids=aggregation_ids,
+        sinks=sinks,
         sink_ids=sink_ids,
     )
 

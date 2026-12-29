@@ -126,7 +126,7 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:fd66cefaefccc2fc"
+    source_file_hash: str | None = "sha256:d73ce08eeca8ff55"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
@@ -788,6 +788,10 @@ class LLMSource(BaseSource):
                 ),
                 ComposerHint(
                     "The response field and its usage/model diagnostic fields are emitted automatically.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "When content safety is required, put it directly after this source and scan the raw response plus every structured text field.",
+                    requires_tools=frozenset(),
                 ),
                 ComposerHint(
                     "Choose quarantine when an invalid generated row must remain inspectable; choose discard only for intentional dropping.",

@@ -2554,14 +2554,24 @@ among untrusted-content producers.
 
 ### Required controls and error routing
 
-When a control mode is `required`, the web surface checks that the control
-*dominates* (for `prompt_shield`) or *post-dominates* (for `content_safety`)
-every `llm` node. The check treats **each stream a node emits as an independent
-path**: `on_success`, `on_error`, every gate route, and every fork branch.
-Two targets produce no stream. One is the virtual `discard` target. The other
-is the `coalesce` or `row_union` that closes the branch a step stands on: the
-step's `on_error` may also name it, and the failed row ends there as with
-`discard`.
+When a control mode is `required`, the web surface checks each `llm` source or
+transform separately. A required prompt shield stands directly before each
+model transform. A required content-safety control stands directly after each
+model source or transform. A gate, queue, row union or another pass-through
+prompt/content check may stand between the model and its required control;
+ordinary processing may not. Every fork branch, gate route and queue input
+must satisfy the same rule.
+
+The prompt shield scans every declared model input. If the model has no
+provably complete declaration, only `fields: all` covers it. The shield reads
+the text immediately before the model receives it. Earlier steps may have
+changed the text; those earlier values are not treated as scanned.
+
+The content-safety control scans the raw response and every structured text
+field the model says it writes. The control reads the text as the model wrote
+it. Later steps may change it, and it is not scanned again. Consecutive
+controls may divide the same field set when one control has a field-count
+limit.
 
 A step whose class declares a blocking content-protection capability is
 refused when its `on_error` names an output that its own success route can
@@ -2615,9 +2625,9 @@ transforms:
         mode: observed
 ```
 
-Note that the success-path control must scan the `llm` node's `response_field`:
-coverage requires the control's `fields` to include every protected field, so
-`response_field: summary` pairs with `fields: [summary]`.
+The success-path control must scan every text field the `llm` node writes. In
+this example the only such field is `response_field: summary`, so it pairs with
+`fields: [summary]`.
 
 What `discard` costs you is the row's **content**, not the record of it. The
 failed row reaches no sink, so there is nothing to inspect or re-drive later; the
@@ -2633,24 +2643,10 @@ control mode that rejects it. Either the operator sets `content_safety` to
 author's responsibility, as it is by default — or the pipeline runs under the
 CLI/batch runtime, where the web plugin policy does not apply.
 
-On the success path, intermediate transforms between the `llm` node and the
-control are allowed — the check keeps walking downstream until it finds one —
-but every stream that intermediate node emits must itself reach a control,
-`discard` or, for `on_error`, the join that closes its branch, and a `field_mapper` that renames a protected field is followed
-through while one that drops it (`select_only: true` without that field) fails
-the check.
-
-On the input side, every way into the `llm` node counts: each branch of a
-`row_union`, and each source and step that publishes to a queue. Send each
-source of a queue through the control first, or put one control behind the
-queue. For a source that publishes straight to a queue, the refusal names the
-queue and the source.
-
-The input side has the mirror-image trap: a node between the prompt shield and
-the `llm` node that writes a shielded field replaces scanned content with
-unscanned content, so the shield no longer covers it. Coverage fails closed
-there on any node whose write set it cannot prove — only `passthrough`,
-`value_transform`, and `field_mapper` have provable write sets.
+On both sides, the control's field names are interpreted by that control's own
+configuration contract. A model declaration and its adjacent shield resolve a
+header spelling and the corresponding normalized row name to the same value;
+no processing step is permitted between them.
 
 ---
 

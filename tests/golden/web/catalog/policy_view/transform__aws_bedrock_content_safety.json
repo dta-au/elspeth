@@ -1,7 +1,7 @@
 {
   "aggregation_output_modes": [],
   "composer_hints": [
-    "Use OUTPUT after an LLM or INPUT when screening inbound content.",
+    "For a required output control, use OUTPUT directly after the model and list its raw response plus every structured text field. Use consecutive controls when more than 32 fields are written.",
     "AWS categories do not include Azure Content Safety self_harm parity.",
     "Both detect-only positives and Guardrail interventions are blocked."
   ],

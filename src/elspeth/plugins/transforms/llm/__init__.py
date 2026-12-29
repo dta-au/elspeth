@@ -37,10 +37,11 @@ and may change between versions without notice.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Literal
 
 from elspeth.contracts.identifiers import validate_field_name
+from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig, declare_missing_guaranteed_fields
 from elspeth.contracts.token_usage import TokenUsage
 
@@ -117,6 +118,85 @@ def _llm_created_output_fields(
             for field in output_fields
         ),
     )
+
+
+def generated_text_output_fields(options: PluginOptions) -> frozenset[str] | None:
+    """Return every model-authored text field this LLM configuration writes.
+
+    This is the model plugin's authority for content-safety scope. It derives
+    names from the same typed output declarations used by the runtime rather
+    than asking policy code to duplicate single-query, multi-query and
+    structured-output naming rules. ``None`` means the web-authored shape is
+    not a current configuration shape, so a field-scoped control cannot be
+    credited.
+    """
+    from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig, QueryDefinition
+
+    response_field = options.get("response_field", "llm_response")
+    if type(response_field) is not str or not response_field.strip():
+        return None
+
+    def parse_output_fields(value: object) -> tuple[OutputFieldConfig, ...] | None:
+        if value is None:
+            return ()
+        if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+            return None
+        parsed: list[OutputFieldConfig] = []
+        for entry in value:
+            if not isinstance(entry, Mapping):
+                return None
+            try:
+                parsed.append(OutputFieldConfig.model_validate(dict(entry)))
+            except ValueError:
+                return None
+        return tuple(parsed)
+
+    def text_names(raw_field: str, prefix: str, output_fields: tuple[OutputFieldConfig, ...]) -> set[str]:
+        model_field = f"{raw_field}_model"
+        return {
+            definition.name
+            for definition in _llm_created_output_fields(raw_field, prefix, output_fields)
+            if definition.field_type == "str" and definition.name != model_field
+        }
+
+    queries = options.get("queries")
+    if queries is None:
+        output_fields = parse_output_fields(options.get("output_fields"))
+        return None if output_fields is None else frozenset(text_names(response_field, "", output_fields))
+
+    definitions: list[QueryDefinition] = []
+    if isinstance(queries, Mapping):
+        for name, entry in queries.items():
+            if type(name) is not str or not name.strip() or not isinstance(entry, Mapping):
+                return None
+            authored = dict(entry)
+            authored["name"] = name
+            try:
+                definitions.append(QueryDefinition.model_validate(authored))
+            except ValueError:
+                return None
+    elif isinstance(queries, Sequence) and not isinstance(queries, (str, bytes)):
+        for entry in queries:
+            if not isinstance(entry, Mapping):
+                return None
+            try:
+                definition = QueryDefinition.model_validate(dict(entry))
+            except ValueError:
+                return None
+            if definition.name is None:
+                return None
+            definitions.append(definition)
+    else:
+        return None
+
+    fields: set[str] = set()
+    for definition in definitions:
+        if definition.name is None:
+            return None
+        stem = definition.name if definition.structured_output_prefix is None else definition.structured_output_prefix
+        prefix = f"{stem}_" if stem else ""
+        fields.update(text_names(f"{definition.name}_{response_field}", prefix, tuple(definition.output_fields or ())))
+    return frozenset(fields)
 
 
 def _validate_response_field(response_field: str) -> None:
