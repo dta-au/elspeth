@@ -32,6 +32,7 @@ from elspeth.web.coordination import repository as coordination_repository
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
+from elspeth.web.sessions.current_state import publish_state
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     composer_completion_events_table,
@@ -220,6 +221,7 @@ def session_engine_with_row(  # type: ignore[no-untyped-def]
                 provenance="tool_call",
             )
         )
+        publish_state(conn, str(session_record.id), str(state_record.id))
     return engine
 
 

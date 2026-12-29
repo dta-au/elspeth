@@ -18,10 +18,11 @@ _SCHEMA = {"mode": "fixed", "fields": ["text: str"]}
 _LEDGER = {"table": "_elspeth_effects", "schema_version": 1, "permissions": ["select", "insert"]}
 
 
-async def _answer(server: Any, name: str, arguments: dict[str, Any]) -> str:
+async def _answer(server: Any, name: str, arguments: dict[str, Any], *, refused: bool = False) -> str:
     request = CallToolRequest(method="tools/call", params=CallToolRequestParams(name=name, arguments=arguments))
     result = (await server.request_handlers[CallToolRequest](request)).root
     assert isinstance(result, CallToolResult)
+    assert result.isError is refused
     texts = [item.text for item in result.content if isinstance(item, TextContent)]
     assert len(texts) == 1
     return texts[0]
@@ -159,14 +160,23 @@ async def test_the_local_server_never_stores_a_secret_name_as_environment_text(
     patch = {"url": options["url"]} if field == "url" else {"auth": options["auth"]}
     whole = {"source": source, "nodes": [], "edges": [], "outputs": [output]}
 
-    answers = [await _answer(server, "set_pipeline", whole), await _answer(server, "set_output", output)]
+    answers = [await _answer(server, "set_pipeline", whole, refused=True), await _answer(server, "set_output", output, refused=True)]
+    assert "${" not in json.dumps(await _call(server, "get_pipeline_state", {}))
     stored = await _call(server, "set_output", {**output, "options": wired})
     assert stored["success"] is True
-    answers.append(await _answer(server, "patch_output_options", {"sink_name": "main", "patch": patch}))
+    answers.append(await _answer(server, "patch_output_options", {"sink_name": "main", "patch": patch}, refused=True))
 
     for answer in answers:
-        # Refused before the tool runs, or by the tool's own check of the option.
-        assert "appears to contain a credential" in answer or json.loads(answer)["success"] is False, answer
+        assert "${" not in answer
+        if field == "trigger_url_secret":
+            # The MCP error names the fixed suffix, without copying a caller-supplied field or value.
+            assert 'secret value in a field ending in "_secret"' in answer
+            assert "It was stopped. Please remove the key and try again." in answer
+        else:
+            refusal = json.loads(answer)
+            assert refusal["success"] is False
+            message = refusal["validation"]["errors"][0]["message"]
+            assert "main:url" in message and "{secret_ref: NAME}" in message
     state = await _call(server, "get_pipeline_state", {})
     assert "${" not in json.dumps(state)
     assert "ANY_NAME" in json.dumps(state)

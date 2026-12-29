@@ -2713,12 +2713,13 @@ class TestReviewRegistry:
         assert "user_term gate_condition_authored ON THAT GATE NODE." in rules
         assert "ON THAT GATE NODE and call request_interpretation_review" not in rules
         assert "The row is valid only on a gate node" in rules
-        for phrase in (
-            "Where your palette carries",
-            ("the staged requirement rides in that gate node's own options. Review may be automatic or deferred."),
-        ):
-            assert phrase in rules, f"review-registry rule lacks shared phrase: {phrase!r}"
-            assert phrase in core_flat, f"capability core lacks shared phrase: {phrase!r}"
+        staging = "the staged requirement rides in that gate node's own options."
+        assert f"Where your palette carries request_interpretation_review, also call it for that row; where it does not, {staging}" in rules
+        assert f"{staging} Review may be automatic or deferred." in rules
+        assert (
+            "Where your palette carries `request_interpretation_review`, also call it with "
+            f'`kind="pipeline_decision"`; where it does not, {staging} Acceptance raises its card.'
+        ) in core_flat
 
 
 class TestOwnershipAlignedExemplars:

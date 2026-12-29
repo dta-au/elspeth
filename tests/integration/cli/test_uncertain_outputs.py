@@ -300,10 +300,22 @@ def test_later_error_or_stop_keeps_its_exit_and_reports_the_open_write(
     assert ("interrupted" if stop else "could not be reached") in result.output
     assert "Independent writes finished" not in result.output
     if output_format == "json":
-        expected = "interrupted" if stop else "output_unavailable"
-        (event,) = [json.loads(line) for line in (result.stdout if stop else result.stderr).splitlines() if f'"{expected}"' in line]
-        assert event["event"] == ("interrupted" if stop else "output_unavailable")
-        assert "out.csv" in event["message"]
+        if stop:
+            summary, event = [json.loads(line) for line in result.stdout.splitlines()]
+            assert (summary["event"], summary["status"], summary["run_id"], summary["exit_code"]) == (
+                "run_completed",
+                "interrupted",
+                run_id,
+                3,
+            )
+            assert event["event"] == "interrupted"
+            assert event["rows_waiting_for_resume"] == 2
+        else:
+            (event,) = [json.loads(line) for line in result.stderr.splitlines()]
+            assert event["event"] == "output_unavailable"
+        assert event["run_id"] == run_id
+        assert event["message"].count("out.csv") == 1 and "row 1" in event["message"]
+        assert "aux.csv" not in event["message"]
 
 
 def test_a_lookup_with_no_answer_is_not_a_second_contradiction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
