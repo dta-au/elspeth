@@ -20,7 +20,7 @@ COMPLETE = "complete_composer_async_operation"
 FAIL = "fail_composer_async_operation"
 GRAMMARS = {
     TERMINAL: "4d6310fd50f9e4cd7604f330198ae271af46fa9ee003787ce5fd4b0261c9b57a",
-    # Reviewed: the terminal step lists the readable proposals only; an unreadable one is omitted and logged by its own route.
+    # Reviewed: the terminal step lists the readable proposals only; an unreadable one is omitted here without a log line; the proposal and event routes log it.
     COMPLETE: "6bce7a7a7a55ffc585c7e4d2a489b2ec3ea3ddc5ff4f17255ba84e6b4fb5da7c",
     FAIL: "c5ef59d9df22213fd351578f763a987a062ae998541457a71ad30d8420556855",
 }
@@ -37,7 +37,7 @@ GRAMMARS = {
 # _prepare_inline_blob_snapshot takes a flag for a pending review of a stored draft; it reads files and writes nothing.
 # Stored drafts are read as typed records; no statement, lease or lock changed.
 # Stored calls, proposals and events have typed readers; no statement, lease or lock changed.
-# Reviewed: stored proposals, messages and versions are read through their checked decoders, and a restored or forked version keeps its shield review. No writer or terminal step changed.
+# Reviewed: stored proposals, messages and versions are read through their checked decoders, and the restore and fork writers may add the shield review to a version's steps. The terminal step lists readable proposals only.
 NAMESPACE_GRAMMAR = "fc50ec64c5e4807301c5e1a9ea1b29dfe72343978d6eff571c545bce36ebe5bf"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (

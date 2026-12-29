@@ -740,6 +740,17 @@ class _StateRowBuilder(SimpleNamespace):
         return CompositionStateRecord(**vars(self))
 
 
+def _accept_shield_card(state: _StateRowBuilder, node_id: str) -> None:
+    """The user has accepted the prompt shield card of this model step, as it stands now."""
+    from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
+    from elspeth.web.sessions.converters import state_from_committed_record
+    from tests.unit.web.composer.test_decision_rows_stay_owed import _decided, _rows
+
+    accepted = _decided(state_from_committed_record(state.build()), node_id, PROMPT_SHIELD_USER_TERM, accepted=True)
+    [node] = [node for node in state.nodes if node["id"] == node_id]
+    node["options"][INTERPRETATION_REQUIREMENTS_KEY].extend(_rows(accepted, node_id))
+
+
 @pytest.fixture
 def mock_session_service() -> MagicMock:
     svc = create_autospec(SessionServiceProtocol, instance=True)
@@ -6122,6 +6133,7 @@ class TestTransformProviderConfigPathRestriction:
             }
         ]
         state.edges = None
+        _accept_shield_card(state, node_id)
 
         with patch.object(service, "_run_pipeline"):
             run_id = await _execute(service, session_id=uuid4(), execution_fixture=execution_fixture)
@@ -6164,6 +6176,7 @@ class TestTransformProviderConfigPathRestriction:
             }
         ]
         state.edges = None
+        _accept_shield_card(state, node_id)
 
         with patch.object(service, "_run_pipeline"):
             run_id = await _execute(service, session_id=uuid4(), execution_fixture=execution_fixture)
@@ -6742,12 +6755,7 @@ class TestExecuteUnresolvedInterpretationPlaceholderGate:
             }
         ]
 
-        from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
-        from elspeth.web.sessions.converters import state_from_committed_record
-        from tests.unit.web.composer.test_decision_rows_stay_owed import _decided, _rows
-
-        accepted = _decided(state_from_committed_record(state), "rate_node", PROMPT_SHIELD_USER_TERM, accepted=True)
-        state.nodes[0]["options"][INTERPRETATION_REQUIREMENTS_KEY].extend(_rows(accepted, "rate_node"))
+        _accept_shield_card(state, "rate_node")
 
         # The mock csv source resolves to no real file, so its cardinality is
         # statically unknown — which now (correctly) trips the conservative

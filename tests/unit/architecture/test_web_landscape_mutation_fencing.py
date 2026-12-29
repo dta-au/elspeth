@@ -11234,7 +11234,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Reviewed: reconciliation distinguishes a current record lookup from a delivery status.
     # The uncertainty report reads the durable members. Reservation and write authority are unchanged.
     # An error that ends a member pass carries the uncertain writes as a note. Reservation and write authority are unchanged.
-    # Reviewed: every returned answer is recorded by _record_returned, which renews the lease first and keeps a late answer beside the new owner's intent. Reservation is unchanged.
+    # Reviewed: a returned answer is recorded by _record_returned, which renews the lease first and keeps a late answer beside the new owner's intent.
+    # A refused answer is still recorded by _build_returned_record. Reservation is unchanged.
     "SinkEffectCoordinator": "8e5b25da59f5ee880daea570ec7404f239799192ed8e52e9cceb71b773b97d17",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
@@ -16257,7 +16258,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # The secret access record adds its required columns, checks, indexes and triggers to the schema admission.
     # Locked EMPTY admission and stamping are unchanged.
     # The insert of a secret access record has its own trigger entry. Admission and stamping are unchanged.
-    # The schema names the secret access and call columns, and opening an existing store says whether one was found. Stamping, guards and clock issuance are unchanged.
+    # The schema names the secret access and call columns, and opening an existing store says whether one was found.
+    # A missing SQLite store is refused when creation is off. Stamping, guards and clock issuance are unchanged.
     "src/elspeth/core/landscape/database.py": "dc5e8fcc5acdf91db10e9c19396a325baccccac73c92b0e75ff0ce05d3c272bd",
     # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
     "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
@@ -18428,7 +18430,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # The secret access record adds its required columns, checks, indexes and triggers to the schema admission.
     # Deadline guard installation, journal attachment and clock issuance are unchanged.
     # The insert of a secret access record has its own trigger entry. Guards, journal and clock issuance are unchanged.
-    # The schema names the secret access and call columns, and opening an existing store says whether one was found. Stamping, guards and clock issuance are unchanged.
+    # The schema names the secret access and call columns, and opening an existing store says whether one was found.
+    # A missing SQLite store is refused when creation is off. Stamping, guards and clock issuance are unchanged.
     "src/elspeth/core/landscape/database.py": "5982825c3239b9738b5e4638ae1599eb5c0cfe7ce8216a24f1722fd0a39d8934",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route

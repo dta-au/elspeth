@@ -764,7 +764,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         ),
     ),
     "web/sessions/service.py:SessionServiceImpl.fork_session._sync": (
-        frozenset({"_row_to_state_record"}),
+        frozenset({"_row_to_state_record", "state_from_committed_record"}),
         Refuses(),
     ),
     "web/sessions/service.py:SessionServiceImpl.get_current_state._sync": (
@@ -871,7 +871,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         Refuses(),
     ),
     "web/sessions/service.py:SessionServiceImpl.revert_state_for_operation_receipt._sync": (
-        frozenset({"_row_to_state_record"}),
+        frozenset({"_row_to_state_record", "state_from_committed_record"}),
         Refuses(),
     ),
     "web/sessions/service.py:SessionServiceImpl.save_composition_state_with_interpretations._sync": (

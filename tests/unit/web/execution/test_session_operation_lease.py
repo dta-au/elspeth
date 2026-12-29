@@ -91,6 +91,7 @@ from elspeth.web.required_executor import RequiredExecutorGenerationCustodian, R
 from elspeth.web.sessions.models import run_events_table
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
+    CompositionStateRecord,
     RunRecord,
     RunStartPermitRecord,
     SessionOperationAuthority,
@@ -308,7 +309,7 @@ def _execution_service(
 ) -> tuple[ExecutionServiceImpl, Any, ActualPrivatePipelineExecutorControl]:
     session_service = create_autospec(SessionServiceProtocol, instance=True)
     session_id = uuid4()
-    state = SimpleNamespace(
+    state = CompositionStateRecord(
         id=uuid4(),
         session_id=session_id,
         version=1,
