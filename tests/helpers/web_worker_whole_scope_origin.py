@@ -29,7 +29,8 @@ TURN = "src/elspeth/web/sessions/composer_turn.py"
 # run ids, not the full path. Worker construction, admission and return are
 # unchanged.
 GRAMMARS = {
-    "_create_app": "52e69364c94c4ddd6fa9c998e1264d91ccd1fa5b73def5ab07b6b8037c66b3a3",
+    # One more response header is readable for the page. Worker construction and its calls are unchanged.
+    "_create_app": "e9979b87da4cdd6662b285dcc81d576b078f3dc9242d603fb8f2c5326f4ef16b",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }

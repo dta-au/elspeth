@@ -32,7 +32,8 @@ REVIEWED_GRAMMARS = {
     # The audit integrity handler names a damaged run record in its answer.
     # It also makes the reader that says since when a run waits for the audit database.
     # An error handler logs the route and the session and run ids, not the full path.
-    "_create_app": "e79dcb26aa0ab2b589dfb444c27ce5e1e0081283cda9951ae7a31ed993751105",
+    # One more response header is readable for the page. Worker construction and its calls are unchanged.
+    "_create_app": "4cbcad436f73d1d466d42fe1d24e6ca856cb7b5daa09614db1aa25939b0fcba9",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }
 SELECTED = (
