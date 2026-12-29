@@ -239,6 +239,25 @@ def test_scoped_literal_copies_match_baseline() -> None:
     _assert_matches_baseline(_scoped_hits(_ROOT, _live_sources(_ROOT)), _read_baseline(_BASELINE.read_text(encoding="utf-8")))
 
 
+def test_credential_refusal_subjects_cover_every_text_place() -> None:
+    tree = ast.parse((_ROOT / "src/elspeth/contracts/credential_material.py").read_text(encoding="utf-8"))
+    [owner] = [binding[1] for node in tree.body if (binding := _binding(node)) and binding[0] == "CredentialTextPlace"]
+    parts = _literal_parts(owner)
+    assert parts is not None
+    places = _strings(parts)
+    assert places
+
+    [refusal] = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "credential_refusal_copy"]
+    [subjects] = [
+        node.value
+        for node in ast.walk(refusal)
+        if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Name) and node.slice.id == "place"
+    ]
+    assert isinstance(subjects, ast.Dict)
+    assert _strings(subjects.keys) == places
+    assert len(subjects.keys) == len(places)
+
+
 def _parsed(path: str, source: str) -> ParsedPythonFile:
     return ParsedPythonFile(_ROOT / path, source, ast.parse(source, filename=path))
 

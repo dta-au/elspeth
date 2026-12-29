@@ -2211,12 +2211,12 @@ def test_query_field_invalid_value_is_row_error_before_dns(mock_ctx: PluginConte
     [
         ("https://api.example.org/countries", {"code": "US"}, {}, True),
         ("https://api.example.org/countries", {}, {"code": "country"}, True),
-        ("https://api.example.org/run", {"code": "aB3-" * 13 + "xy" + "=="}, {}, False),
+        ("https://api.example.org/run", {"code": "aB3-" * 11 + "AzFu" + "b1234Q" + "=="}, {}, False),
         ("https://app.azurewebsites.net/api/run", {"code": "US"}, {}, False),
         ("https://app.azurewebsites.net/api/run", {}, {"code": "country"}, False),
         ("https://api.example.org/run", {"jwt": "value"}, {}, False),
         (None, {"code": "US"}, {}, True),
-        (None, {"code": "aB3-" * 13 + "xy" + "=="}, {}, False),
+        (None, {"code": "aB3-" * 11 + "AzFu" + "b1234Q" + "=="}, {}, False),
     ],
     ids=["code", "row_code", "function_key", "function_host", "row_code_function_host", "jwt", "row_url", "function_key_row_url"],
 )

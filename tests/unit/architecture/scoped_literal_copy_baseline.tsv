@@ -17,6 +17,7 @@ src/elspeth/contracts/audit_export.py	_validate_registry_key	AuditExportFormat	d
 src/elspeth/contracts/audit_export.py	_validate_registry_key	AuditExportSigningMode	deferred: design §12 cross-subsystem
 src/elspeth/contracts/binary_documents.py	BINARY_DOCUMENT_MIME_BY_FORMAT	BinaryDocumentFormat	deferred: F12 survey only; binary document MIME policy needs its own live-owner parity test
 src/elspeth/contracts/binary_documents.py	_SIGNATURES	BinaryDocumentFormat	deferred: F12 survey only; binary document signature policy needs its own live-owner parity test
+src/elspeth/contracts/credential_material.py	credential_refusal_copy	CredentialTextPlace	total mapping (pinned by tests/unit/architecture/test_scoped_literal_copy_gate.py::test_credential_refusal_subjects_cover_every_text_place)
 src/elspeth/contracts/plugin_roles.py	require_output_declaring_plugin	OutputFieldDeclarer	deferred: F12 survey only; output field declaration admission is outside the Composer derivation scope
 src/elspeth/contracts/prompt_guard.py	_PROMPT_GUARD_REASONS_BY_DISPOSITION	PromptGuardDisposition	total reason policy (pinned by tests/unit/web/composer/test_prompt_guard_admission.py::test_every_guard_disposition_requires_an_explicit_reason_policy)
 src/elspeth/web/composer/advisor_checkpoint.py	_BLOCK_CAUSE_BY_REASON	AdvisorTerminalBlockReason	total block-cause policy (pinned by tests/unit/web/composer/test_no_tool_policy_segments.py::test_each_end_block_reason_has_a_cause_and_an_unrendered_failure_class)

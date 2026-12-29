@@ -163,7 +163,7 @@ def test_row_needing_a_fingerprint_is_refused_before_dns(context: PluginContext,
         del options["url_field"]
         options.update(url="https://example.com/private", query_fields={"code": "country"})
         transform = WebScrapeTransform(options)
-        row = {"country": "aB3-" * 13 + "xy=="}
+        row = {"country": "aB3-" * 11 + "AzFu" + "b1234Q=="}
     else:
         transform = BlobFetch(blob_config()) if source == "blob" else _transform(None)
         row = {"url": "https://example.com/private?%73ig=hidden"}
@@ -207,7 +207,7 @@ def test_oversized_query_withheld_as_a_whole_needs_no_fingerprint(context: Plugi
     options.update(query_fields={"code": "country", "q": "text"})
     transform = WebScrapeTransform(options)
     route = respx.get().respond(200, headers={"content-type": "text/html"}, text="<p>hi</p>")
-    row = {"url": "https://example.com/start", "country": "aB3-" * 13 + "xy==", "text": "x" * 4097}
+    row = {"url": "https://example.com/start", "country": "aB3-" * 11 + "AzFu" + "b1234Q==", "text": "x" * 4097}
     assert context.landscape is not None
     with (
         patch("socket.getaddrinfo", side_effect=_dns),

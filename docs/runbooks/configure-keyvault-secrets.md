@@ -777,10 +777,27 @@ For pipelines with many runs, consider:
      # DATABASE_PASSWORD: db-password           # Commented out (not used)
    ```
 
-2. **Environment source:** With `secrets.source: env`, ELSPETH records each
-   access to a trusted declaration with source `env`; no Key Vault request is
-   made. Credentials independently obtained through a provider SDK's default
-   credential chain are resolved by the SDK and are not ELSPETH accesses.
+2. **Cache in environment:** For settings files using `secrets.source: env`,
+   pre-load the required values, including the fingerprint key, before running
+   multiple pipelines.
+
+   ```bash
+   # Load once
+   export AZURE_OPENAI_KEY=$(az keyvault secret show \
+     --vault-name "elspeth-prod-vault" \
+     --name "azure-openai-key" \
+     --query value --output tsv)
+
+   # Run 100 pipelines - env vars reused, no Key Vault calls
+   for i in {1..100}; do
+     elspeth run --settings settings-$i.yaml --execute
+   done
+   ```
+
+   With `secrets.source: env`, ELSPETH records each access to a trusted
+   declaration with source `env`; no Key Vault request is made. Credentials
+   that a provider SDK obtains through its own default credential chain are
+   resolved by the SDK and are not ELSPETH accesses.
 
 ---
 

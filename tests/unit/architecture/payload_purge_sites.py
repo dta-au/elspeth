@@ -881,6 +881,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
         ("QueryRepository.__init__", "capability", "PayloadStore | None"),
         ("QueryRepository.__init__", "bind", "self._payload_store = payload_store"),
+        ("QueryRepository.verify_deterministic_results", "argument", "assert_deterministic_results[3] = self._payload_store"),
         ("QueryRepository._retrieve_and_parse_payload", "argument", "isinstance[0] = self._payload_store"),
         ("QueryRepository._retrieve_and_parse_payload", "argument", "isinstance[0] = self._payload_store"),
         ("QueryRepository._retrieve_and_parse_payload", "construct value", "RunPayloadStore | DiagnosticPayloadStore"),
@@ -894,6 +895,12 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
             "require_direct_on(conn, self._payload_store, prefix, 'source_data_ref', source_data_ref, owner_id=row.run_id)",
         ),
         ("QueryRepository._retrieve_and_parse_payload", "store", "self._payload_store.retrieve(source_data_ref)"),
+    ),
+    "core/landscape/step_verification.py": (
+        ("", "import", "elspeth.core.payload_ledger.runtime.RunPayloadStore"),
+        ("_data_hash", "store", "store.retrieve(digest)"),
+        ("_resolve", "construct value", "isinstance(store, RunPayloadStore)"),
+        ("_resolve", "route", "store.require_read_authority_on(conn)"),
     ),
     "core/landscape/run_lifecycle_repository.py": (
         ("", "import", "elspeth.core.payload_ledger.admission.admit_run_on"),
@@ -2272,6 +2279,12 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("", "import", "elspeth.web.blobs.service.BlobServiceImpl"),
         ("", "import", "elspeth.web.blobs.service.inline_custody_storage_path"),
         (
+            "reserve_pipeline_files",
+            "route",
+            "inline_custody_storage_path(Path(data_dir), session_id=fields['session_id'], blob_id=str(key), filename=fields['filename'])",
+        ),
+        ("reserve_pipeline_files", "route", "BlobServiceImpl(engine, Path(data_dir), session_operation_authority=authority)"),
+        (
             "finalize_pipeline_custody",
             "route",
             "BlobServiceImpl(engine, Path(data_dir), max_storage_per_session=max_storage_per_session, session_operation_authority=session_operation_authority)",
@@ -2325,6 +2338,12 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("RepositoryLibraryAuthority.__init__", "bind", "self._payload_store = payload_store"),
         ("RepositoryLibraryAuthority.authorize_fork_source", "store", "self._payload_store.retrieve(entry.payload_digest)"),
         ("RepositoryLibraryAuthority.publish", "store", "self._payload_store.store(payload_bytes)"),
+    ),
+    # The copy attribute holds CredentialRefusalCopy text.
+    "web/credential_guard.py": (
+        ("CredentialMaterialRefused.__init__", "filesystem value", "self.copy.detail"),
+        ("CredentialMaterialRefused.progress_headline", "filesystem value", "self.copy.headline"),
+        ("CredentialMaterialRefused.progress_next_step", "filesystem value", "self.copy.next_step"),
     ),
     "web/deployment_contract.py": (
         ("validate_external_postgresql_settings", "argument", "_check_required_path[2] = settings.payload_store_path"),
