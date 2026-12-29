@@ -16,10 +16,10 @@ Landscape subsystem.
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
 metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. ELSPETH 0.8.22
-requires Landscape epoch 58 and Sessions epoch 86. Startup accepts an empty
-unstamped target or the exact current schema. Epoch 58 records each declared
+requires Landscape epoch 59 and Sessions epoch 86. Startup accepts an empty
+unstamped target or the exact current schema. Epoch 59 records each declared
 secret access as a committed begin followed by one terminal outcome, and it
-can link an access made before run creation to that run. It also records the
+can link an access made before run creation to that run. Epoch 58 records the
 order in which a step emits siblings. Epoch 57 records each run's
 payload mode. Runs with a payload store also record the namespace and
 input roles. Provision both databases and the payload folder together.

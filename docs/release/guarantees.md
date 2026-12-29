@@ -495,6 +495,9 @@ optional group-claim assertion no longer exist.
 
 **Promise:** Every secret resolution writes a record to the `secret_resolutions` audit table.
 
+**Not yet met in 0.8.22:** An access without a writable Landscape is recorded
+in the structured operational log rather than the `secret_resolutions` table.
+
 | Recorded | Detail |
 |----------|--------|
 | Source | `env`, `keyvault` or `user`; Key Vault rows also carry the vault URL and provider secret name |

@@ -64,9 +64,9 @@ and the audit-write flow in
 
 ### 1.2 Landscape inventory
 
-For 0.8.22 at `0d23f7819f9e3597a0e8340d8d687b8b79849a6d`, the live SQLAlchemy
-metadata (`elspeth.core.landscape.schema.metadata`) reports **57 tables**,
-schema epoch **58**, 227 CHECK constraints and 115 foreign keys (66 of them composite,
+For the 0.8.22 release candidate, the live SQLAlchemy metadata
+(`elspeth.core.landscape.schema.metadata`) reports **57 tables**,
+schema epoch **59**, 235 CHECK constraints and 115 foreign keys (66 of them composite,
 so a record cannot bind to evidence from another run) [EV-301].
 
 | Purpose | Tables |
@@ -143,9 +143,9 @@ PY
 Measured output for 0.8.22
 
 ```text
-schema_epoch 58
+schema_epoch 59
 tables 57
-check_constraints 227
+check_constraints 235
 foreign_keys 115
 composite_foreign_keys 66
 hex64_checks 68
@@ -384,7 +384,7 @@ Audit data is Tier 1 ([02 § 2](02-data-flows-and-trust-boundaries.md#2-trust-ti
 The product refuses to write, or to present, an inconsistent record rather
 than repair it:
 
-- **Schema constraints.** 227 CHECK constraints close enumerations (run mode,
+- **Schema constraints.** 235 CHECK constraints close enumerations (run mode,
   event types, outcomes, providers), including 68 whose compiled SQLite
   expression contains the 64-character lower-case hexadecimal predicate
   (including nullable forms), and bind related fields (for example a call's

@@ -530,8 +530,8 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        path wrote, is gone. An earlier store says ``exhausted`` for both.
 #   57 → Immutable payload uses, row refusals and missing or damaged file events. Requires newly paired stores.
 #   58 → The work journal records insertion order across claims and lease recovery.
-#        Secret accesses have a committed begin and exactly one terminal settlement.
-SQLITE_SCHEMA_EPOCH = 58
+#   59 → Secret accesses have a committed begin and exactly one terminal settlement.
+SQLITE_SCHEMA_EPOCH = 59
 
 schema_identity_table = create_schema_identity_table(metadata)
 
