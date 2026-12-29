@@ -40,6 +40,7 @@ from elspeth.contracts.composer_llm_audit import (
 )
 from elspeth.contracts.composer_messages import ComposerMessage, lower_for_provider
 from elspeth.contracts.composer_provider_request import FunctionTool
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.canonical import canonical_json
@@ -277,9 +278,12 @@ class _BudgetedCall:
     density: float | None
 
 
+_PUBLIC_CALL_FIELDS = resolve_payload_schema_key_sets(LLMCallPublicRecord)[0]
+
+
 def require_public_call_fields(call: LLMCallPublicRecord) -> None:
     """Both transcript readers require the writer's field names, including explicit nulls."""
-    for key in LLMCallPublicRecord.__required_keys__:
+    for key in _PUBLIC_CALL_FIELDS:
         if key not in call:
             raise AuditIntegrityError(f"Stored composer call audit lacks {key}")
     split = call["request_byte_split"]
