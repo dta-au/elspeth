@@ -3164,7 +3164,7 @@ for the effect of concurrent workers on count windows.
 Epoch 57 records each run's payload mode and, for runs with a payload
 store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)
 records file use and refusals. For Web, provision a fresh Sessions store
-at epoch 86 alongside Landscape and the new payload folder. The Sessions
+at epoch 87 alongside Landscape epoch 58 and the new payload folder. The Sessions
 store records the current pipeline version separately from history and records
 credential findings with detector version 4.
 

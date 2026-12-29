@@ -236,9 +236,9 @@ export function ChatInput({
   setTextRef.current = setText;
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const composeTimeoutReady = useSessionStore((s) => s.compositionStateLoaded);
-  const earlierReleaseConversation = useSessionStore((s) => s.earlierReleaseConversation);
+  const inconsistentConversation = useSessionStore((s) => s.inconsistentConversation);
   const needsRecovery = useSessionStore((s) => s.unavailableCompositionHead !== null);
-  const blockedReason = earlierReleaseConversation ?? (needsRecovery ? COMPOSE_RECOVERY_REQUIRED : null);
+  const blockedReason = inconsistentConversation ?? (needsRecovery ? COMPOSE_RECOVERY_REQUIRED : null);
   const awaitingComposeTimeout = !composeTimeoutReady;
   const composeBlocked = awaitingComposeTimeout || blockedReason !== null;
   // Phase 5a Task 1 — empty-state placeholder primes the user to type data
@@ -422,7 +422,7 @@ export function ChatInput({
           placeholder={effectivePlaceholder}
           aria-label="Message input"
           aria-describedby={blockedReason !== null ? blockedReasonId : messageLengthCount(text) === null ? hintId : `${hintId} ${lengthId}`}
-          disabled={earlierReleaseConversation !== null}
+          disabled={inconsistentConversation !== null}
           rows={4}
           className="chat-input-textarea"
         />

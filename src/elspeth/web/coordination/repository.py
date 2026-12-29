@@ -69,7 +69,7 @@ from elspeth.contracts.composer_interpretation import (
 )
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.core.landscape.database import sqlite_result_code
 from elspeth.web.coordination import mutation_connection_registry as _mutation_connection_registry
@@ -1634,6 +1634,18 @@ class _RepositoryInterpretationMutations:
                     raise SessionDerivedCustodyError
             elif decision.approved_prompt_artifact_hash is not None:
                 raise SessionDerivedCustodyError
+            expected_meta = snapshot.reviewed_live_state.composer_meta
+            if command.kind is InterpretationKind.SOURCE_DATA_CONTRACT:
+                from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
+                from elspeth.web.sessions.converters import state_from_record
+
+                # Only the projection of the newly stamped fields may change.
+                expected_meta = deep_freeze(
+                    merge_implicit_decisions_meta(
+                        expected_meta,
+                        state_from_record(replace(snapshot.live_state, source=None, sources=appended_state.data.sources)),
+                    )
+                )
             if (
                 appended_state.derived_from_state_id != snapshot.live_state.id
                 or appended_state.provenance != "interpretation_resolve"
@@ -1641,7 +1653,7 @@ class _RepositoryInterpretationMutations:
                 or appended_state.data.edges != snapshot.live_state.edges
                 or appended_state.data.outputs != snapshot.live_state.outputs
                 or appended_state.data.metadata_ != snapshot.live_state.metadata_
-                or appended_state.data.composer_meta != snapshot.reviewed_live_state.composer_meta
+                or appended_state.data.composer_meta != expected_meta
             ):
                 raise SessionDerivedCustodyError
         else:

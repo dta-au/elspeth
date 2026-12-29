@@ -337,6 +337,7 @@ class InterpretationRequirement(TypedDict):
     accepted_value: str | None
     accepted_artifact_hash: str | None
     resolved_prompt_template_hash: str | None
+    settled_by_opt_out: NotRequired[bool]
     display_title: NotRequired[str]
 
 
@@ -502,22 +503,16 @@ class InterpretationReviewCapacityError(ValueError):
         self.kind = kind
 
 
-# The one public answer for a session an earlier release recorded: the 409
-# detail code and message every route uses, whichever stored data refused it.
-EARLIER_RELEASE_SESSION_CODE: Final = "session_conversation_earlier_release"
-EARLIER_RELEASE_SESSION_MESSAGE: Final = "This session was recorded by an earlier release. Start a new session to continue in this release."
+# Refuse only the affected session when its stored evidence is inconsistent.
+INCONSISTENT_SESSION_CODE: Final = "session_conversation_inconsistent"
+INCONSISTENT_SESSION_MESSAGE: Final = "This session contains inconsistent records. Start a new session to continue."
 
 
-class EarlierReleaseStoredDataError(Exception):
-    """The current release cannot use this session's stored data.
+class InconsistentSessionDataError(Exception):
+    """Inconsistent stored evidence has its own session-level refusal."""
 
-    ValueError is translated into live tool refusals, InterpretationResolveError
-    can retire a review, and AuditIntegrityError answers 500. Earlier-release
-    refusals have their own session-level response.
-    """
-
-    code: ClassVar[str] = EARLIER_RELEASE_SESSION_CODE
-    public_message: ClassVar[str] = EARLIER_RELEASE_SESSION_MESSAGE
+    code: ClassVar[str] = INCONSISTENT_SESSION_CODE
+    public_message: ClassVar[str] = INCONSISTENT_SESSION_MESSAGE
 
     @classmethod
     def http_detail(cls) -> dict[str, str]:
@@ -525,7 +520,7 @@ class EarlierReleaseStoredDataError(Exception):
         return {"code": cls.code, "message": cls.public_message}
 
 
-class UnregisteredStoredDecisionReviewError(EarlierReleaseStoredDataError):
+class UnregisteredStoredDecisionReviewError(InconsistentSessionDataError):
     """A STORED pipeline-decision review names a user term this release does not register.
 
     A stored decision term must belong to :data:`REGISTERED_PIPELINE_DECISION_USER_TERMS`.
@@ -2339,6 +2334,13 @@ def _coerce_requirement(value: Mapping[str, Any]) -> InterpretationRequirement:
         accepted_artifact_hash=accepted_artifact_hash,
         resolved_prompt_template_hash=resolved_prompt_template_hash,
     )
+    if kind is InterpretationKind.SOURCE_DATA_CONTRACT and status == "resolved":
+        automatic = value["settled_by_opt_out"]
+        if type(automatic) is not bool:
+            raise TypeError("A source contract must identify whether the session settled it automatically")
+        requirement["settled_by_opt_out"] = automatic
+    elif "settled_by_opt_out" in value:
+        raise ValueError("Only a settled source contract can carry its settlement mode")
     if "display_title" in value:
         display_title = value["display_title"]
         if not isinstance(display_title, str) or not display_title.strip() or len(display_title) > DISPLAY_TITLE_MAX_LENGTH:
@@ -3047,7 +3049,7 @@ class InheritedPromptFile:
 class QueryRequestAnchor(TypedDict):
     """The part of the review anchor that one query's request settings fill."""
 
-    input_fields: dict[str, str] | None
+    input_fields: list[tuple[str, str]] | None
     earlier_answers: NotRequired[list[tuple[str, str, str]]]
 
 
@@ -3056,7 +3058,7 @@ class QueryRequestSettings:
     """What one query sends besides its template.
 
     ``input_fields`` pairs each template variable with the row field behind
-    it, sorted by variable; ``None`` stands for a present value that is not
+    it in declaration order. ``None`` stands for a present value that is not
     such a mapping. A further setting that decides what the model receives
     gets a field here, its place in :meth:`anchor_payload` and its line in
     :meth:`review_lines`.
@@ -3067,7 +3069,7 @@ class QueryRequestSettings:
     earlier_answers: tuple[tuple[str, str, str], ...] = ()
 
     def anchor_payload(self) -> QueryRequestAnchor:
-        payload = QueryRequestAnchor(input_fields=None if self.input_fields is None else dict(self.input_fields))
+        payload = QueryRequestAnchor(input_fields=None if self.input_fields is None else list(self.input_fields))
         if self.earlier_answers:
             payload["earlier_answers"] = list(self.earlier_answers)
         return payload
@@ -3478,9 +3480,9 @@ def multi_query_prompt_surface_from_options(options: Mapping[str, Any]) -> Multi
     producers: dict[str, tuple[str, str]] = {}
     for name, entry in entries:
         raw_fields = entry["input_fields"] if "input_fields" in entry else {}
-        # Sorted, because the order means nothing and the draft must read the same after a reload.
+        # A template can iterate over the variables in declaration order.
         input_fields = (
-            tuple(sorted(raw_fields.items()))
+            tuple(raw_fields.items())
             if isinstance(raw_fields, Mapping)
             and all(type(variable) is str and type(field) is str for variable, field in raw_fields.items())
             else None
@@ -3764,7 +3766,10 @@ def prompt_request_items_from_options(options: PluginOptions) -> tuple[PromptReq
     items: list[PromptRequestItem] = []
     lookup = deep_thaw(options["lookup"]) if "lookup" in options else None
     if lookup is not None and lookup != {}:
-        items.append(PromptRequestItem(name="lookup", content_hash=stable_hash(lookup), line=_lookup_line(lookup)))
+        # Canonicalizing the mapping itself discards order and numeric spelling
+        # that a template can render, including inside nested lookup values.
+        rendered = json.dumps(lookup, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        items.append(PromptRequestItem(name="lookup", content_hash=stable_hash(rendered), line=_lookup_line(lookup)))
     images = deep_thaw(options["image_inputs"]) if "image_inputs" in options else None
     if images is not None and images != []:
         line = _listed_line(
@@ -3925,8 +3930,8 @@ def approved_prompt_artifact_hash_from_options(options: Mapping[str, Any]) -> st
     return approved_prompt_artifact_hash(prompt_template=prompt, system_prompt=system)
 
 
-def llm_prompt_review_refusal(options: PluginOptions) -> str | None:
-    """Why no review of this LLM step can be written now, or ``None`` when one can.
+def llm_prompt_review_refusal(options: PluginOptions, *, model_choice: bool = False) -> str | None:
+    """A model choice needs a model, but can precede the last missing prompt.
 
     The event writer and the check that decides whether to offer a card both
     ask here, so a card is offered exactly when it can be written. A step
@@ -3939,12 +3944,22 @@ def llm_prompt_review_refusal(options: PluginOptions) -> str | None:
         if multi_query_prompt_surface_from_options(options) is not None:
             unprompted = llm_queries_without_prompt(options)
             if unprompted:
+                if model_choice:
+                    # No prompt artifact exists yet. Still reject malformed
+                    # supplied text, even beside a query waiting for a prompt.
+                    for _, query in _well_formed_query_entries(options["queries"]):
+                        template = query["template"] if "template" in query else None
+                        if template is not None and type(template) is not str and not _is_inline_prompt_blob(template):
+                            return "has prompt options that no review can cover"
+                    return None
                 return f"has no prompt for {', '.join(repr(name) for name in unprompted)}"
             approved_prompt_artifact_hash_from_options(options)
             return None
     except (KeyError, TypeError, ValueError):
         return "has prompt options that no review can cover"
     prompt = options["prompt_template"] if "prompt_template" in options else None
+    if model_choice and (prompt is None or type(prompt) is str):
+        return None
     if type(prompt) is not str and not _is_inline_prompt_blob(prompt):
         return "options.prompt_template is not a string"
     return None if llm_common_prompt_supplied(options) else "must declare non-empty options.prompt_template"
@@ -4064,6 +4079,30 @@ def _render_prompt_parts(
             raise TypeError(f"resolved interpretation requirement {requirement_id!r} has no accepted value")
         rendered.append(accepted)
     return "".join(rendered)
+
+
+def structured_prompt_segments(node: NodeSpec) -> tuple[tuple[str, str], ...]:
+    """Return (rendered text, authoring text) for each exact stored part.
+
+    Only a complete rendering identical to the scalar can establish its
+    boundaries. Otherwise the scalar must be counted and inspected whole.
+    """
+    options = node.options
+    if node.plugin != "llm" or PROMPT_TEMPLATE_PARTS_KEY not in options or "prompt_template" not in options:
+        return ()
+    try:
+        parts = _prompt_parts(options)
+        if not parts:
+            return ()
+        requirements = _requirements_by_id(options)
+        segments = []
+        for part in parts:
+            rendered = _render_prompt_parts((part,), requirements, unresolved_text=PENDING_INTERPRETATION_AUTHORING_TEXT)
+            authored = rendered if part["kind"] == "text" else PENDING_INTERPRETATION_AUTHORING_TEXT
+            segments.append((rendered, authored))
+    except (KeyError, ValueError, TypeError):
+        return ()
+    return tuple(segments) if "".join(text for text, _ in segments) == options["prompt_template"] else ()
 
 
 def _legacy_terms(prompt_template: str) -> tuple[str, ...]:
@@ -4746,7 +4785,7 @@ def _reconcile_node_options(
         _require_resolved_review_coherence(previous_requirement, component_id=previous.id, component_type="transform")
         if kind is InterpretationKind.VAGUE_TERM:
             unchanged = _vague_review_is_unchanged(previous, proposed, previous_requirement, proposed_requirement["draft"])
-            if not unchanged and proposed_requirement["draft"] == previous_requirement["draft"]:
+            if not unchanged and proposed_requirement["draft"] in (previous_requirement["draft"], previous_requirement["accepted_value"]):
                 # Carry unless the term itself changed. The checks above hold:
                 # the slot is still referenced, the stored evidence is intact,
                 # and the row attests its accepted value alone, so wording

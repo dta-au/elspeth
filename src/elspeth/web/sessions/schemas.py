@@ -37,6 +37,7 @@ from elspeth.web.composer.advisor_checkpoint_telemetry import (
     AdvisorCheckpointVerdictSource,
     AdvisorPublicationVerdict,
 )
+from elspeth.web.composer.authority_hashing import ORDERED_BRANCH_NODE_TYPES
 from elspeth.web.execution.schemas import (
     DiscardSummary,
     RunAccounting,
@@ -356,6 +357,34 @@ class PipelineProposalMetadataResponse(_StrictResponse):
     custody_result: Literal["not_required", "ready"]
 
 
+class DeclaredOrder(_StrictResponse):
+    """Names in declaration order, captured before canonical JSON sorts maps."""
+
+    sources: list[str]
+    branches: dict[str, list[str]]
+
+    @classmethod
+    def from_graph(cls, sources: object, nodes: object) -> DeclaredOrder:
+        """Read thawed JSON. A malformed container must never imply an empty order."""
+        if sources is not None and type(sources) is not dict:
+            raise TypeError("Expected a named source map")
+        if nodes is not None and type(nodes) is not list:
+            raise TypeError("Expected a list of nodes")
+        branches: dict[str, list[str]] = {}
+        if nodes is not None:
+            for node in nodes:
+                if type(node) is not dict:
+                    raise TypeError("Expected a node object")
+                if "branches" not in node or node["node_type"] not in ORDERED_BRANCH_NODE_TYPES:
+                    continue
+                names = node["branches"]
+                if type(names) is list or type(names) is dict:
+                    branches[node["id"]] = list(names)
+                elif names is not None:
+                    raise TypeError("Expected named branches")
+        return cls(sources=list(sources) if sources is not None else [], branches=branches)
+
+
 class CompositionProposalResponse(_StrictResponse):
     id: str
     session_id: str
@@ -366,6 +395,7 @@ class CompositionProposalResponse(_StrictResponse):
     rationale: str
     affects: list[str]
     arguments_redacted_json: CompositionObject
+    declared_order: DeclaredOrder
     base_state_id: str | None = None
     committed_state_id: str | None = None
     audit_event_id: str | None = None
@@ -416,6 +446,7 @@ class CompositionStateResponse(_StrictResponse):
     session_id: str
     version: int
     sources: dict[str, CompositionObject] | None = None
+    declared_order: DeclaredOrder
     nodes: CompositionObjectList | None = None
     edges: CompositionObjectList | None = None
     outputs: CompositionObjectList | None = None
@@ -656,6 +687,7 @@ class InterpretationEventResponse(_StrictResponse):
     # differ from inline tool/amendment limits; reads must not reject an
     # already admitted staged artifact or its accepted-as-drafted value.
     llm_draft: str | None = None
+    earlier_answer: str | None = None
     # Only on open pipeline_decision cards, and only in the list response.
     # Read from the draft, never from the LLM's text.
     decision: DecisionMatterResponse | None = None

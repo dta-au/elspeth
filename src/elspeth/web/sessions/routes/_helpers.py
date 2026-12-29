@@ -209,6 +209,7 @@ from elspeth.web.sessions.schemas import (
     CreateSessionRequest,
     DecisionFactResponse,
     DecisionMatterResponse,
+    DeclaredOrder,
     ForkSessionRequest,
     ForkSessionResponse,
     InterpretationEventResponse,
@@ -1033,18 +1034,23 @@ def _state_response(
     if type(metadata) is dict and "owed_decisions" in metadata:
         del metadata["owed_decisions"]
 
+    nodes = deep_thaw(state.nodes)
+    warnings = _validation_entry_responses(live_validation.warnings) if live_validation is not None else None
+    if state.import_warning is not None:
+        warnings = [*(warnings or []), ValidationEntryResponse(component="pipeline", message=state.import_warning, severity="warning")]
     return CompositionStateResponse(
         id=str(state.id),
         session_id=str(state.session_id),
         version=state.version,
         sources=sources_data,
-        nodes=deep_thaw(state.nodes),
+        declared_order=DeclaredOrder.from_graph(sources_data, nodes),
+        nodes=nodes,
         edges=deep_thaw(state.edges),
         outputs=deep_thaw(state.outputs),
         metadata=metadata,
         is_valid=state.is_valid,
         validation_errors=composition_validation_error_responses(state.validation_errors),
-        validation_warnings=_validation_entry_responses(live_validation.warnings) if live_validation is not None else None,
+        validation_warnings=warnings,
         validation_suggestions=_validation_entry_responses(live_validation.suggestions) if live_validation is not None else None,
         derived_from_state_id=str(state.derived_from_state_id) if state.derived_from_state_id is not None else None,
         created_at=state.created_at,

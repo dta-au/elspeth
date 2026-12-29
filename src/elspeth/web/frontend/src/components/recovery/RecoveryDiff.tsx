@@ -6,7 +6,7 @@ import type {
   NodeSpec,
 } from "@/types/api";
 import type { OutputSpec, SourceSpec } from "@/types/index";
-import { sortedSourceEntries } from "@/utils/compositionState";
+import { branchChange, compareNames, isReordered, type OrderChange } from "@/utils/declaredOrder";
 import { plural } from "@/utils/plural";
 
 // DiffKind / DiffSection / DiffEntry are exported for reuse by the chat
@@ -19,6 +19,7 @@ import { plural } from "@/utils/plural";
 export type DiffKind = "added" | "removed" | "changed";
 export type DiffSection =
   | "source"
+  | "source order"
   | "node"
   | "edge"
   | "output"
@@ -33,6 +34,8 @@ export interface DiffEntry {
   after: unknown;
   beforeSummary: string;
   afterSummary: string;
+  orderChange?: OrderChange | null;
+  settingsChanged?: boolean;
 }
 
 interface DiffGroup {
@@ -52,6 +55,17 @@ export function stableStringify(value: unknown): string {
   return JSON.stringify(sortJson(value));
 }
 
+export function unorderedBranches(value: unknown): unknown {
+  return Array.isArray(value) ? [...value].sort(compareNames) : value;
+}
+
+function withoutBranchOrder(node: unknown): unknown {
+  if (node && typeof node === "object" && "branches" in node) {
+    return { ...node, branches: unorderedBranches(node.branches) };
+  }
+  return node;
+}
+
 function sortJson(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(sortJson);
@@ -61,7 +75,7 @@ function sortJson(value: unknown): unknown {
   }
   return Object.fromEntries(
     Object.entries(value as Record<string, unknown>)
-      .sort(([left], [right]) => left.localeCompare(right))
+      .sort(([left], [right]) => compareNames(left, right))
       .map(([key, nested]) => [key, sortJson(nested)]),
   );
 }
@@ -81,6 +95,21 @@ export function edgeIdentity(edge: EdgeSpec): string {
 
 export function edgeSummary(edge: EdgeSpec): string {
   return `${edge.from_node} -> ${edge.to_node} (${edge.edge_type})`;
+}
+
+/** One row for the order of the sources, or none: every other row is sorted by name. */
+export function sourceOrderEntries(before: readonly string[], after: readonly string[]): DiffEntry[] {
+  if (before.length === 0 || !isReordered(before, after)) return [];
+  return [{
+    kind: "changed",
+    section: "source order",
+    identity: "sources",
+    orderChange: { before, after },
+    before,
+    after,
+    beforeSummary: before.join(", "),
+    afterSummary: after.join(", "),
+  }];
 }
 
 function outputIdentity(output: OutputSpec): string {
@@ -108,6 +137,7 @@ function addCollectionDiff<T>(
   recoveredItems: T[],
   identityFor: (item: T) => string,
   summarize: (item: T) => string,
+  orderFor?: (after: T) => OrderChange | null,
 ): void {
   const currentById = new Map(currentItems.map((item) => [identityFor(item), item]));
   const recoveredById = new Map(
@@ -115,7 +145,7 @@ function addCollectionDiff<T>(
   );
   const identities = Array.from(
     new Set([...currentById.keys(), ...recoveredById.keys()]),
-  ).sort((left, right) => left.localeCompare(right));
+  ).sort(compareNames);
 
   for (const identity of identities) {
     const before = currentById.get(identity);
@@ -144,11 +174,9 @@ function addCollectionDiff<T>(
       });
       continue;
     }
-    if (
-      before !== undefined &&
-      after !== undefined &&
-      stableStringify(before) !== stableStringify(after)
-    ) {
+    if (before !== undefined && after !== undefined) {
+      const orderChange = orderFor?.(after);
+      if (!orderChange && stableStringify(before) === stableStringify(after)) continue;
       entries.push({
         kind: "changed",
         section,
@@ -157,6 +185,8 @@ function addCollectionDiff<T>(
         after,
         beforeSummary: summarize(before),
         afterSummary: summarize(after),
+        orderChange,
+        settingsChanged: !!orderChange && stableStringify(withoutBranchOrder(before)) !== stableStringify(withoutBranchOrder(after)),
       });
     }
   }
@@ -170,10 +200,13 @@ function buildDiff(
   addCollectionDiff(
     entries,
     "source",
-    sortedSourceEntries(currentState),
-    sortedSourceEntries(recoveredState),
+    Object.entries(currentState?.sources ?? {}),
+    Object.entries(recoveredState.sources),
     ([sourceName]) => sourceName,
     sourceEntrySummary,
+  );
+  entries.push(
+    ...sourceOrderEntries(currentState?.declared_order.sources ?? [], recoveredState.declared_order.sources),
   );
   addCollectionDiff(
     entries,
@@ -182,6 +215,7 @@ function buildDiff(
     recoveredState.nodes,
     (node) => node.id,
     nodeSummary,
+    (node) => currentState && branchChange(currentState.declared_order, recoveredState.declared_order, node.id, node.node_type),
   );
   addCollectionDiff(
     entries,
@@ -240,13 +274,19 @@ function buildDiff(
  * difference — is unaffected.
  */
 export function DiffEntryRow({ entry, label }: { entry: DiffEntry; label?: string }) {
+  const order = entry.orderChange;
   return (
     <li className={`recovery-diff-row recovery-diff-row--${entry.kind}`}>
       <div className="recovery-diff-row-title">
-        <span>{label ?? labelForEntry(entry)}</span>
-        <code>{entry.identity}</code>
+        <span>{order ? (entry.settingsChanged ? "Order and settings changed" : "Order changed") : label ?? labelForEntry(entry)}</span>
+        <code>{order && entry.section === "node" ? "Branches of " : ""}{entry.identity}</code>
       </div>
-      {entry.kind === "changed" ? (
+      {order ? (
+        <div className="recovery-diff-row-change">
+          <span>Before: {order.before.join(", ")}</span>
+          <span>After: {order.after.join(", ")}</span>
+        </div>
+      ) : entry.kind === "changed" ? (
         <div className="recovery-diff-row-change">
           <span>{entry.beforeSummary}</span>
           <span aria-hidden="true">{" -> "}</span>

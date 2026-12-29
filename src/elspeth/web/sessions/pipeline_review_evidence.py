@@ -12,8 +12,10 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSource,
 )
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.hashing import stable_hash
+from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
+from elspeth.web.composer.state import CompositionState
 from elspeth.web.sessions.pending_interpretation import (
     StoredDraft,
     _interpretation_hash_domain_v2,
@@ -147,6 +149,7 @@ def verify_opt_out_transformation(
     *,
     previous: CompositionStateRecord,
     produced: CompositionStateRecord,
+    produced_graph: CompositionState,
 ) -> None:
     """Verify every supported canonical transformation without SQL or provider calls."""
     material = member.semantic_material
@@ -185,7 +188,13 @@ def verify_opt_out_transformation(
         )
     elif kind is InterpretationKind.SOURCE_DATA_CONTRACT:
         sources, nodes, resolved_hash = _resolve_source_data_contract(
-            previous, event_id=event_id, affected_node_id=node, user_term=term, llm_draft=draft, accepted_value=accepted
+            settled_by_opt_out=True,
+            state_record=previous,
+            event_id=event_id,
+            affected_node_id=node,
+            user_term=term,
+            llm_draft=draft,
+            accepted_value=accepted,
         )
     elif kind is InterpretationKind.PIPELINE_DECISION:
         sources, nodes, resolved_hash = _resolve_pipeline_decision_review(
@@ -197,6 +206,11 @@ def verify_opt_out_transformation(
         )
     else:
         raise AuditIntegrityError("unsupported opt-out replay transformation")
+    expected_meta = (
+        deep_freeze(merge_implicit_decisions_meta(previous.composer_meta, produced_graph))
+        if kind is InterpretationKind.SOURCE_DATA_CONTRACT
+        else previous.composer_meta
+    )
     if (
         produced.derived_from_state_id != previous.id
         or produced.session_id != previous.session_id
@@ -205,7 +219,7 @@ def verify_opt_out_transformation(
         or produced.edges != previous.edges
         or produced.outputs != previous.outputs
         or produced.metadata_ != previous.metadata_
-        or produced.composer_meta != previous.composer_meta
+        or produced.composer_meta != expected_meta
     ):
         raise AuditIntegrityError("accepted opt-out derived state transformation mismatch")
     if (

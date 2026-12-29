@@ -711,6 +711,35 @@ async def test_prompt_file_unverifiable_at_accept_is_a_conflict_and_leaves_no_ne
 
 
 @pytest.mark.asyncio
+async def test_accept_shows_model_choice_while_a_query_waits_for_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing_query(state: CompositionState) -> CompositionState:
+        node = state.nodes[0]
+        options = deep_thaw(node.options)
+        del options["approved_prompt_artifact_hash"]
+        del options["prompt_template"]
+        options["queries"] = {"check": {"input_fields": {"text": "text"}}}
+        del options["interpretation_requirements"]
+        options["model"] = OTHER_MODEL
+        from elspeth.web.composer.tools._common import _options_with_default_model_choice_review
+
+        pending = _options_with_default_model_choice_review(node_id=NODE, plugin=node.plugin, options=options)
+        return state.with_node(replace(node, options=pending))
+
+    harness = await _harness(tmp_path, monkeypatch, "explicit_approve", missing_query)
+
+    def edit(_state: CompositionState, _state_id: UUID) -> tuple[Any, ...]:
+        return (_call("set_metadata", {"patch": {"name": "Renamed"}}), _make_llm_response(content="Edited."))
+
+    await _compose_turn(harness, edit, text="Rename the pipeline")
+    proposal = await _only_pending_proposal(harness, "set_metadata")
+    accepted = await _accept(harness, proposal.id)
+    assert accepted.status_code == 200, accepted.text
+    cards = await _pending_cards(harness)
+    assert _card_sites(cards) == [MODEL_SITE]
+    assert cards[0].llm_draft == OTHER_MODEL
+
+
+@pytest.mark.asyncio
 async def test_refused_card_that_is_not_a_prompt_review_is_left_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The writer refusing a non-prompt card costs that card only, as after an auto-commit."""
     harness = await _harness(tmp_path, monkeypatch, "explicit_approve")

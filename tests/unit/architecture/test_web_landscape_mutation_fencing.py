@@ -6787,7 +6787,8 @@ _reserve_CANCEL_CONSUMERS = {
     # The retained history says whether the previous turn ended unfinished, and
     # a refused key leaves no exception text in the progress evidence. No
     # cancellation or history step changed.
-    "src/elspeth/web/sessions/composer_turn.py": "392cf6e0a8e709c98d0f3bc3e9334a69071f550e95840ac8c11c079ddd6623ac",
+    # The stored-data error the turn re-raises has a new class name.
+    "src/elspeth/web/sessions/composer_turn.py": "a3e68985c49357e24b3043ea0a015433457bc28af6cc6315ef90179747f2372a",
     "src/elspeth/web/sessions/composer_async_worker.py": "7bd9c6e16f130f0d7e3f03316a02816248d24350b4af68ee14c337421f10113a",
 }
 
@@ -9124,7 +9125,7 @@ def _reserve_selected_origin_effect_failures(
             return ast.dump(producers[0].value, include_attributes=False) == ast.dump(
                 ast.parse(
                     "(SessionOperationFenceLost, SessionOperationConflictError, StaleComposeStateError, "
-                    "FingerprintKeyMissingError, SecretDecryptionError, HTTPException, EarlierReleaseStoredDataError)",
+                    "FingerprintKeyMissingError, SecretDecryptionError, HTTPException, InconsistentSessionDataError)",
                     mode="eval",
                 ).body,
                 include_attributes=False,
@@ -11226,7 +11227,10 @@ _reserve_SINK_OWNER_DIGESTS = {
     # lease refresh after the lock is taken are unchanged, and no reserve or publication use changed.
     # Reviewed: a sink that asks for it gets the first finalized publication of its stream, which the coordinator reads.
     # Reservation, authority and renewal calls are unchanged.
-    "SinkEffectCoordinator": "2f76e6136c2d498dbe2042d604589287d793bd191764a3604851eef5ec9c9fcc",
+    # Reviewed: reconciliation distinguishes a current record lookup from a delivery status.
+    # The uncertainty report reads the durable members. Reservation and write authority are unchanged.
+    # An error that ends a member pass carries the uncertain writes as a note. Reservation and write authority are unchanged.
+    "SinkEffectCoordinator": "c351bd38635f993601f450c0a0629711eb9eb2733acc5dfb6c7a2f064909d3ee",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11263,6 +11267,7 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._plan_and_execute(sink)",
         "self._plan_and_execute(sink)",
     ),
+    "_unknown_write": ("self._effects.get_members()",),
     "_plan_and_execute": (
         "self._effects",
         "self._execute_effect_under_lease(sink)",
@@ -11296,10 +11301,10 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._effects.get_attempts()",
         "self._effects.get_members()",
         "self._effects.get_members()",
-        "self._no_write_was_applied(sink)",
+        "self._member_check(sink)",
         "self._reconcile_member(sink)",
     ),
-    "_no_write_was_applied": ("isinstance(sink)", "sink.write_was_refused()"),
+    "_member_check": ("isinstance(sink)", "sink.write_was_refused()"),
     "_member_dispatch": ("self._effects.mark_response_lost()", "self._effects.record_attempt_result()"),
     "_reconcile_member": (
         "isinstance(sink)",

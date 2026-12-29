@@ -2291,3 +2291,51 @@ def test_a_damaged_operation_refuses_its_session_with_its_own_reason(operation_s
                 call()
     with engine.connect() as conn:
         assert conn.execute(stored).all() == before
+
+
+@pytest.mark.asyncio
+async def test_declared_order_survives_stored_operation_and_status_response(operation_store):
+    import json
+
+    from tests.fixtures.web.composer.declared_order import FIXTURE, proposal, wire_cases
+
+    from elspeth.web.sessions.composer_turn import _message_with_state_response
+    from elspeth.web.sessions.routes.composer.operations import composer_operation_status_response
+
+    _engine, _repository, authority, service, sid = operation_store
+    record, running = start(operation_store)
+    await service.add_message_with_transcript(
+        sid,
+        "user",
+        "Build",
+        operation_id=UUID(record.operation_id),
+        requested_state_id=None,
+        writer_principal="route_user_message",
+        session_operation_context=running.session_operation_context,
+        running=running,
+    )
+
+    def build(message, _proposals, state):
+        return _message_with_state_response(
+            message, (proposal(sid), proposal(sid, "upsert_node")), state, state_response=None, live_validation=None
+        )
+
+    await service.complete_composer_async_operation(
+        running,
+        assistant=ComposerOperationAssistantWrite(message_id=uuid4(), content="Done", raw_content=None, composition_state_id=None),
+        assistant_record=None,
+        audit_cohort=(),
+        audit_composition_state_id=None,
+        build_response=build,
+    )
+    stored = authority.get(session_id=sid, operation_id=record.operation_id)
+    assert stored is not None
+    status = composer_operation_status_response(stored, db_now=datetime.now(UTC), poll_after_ms=1000)
+    assert status.result is not None
+    pipeline, edit = status.result.proposals
+    sources = pipeline.arguments_redacted_json["sources"]
+    assert isinstance(sources, dict) and list(sources) == ["orders", "refunds"]
+    assert pipeline.declared_order.sources == ["refunds", "orders"]
+    assert pipeline.declared_order.branches == {"join": ["2", "10"], "stack": ["a", "c", "b"], "same": ["z", "a"]}
+    assert edit.declared_order.branches == {"join": ["2", "10"]}
+    assert json.loads(FIXTURE.read_text()) == wire_cases()

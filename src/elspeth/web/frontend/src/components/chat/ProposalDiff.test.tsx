@@ -7,18 +7,24 @@ import {
   ArgumentFields,
   PROJECTED_TOOL_NAMES,
   TOOL_PROJECTORS,
-  buildProposalDiff,
+  buildProposalDiff as projectProposal,
   ProposalChanges,
 } from "./ProposalDiff";
 import type { DiffEntry } from "@/components/recovery/RecoveryDiff";
 import type { CompositionState } from "@/types/api";
-import { compositionStateAuthorityFields } from "@/test/composerFixtures";
+import { compositionStateAuthorityFields, fixtureOrder } from "@/test/composerFixtures";
 import { redactedArguments } from "@/test/redactedArgumentFixture";
+import { isReordered } from "@/utils/declaredOrder";
+
+function buildProposalDiff(tool: string, args: Record<string, unknown>, state: CompositionState | null) {
+  return projectProposal(tool, args, state, fixtureOrder(args));
+}
 
 function makeState(overrides: Partial<CompositionState> = {}): CompositionState {
   return {
     id: "state-1",
     ...compositionStateAuthorityFields,
+    declared_order: fixtureOrder({ sources: { source: {} }, ...overrides }),
     version: 3,
     sources: {
       source: {
@@ -644,6 +650,115 @@ describe("buildProposalDiff", () => {
     );
 
     expect(diff?.optionValuesNotCompared).toBe(false);
+  });
+});
+
+describe("the declared order in a proposal", () => {
+  const source = (plugin = "csv") => ({
+    plugin, options: {}, on_success: "rows", on_validation_failure: "discard" as const,
+  });
+  const merge = (branches: Record<string, string> | string[]) => ({
+    id: "join", node_type: "coalesce" as const, plugin: null, input: "", on_success: "out", on_error: null, options: {}, branches,
+  });
+  const map = { a: "a_in", b: "b_in" };
+  const mapReversed = { b: "b_in", a: "a_in" };
+  const rows = (args: Record<string, unknown>, state: CompositionState, tool = "set_pipeline") =>
+    projectEntries(tool, args, state)?.map((entry) =>
+      [entry.kind, entry.section, entry.identity, entry.orderChange?.before.join(", ") ?? entry.beforeSummary,
+        entry.orderChange?.after.join(", ") ?? entry.afterSummary].join(" | "));
+  const same = { nodes: [], edges: [], outputs: [] };
+
+  it("uses distinct names and Python code point order", () => {
+    expect(isReordered(["a", "b"], ["a", "b", "a"])).toBe(false);
+    expect(isReordered(["a"], ["a", "\uE000", "\u{10000}"])).toBe(false);
+  });
+
+  it("orders additions by the same rule as the order check", () => {
+    expect(rows({ ...same, sources: { first: source(), "a-b": source(), a_b: source() } },
+      makeState({ ...same, sources: { first: source() } }))).toEqual([
+      "added | source | a-b |  | a-b (csv)",
+      "added | source | a_b |  | a_b (csv)",
+    ]);
+  });
+
+  it("does not describe branch order on a transform", () => {
+    const node = { ...merge(map), node_type: "transform" as const, plugin: "passthrough" };
+    const state = makeState({ ...same, nodes: [node], sources: {} });
+    const edit = { ...node, branches: mapReversed, on_success: "other" };
+    const expected = ["changed | node | join | transform passthrough | transform passthrough"];
+    expect(rows({ ...same, nodes: [edit], sources: {} }, state)).toEqual(expected);
+    expect(rows(edit, state, "upsert_node")).toEqual(expected);
+  });
+
+  it("names the old and the new order when only the order of the sources changes", () => {
+    const state = makeState({ ...same, sources: { first: source(), second: source() } });
+    expect(rows({ ...same, sources: { second: source(), first: source() } }, state)).toEqual([
+      "changed | source order | sources | first, second | second, first",
+    ]);
+  });
+
+  it.each([
+    ["map", map, mapReversed],
+    ["list", ["a", "b"], ["b", "a"]],
+  ])("names the old and the new order when only the branches of a merge change places (%s)", (_kind, before, after) => {
+    const row = "changed | node | join | a, b | b, a";
+    const state = makeState({ ...same, sources: { source: source() }, nodes: [merge(before)] });
+    expect(rows({ ...same, sources: { source: source() }, nodes: [merge(after)] }, state)).toEqual([row]);
+    expect(rows(merge(after), state, "upsert_node")).toEqual([row]);
+  });
+
+  it.each(["upsert_node", "set_pipeline"])("shows a changed policy alongside the new order in %s", (tool) => {
+    const state = makeState({ ...same, sources: {}, nodes: [{ ...merge(map), policy: "require_all" }] });
+    const edit = { ...merge(mapReversed), policy: "first" };
+    const args = tool === "set_pipeline" ? { ...same, sources: {}, nodes: [edit] } : edit;
+    const diff = buildProposalDiff(tool, args, state);
+    render(<ProposalChanges diff={diff!} />);
+    expect(screen.getByText("Order and settings changed")).toBeVisible();
+    expect(screen.getByText("Before: a, b")).toBeVisible();
+    expect(screen.getByText("After: b, a")).toBeVisible();
+  });
+
+  it("shows no row for the same order", () => {
+    const parts = { ...same, sources: { first: source(), second: source() }, nodes: [merge(map)] };
+    expect(rows(parts, makeState(parts))).toEqual([]);
+  });
+
+  it("does not show an order that the added and removed names already tell", () => {
+    const state = makeState({ ...same, sources: { first: source(), second: source() } });
+    expect(rows({ ...same, sources: { first: source(), third: source() } }, state)).toEqual([
+      "removed | source | second | second (csv) | ",
+      "added | source | third |  | third (csv)",
+    ]);
+    expect(rows({ ...same, sources: { second: source(), added: source(), first: source() } }, state)).toEqual([
+      "added | source | added |  | added (csv)",
+      "changed | source order | sources | first, second | second, added, first",
+    ]);
+  });
+
+  it("shows the order of several added names only when it is not the one of the names", () => {
+    const state = makeState({ ...same, sources: { first: source() } });
+    const orderRows = (...names: string[]) =>
+      rows({ ...same, sources: Object.fromEntries(names.map((name) => [name, source()])) }, state)
+        ?.filter((row) => row.includes("source order"));
+    expect(orderRows("first", "a", "b")).toEqual([]);
+    expect(orderRows("first", "b", "a")).toEqual(["changed | source order | sources | first | first, b, a"]);
+  });
+
+  it("does not call the first sources and the first branches a change of order", () => {
+    const state = makeState({ ...same, sources: {}, nodes: [merge([])] });
+    expect(rows({ ...same, sources: { b: source(), a: source() }, nodes: [merge(["b", "a"])] }, state)).toEqual([
+      "added | source | a |  | a (csv)",
+      "added | source | b |  | b (csv)",
+      "changed | node | join | coalesce no plugin | coalesce no plugin",
+    ]);
+  });
+
+  it("keeps another change of a node free of an order that did not change", () => {
+    const state = makeState({ ...same, sources: { source: source() }, nodes: [merge(map)] });
+    const changed = { ...merge(map), on_success: "elsewhere" };
+    expect(rows({ ...same, sources: { source: source() }, nodes: [changed] }, state)).toEqual([
+      "changed | node | join | coalesce no plugin | coalesce no plugin",
+    ]);
   });
 });
 

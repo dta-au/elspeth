@@ -920,9 +920,10 @@ jobs:
   # ===========================================================================
   integration:
     name: Integration Tests
-    # The limit covers the whole job. Run 49926606301 took 28
-    # minutes for 303 test files; 426 files are estimated at 90 minutes.
-    timeout-minutes: 180
+    # The limit covers the whole job. The selection (8,071 tests, 459 files)
+    # needs about 8 hours of test time on a busy machine (measured
+    # 2026-12-29), which is about 2 hours with four workers.
+    timeout-minutes: 240
     runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
@@ -1010,7 +1011,7 @@ jobs:
           # Run without provider credentials.
           # Every nonzero pytest exit fails the job, including exit 5 (empty selection).
           # --basetemp: see the Test job.
-          uv run python -m pytest tests/integration/ -n 2 -v -p scripts.ci_test_shards --ci-exclude-engine-long-run \
+          uv run python -m pytest tests/integration/ -n 4 -v -p scripts.ci_test_shards --ci-exclude-engine-long-run \
             --basetemp="$RUNNER_TEMP/test-files/run"
 
       - name: Remove the test files

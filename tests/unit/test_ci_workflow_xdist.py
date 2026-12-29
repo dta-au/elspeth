@@ -283,7 +283,7 @@ def test_integration_lane_caps_xdist_workers_explicitly() -> None:
 
     run = _step_run(integration_job, "Run integration tests")
 
-    assert _pytest_numprocesses_values(run) == ["2"]
+    assert _pytest_numprocesses_values(run) == ["4"]
 
 
 def test_integration_step_uses_engine_sweep_exclusion() -> None:

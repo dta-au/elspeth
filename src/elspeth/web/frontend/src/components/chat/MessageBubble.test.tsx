@@ -34,6 +34,7 @@ function makeProposal(
     summary: "Replace the pipeline.",
     rationale: "Requested by the current composer turn.",
     affects: ["graph"],
+    declared_order: { sources: [], branches: {} },
     arguments_redacted_json: {},
     base_state_id: null,
     committed_state_id: null,

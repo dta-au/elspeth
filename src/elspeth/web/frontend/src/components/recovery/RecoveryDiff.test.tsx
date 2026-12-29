@@ -8,7 +8,7 @@ import type {
   NodeSpec,
 } from "@/types/api";
 import type { SourceSpec } from "@/types/index";
-import { compositionStateAuthorityFields } from "@/test/composerFixtures";
+import { compositionStateAuthorityFields, fixtureOrder } from "@/test/composerFixtures";
 
 function makeSource(overrides: Partial<SourceSpec> = {}): SourceSpec {
   return {
@@ -52,6 +52,7 @@ function makeState(overrides: Partial<CompositionState> = {}): CompositionState 
   return {
     id: "state-1",
     ...compositionStateAuthorityFields,
+    declared_order: fixtureOrder({ sources: { source: {} }, ...overrides }),
     version: 1,
     sources: { source: makeSource() },
     nodes: [makeNode("clean")],
@@ -61,6 +62,100 @@ function makeState(overrides: Partial<CompositionState> = {}): CompositionState 
     ...overrides,
   };
 }
+
+const merge = (branches: NodeSpec["branches"]) =>
+  makeNode("join", { node_type: "coalesce", plugin: null, branches });
+const rowTexts = () => screen.getAllByRole("listitem").map((row) => row.textContent);
+
+describe("RecoveryDiff order", () => {
+  const first = makeSource();
+  const second = makeSource({ options: { path: "second.csv" } });
+
+  it("sorts additions consistently and leaves transforms free of branch order", () => {
+    const node = makeNode("step", { branches: { a: "a", b: "b" } });
+    render(<RecoveryDiff
+      currentState={makeState({ sources: { first }, nodes: [node] })}
+      recoveredState={makeState({ sources: { first, "a-b": first, a_b: second },
+        nodes: [{ ...node, branches: { b: "b", a: "a" }, on_success: "other" }] })}
+    />);
+    expect(rowTexts()).toEqual(["Added sourcea-ba-b (csv)", "Added sourcea_ba_b (csv)",
+      "Changed nodesteptransform passthrough -> transform passthrough"]);
+  });
+
+  it("names the old and the new order when only the order of the sources changed", () => {
+    render(
+      <RecoveryDiff
+        currentState={makeState({ sources: { first, second } })}
+        recoveredState={makeState({ sources: { second, first } })}
+      />,
+    );
+    expect(rowTexts()).toEqual(["Order changedsourcesBefore: first, secondAfter: second, first"]);
+  });
+
+  it.each<[string, NodeSpec["branches"], NodeSpec["branches"]]>([
+    ["map", { a: "a_in", b: "b_in" }, { b: "b_in", a: "a_in" }],
+    ["list", ["a", "b"], ["b", "a"]],
+  ])("names the old and the new order when only the branches of a merge changed places (%s)", (_kind, before, after) => {
+    render(
+      <RecoveryDiff
+        currentState={makeState({ nodes: [merge(before)] })}
+        recoveredState={makeState({ nodes: [merge(after)] })}
+      />,
+    );
+    expect(rowTexts()).toEqual([
+      "Order changedBranches of joinBefore: a, bAfter: b, a",
+    ]);
+  });
+
+  it("names both order and settings when a merge policy changes with its branches", () => {
+    render(<RecoveryDiff
+      currentState={makeState({ nodes: [{ ...merge(["a", "b"]), policy: "require_all" }] })}
+      recoveredState={makeState({ nodes: [{ ...merge(["b", "a"]), policy: "first" }] })}
+    />);
+    expect(rowTexts()).toEqual(["Order and settings changedBranches of joinBefore: a, bAfter: b, a"]);
+  });
+
+  it("shows no row for the same order, whatever the order of the options", () => {
+    render(
+      <RecoveryDiff
+        currentState={makeState({
+          sources: { first, second: makeSource({ options: { path: "x.csv", delimiter: ";" } }) },
+          nodes: [merge({ a: "a_in", b: "b_in" })],
+        })}
+        recoveredState={makeState({
+          sources: { first, second: makeSource({ options: { delimiter: ";", path: "x.csv" } }) },
+          nodes: [merge({ a: "a_in", b: "b_in" })],
+        })}
+      />,
+    );
+    expect(screen.getByText("No changes to pipeline components or connections.")).toBeInTheDocument();
+  });
+
+  it("does not call the first sources a change of order", () => {
+    render(<RecoveryDiff currentState={null} recoveredState={makeState({ nodes: [], sources: { second, first } })} />);
+    expect(rowTexts()).toEqual(["Added sourcefirstfirst (csv)", "Added sourcesecondsecond (csv)"]);
+  });
+
+  it("does not call a source added at the end a change of order, but one added before the others", () => {
+    const { rerender } = render(
+      <RecoveryDiff
+        currentState={makeState({ sources: { first } })}
+        recoveredState={makeState({ sources: { first, second } })}
+      />,
+    );
+    expect(rowTexts()).toEqual(["Added sourcesecondsecond (csv)"]);
+    rerender(
+      <RecoveryDiff
+        currentState={makeState({ sources: { first } })}
+        recoveredState={makeState({ sources: { second, first } })}
+      />,
+    );
+    expect(rowTexts()).toEqual([
+      "Added sourcesecondsecond (csv)",
+      "Order changedsourcesBefore: firstAfter: second, first",
+    ]);
+  });
+});
 
 describe("RecoveryDiff", () => {
   it("renders added removed and changed source entries", () => {

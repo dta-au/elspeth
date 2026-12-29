@@ -85,12 +85,16 @@ async def test_public_ordinary_yaml_failure_choice_refuses_without_save(tmp_path
 @pytest.mark.asyncio
 @pytest.mark.parametrize("kind", ["transforms", "aggregations", "sinks"])
 @pytest.mark.parametrize("route", ["discard", " discard "])
-async def test_public_ordinary_yaml_explicit_trimmed_choice_is_saved(tmp_path: Path, kind: str, route: str) -> None:
+async def test_public_ordinary_yaml_only_the_exact_choice_is_saved(tmp_path: Path, kind: str, route: str) -> None:
     app, service = _make_app(tmp_path)
     session = await service.create_session("alice", "Explicit import", "local")
     client = SyncASGITestClient(app)
     with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_pass_preflight):
         response = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": _ordinary_failure_yaml(kind, route)})
+        if route != route.strip():
+            assert response.status_code == 400 and "leading or trailing whitespace" in response.text
+            assert await service.get_current_state(session.id) is None
+            response = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": _ordinary_failure_yaml(kind, route.strip())})
     assert response.status_code == 200, response.text
     state = await service.get_current_state(session.id)
     assert state is not None

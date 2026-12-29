@@ -64,6 +64,7 @@ from elspeth.web.async_workers import (
 from elspeth.web.composer.advisor_audit import ADVISOR_GRAPH_REVIEW_AUDIT_KIND, AdvisorGraphReviewFact
 from elspeth.web.composer.authority_hashing import composer_authority_hash
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent, GraphRecoveryPark
+from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
 from elspeth.web.composer.no_tool_policy import visible_message_segments
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
@@ -151,7 +152,7 @@ from elspeth.web.coordination.run_diagnostics_authority import RepositoryRunDiag
 from elspeth.web.coordination.run_recovery_authority import RepositoryGlobalRunRecoveryAuthority
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.interpretation_state import (
-    EarlierReleaseStoredDataError,
+    InconsistentSessionDataError,
     StoredDecisionReviewRef,
     _decisions_left_out,
     _validated_review_index,
@@ -895,6 +896,9 @@ class _PendingInterpretationPublication:
         if type(validator) is not _SessionPendingInterpretationValidator or self._validator is not None:
             raise AuditIntegrityError("pending interpretation publication validator is prepared exactly once")
         self._validator = validator
+
+
+_UNREADABLE_DECISION_NOTE = "The decision note on the draft you left could not be read. Only the restored draft's own note was kept."
 
 
 class SessionServiceImpl:
@@ -4614,9 +4618,10 @@ class SessionServiceImpl:
                 if produced_row is None or produced_row.provenance != "interpretation_resolve":
                     raise AuditIntegrityError("pipeline replay bound derived state missing or misattributed")
                 produced = self._row_to_state_record(produced_row)
-                if composition_content_hash(state_from_committed_record(produced)) != member.produced_state_content_hash:
+                produced_graph = state_from_committed_record(produced)
+                if composition_content_hash(produced_graph) != member.produced_state_content_hash:
                     raise AuditIntegrityError("pipeline replay derived content mismatch")
-                verify_opt_out_transformation(member, previous=previous, produced=produced)
+                verify_opt_out_transformation(member, previous=previous, produced=produced, produced_graph=produced_graph)
                 previous = produced
         if (
             str(previous.id) != accepted.final_state_id
@@ -5811,7 +5816,7 @@ class SessionServiceImpl:
                 if live_state_row is None:
                     raise AuditIntegrityError(f"resolve_interpretation_event: session {sid!r} has no composition state to patch")
                 state_record = self._effective_state_record_on_connection(conn, live_state_row)
-                # Refuse earlier-release reviews before patching the stored head.
+                # Refuse unregistered reviews before patching the stored head.
                 refuse_unregistered_stored_decision_record(state_record)
                 surfacing_state_record: CompositionStateRecord | None = None
                 if event_row.composition_state_id is not None:
@@ -5965,6 +5970,7 @@ class SessionServiceImpl:
                 elif kind is InterpretationKind.SOURCE_DATA_CONTRACT:
                     final_sources, final_nodes, approved_prompt_artifact_hash = _resolve_source_data_contract(
                         state_record,
+                        settled_by_opt_out=False,
                         event_id=eid,
                         affected_node_id=event_row.affected_node_id,
                         user_term=event_row.user_term,
@@ -6013,16 +6019,17 @@ class SessionServiceImpl:
                     is_valid=False,
                     validation_errors=None,
                 )
+                patched_graph = state_from_record(patched_state_record)
                 if inline_blob_snapshot is None:
                     patched_validation = self._validate_patched_composition_state(
-                        state_from_record(patched_state_record),
+                        patched_graph,
                         validation_inputs=validation_inputs,
                         session_id=sid,
                         user_id=principal_user_id,
                     )
                 else:
                     patched_validation = self._validate_patched_composition_state(
-                        state_from_record(patched_state_record),
+                        patched_graph,
                         validation_inputs=validation_inputs,
                         session_id=sid,
                         user_id=principal_user_id,
@@ -6111,7 +6118,9 @@ class SessionServiceImpl:
                             metadata_=final_metadata,
                             is_valid=patched_validation.is_valid,
                             validation_errors=patched_validation_errors,
-                            composer_meta=state_record.composer_meta,
+                            composer_meta=merge_implicit_decisions_meta(state_record.composer_meta, patched_graph)
+                            if kind is InterpretationKind.SOURCE_DATA_CONTRACT
+                            else state_record.composer_meta,
                         ),
                         derived_from_state_id=str(state_record.id),
                     ),
@@ -6133,6 +6142,72 @@ class SessionServiceImpl:
             tuple[InterpretationEventRecord, CompositionStateRecord],
             await self._run_sync(_sync),
         )
+
+    async def fork_term_answers(self, child: SessionRecord) -> dict[tuple[str, str, str], str]:
+        """User answers at this owner's exact fork point, keyed by step, term and model draft."""
+        from elspeth.web.interpretation_state import parse_interpretation_requirements
+
+        if child.forked_from_session_id is None or child.forked_from_message_id is None:
+            return {}
+        parent = str(child.forked_from_session_id)
+
+        def _sync() -> dict[tuple[str, str, str], str]:
+            messages = chat_messages_table.c
+            states = composition_states_table.c
+            owners = sessions_table.c
+            with self._engine.connect() as conn:
+                row = conn.execute(
+                    select(states.nodes).where(
+                        owners.id == parent,
+                        owners.user_id == child.user_id,
+                        owners.auth_provider_type == child.auth_provider_type,
+                        messages.id == str(child.forked_from_message_id),
+                        messages.role == "user",
+                        messages.session_id == owners.id,
+                        states.id == messages.composition_state_id,
+                        states.session_id == owners.id,
+                    )
+                ).one_or_none()
+                if row is None or row.nodes is None:
+                    return {}
+                candidates: dict[str, tuple[str, str, str]] = {}
+                for node in self._unwrap_envelope(row.nodes):
+                    if node["plugin"] != "llm":
+                        continue
+                    for term in parse_interpretation_requirements(node["options"]) or ():
+                        if (
+                            term["kind"] == "vague_term"
+                            and term["status"] == "resolved"
+                            and term["event_id"] is not None
+                            and term["draft"] is not None
+                        ):
+                            candidates[term["event_id"]] = (node["id"], term["user_term"], term["draft"])
+                if not candidates:
+                    return {}
+                answers = conn.execute(
+                    select(
+                        interpretation_events_table.c.id,
+                        interpretation_events_table.c.affected_node_id,
+                        interpretation_events_table.c.user_term,
+                        interpretation_events_table.c.llm_draft,
+                        interpretation_events_table.c.accepted_value,
+                    ).where(
+                        interpretation_events_table.c.session_id == parent,
+                        interpretation_events_table.c.id.in_(tuple(candidates)),
+                        interpretation_events_table.c.kind == InterpretationKind.VAGUE_TERM.value,
+                        interpretation_events_table.c.choice.in_(
+                            (InterpretationChoice.ACCEPTED_AS_DRAFTED.value, InterpretationChoice.AMENDED.value)
+                        ),
+                    )
+                )
+                return {
+                    candidates[event.id]: event.accepted_value
+                    for event in answers
+                    if candidates[event.id] == (event.affected_node_id, event.user_term, event.llm_draft)
+                    and type(event.accepted_value) is str
+                }
+
+        return cast(dict[tuple[str, str, str], str], await self._run_sync(_sync))
 
     async def list_interpretation_events(
         self,
@@ -7171,11 +7246,13 @@ class SessionServiceImpl:
             prepared_events.append(prepared)
         return prepared_events
 
-    def _with_owed_decisions_of_head(self, conn: Connection, session_id: str, data: CompositionStateData) -> CompositionStateData:
-        """The draft the user picks, with the head's note of owed decisions.
+    def _with_owed_decisions_from_left_version(
+        self, conn: Connection, session_id: str, data: CompositionStateData, *, left_state_id: str | ColumnElement[str]
+    ) -> CompositionStateData | None:
+        """Carry the note from the version being left, even if its nodes are unreadable.
 
-        A head that cannot be read has no note to give, and picking another
-        draft is the user's way out of it.
+        None signals unreadable metadata. The chosen draft keeps its own note
+        and a turn reset can explain the missing information in its receipt.
         """
         from elspeth.web.composer.state import CompositionRestoreError, PipelineMetadata
 
@@ -7183,12 +7260,14 @@ class SessionServiceImpl:
             stored = conn.execute(
                 select(composition_states_table.c.metadata_)
                 .where(composition_states_table.c.session_id == session_id)
-                .where(composition_states_table.c.id == selected_state_id(session_id))
-                .limit(1)
-            ).scalar_one_or_none()
-            left = PipelineMetadata.from_dict(self._unwrap_envelope(stored))
+                .where(composition_states_table.c.id == left_state_id)
+            ).one_or_none()
+            if stored is None:
+                # A first import has no preceding draft.
+                return data
+            left = PipelineMetadata.from_dict(self._unwrap_envelope(stored.metadata_))
         except (json.JSONDecodeError, RecursionError, AuditIntegrityError, KeyError, CompositionRestoreError):
-            return data
+            return None
         return with_owed_decisions_of(left, data)
 
     async def save_composition_state_with_interpretations(
@@ -7238,10 +7317,15 @@ class SessionServiceImpl:
                     expected_kind=SessionOperationKind.COMPOSE,
                     now=db_now,
                 )
+                imported: CompositionStateData | None = state
+                if provenance == "session_seed":
+                    imported = self._with_owed_decisions_from_left_version(
+                        conn, sid, state, left_state_id=selected_state_id(sid, session_operation_context)
+                    )
                 self._insert_composition_checkpoint(
                     conn,
                     session_id=sid,
-                    state=self._with_owed_decisions_of_head(conn, sid, state) if provenance == "session_seed" else state,
+                    state=state if imported is None else imported,
                     provenance=provenance,
                     created_at=now,
                     state_id=state_id,
@@ -7269,7 +7353,8 @@ class SessionServiceImpl:
                 ).one()
                 if provenance == "session_seed" and state.composer_meta is not None and "shared_import" in state.composer_meta:
                     publish_import_on(conn, session_id=sid, seed_id=str(state_id), result_id=result_row.id)
-                return self._row_to_state_record(result_row)
+                result = self._row_to_state_record(result_row)
+                return replace(result, import_warning=_UNREADABLE_DECISION_NOTE) if imported is None else result
 
         return cast(CompositionStateRecord, await self._run_sync(_sync))
 
@@ -7422,7 +7507,7 @@ class SessionServiceImpl:
                 interpretation_events_table.c.kind == InterpretationKind.PIPELINE_DECISION.value,
             )
         ).all()
-        # Validate the whole set before classifying earlier-release terms.
+        # Validate the whole set before classifying unregistered terms.
         if any(type(event.user_term) is not str for event in events):
             raise AuditIntegrityError("Saved pending decision event has no text user term")
         return tuple(StoredDecisionReviewRef(component_id=event.affected_node_id, user_term=event.user_term) for event in events)
@@ -7531,7 +7616,7 @@ class SessionServiceImpl:
         session_operation_context: SessionOperationContext,
         candidate_state: CompositionState | None = None,
     ) -> GraphRecoverySettlement:
-        """Freeze a qualified target without reading the abandoned candidate."""
+        """Freeze the chosen checkpoint and retain decisions from the draft being left."""
         sid = str(session_id)
         operation_id = session_operation_context.fence.operation_id
 
@@ -7640,6 +7725,8 @@ class SessionServiceImpl:
                 from elspeth.web.execution.completion_gates import completion_gates_meta_from_facts, parse_completion_gates
 
                 data = checkpoint_data(state)
+                left_decision_note_unreadable = False
+                displaced_answers_unchecked = False
                 resetting = intent.action in ("reset_to_turn_start", "reset_to_safe_checkpoint")
                 if resetting and expected_id is not None and target_id != expected_id:
                     # A readable draft can be ineligible for editing. Count decisions
@@ -7655,7 +7742,12 @@ class SessionServiceImpl:
                         )
                         displaced = _answers_displaced_by_reset(current, state)
                     except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
-                        data = self._with_owed_decisions_of_head(conn, sid, data)
+                        displaced_answers_unchecked = True
+                        carried = self._with_owed_decisions_from_left_version(conn, sid, data, left_state_id=str(expected_id))
+                        if carried is None:
+                            left_decision_note_unreadable = True
+                        else:
+                            data = carried
                     else:
                         # The target carries its own reviews. Only standing decisions
                         # can still require a row after the edit itself is undone.
@@ -7679,9 +7771,8 @@ class SessionServiceImpl:
                 prior = None
                 reviewed_state = state
                 if target_id is not None:
-                    # Graph eligibility remains independent of legacy gate or
-                    # validation decoding. A damaged old metadata envelope must
-                    # not prevent the existing graph-only recovery path.
+                    # Graph eligibility is independent of gate and validation
+                    # decoding. Recovery can use a graph with damaged review metadata.
                     try:
                         reviewed_state = read_editable_checkpoint(conn, session_id, target_id)
                     except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
@@ -7689,18 +7780,16 @@ class SessionServiceImpl:
                         # unreadable current target. A new authoritative fact,
                         # if present, still has to match below or fail closed.
                         reviewed_state = state
-                    legacy_meta = conn.execute(
+                    checkpoint_meta = conn.execute(
                         select(composition_states_table.c.composer_meta).where(
                             composition_states_table.c.id == str(target_id), composition_states_table.c.session_id == sid
                         )
                     ).scalar_one()
                     try:
-                        prior = parse_completion_gates(self._unwrap_envelope(legacy_meta))
+                        prior = parse_completion_gates(self._unwrap_envelope(checkpoint_meta))
                     except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
                         prior = None
-                # This validation is outside the legacy damage handler. New
-                # fact corruption/custody loss is an integrity refusal, never
-                # silently treated as an absent review or a safe checkpoint.
+                # Authoritative review facts must validate independently of the checkpoint.
                 review = self._graph_review_for_base_on_connection(
                     conn, session_id=session_id, state_id=target_id, read_state=lambda: reviewed_state
                 )
@@ -7723,6 +7812,8 @@ class SessionServiceImpl:
                     data=data,
                     park_id=uuid.uuid4() if intent.action == "park" else None,
                     empty_fallback=empty_fallback,
+                    left_decision_note_unreadable=left_decision_note_unreadable,
+                    displaced_answers_unchecked=displaced_answers_unchecked,
                     receipt_id=uuid.uuid4(),
                 )
 
@@ -7763,7 +7854,6 @@ class SessionServiceImpl:
         self, session_id: UUID, *, through_version: int, exclude_version: int
     ) -> CompositionStateRecord | None:
         """Page valid rows newest-first; unknown lane markers fail closed."""
-        # _row_to_state_record admits both legacy unwrapped and enveloped JSON.
         page_size = 100
         before_version = through_version + 1
 
@@ -7861,7 +7951,7 @@ class SessionServiceImpl:
                                 recovery_identity(row.derived_from_state_id)
                             record = self._row_to_state_record(row)
                             require_editable_stored_graph(record)
-                        except (EarlierReleaseStoredDataError, AuditIntegrityError, GraphRecoveryTargetUnavailable, RecursionError):
+                        except (InconsistentSessionDataError, AuditIntegrityError, GraphRecoveryTargetUnavailable, RecursionError):
                             # Use the same unavailable entry as for an undecodable row.
                             row = None
                         else:
@@ -9054,7 +9144,7 @@ class SessionServiceImpl:
             state_id = recovery_identity(candidate)
             try:
                 record = self._read_revert_target_on_connection(conn, session_id, state_id)
-            except (AuditIntegrityError, EarlierReleaseStoredDataError, GraphRecoveryTargetUnavailable):
+            except (AuditIntegrityError, InconsistentSessionDataError, GraphRecoveryTargetUnavailable):
                 continue
             return CompositionStateHead(record.id, record.version)
         return None
@@ -9175,10 +9265,18 @@ class SessionServiceImpl:
                     if rejected.rowcount != 1:
                         raise OperationReceiptSettlementConflictError()
 
+                restored = data
+                warning = ""
+                if expected_current_state_id is not None:
+                    carried = self._with_owed_decisions_from_left_version(conn, sid, data, left_state_id=str(expected_current_state_id))
+                    if carried is None:
+                        warning = " " + _UNREADABLE_DECISION_NOTE
+                    else:
+                        restored = carried
                 new_state_id = self._insert_composition_state(
                     conn,
                     session_id=sid,
-                    payload=StatePayload(data=self._with_owed_decisions_of_head(conn, sid, data), derived_from_state_id=target_state_id),
+                    payload=StatePayload(data=restored, derived_from_state_id=target_state_id),
                     provenance="session_seed",
                     created_at=now,
                     session_operation_context=session_operation_context,
@@ -9194,7 +9292,7 @@ class SessionServiceImpl:
                     if expected_current_state_id is None
                     else (
                         f"Pipeline reverted to {destination}. "
-                        f"Replaced version {expected_current_state_version} ({expected_current_state_id}) remains in history."
+                        f"Replaced version {expected_current_state_version} ({expected_current_state_id}) remains in history.{warning}"
                     ),
                     raw_content=None,
                     tool_calls=None,
@@ -10434,6 +10532,10 @@ class SessionServiceImpl:
                 "Execution readiness and approvals require current checks. "
                 "The abandoned working candidate was not captured. Uploads and history remain."
             )
+        if recovery.left_decision_note_unreadable:
+            notice += " " + _UNREADABLE_DECISION_NOTE
+        if recovery.displaced_answers_unchecked:
+            notice += " We could not check which of your answers the reset left behind. Review the restored draft before running it."
         self._insert_chat_message(
             conn,
             session_id=sid,

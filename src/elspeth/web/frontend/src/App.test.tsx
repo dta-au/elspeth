@@ -383,11 +383,11 @@ describe("App banner roles", () => {
   });
 
   it.each([
-    { name: "earlier-release refusal", code: "session_conversation_earlier_release", blocked: true },
+    { name: "inconsistent session refusal", code: "session_conversation_inconsistent", blocked: true },
     { name: "another conflict with identical prose", code: "other_conflict", blocked: false },
   ])("shows the right session load notice for $name", async ({ code, blocked }) => {
     const sessionId = "20000000-0000-4000-8000-000000000001";
-    const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+    const message = "This session contains inconsistent records. Start a new session to continue.";
     vi.mocked(api.fetchMessages).mockImplementationOnce(() => api.parseResponse(new Response(
       JSON.stringify({ detail: { code, message } }),
       { status: 409 },
@@ -429,9 +429,9 @@ describe("App banner roles", () => {
     }
   });
 
-  it("offers the earlier-release actions when an accepted send fails in an already open session", async () => {
+  it("offers the inconsistent actions when an accepted send fails in an already open session", async () => {
     const sessionId = "20000000-0000-4000-8000-000000000001";
-    const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
+    const message = "This session contains inconsistent records. Start a new session to continue.";
     authenticateComposerCustody({ principalId: "test-001", authProvider: "local" });
     onTestFinished(purgeComposerCustody);
     vi.mocked(api.submitComposerOperation).mockImplementationOnce(async (descriptor) => ({
@@ -442,8 +442,8 @@ describe("App banner roles", () => {
       operation_id: operationId, kind: "compose_message", status: "failed", cancel_requested: false,
       poll_after_ms: 1000, deadline_at: new Date().toISOString(), deadline_remaining_ms: 0, result: null,
       error: {
-        http_status: 409, failure_code: "http_error", error_type: "session_conversation_earlier_release", diagnostic_id: null,
-        body: { detail: { code: "session_conversation_earlier_release", message, request_id: "request-reference" } },
+        http_status: 409, failure_code: "http_error", error_type: "session_conversation_inconsistent", diagnostic_id: null,
+        body: { detail: { code: "session_conversation_inconsistent", message, request_id: "request-reference" } },
       },
     }));
     vi.mocked(api.fetchMessages).mockResolvedValueOnce([]);
@@ -462,7 +462,7 @@ describe("App banner roles", () => {
     expect(within(screen.getByTestId("chat-panel-stub")).queryByRole("alert")).toBeNull();
     expect(useSessionStore.getState().messages).toEqual([
       expect.objectContaining({
-        content: "compose", local_status: "failed", local_failure_code: "session_conversation_earlier_release",
+        content: "compose", local_status: "failed", local_failure_code: "session_conversation_inconsistent",
       }),
     ]);
   });

@@ -53,6 +53,8 @@ from elspeth.contracts.emitted_option import emitted_option_values, env_placehol
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.http_header_values import is_admissible_http_header_value
+from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire
 from elspeth.contracts.plugin_protocols import PluginConfigProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
@@ -191,6 +193,7 @@ _RESOLVER_OWNED_INTERPRETATION_REQUIREMENT_FIELDS: Final[frozenset[str]] = froze
         "accepted_value",
         "accepted_artifact_hash",
         "resolved_prompt_template_hash",
+        "settled_by_opt_out",
     }
 )
 _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELD_ORDER: Final[tuple[str, ...]] = (
@@ -536,14 +539,11 @@ def _options_with_default_model_choice_review(
     )
 
 
-# Typographic punctuation an LLM routinely emits, mapped to its ASCII equivalent.
-# web_scrape's ``http.scraping_reason`` / ``http.abuse_contact`` are sent verbatim
-# as the X-Scraping-Reason / X-Abuse-Contact request headers, which must be
-# ASCII-encodable (WebScrapeHTTPConfig). Folding the common typographic cases here
-# lets composer-built pipelines (the first-run tutorial) round-trip; characters
-# with no ASCII mapping are left untouched so the WebScrapeHTTPConfig validator
-# still rejects them as a configuration error on hand-authored / YAML configs.
-_TYPOGRAPHIC_TO_ASCII = {
+# Keep header advice intact when it passes through the YAML import error envelope.
+MAX_IMPORT_ERROR_CHARS = 2_000
+
+# Suggestions for the author. Only an explicit retry supplies new values.
+_PLAIN_HEADER_SUGGESTIONS = {
     "\u2010": "-",  # hyphen
     "\u2011": "-",  # non-breaking hyphen
     "\u2012": "-",  # figure dash
@@ -564,55 +564,96 @@ _TYPOGRAPHIC_TO_ASCII = {
     "\u00a0": " ",  # no-break space
     "\u2009": " ",  # thin space
     "\u202f": " ",  # narrow no-break space
+    # Latin letters without an ASCII decomposition in Unicode.
+    "ß": "ss",
+    "ẞ": "SS",
+    "æ": "ae",
+    "Æ": "AE",
+    "œ": "oe",
+    "Œ": "OE",
+    "ø": "o",
+    "Ø": "O",
+    "ð": "d",
+    "Ð": "D",
+    "þ": "th",
+    "Þ": "TH",
+    "\N{LATIN SMALL LETTER DOTLESS I}": "i",
+    "ŋ": "ng",
+    "Ŋ": "NG",
 }
-_TYPOGRAPHIC_TRANSLATION = str.maketrans(_TYPOGRAPHIC_TO_ASCII)
-
-_WIRE_VISIBLE_SCRAPE_HEADER_FIELDS = ("scraping_reason", "abuse_contact")
 
 
-@observation_boundary(
-    tier=3,
-    source="composer/LLM-authored node options mapping (Tier-3) whose nested http block and header "
-    "field values are untyped: an untrusted upsert_node / patch_node_options payload, a YAML import, "
-    "or a sessions.db round-trip",
-    source_param="options",
-    suppresses=("R1", "R5"),
-    invariant="returns the input mapping unchanged or a shallow copy with folded header strings; every "
-    "malformed-shape branch abstains and returns the input, never raises",
-)
-def _options_with_ascii_safe_scrape_headers(
-    *,
-    plugin: str | None,
-    options: Mapping[str, Any],
-) -> Mapping[str, Any]:
-    """Fold common typographic punctuation to ASCII in web_scrape header fields.
+def _plain_header_suggestion(char: str) -> str:
+    if char in _PLAIN_HEADER_SUGGESTIONS:
+        return _PLAIN_HEADER_SUGGESTIONS[char]
+    if char.isspace():
+        return " "
+    if unicodedata.category(char) == "Cf" or unicodedata.category(char).startswith("M"):
+        return ""
+    if char.isalpha():
+        letters = "".join(
+            _PLAIN_HEADER_SUGGESTIONS.get(base, base)
+            for base in unicodedata.normalize("NFKD", char)
+            if not unicodedata.category(base).startswith("M")
+        )
+        if letters.isascii() and letters.isalpha():
+            return letters
+        # Unicode names a base for e.g. LATIN SMALL LETTER L WITH STROKE
+        # even though the character has no Unicode decomposition.
+        name = unicodedata.name(char, "")
+        for prefix in ("LATIN SMALL LETTER ", "LATIN CAPITAL LETTER "):
+            if name.startswith(prefix):
+                base, separator, _ = name.removeprefix(prefix).partition(" WITH ")
+                if separator and len(base) == 1 and base.isalpha():
+                    return base.lower() if prefix == "LATIN SMALL LETTER " else base
+    return "-"
 
-    No-op unless ``plugin == "web_scrape"`` and a header value actually changes,
-    so it is safe to compose for every node. Only the wire-visible header fields
-    are touched (a scrape node's prompt-like fields, and every other plugin's
-    body text, are left alone). Characters with no ASCII mapping are preserved —
-    the ``WebScrapeHTTPConfig`` validator rejects those as a configuration error.
-    """
-    if plugin != "web_scrape":
-        return options
-    http = options.get("http")
+
+def scrape_header_refusal(node_id: str, plugin: str | None, options: PluginOptions) -> str | None:
+    """Explain invalid header text without quoting the submitted value."""
+    if plugin != "web_scrape" or "http" not in options:
+        return None
+    http = options["http"]
     if not isinstance(http, Mapping):
-        return options
-    folded_http: dict[str, Any] | None = None
-    for header_field in _WIRE_VISIBLE_SCRAPE_HEADER_FIELDS:
-        value = http.get(header_field)
-        if not isinstance(value, str):
+        return None
+    fields: list[str] = []
+    problems: list[str] = []
+    prefix = f"Step {node_id} (web_scrape) needs visible ASCII in HTTP headers. "
+    suffix = " Remove leading and trailing spaces and retry."
+    # Stop accumulating details once even the substitutions alone won't fit.
+    # Still check both fields so the short rule names every field to correct.
+    suggestion_chars = 0
+    for header in ("scraping_reason", "abuse_contact"):
+        if header not in http:
             continue
-        folded = value.translate(_TYPOGRAPHIC_TRANSLATION)
-        if folded != value:
-            if folded_http is None:
-                folded_http = dict(http)
-            folded_http[header_field] = folded
-    if folded_http is None:
-        return options
-    new_options = dict(options)
-    new_options["http"] = folded_http
-    return new_options
+        value = http[header]
+        if type(value) is not str or is_admissible_http_header_value(value):
+            continue
+        fields.append(f"http.{header}")
+        if suggestion_chars > MAX_IMPORT_ERROR_CHARS:
+            continue
+        changes: dict[str, str] = {}
+        for char in value:
+            if " " <= char <= "~" or char in changes:
+                continue
+            replacement = _plain_header_suggestion(char)
+            suggestion = f"U+{ord(char):04X} with {replacement!r}"
+            suggestion_chars += len(suggestion)
+            if suggestion_chars > MAX_IMPORT_ERROR_CHARS:
+                break
+            changes[char] = suggestion
+        advice = ", ".join(changes.values())
+        problems.append(f"http.{header}: replace {advice}." if advice else f"http.{header}: remove surrounding spaces.")
+    if not fields:
+        return None
+    message = prefix + " ".join(problems) + suffix
+    if suggestion_chars > MAX_IMPORT_ERROR_CHARS or len(message) > MAX_IMPORT_ERROR_CHARS:
+        return (
+            prefix + "In " + " and ".join(fields) + ", use plain letters wherever possible (replace U+00E9 with 'e', U+00DF with 'ss'). "
+            "Remove format characters and combining marks. Replace tabs and other whitespace with plain spaces. "
+            "Use plain ASCII punctuation and replace remaining non-ASCII or control characters with '-'." + suffix
+        )
+    return message
 
 
 def _options_with_default_llm_reviews(
@@ -624,11 +665,7 @@ def _options_with_default_llm_reviews(
 ) -> Mapping[str, Any]:
     """Apply every default review auto-stager for an LLM node, in order.
 
-    Composes the per-field auto-stagers (prompt template, model choice) plus the
-    web_scrape wire-visible-header ASCII fold, so call sites do not have to
-    remember the full set. Each individual helper is a no-op when its trigger
-    condition doesn't hold (non-llm plugin, missing field, non-scrape plugin), so
-    the composition is safe for non-llm nodes and for partial node options.
+    Prompt and model review staging leave other plugins' options unchanged.
 
     Adding a new default auto-stager here is the canonical extension point —
     callers stay on the composite and acquire the new gate automatically.
@@ -645,7 +682,6 @@ def _options_with_default_llm_reviews(
         options=staged,
         existing_options=existing_options,
     )
-    staged = _options_with_ascii_safe_scrape_headers(plugin=plugin, options=staged)
     return staged
 
 
@@ -2095,8 +2131,11 @@ def resolve_failure_route_choice(
             f"{field} requires an explicit non-empty failure choice. "
             "Supply 'discard' or an eligible named route; null and empty values are not choices."
         )
-    destination = route.strip()
-    return DiscardFailureRoute() if destination == "discard" else NamedFailureRoute(destination)
+    if route != route.strip():
+        raise FailureRouteChoiceError(
+            f"{field} has leading or trailing whitespace. Remove it and retry with 'discard' or an eligible named route."
+        )
+    return DiscardFailureRoute() if route == "discard" else NamedFailureRoute(route)
 
 
 def _build_credential_wiring_contract_failure(
@@ -3362,7 +3401,7 @@ def _canonical_interpretation_requirement_error(
     for requirement in requirements_value:
         if not isinstance(requirement, Mapping):
             return error
-        if set(requirement) - {"display_title"} != _CANONICAL_INTERPRETATION_REQUIREMENT_FIELDS:
+        if set(requirement) - {"display_title", "settled_by_opt_out"} != _CANONICAL_INTERPRETATION_REQUIREMENT_FIELDS:
             return error
         if type(requirement["id"]) is not str or not requirement["id"].strip():
             return error

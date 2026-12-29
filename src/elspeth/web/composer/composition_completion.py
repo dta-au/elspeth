@@ -219,7 +219,7 @@ async def _attempt_checkpoint_repair(
     return True
 
 
-def _log_surfacing_skipped_for_runtime_findings(
+def _log_review_runtime_findings(
     *,
     state: CompositionState,
     session_id: str | None,
@@ -227,24 +227,9 @@ def _log_surfacing_skipped_for_runtime_findings(
     runtime_findings: ValidationResult,
     path: Literal["no_tool_finalize", "advisor_terminal"],
 ) -> None:
-    """One warning line when runtime findings pre-empt review-card surfacing.
-
-    Both callers deliberately skip surfacing while structural findings stand
-    (graph repair comes before new cards), so the head keeps its pending
-    interpretation review with no card. The findings themselves reach the
-    reply and the persisted state's validation; nothing records that
-    surfacing was skipped because of them. That cost an hour of diagnosis
-    when a moved data directory put a stored sink path outside the allowed
-    directories (blocker ``path_allowlist``).
-
-    A diagnostic of a skipped write, not audit: no interpretation event or
-    Landscape row is written, no run exists at this seam, and there is no
-    telemetry stream for surfacing, so logging is the last resort. Codes and
-    counts only: finding messages and blocker details carry paths and user
-    text, so none of them is logged.
-    """
+    """Record codes and counts only. Reviews and runtime findings can coexist."""
     slog.warning(
-        "composer_interpretation.surface_skipped_runtime_findings",
+        "composer_interpretation.review_runtime_findings",
         session_id=session_id,
         composition_state_id=current_state_id,
         path=path,
@@ -252,7 +237,7 @@ def _log_surfacing_skipped_for_runtime_findings(
         blocker_count=len(runtime_findings.readiness.blockers),
         error_codes=sorted({error.error_code for error in runtime_findings.errors if error.error_code is not None}),
         blocker_codes=sorted({blocker.code for blocker in runtime_findings.readiness.blockers}),
-        unsurfaced_site_count=len(interpretation_sites(state)),
+        review_site_count=len(interpretation_sites(state)),
     )
 
 
@@ -2127,6 +2112,7 @@ class CompositionCompletion:
         recorder: BufferingRecorder,
         progress: ComposerProgressSink | None,
         runtime_findings: ValidationResult | None = None,
+        path: Literal["no_tool_finalize", "advisor_terminal"] = "no_tool_finalize",
     ) -> ComposerResult | None:
         """Auto-surface backend-derived reviews + run the UNFILTERED orphan gate.
 
@@ -2154,24 +2140,6 @@ class CompositionCompletion:
         unfiltered gate keeps it fail-closed. Likewise a genuine bare-token
         vague-term orphan (non-PT) is left fail-closed by the gate.
         """
-
-        if runtime_findings is not None:
-            _log_surfacing_skipped_for_runtime_findings(
-                state=state,
-                session_id=session_id,
-                current_state_id=current_state_id,
-                runtime_findings=runtime_findings,
-                path="no_tool_finalize",
-            )
-            content = assistant_message.content or ""
-            return ComposerResult(
-                message=_compose_preflight_failure_message(content, runtime_result=runtime_findings),
-                state=state,
-                runtime_preflight=runtime_findings,
-                raw_assistant_content=content,
-                tool_invocations=recorder.invocations,
-                llm_calls=recorder.llm_calls,
-            )
 
         # Backend-derived surfacing (elspeth-e51216d305 Case B): surface every
         # review whose writer-boundary precondition holds against the FINAL
@@ -2210,6 +2178,26 @@ class CompositionCompletion:
             state,
             session_id=session_id,
         )
+        if runtime_findings is not None:
+            _log_review_runtime_findings(
+                state=state,
+                session_id=session_id,
+                current_state_id=current_state_id,
+                runtime_findings=runtime_findings,
+                path=path,
+            )
+            if path == "advisor_terminal":
+                # The caller includes the cause in the advisor's blocked reply.
+                return None
+            content = assistant_message.content or ""
+            return ComposerResult(
+                message=_compose_preflight_failure_message(content, runtime_result=runtime_findings),
+                state=state,
+                runtime_preflight=runtime_findings,
+                raw_assistant_content=content,
+                tool_invocations=recorder.invocations,
+                llm_calls=recorder.llm_calls,
+            )
         if not orphaned_sites:
             return None
 
@@ -2672,28 +2660,20 @@ class CompositionCompletion:
                     session_operation_context=session_operation_context,
                     deadline=deadline,
                 )
-            orphan_result = None
+            orphan_result = await self._surface_pt_and_gate_orphans_or_none(
+                state=state,
+                session_operation_context=session_operation_context,
+                session_id=session_id,
+                current_state_id=current_state_id,
+                assistant_message=assistant_message,
+                recorder=recorder,
+                progress=progress,
+                runtime_findings=runtime_findings,
+                path="advisor_terminal",
+            )
             if runtime_findings is not None:
-                # Keep the fresh advisor verdict and its publication below;
-                # graph repair takes precedence over surfacing new cards.
-                _log_surfacing_skipped_for_runtime_findings(
-                    state=state,
-                    session_id=session_id,
-                    current_state_id=current_state_id,
-                    runtime_findings=runtime_findings,
-                    path="advisor_terminal",
-                )
+                # Keep the advisor verdict and the runtime findings together.
                 runtime_preflight = runtime_findings
-            else:
-                orphan_result = await self._surface_pt_and_gate_orphans_or_none(
-                    state=state,
-                    session_operation_context=session_operation_context,
-                    session_id=session_id,
-                    current_state_id=current_state_id,
-                    assistant_message=assistant_message,
-                    recorder=recorder,
-                    progress=progress,
-                )
             if orphan_result is not None:
                 orphan_result = _with_advisor_gate_decision(orphan_result, completion_gates, None)
                 if not publication_admitted:

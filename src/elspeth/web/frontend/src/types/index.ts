@@ -265,7 +265,13 @@ export type CompositionValidationError = Readonly<{
   component: string | null;
 }>;
 
+export interface DeclaredOrder {
+  sources: string[];
+  branches: Record<string, string[]>;
+}
+
 export interface CompositionState {
+  declared_order: DeclaredOrder;
   id: string;
   session_id: string;
   version: number;
@@ -346,6 +352,7 @@ export interface ComposerPreferences {
 }
 
 export interface CompositionProposal {
+  declared_order: DeclaredOrder;
   id: string;
   session_id: string;
   tool_call_id: string;
@@ -1273,8 +1280,8 @@ export interface ApiError {
   error_type?: string;
   /** The controls a `proposal_required_controls_changed` refusal names; decoded exactly or rejected. */
   missing_controls?: MissingRequiredControl[];
-  /** Message from the typed 409 refusing an earlier-release conversation. */
-  earlier_release_conversation?: string;
+  /** Message from the typed 409 refusing an inconsistent conversation. */
+  inconsistent_conversation?: string;
   /** Scalar identity of an unreadable graph; never a replacement empty graph. */
   unavailable_state_head?: {
     state_id: string;

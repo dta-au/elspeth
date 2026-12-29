@@ -419,7 +419,8 @@ def test_blob_rows_guarantee_attributes_to_plugin_contract() -> None:
     assert "plugin" in str(entry["note"])
 
 
-def test_acknowledged_data_contract_guarantee_attributes_to_user_answer() -> None:
+@pytest.mark.parametrize("automatic", [False, True])
+def test_data_contract_guarantee_identifies_the_decision_maker(automatic: bool) -> None:
     """A guarantee stamped by the source_data_contract acknowledgement flow
     (elspeth-da68332faf work item 2) is evidenced by the USER'S ANSWER —
     detected by the resolved requirement the resolve arm upserts beside the
@@ -442,6 +443,7 @@ def test_acknowledged_data_contract_guarantee_attributes_to_user_answer() -> Non
                         "accepted_value": accepted,
                         "accepted_artifact_hash": source_data_contract_artifact_hash(acknowledged),
                         "resolved_prompt_template_hash": None,
+                        "settled_by_opt_out": automatic,
                     }
                 ],
             }
@@ -449,6 +451,10 @@ def test_acknowledged_data_contract_guarantee_attributes_to_user_answer() -> Non
     )
 
     entry = by_path["source.schema.guaranteed_fields"]
+    if automatic:
+        assert entry["provenance"] == "server_stamped"
+        assert "without review" in str(entry["note"])
+        return
     assert entry["provenance"] == "user_acknowledged"
     assert "acknowledgement" in str(entry["note"])
 
@@ -472,6 +478,7 @@ def test_mixed_data_contract_guarantees_attribute_only_acknowledged_subset_to_us
                         "accepted_value": accepted,
                         "accepted_artifact_hash": source_data_contract_artifact_hash(acknowledged),
                         "resolved_prompt_template_hash": None,
+                        "settled_by_opt_out": False,
                     }
                 ],
             }

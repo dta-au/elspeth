@@ -14,7 +14,13 @@ from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.audit import AuthAuditWriter
 from elspeth.web.auth.middleware import get_current_user, require_pipeline_user
 from elspeth.web.auth.models import UserIdentity
-from elspeth.web.composer.yaml_importer import RuntimeYamlImportError, composition_state_from_runtime_yaml
+from elspeth.web.composer.inline_prompt_limit import publication_prompt_refusal
+from elspeth.web.composer.yaml_importer import (
+    FailureRouteImportError,
+    RuntimeYamlImportError,
+    ScrapeHeaderImportError,
+    composition_state_from_runtime_yaml,
+)
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
 from elspeth.web.coordination.library_authority import (
@@ -379,6 +385,8 @@ def create_library_router() -> APIRouter:
             state = state_from_committed_record(state_record)
             # Check stored decisions before the public projection drops review rows.
             refuse_unregistered_stored_decision_reviews(state)
+            if refusal := publication_prompt_refusal(state):
+                raise HTTPException(status_code=400, detail=refusal)
             try:
                 materialized = materialize_state_for_execution(state)
             except (InterpretationReviewCapacityError, InterpretationReviewIntegrityError) as exc:
@@ -492,10 +500,10 @@ def create_library_router() -> APIRouter:
         try:
             source_state = await run_sync_in_worker(composition_state_from_runtime_yaml, source.payload_yaml)
         except RuntimeYamlImportError as exc:
-            raise HTTPException(
-                status_code=400,
-                detail="Workflow YAML could not be imported. Supply explicit non-empty failure choices and valid pipeline structure.",
-            ) from exc
+            detail = "Workflow YAML could not be imported. Supply explicit non-empty failure choices and valid pipeline structure."
+            if isinstance(exc, ScrapeHeaderImportError | FailureRouteImportError):
+                detail = f"{exc} Ask its publisher to correct the pipeline and publish it again."
+            raise HTTPException(status_code=400, detail=detail) from exc
         secret_service = request.app.state.scoped_secret_resolver
         env_ref_names = (
             frozenset(item.name for item in secret_service.list_refs(user.user_id)) if secret_service is not None else frozenset()

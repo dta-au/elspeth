@@ -361,6 +361,19 @@ async def test_reply_stage_offer_runs_no_other_tool() -> None:
         await _gateway_completion(recovery_tool_definitions(_NONE), _tool_batch_response(("call_1", "list_sources", {})))
 
 
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_stub_advisor_end_gate_clean")
+async def test_recovery_only_offer_before_the_last_chance_keeps_its_refusal() -> None:
+    """Removing the last-chance condition would misreport this malformed batch as budget exhaustion."""
+    with pytest.raises(_MalformedLLMResponseError, match="Reply stage requires text"):
+        await _run_loop([("call_1", "list_sources", {})], sent=recovery_tool_definitions(_NONE))
+    with pytest.raises(_MalformedLLMResponseError, match="Reply stage requires text"):
+        await _run_loop([], sent=recovery_tool_definitions(_NONE))
+    with pytest.raises(_MalformedLLMResponseError, match="Reply stage requires text") as refused:
+        await _gateway_completion(recovery_tool_definitions(_NONE), composer_helpers._make_llm_response(content=""))
+    assert refused.value.empty_reply is not None and refused.value.rejected_reply_calls == 0
+
+
 # ---------------------------------------------------------------------------
 # Planner (primary and senior turns share this dispatch)
 # ---------------------------------------------------------------------------

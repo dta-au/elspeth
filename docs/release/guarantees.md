@@ -236,7 +236,7 @@ LLM plugins include built-in rate limiting:
 
 **Promise:** Interrupted runs can resume.
 
-**Not yet met in 0.8.21:** some sources and outputs cannot continue an interrupted run, and it has to be started again.
+**Not yet met:** A run needs recoverable input and proof for each uncertain output write to finish. [Check the target before repairing missing rows](../runbooks/sink-effect-recovery.md#finish-the-work-after-unknown).
 
 - Checkpoints created at processing boundaries
 - `elspeth resume <run_id> --execute` continues from the last checkpoint and processes the rows that are not finished
@@ -252,9 +252,9 @@ LLM plugins include built-in rate limiting:
 - Idempotency keys provided to sinks
 - Same key = same operation (for idempotent sinks)
 - Non-idempotent sinks explicitly flagged
-- Recovery checks the recorded output operation against the target before repeating an uncertain write. If the result remains unknown, publication stops.
+- Recovery checks the recorded write against its target. It never repeats an uncertain write on a guess. Independent outputs continue, and row-by-row outputs continue checking and writing the other rows. A file or batch written in one operation stays together. Later writes to the same output wait, including rows sent there by another output. A resume checks unresolved writes again and keeps confirmed writes.
 
-**Not yet met in 0.8.21:** a new run of the same pipeline is a new operation and writes its output again, and some outputs do not support recovery.
+**Not yet met:** A new run of the same pipeline is a new operation and writes its output again. A separate repair run must include only rows verified missing from its target.
 
 ---
 

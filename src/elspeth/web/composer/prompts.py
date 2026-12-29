@@ -16,14 +16,14 @@ from functools import lru_cache
 from typing import Any, Final
 
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, SystemMessage, UserMessage
-from elspeth.contracts.composer_state import CompositionStatePayload
+from elspeth.contracts.composer_state import CompositionNodePayload, CompositionStatePayload
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardTrust
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.capability_skill import render_with_pipeline_capabilities
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.planner_authoring_aids import build_planner_authoring_aids, build_schema_contract_evidence
-from elspeth.web.composer.prompt_guard_rendering import json_content_parts
+from elspeth.web.composer.prompt_guard_rendering import JsonPath, json_content_parts
 from elspeth.web.composer.protocol import ComposerHistoryMessage
 from elspeth.web.composer.redaction import redact_source_storage_path
 from elspeth.web.composer.skills import load_deployment_skill, load_skill_with_hash
@@ -32,6 +32,7 @@ from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_TEMPLATE_PARTS_KEY,
     project_planner_context_interpretation_requirement,
+    structured_prompt_segments,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.validation import _PROFILE_LOWERING_METADATA_OPTION_KEYS
@@ -373,6 +374,7 @@ def build_context_string(
     plugin_snapshot: PluginAvailabilitySnapshot,
     schemas_loaded: frozenset[tuple[str, str]] = _SCHEMAS_LOADED_UNSET,
     conversation_omissions: Mapping[str, int] | None = None,
+    prompt_parts: dict[JsonPath, tuple[PromptGuardContentPart, ...]] | None = None,
 ) -> str:
     """Build the session-varying context message: state, progress, evidence.
 
@@ -416,6 +418,7 @@ def build_context_string(
             ``prior_assistant_messages_omitted``. Emitted as a top-level
             ``conversation_omissions`` object only when either count is
             above zero. Numbers only: the server writes no recap.
+        prompt_parts: When supplied, collect exact string boundaries from the emitted graph.
 
     Returns:
         A string with state and plugin info, suitable for a lower-priority
@@ -520,7 +523,37 @@ def build_context_string(
                 "prior_assistant_messages_omitted": assistant_messages_omitted,
             }
 
+    if prompt_parts is not None:
+        prompt_parts.update(state_prompt_parts(state, serialized.get("nodes")))
     return f"{STATE_CONTEXT_PREFIX}\n{json.dumps(context, separators=_COMPACT_JSON_SEPARATORS)}"
+
+
+def state_prompt_parts(
+    state: CompositionState, projected_nodes: list[CompositionNodePayload] | None
+) -> dict[JsonPath, tuple[PromptGuardContentPart, ...]]:
+    """Use stored boundaries only for the exact scalar at its projected position.
+
+    A withheld or replaced value gets the ordinary JSON inspection of the
+    projection. Never reintroduce draft text through the inspection parts.
+    """
+    parts: dict[JsonPath, tuple[PromptGuardContentPart, ...]] = {}
+    if not projected_nodes:
+        return parts
+    originals = {node.id: node for node in state.nodes if node.plugin == "llm"}
+    for index, projected in enumerate(projected_nodes):
+        node = originals.get(projected.get("id", ""))
+        options = projected.get("options")
+        if node is None or not isinstance(options, Mapping):
+            continue
+        value = options.get("prompt_template")
+        if type(value) is not str or value != node.options.get("prompt_template"):
+            continue
+        segments = structured_prompt_segments(node)
+        if segments:
+            parts[("current_state", "nodes", index, "options", "prompt_template")] = tuple(
+                PromptGuardContentPart(text) for text, _ in segments if text
+            )
+    return parts
 
 
 def build_state_context_message(
@@ -532,12 +565,14 @@ def build_state_context_message(
     conversation_omissions: Mapping[str, int] | None = None,
 ) -> UserMessage:
     """Build the state context user message, with its prompt-guard content parts."""
+    prompt_parts: dict[JsonPath, tuple[PromptGuardContentPart, ...]] = {}
     context_str = build_context_string(
         state,
         catalog,
         plugin_snapshot=plugin_snapshot,
         schemas_loaded=schemas_loaded,
         conversation_omissions=conversation_omissions,
+        prompt_parts=prompt_parts,
     )
     prefix = STATE_CONTEXT_PREFIX + "\n"
     return UserMessage(
@@ -547,6 +582,7 @@ def build_state_context_message(
             *json_content_parts(
                 context_str[len(prefix) :],
                 reference_paths=frozenset({("schema_contract_evidence", "schemas")}),
+                string_parts=prompt_parts,
                 separators=_COMPACT_JSON_SEPARATORS,
             ),
         ),

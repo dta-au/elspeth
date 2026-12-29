@@ -60,7 +60,7 @@ export function YamlView() {
   const sessionTitle = useSessionStore(
     (s) => s.sessions.find((session) => session.id === s.activeSessionId)?.title,
   );
-  const earlierReleaseConversation = useSessionStore((s) => s.earlierReleaseConversation);
+  const inconsistentConversation = useSessionStore((s) => s.inconsistentConversation);
   const setExportedYamlBlobBinding = useSessionStore(
     (s) => s.setExportedYamlBlobBinding,
   );
@@ -92,7 +92,7 @@ export function YamlView() {
   const version = compositionState?.version ?? null;
   // A conversation refusal can leave the graph unhydrated. The export
   // endpoint reads the persisted pipeline independently.
-  const canFetchYaml = earlierReleaseConversation !== null || hasCompositionContent(compositionState);
+  const canFetchYaml = inconsistentConversation !== null || hasCompositionContent(compositionState);
 
   useEffect(() => {
     // The sidecar is valid only for the exact YAML returned by the most recent

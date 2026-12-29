@@ -521,9 +521,10 @@ recovery point.
 ### 9.3 External sink effects
 
 Supported durable sink effects reconcile the exact prepared plan before
-another commit. If reconciliation returns `UNKNOWN`, the coordinator stops and
-the effect and successors remain blocked. `UNKNOWN` is an operator boundary,
-not permission to retry, manually publish or set a database status [EV-803].
+another commit. An unresolved `UNKNOWN` holds the write and its successors.
+Independent outputs and other members of a row-by-row write continue. A
+pipeline resume asks the target again. Only proof can settle the write.
+Do not retry the request manually or set a database status [EV-803].
 Follow [Sink-effect recovery](../runbooks/sink-effect-recovery.md) and retain
 target-side evidence with the Landscape record.
 

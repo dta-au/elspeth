@@ -15,6 +15,7 @@ const baseState = {
   derived_from_state_id: null,
   created_at: "2026-05-14T00:00:00Z",
   composer_meta: null,
+  declared_order: { sources: ["source"], branches: {} },
   plugin_policy_findings: [],
   sources: {
     source: {
@@ -69,6 +70,7 @@ const pendingProposal = {
   summary: "Replace the pipeline with csv input, 1 transform, and 1 output.",
   rationale: "Requested by the current composer turn.",
   affects: ["graph", "validation", "yaml"],
+  declared_order: { sources: ["source"], branches: {} },
   arguments_redacted_json: { source: { plugin: "csv" } },
   base_state_id: "22222222-2222-4222-8222-222222222222",
   committed_state_id: null,

@@ -81,6 +81,7 @@ export function ToolCallCard({
       proposal.tool_name,
       proposal.arguments_redacted_json,
       currentState,
+      proposal.declared_order,
     );
   }, [proposal, isStale, baseChanged, currentState]);
   if (!proposal && toolCall.result_unavailable) {

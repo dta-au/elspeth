@@ -32,6 +32,7 @@ from elspeth.web.shareable_reviews.file_manifest import (
     sink_path_entry_from_json,
     sink_path_entry_to_json,
 )
+from tests.fixtures.credential_samples import SYNTHETIC_OPENAI_KEY
 
 SHA = "a" * 64
 
@@ -302,7 +303,7 @@ def test_collects_every_path_key_of_one_output_sorted_by_option(tmp_path: Path) 
         pytest.param({"path": "outputs/bad\x00name.csv"}, id="nul-byte"),
         pytest.param({"path": "outputs/a\nINFO fake log line.csv"}, id="control-character"),
         pytest.param({"path": "outputs/" + "/".join(["d" * 100] * 11) + "/x.csv"}, id="longer-than-1024"),
-        pytest.param({"path": "outputs/sk-" + "a" * 24 + ".json"}, id="credential-shaped"),
+        pytest.param({"path": f"outputs/{SYNTHETIC_OPENAI_KEY}.json"}, id="credential-shaped"),
         pytest.param({"url": "outputs/report.csv", "dataset": {"path": "outputs/nested.csv"}}, id="not-a-top-level-path-key"),
     ],
 )

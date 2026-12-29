@@ -79,7 +79,7 @@ export function ComposerWorkspace({
     hasCompositionContent(state.compositionState),
   );
   const hasYamlArtifact = useSessionStore((state) =>
-    state.earlierReleaseConversation !== null || state.compositionProposals.some(
+    state.inconsistentConversation !== null || state.compositionProposals.some(
       (proposal) =>
         proposal.session_id === state.activeSessionId &&
         proposal.status === "pending" &&

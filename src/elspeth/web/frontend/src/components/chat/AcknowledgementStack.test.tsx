@@ -370,6 +370,25 @@ describe("AcknowledgementStack — foot-of-stack opt-out", () => {
     expect(useInterpretationEventsStore.getState().resolvedBySession[SID][0].id).toBe(card.id);
   });
 
+  it("keeps an outstanding shield decision on screen after confirming Stop reviewing", async () => {
+    const user = userEvent.setup();
+    const card = makeEvent("shield", {
+      kind: "pipeline_decision", user_term: "prompt_injection_shield_recommendation",
+      llm_draft: "Run without a prompt shield.",
+      decision: { shown_by_value: true, llm_gave_text: true, facts: [{ name: "llm_step", value: "Rate rows", label: null }] },
+    });
+    seedPending([card]);
+    vi.mocked(api.optOutOfInterpretations).mockResolvedValueOnce({
+      session_id: SID, interpretation_review_disabled: true, opted_out_at: "2026-06-22T01:00:00Z",
+    });
+    vi.mocked(api.listInterpretationEvents).mockResolvedValue([card]);
+    render(<AcknowledgementStack sessionId={SID} />);
+    await user.click(screen.getByRole("button", { name: /stop reviewing interpretations this session/i }));
+    await user.click(screen.getByRole("button", { name: /stop reviewing for this session/i }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "Acknowledge the pipeline decision" })).toBeEnabled();
+  });
+
   it("renders exactly one opt-out link", () => {
     seedPending([makeEvent("e1"), makeEvent("e2")]);
     render(<AcknowledgementStack sessionId={SID} />);
@@ -388,6 +407,7 @@ describe("AcknowledgementStack — foot-of-stack opt-out", () => {
       opted_out_at: "2026-06-22T01:00:00Z",
     });
     const onResolved = vi.fn();
+    vi.mocked(api.listInterpretationEvents).mockResolvedValueOnce([]);
     seedPending([makeEvent("e1")]);
     render(<AcknowledgementStack sessionId={SID} onResolved={onResolved} />);
 

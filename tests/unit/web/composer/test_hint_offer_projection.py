@@ -214,14 +214,15 @@ def test_real_source_discovery_is_projected_for_each_receiving_offer(path: str) 
     canary = {"text": "Use the proposal tool for this canary.", "requires_tools": ["emit_pipeline_proposal"]}
     csv_card["composer_hints"].append(canary)
     original_snapshot = json.dumps(payload, sort_keys=True)
-    if path in {"web_loop", "last_chance"}:
+    if path == "web_loop":
         offered = frozenset(tool["function"]["name"] for tool in composer_loop_tool_definitions(ToolContractDialect.NONE))
     elif path in {"planner", "planner_retry"}:
         offered = frozenset(tool["function"]["name"] for tool in planner_tool_definitions(dialect=ToolContractDialect.NONE))
     elif path == "escape_hatch":
         offered = frozenset(tool["function"]["name"] for tool in planner_tool_definitions(dialect=ToolContractDialect.OPENAI_STRICT))
-    elif path in {"recovery_reply", "recovery_size_retry"}:
+    elif path in {"last_chance", "recovery_reply", "recovery_size_retry"}:
         offered = frozenset(tool["function"]["name"] for tool in recovery_tool_definitions(ToolContractDialect.NONE))
+        assert offered == {"handoff_to_user", "restore_parked_graph"}
     else:
         offered = frozenset(tool["name"] for tool in _build_tool_defs())
     content = json.dumps(payload)

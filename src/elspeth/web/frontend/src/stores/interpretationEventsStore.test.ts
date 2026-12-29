@@ -755,7 +755,26 @@ describe("interpretationEventsStore", () => {
   });
 
   describe("optOut", () => {
-    it("calls the API, flips opt-out flag, clears pending, bumps opted_out counter", async () => {
+    it("keeps outstanding decisions and offers a retry when the pending list fails", async () => {
+      const event = makePendingEvent({ id: "open" });
+      const store = useInterpretationEventsStore;
+      store.getState().addPendingEvent("sess-1", event);
+      vi.mocked(api.optOutOfInterpretations).mockResolvedValueOnce({
+        session_id: "sess-1", interpretation_review_disabled: true, opted_out_at: "2026-05-18T00:05:00Z",
+      });
+      vi.mocked(api.listInterpretationEvents).mockRejectedValueOnce(new Error("offline"));
+      await store.getState().optOut("sess-1");
+      expect(store.getState().optedOutBySession["sess-1"]).toBe(true);
+      expect(store.getState().pendingBySession["sess-1"]).toEqual({ open: event });
+      expect(store.getState().refreshFailedBySession["sess-1"]).toBe(true);
+
+      vi.mocked(api.listInterpretationEvents).mockResolvedValueOnce([event]);
+      store.getState().refreshInBackground("sess-1");
+      await vi.waitFor(() => expect(store.getState().refreshFailedBySession["sess-1"]).toBe(false));
+      expect(store.getState().pendingBySession["sess-1"]).toEqual({ open: event });
+    });
+
+    it("clears cards confirmed settled by the server and counts the opt-out", async () => {
       // Seed with two pending events.
       const e1 = makePendingEvent({ id: "evt-a" });
       const e2 = makePendingEvent({ id: "evt-b" });
@@ -773,6 +792,7 @@ describe("interpretationEventsStore", () => {
         opted_out_at: "2026-05-18T00:05:00Z",
       };
       vi.mocked(api.optOutOfInterpretations).mockResolvedValue(optOutResponse);
+      vi.mocked(api.listInterpretationEvents).mockResolvedValueOnce([]);
 
       await useInterpretationEventsStore.getState().optOut("sess-1");
 

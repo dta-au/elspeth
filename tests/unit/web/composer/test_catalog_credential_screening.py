@@ -41,7 +41,7 @@ def test_registered_llm_schema_passes_credential_screening(llm_schema_text: str)
 @pytest.mark.parametrize(
     "credential_text",
     [
-        pytest.param("sk-ant-" + "A" * 40, id="recognized-key-shape"),
+        pytest.param("sk-ant-" + "api03-" + "A" * 95, id="recognized-key-shape"),
     ],
 )
 def test_credentials_in_registered_schema_descriptions_remain_rejected(

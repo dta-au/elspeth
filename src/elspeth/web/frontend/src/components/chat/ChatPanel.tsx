@@ -319,6 +319,8 @@ export function ChatPanelContent({
   const reviewEventsLoaded = useInterpretationEventsStore((state) =>
     activeSessionId !== null && state.pendingBySession[activeSessionId] !== undefined,
   );
+  const draftRefreshFailed = useSessionStore((state) => state.draftRefreshFailed && !state.compositionStateLoaded);
+  const retryDraftRefresh = useSessionStore((state) => state.retryDraftRefresh);
   const decisionsFailed = useInterpretationEventsStore((state) =>
     activeSessionId !== null && state.refreshFailedBySession[activeSessionId],
   );
@@ -1043,6 +1045,11 @@ export function ChatPanelContent({
     ) : null;
   const decisionPanel = (
     <>
+      {draftRefreshFailed && (
+        <AlertBanner action={<Button onClick={() => void retryDraftRefresh()}>Reload draft</Button>}>
+          We couldn't reload your draft. Reload it before sending another message.
+        </AlertBanner>
+      )}
       {decisionsFailed && (
         <AlertBanner action={
           <Button onClick={() => retryDecisions(activeSessionId)}>Retry loading decisions</Button>

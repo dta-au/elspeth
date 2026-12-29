@@ -62,6 +62,7 @@ from elspeth.core.logging import route_elspeth_logs_to_stderr
 from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
 from elspeth.core.template_materialization import TemplateFileError
+from elspeth.engine.executors.sink_effects import SinkEffectUnknownError, output_notes
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
 from elspeth.managed import (
     PIPELINE_COMMANDS,
@@ -524,7 +525,7 @@ def _emit_schema_compatibility_error(
                 {
                     "event": "schema_compatibility_error",
                     "error_type": type(error).__name__,
-                    "message": str(error),
+                    "message": _with_output_notes(error),
                 }
             ),
             err=True,
@@ -536,14 +537,15 @@ def _emit_schema_compatibility_error(
         fg=typer.colors.RED,
         err=True,
     )
-    typer.echo(str(error), err=True)
+    typer.echo(_with_output_notes(error), err=True)
 
 
 def _emit_payload_error(error: PayloadLedgerError, output_format: str) -> None:
     if output_format == "json":
-        typer.echo(json.dumps({"event": "payload_error", "error_type": type(error).__name__, "error": str(error)}), err=True)
+        typer.echo(json.dumps({"event": "payload_error", "error_type": type(error).__name__, "error": _with_output_notes(error)}), err=True)
     else:
-        typer.echo(str(error) if isinstance(error, RunTakenOverError) else f"Payload operation failed: {error}", err=True)
+        prefix = "" if isinstance(error, RunTakenOverError) else "Payload operation failed: "
+        typer.echo(prefix + _with_output_notes(error), err=True)
 
 
 def _emit_worker_evicted_event(error: RunWorkerEvictedError, output_format: Literal["console", "json"]) -> None:
@@ -553,13 +555,13 @@ def _emit_worker_evicted_event(error: RunWorkerEvictedError, output_format: Lite
             "event": "evicted",
             "run_id": error.run_id,
             "worker_id": error.worker_id,
-            "message": str(error),
+            "message": _with_output_notes(error),
         }
         if error.reason is not None:
             payload["reason"] = error.reason
         typer.echo(json.dumps(payload), err=True)
     else:
-        typer.echo(str(error), err=True)
+        typer.echo(_with_output_notes(error), err=True)
 
 
 @app.callback()
@@ -1535,6 +1537,9 @@ def run(
     except SinkEffectTargetUnavailableError as e:
         _emit_output_unavailable(e, run_id, output_format)
         raise typer.Exit(1) from e
+    except SinkEffectUnknownError as e:
+        _emit_uncertain_writes(e, run_id, output_format)
+        raise typer.Exit(4) from e
     except SchemaCompatibilityError as e:
         _emit_schema_compatibility_error(e, output_format, operation="pipeline execution")
         raise typer.Exit(1) from None
@@ -1542,9 +1547,11 @@ def run(
         if output_format == "json":
             import json as json_mod
 
-            typer.echo(json_mod.dumps({"event": "verification_mismatch", "error": str(e), "error_type": type(e).__name__}), err=True)
+            typer.echo(
+                json_mod.dumps({"event": "verification_mismatch", "error": _with_output_notes(e), "error_type": type(e).__name__}), err=True
+            )
         else:
-            typer.echo(f"Verification mismatch: {e}", err=True)
+            typer.echo(f"Verification mismatch: {_with_output_notes(e)}", err=True)
         raise typer.Exit(2) from None
     except contract_errors.TIER_1_ERRORS as e:
         # Tier 1 violations and framework bugs MUST be clearly distinguishable
@@ -2297,7 +2304,7 @@ def _write_interrupted(
                     "rows_processed": exc.rows_processed,
                     "rows_failed": exc.rows_failed if isinstance(failures, Exception) else failures.total,
                     **waiting,
-                    "message": str(exc),
+                    "message": _with_output_notes(exc),
                     **fields,
                 }
             )
@@ -2305,6 +2312,8 @@ def _write_interrupted(
         return
     stopped_at_start = isinstance(exc, (RunStartStoppedError, ModelCheckStopped))
     typer.echo(f"\n{exc}" if stopped_at_start else f"\n{command} interrupted after {exc.rows_processed} rows.")
+    if notes := output_notes(exc):
+        typer.echo(notes)
     if isinstance(failures, Exception):
         typer.echo(f"\nRows not completed: cannot be listed — {unreadable}")
     else:
@@ -3571,6 +3580,18 @@ class _WriteLockHeldEvent(TypedDict):
     guidance: str
 
 
+def _with_output_notes(error: BaseException) -> str:
+    notes = output_notes(error)
+    return f"{error} {notes}" if notes else str(error)
+
+
+def _emit_uncertain_writes(error: SinkEffectUnknownError, run_id: str, output_format: str) -> None:
+    if output_format == "json":
+        typer.echo(json.dumps({"event": "error", "run_id": run_id, "error_type": type(error).__name__, "error": str(error)}), err=True)
+    else:
+        typer.echo(f"Run {run_id} ({type(error).__name__}): {error}", err=True)
+
+
 def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: str, output_format: str) -> None:
     """Say that an output gave no answer; the run stays resumable."""
     if output_format == "json":
@@ -3579,11 +3600,11 @@ def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: st
             "run_id": run_id,
             "plugin": error.plugin_name,
             "cause": error.cause_type,
-            "message": str(error),
+            "message": _with_output_notes(error),
         }
         typer.echo(json.dumps(event), err=True)
     else:
-        typer.echo(f"Run {run_id}: {error}", err=True)
+        typer.echo(f"Run {run_id}: {_with_output_notes(error)}", err=True)
 
 
 def _refuse_unreadable_output(sink_name: str, plugin_name: str, error: Exception) -> NoReturn:
@@ -3614,7 +3635,7 @@ def _emit_write_lock_held(error: WriteLockHeldError, output_format: str) -> None
         payload: _WriteLockHeldEvent = {
             "event": "write_lock_held",
             "run_id": error.run_id,
-            "message": str(error),
+            "message": _with_output_notes(error),
             "registered_workers": [
                 {
                     "worker_id": worker.worker_id,
@@ -3630,7 +3651,7 @@ def _emit_write_lock_held(error: WriteLockHeldError, output_format: str) -> None
         }
         typer.echo(json.dumps(payload), err=True)
     else:
-        typer.echo(str(error), err=True)
+        typer.echo(_with_output_notes(error), err=True)
         if error.workers:
             typer.echo("Registered worker candidates (not confirmed lock holders):", err=True)
             for worker in error.workers:
@@ -4084,6 +4105,9 @@ def resume(
         except SinkEffectTargetUnavailableError as e:
             _emit_output_unavailable(e, run_id, output_format)
             raise typer.Exit(1) from e
+        except SinkEffectUnknownError as e:
+            _emit_uncertain_writes(e, run_id, output_format)
+            raise typer.Exit(4) from e
         except contract_errors.TIER_1_ERRORS as e:
             # Tier 1 violations and framework bugs MUST be clearly distinguishable
             # from config errors — same pattern as the `run` command handler.

@@ -14,11 +14,12 @@ from enum import StrEnum
 from hashlib import sha256
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, NamedTuple, NoReturn, NotRequired, TypedDict, cast, final
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from elspeth.contracts.credential_material import CredentialTraversalPolicy, find_credential_material
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, CallType, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import LimiterWaitExceeded
+from elspeth.contracts.export_records import SinkEffectAttemptExportRecord, SinkEffectExportRecord, SinkEffectMemberExportRecord
 from elspeth.contracts.freeze import deep_freeze, deep_thaw, freeze_fields, require_int
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.results import ArtifactDescriptor, require_no_artifact_uri_credentials
@@ -2106,6 +2107,49 @@ class ReplanningSinkEffectCapability:
         raise NotImplementedError
 
 
+@dataclass(frozen=True, slots=True)
+class SinkEffectRecoveryHistory:
+    """Complete safe history for one effect and its external calls."""
+
+    effect: SinkEffectExportRecord
+    members: tuple[SinkEffectMemberExportRecord, ...]
+    uncertain_member_ordinals: tuple[int, ...]
+    attempts: tuple[SinkEffectAttemptExportRecord, ...]
+    member_progress: Mapping[str, int]
+    response_lost_attempts: int
+    operator_guidance: str
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "member_progress")
+
+
+@dataclass(frozen=True, slots=True)
+class UncertainWrite:
+    """A reference to an open effect, without the rows themselves or provider evidence."""
+
+    effect_id: str
+    output: str
+    target: str
+    rows: str
+
+    def describe(self, *, web: bool) -> str:
+        target = self.target
+        label = "target"
+        if target.startswith("file:"):
+            label = "file"
+            path = unquote(urlsplit(target).path)
+            target = path.rsplit("/", 1)[-1] if web else path
+        # repr keeps control characters on one line, including after URI decoding.
+        detail = f"Output {self.output!r}, {label} {target!r}, {self.rows} (reference {self.effect_id})."
+        if self.rows.startswith("starting at row "):
+            detail += (
+                " Ask the operator for the full list using this reference."
+                if web
+                else " Use get_sink_effect_history with this reference for the full list."
+            )
+        return detail
+
+
 __all__ = [
     "DIVERSION_REASON_FIELD",
     "DIVERSION_TIMESTAMP_FIELD",
@@ -2153,12 +2197,14 @@ __all__ = [
     "SinkEffectPrepareRequest",
     "SinkEffectReconcileKind",
     "SinkEffectReconcileResult",
+    "SinkEffectRecoveryHistory",
     "SinkEffectReservationRequest",
     "SinkEffectResponseLostCause",
     "SinkEffectRole",
     "SinkEffectRuntimeBinding",
     "SinkEffectState",
     "SinkEffectTargetUnavailableError",
+    "UncertainWrite",
     "sink_effect_descriptor_payload",
     "sink_effect_returned_result_body",
 ]

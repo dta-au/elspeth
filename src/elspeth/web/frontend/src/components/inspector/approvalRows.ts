@@ -2,6 +2,7 @@ import type { InterpretationEvent } from "@/types/interpretation";
 import type { CompositionState } from "@/types";
 import { pluginBindingLabel } from "@/lib/pluginBindingLabel";
 import { sourceComponentId } from "@/utils/compositionState";
+import { reviewTermName } from "../chat/promptTemplateDisplay";
 
 const APPROVAL_DATE_FORMATTER = new Intl.DateTimeFormat(undefined, {
   dateStyle: "medium",
@@ -41,7 +42,7 @@ function authoredApprovalName(event: InterpretationEvent, options: Record<string
   if (!Array.isArray(requirements)) return null;
   for (const requirement of requirements) {
     if (typeof requirement !== "object" || requirement === null) continue;
-    if (requirement.event_id === event.id && requirement.kind === event.kind && requirement.user_term === event.user_term
+    if (requirement.event_id === event.id && requirement.kind === event.kind && reviewTermName(requirement.user_term) === reviewTermName(event.user_term)
       && typeof requirement.display_title === "string" && requirement.display_title.trim()) {
       return requirement.display_title;
     }

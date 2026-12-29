@@ -53,7 +53,7 @@ def test_publication_provider_projection_preserves_digest_and_scrubs_text(monkey
     assert payload["current_graph_hash"] == digest
     assert payload["saved_effects"]["initial_authored_state_hash"] == digest
     assert key not in payload["candidate_reply"]
-    assert "<redacted-sensitive:openai_key>" in payload["candidate_reply"]
+    assert "<redacted-sensitive:api_key>" in payload["candidate_reply"]
     assert json.loads(review.payload_json)["candidate_reply"] == candidate
 
 

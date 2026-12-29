@@ -153,7 +153,7 @@ from elspeth.web.execution.validation import validate_pipeline
 from elspeth.web.execution.websocket_ticket import WebSocketTicketStore
 from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
 from elspeth.web.external_state_startup import _CONNECT_TIMEOUT_SECONDS
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+from elspeth.web.interpretation_state import InconsistentSessionDataError
 from elspeth.web.key_derivation import (
     derive_binding_generation_key,
     derive_rate_limit_key,
@@ -3049,8 +3049,8 @@ def _create_app(
             return await handle_http_exception(request, selected)
         return JSONResponse(status_code=projected.http_status, content=projected.body)
 
-    @app.exception_handler(EarlierReleaseStoredDataError)
-    async def handle_earlier_release_stored_data(request: Request, exc: EarlierReleaseStoredDataError) -> Response:
+    @app.exception_handler(InconsistentSessionDataError)
+    async def handle_inconsistent_session_data(request: Request, exc: InconsistentSessionDataError) -> Response:
         return await handle_http_exception(request, HTTPException(status_code=409, detail=exc.http_detail()))
 
     @app.get("/api/health")

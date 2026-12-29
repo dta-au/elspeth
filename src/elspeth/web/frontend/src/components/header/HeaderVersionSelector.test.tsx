@@ -95,7 +95,7 @@ describe("unavailable composition recovery", () => {
   });
 
   it.each([
-    { activeSessionId: "sess-2" }, { isComposing: true }, { earlierReleaseConversation: "Earlier release" },
+    { activeSessionId: "sess-2" }, { isComposing: true }, { inconsistentConversation: "Earlier release" },
     { unavailableCompositionHead: { ...head, version: 8 } },
     { unavailableCompositionHead: { ...head, revert_target: "empty" as const } },
   ])("withdraws stale confirmation when authority changes %j", async (change) => {

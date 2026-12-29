@@ -242,8 +242,7 @@ destination in Composer or your settings.
 
 After a repair, a resume that passes the initial checks and reuses the
 recorded file inspection ends with `UNKNOWN`. Check which rows each output
-already received and [avoid writing them twice](sink-effect-recovery.md#finish-the-work-after-unknown)
-before you start a new run.
+already received and [preserve the evidence for reconciliation](sink-effect-recovery.md#finish-the-work-after-unknown).
 
 ### A row raised an unexpected error
 

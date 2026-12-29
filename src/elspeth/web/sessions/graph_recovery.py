@@ -104,6 +104,8 @@ class GraphRecoverySettlement:
     failure_reason: str | None = None
     receipt_id: UUID | None = None
     parked_version: int | None = None
+    left_decision_note_unreadable: bool = False
+    displaced_answers_unchecked: bool = False
 
 
 def empty_recovery_state() -> CompositionState:

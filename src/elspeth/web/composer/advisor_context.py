@@ -36,6 +36,7 @@ from elspeth.web.composer.tools.sessions import (
     ADVISOR_TRIGGER_DETERMINISTIC_EARLY,
     ADVISOR_TRIGGER_DETERMINISTIC_END,
 )
+from elspeth.web.interpretation_state import structured_prompt_segments
 from elspeth.web.validation import _redact_sensitive_content
 
 if TYPE_CHECKING:
@@ -1256,7 +1257,11 @@ def _pipeline_advisor_summary_units(
                     *required_parts,
                     PromptGuardContentPart("] ["),
                     *_render_options_for_advisor_parts(
-                        node.options, plugin=node.plugin, include_optional=include_optional, prompt_files=prompt_files
+                        node.options,
+                        plugin=node.plugin,
+                        include_optional=include_optional,
+                        prompt_files=prompt_files,
+                        prompt_segments=structured_prompt_segments(node),
                     ),
                     PromptGuardContentPart("]"),
                     *interpolation_parts,
@@ -1440,6 +1445,7 @@ def _csv_header_provenance(options: Mapping[str, Any]) -> str:
 def _render_options_for_advisor_parts(
     options: Mapping[str, Any],
     *,
+    prompt_segments: tuple[tuple[str, str], ...] = (),
     plugin: str | None = None,
     component: str = "node",
     include_optional: bool = True,
@@ -1588,7 +1594,22 @@ def _render_options_for_advisor_parts(
                 else:
                     value_parts.append((PromptGuardContentPart(f"{file_key}={text}"),))
         elif key in _ADVISOR_SUMMARY_PROMPT_VALUE_KEYS:
-            if type(safe_value) is str:
+            if (
+                key == "prompt_template"
+                and type(safe_value) is str
+                and prompt_segments
+                and safe_value == "".join(text for text, _ in prompt_segments)
+            ):
+                value_parts.append(
+                    (
+                        PromptGuardContentPart(f"{display_key}_untrusted_json="),
+                        *json_content_parts(
+                            json.dumps(safe_value),
+                            string_parts={(): tuple(PromptGuardContentPart(text) for text, _ in prompt_segments if text)},
+                        ),
+                    )
+                )
+            elif type(safe_value) is str:
                 value_parts.append(
                     (
                         PromptGuardContentPart(

@@ -1039,9 +1039,9 @@ describe("ChatInput — compose timeout readiness gate (bootstrap race)", () => 
     expect(input).toHaveValue("Keep this text");
   });
 
-  it("disables composition with the earlier-release reason instead of the loading status", () => {
-    const message = "This session was recorded by an earlier release. Start a new session to continue in this release.";
-    useSessionStore.setState({ compositionStateLoaded: false, earlierReleaseConversation: message });
+  it("disables composition with the inconsistent reason instead of the loading status", () => {
+    const message = "This session contains inconsistent records. Start a new session to continue.";
+    useSessionStore.setState({ compositionStateLoaded: false, inconsistentConversation: message });
     const onSend = vi.fn();
     renderInput(onSend);
 

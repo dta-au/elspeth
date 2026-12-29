@@ -118,7 +118,8 @@ def test_new_wording_and_new_definition_both_need_review() -> None:
     assert result.updated_state.nodes[0].options["prompt_template"] == "Identify pending interpretation for {{ row.text }}."
 
 
-def test_repeating_an_amendment_with_new_wording_opens_both_reviews() -> None:
+@pytest.mark.parametrize("spaces", ["", " "])
+def test_only_an_exact_amendment_survives_a_wording_edit(spaces: str) -> None:
     previous = _amended_approved_state()
     category = next(row for row in _rows(previous, "code_themes") if row["id"] == "category")
     assert (category["draft"], category["accepted_value"]) == ("old rejected broad categories", "support categories")
@@ -127,7 +128,7 @@ def test_repeating_an_amendment_with_new_wording_opens_both_reviews() -> None:
     patch = {
         PROMPT_TEMPLATE_PARTS_KEY: parts,
         INTERPRETATION_REQUIREMENTS_KEY: [
-            {"kind": "vague_term", "user_term": "category", "draft": "support categories"},
+            {"kind": "vague_term", "user_term": "category", "draft": "support categories" + spaces},
             {"kind": "vague_term", "user_term": "audience", "draft": "everyone"},
         ],
     }
@@ -136,9 +137,17 @@ def test_repeating_an_amendment_with_new_wording_opens_both_reviews() -> None:
 
     assert result.success, result.validation.errors
     pending = [row for row in _rows(result.updated_state, "code_themes") if row["status"] == "pending"]
+    if not spaces:
+        assert [row["kind"] for row in pending] == ["llm_prompt_template"]
+        assert next(row for row in _rows(result.updated_state, "code_themes") if row["id"] == "category") == category
+        assert (
+            result.updated_state.nodes[0].options["prompt_template"]
+            == "Identify support categories for {{ row.text }}. Audience: new users"
+        )
+        return
     assert sorted(row["kind"] for row in pending) == ["llm_prompt_template", "vague_term"]
     [term] = [row for row in pending if row["kind"] == "vague_term"]
-    assert (term["id"], term["draft"], term["event_id"]) == ("category", "support categories", None)
+    assert (term["id"], term["draft"], term["event_id"]) == ("category", "support categories ", None)
     assert (
         result.updated_state.nodes[0].options["prompt_template"]
         == "Identify pending interpretation for {{ row.text }}. Audience: new users"

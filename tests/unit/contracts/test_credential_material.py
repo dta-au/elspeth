@@ -23,34 +23,54 @@ def _openai_key(marker: str = "sk-proj-", fill: str = "a") -> str:
     return marker + fill * 20 + "T3Bl" + "bkFJ" + fill.upper() * 20
 
 
+def _repeat(value: str, length: int) -> str:
+    return (value * (length // len(value) + 1))[:length]
+
+
+def _shared_sk_examples() -> dict[str, str]:
+    alphanumeric = "aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0z"
+    hex_alphabet = "0123456789abcdef"
+    return {
+        "openai": _openai_key("sk-"),
+        "sk_32_hex": "sk-" + _repeat(hex_alphabet, 32),
+        "sk_32_lower_alphanumeric": "sk-" + _repeat("abc1def2ghi3", 32),
+        "sk_48_alphanumeric": "sk-" + _repeat(alphanumeric, 48),
+    }
+
+
 def _token_examples() -> dict[str, str]:
     web_token = "eyJ" + "a" * 14 + "." + "eyJ" + "b" * 14 + "." + "c" * 20
     slack_groups = "123-456-ABCDEF"
+    digits_a = _repeat("1234567890", 12)
+    digits_b = _repeat("2345678901", 13)
+    digits_c = _repeat("3456789012", 12)
+    alphanumeric = "aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0z"
+    hex_alphabet = "0123456789abcdef"
+    slack_app_body = "-".join(("1", "AbCd", "2345", "aabbgz"))
     return {
         "openai_project_key": _openai_key(),
         "openai_service_account_key": _openai_key("sk-svcacct-"),
         "openai_service_key": _openai_key("sk-service-"),
         "openai_admin_key": _openai_key("sk-admin-"),
-        "openai_key": _openai_key("sk-"),
+        "api_key": _shared_sk_examples()["openai"],
+        "langfuse_secret_key": "sk-lf-" + "-".join(_repeat(hex_alphabet, length) for length in (8, 4, 4, 4, 12)),
         "anthropic_api_key": "sk-ant-api03-" + "a" * 93 + "AA",
         "anthropic_admin_key": "sk-ant-admin01-" + "b" * 93 + "AA",
-        "anthropic_token": "sk-ant-" + "oat01" + "-" + "c" * 80,
-        "openrouter_key": "sk-or-v1-" + "d" * 40,
+        "anthropic_token": "sk-ant-" + "oat01-" + "c" * 93 + "AA",
+        "openrouter_key": "sk-or-v1-" + _repeat(alphanumeric, 64),
         "github_server_token": "ghs_" + "12345" + "_" + web_token,
         "github_fine_grained_pat": "github_pat_" + "e" * 82,
         **{f"github_{prefix}_token": prefix + "_" + "f" * 36 for prefix in ("ghp", "gho", "ghu", "ghs", "ghr")},
         "google_api_key": "AIza" + "g" * 35,
-        **{f"aws_{prefix.lower()}_access_key": prefix + "A2" * 8 for prefix in ("AKIA", "ASIA", "ABIA", "ACCA")},
-        "slack_extended_app_token": "xoxe.xapp-1-AbCd-2345-aabbcc",
-        "slack_app_token": "xapp-1-AbCd-2345-aabbcc",
+        **{f"aws_{prefix.lower()}_access_key": prefix + "A0" * 8 for prefix in ("AKIA", "ASIA", "ABIA", "ACCA")},
+        "slack_extended_app_token": "xoxe.xapp-" + slack_app_body,
+        "slack_app_token": "xapp-" + slack_app_body,
         "slack_workflow_token": "xwfp-" + slack_groups,
-        "slack_xoxb_token": "xoxb-" + "1234567890" + "-" + "aB3x" * 6,
-        "slack_xoxp_token": "xoxp-1-" + "aB3x" * 6,
-        "slack_xoxa_token": "xoxa-1-" + "aB3x" * 6,
-        "slack_xoxr_token": "xoxr-1-" + "aB3x" * 6,
-        "slack_xoxe_token": "xoxe-1-" + "aB3x" * 24,
-        "slack_rotated_bot_token": "xoxe.xoxb-1-" + "aB3x" * 24,
-        "slack_rotated_user_token": "xoxe.xoxp-1-" + "aB3x" * 24,
+        "slack_bot_token": "xoxb-" + digits_a + "-" + digits_b + "-" + _repeat(alphanumeric, 24),
+        "slack_user_token": "xoxp-" + "-".join((digits_a, digits_b, digits_c, _repeat(alphanumeric, 32))),
+        "slack_workspace_token": "xoxa-2-" + "-".join((digits_a, digits_b, digits_c, _repeat(hex_alphabet, 32))),
+        "slack_refresh_token": "xoxr-" + digits_a + "-" + digits_b + "-" + _repeat(alphanumeric, 24),
+        "slack_xoxe_token": "xoxe-1-" + _repeat(alphanumeric, 146),
         "oauth_web_token": web_token,
         "azure_storage_key": "a" * 76 + "+ASt" + "b" * 5 + "A" + "==",
         "azure_function_key": "a" * 20 + "-" + "a" * 23 + "AzFu" + "b" * 5 + "Q" + "==",
@@ -59,17 +79,103 @@ def _token_examples() -> dict[str, str]:
         "azure_service_bus_key": "a" * 33 + "+ASb" + "A" + "b" * 5 + "=",
         "azure_event_hubs_key": "a" * 33 + "+AEh" + "P" + "b" * 5 + "=",
         "azure_search_key": "a" * 42 + "AzSe" + "A" + "b" * 5,
-        "azure_container_registry_key": "a" * 42 + "+ACR" + "D" + "b" * 5,
-        "azure_ad_client_secret": "aB7" + "7Q~" + "cD9_" * 8,
-        "authorization_bearer": "Authorization: Bearer " + "z" * 24,
+        "azure_container_registry_key": "a" * 42 + "+ACR" + "z" * 6,
+        "azure_ad_client_secret": "aB7" + "0Q~" + _repeat("cD9_", 34),
+        "authorization_bearer": "Authorization:" + " Bearer " + _repeat(alphanumeric, 40),
     }
+
+
+def _token_negative_examples() -> dict[str, tuple[str, ...]]:
+    examples = _token_examples()
+    blocked_left_boundary = {name: ("x" + candidate,) for name, candidate in examples.items()}
+    blocked_left_boundary.update(
+        {
+            "api_key": (
+                "sk-learn-based-classification-pipeline",
+                "de" + "sk-" + _repeat("0123456789abcdef", 32),
+                _shared_sk_examples()["sk_32_lower_alphanumeric"] + "a",
+                _shared_sk_examples()["sk_48_alphanumeric"] + "a",
+            ),
+            "slack_extended_app_token": ("xoxe.xapp-token-format",),
+            "slack_workspace_token": ("xoxa-placeholder-value",),
+            "authorization_bearer": ("Bearer " + _repeat("ordinary-description", 24),),
+        }
+    )
+    return blocked_left_boundary
+
+
+def _historical_real_form_examples() -> tuple[tuple[str, str], ...]:
+    examples = _token_examples()
+    alphanumeric = "aB3dE6gH9jK2mN5pQ8rS1tU4vW7xY0z"
+    two_group_bot = "xoxb-" + _repeat("1234567890", 12) + "-" + _repeat(alphanumeric, 24)
+    rotated_bot = "xoxe.xoxb-1-" + _repeat(alphanumeric, 166)
+    rotated_user = "xoxe.xoxp-1-" + _repeat(alphanumeric, 166)
+    historical_acr = _repeat("aB3+", 42) + "+ACR" + "A" + _repeat("bC4/", 5)
+    sas_url = "https://example.test/path?" + "sig=" + _repeat(alphanumeric, 24)
+    return (
+        ("5c:openai_project_key", examples["openai_project_key"]),
+        ("5c:openai_service_account_key", examples["openai_service_account_key"]),
+        ("5c:openai_service_key", examples["openai_service_key"]),
+        ("5c:openai_admin_key", examples["openai_admin_key"]),
+        ("5c:openai_key", _shared_sk_examples()["openai"]),
+        ("5c:anthropic_api_key", examples["anthropic_api_key"]),
+        ("5c:anthropic_admin_key", examples["anthropic_admin_key"]),
+        ("5c:anthropic_token", examples["anthropic_token"]),
+        ("5c:openrouter_key", examples["openrouter_key"]),
+        ("5c:github_server_token", examples["github_server_token"]),
+        ("5c:github_fine_grained_pat", examples["github_fine_grained_pat"]),
+        ("5c:github_ghp_token", examples["github_ghp_token"]),
+        ("5c:github_gho_token", examples["github_gho_token"]),
+        ("5c:github_ghu_token", examples["github_ghu_token"]),
+        ("5c:github_ghs_token", examples["github_ghs_token"]),
+        ("5c:github_ghr_token", examples["github_ghr_token"]),
+        ("5c:google_api_key", examples["google_api_key"]),
+        ("5c:aws_akia_access_key", examples["aws_akia_access_key"]),
+        ("5c:aws_asia_access_key", examples["aws_asia_access_key"]),
+        ("5c:aws_abia_access_key", examples["aws_abia_access_key"]),
+        ("5c:aws_acca_access_key", examples["aws_acca_access_key"]),
+        ("5c:slack_extended_app_token", examples["slack_extended_app_token"]),
+        ("5c:slack_app_token", examples["slack_app_token"]),
+        ("5c:slack_workflow_token", examples["slack_workflow_token"]),
+        ("5c:slack_xoxb_token", two_group_bot),
+        ("5c:slack_xoxp_token", examples["slack_user_token"]),
+        ("5c:slack_xoxa_token", examples["slack_workspace_token"]),
+        ("5c:slack_xoxr_token", examples["slack_refresh_token"]),
+        ("5c:slack_xoxe_token", examples["slack_xoxe_token"]),
+        ("5c:slack_rotated_bot_token", rotated_bot),
+        ("5c:slack_rotated_user_token", rotated_user),
+        ("5c:oauth_web_token", examples["oauth_web_token"]),
+        ("5c:azure_storage_key", examples["azure_storage_key"]),
+        ("5c:azure_function_key", examples["azure_function_key"]),
+        ("5c:azure_cosmos_key", examples["azure_cosmos_key"]),
+        ("5c:azure_batch_key", examples["azure_batch_key"]),
+        ("5c:azure_service_bus_key", examples["azure_service_bus_key"]),
+        ("5c:azure_event_hubs_key", examples["azure_event_hubs_key"]),
+        ("5c:azure_search_key", examples["azure_search_key"]),
+        ("5c:azure_container_registry_key", historical_acr),
+        ("5c:azure_ad_client_secret", examples["azure_ad_client_secret"]),
+        ("5c:authorization_bearer", examples["authorization_bearer"]),
+        ("2f:aws_access_key", examples["aws_akia_access_key"]),
+        ("2f:bearer_token", examples["authorization_bearer"]),
+        ("2f:anthropic_key", examples["anthropic_token"]),
+        ("2f:openrouter_key", examples["openrouter_key"]),
+        ("2f:openai_key", _shared_sk_examples()["sk_48_alphanumeric"]),
+        ("2f:github_fine_grained_pat", examples["github_fine_grained_pat"]),
+        ("2f:github_token", examples["github_ghp_token"]),
+        ("2f:google_api_key", examples["google_api_key"]),
+        ("2f:slack_token", examples["slack_user_token"]),
+        ("2f:slack_app_token", examples["slack_app_token"]),
+        ("2f:slack_workspace_token", examples["slack_xoxe_token"]),
+        ("2f:jwt", examples["oauth_web_token"]),
+        ("2f:azure_storage_key", examples["azure_storage_key"]),
+        ("2f:sas_signature", sas_url),
+    )
 
 
 @pytest.mark.parametrize(
     ("value", "category"),
     [
         (_token_examples()["aws_akia_access_key"], "token_shape"),
-        (_token_examples()["authorization_bearer"], "token_shape"),
         (_token_examples()["anthropic_api_key"], "token_shape"),
         (_token_examples()["openrouter_key"], "token_shape"),
         (_token_examples()["openai_project_key"], "token_shape"),
@@ -88,22 +194,74 @@ def test_recognized_string_forms_return_value_free_categories(value: str, catego
     assert value not in repr(finding)
 
 
-def test_every_registered_token_pattern_has_a_positive_control() -> None:
+def test_every_registered_token_pattern_has_positive_and_negative_controls() -> None:
     examples = _token_examples()
-    assert set(examples) == {credential_pattern.name for credential_pattern in CREDENTIAL_PATTERNS}
+    negative_examples = _token_negative_examples()
+    registered = {credential_pattern.name for credential_pattern in CREDENTIAL_PATTERNS}
+
+    assert set(examples) == registered
+    assert set(negative_examples) == registered
     for credential_pattern in CREDENTIAL_PATTERNS:
         assert credential_pattern.pattern.search(examples[credential_pattern.name]) is not None, credential_pattern.name
         assert find_credential_material(examples[credential_pattern.name]) is not None, credential_pattern.name
+        for ordinary in negative_examples[credential_pattern.name]:
+            assert credential_pattern.pattern.search(ordinary) is None, credential_pattern.name
+            assert find_credential_material(ordinary) is None, credential_pattern.name
+
+
+def test_shared_sk_row_recognizes_each_maker_form() -> None:
+    for form, candidate in _shared_sk_examples().items():
+        finding = find_credential_material(candidate)
+
+        assert finding is not None, form
+        assert finding.pattern_name == "api_key", form
+
+
+def test_real_maker_forms_from_both_historical_tables_remain_recognized() -> None:
+    historical = _historical_real_form_examples()
+
+    assert len(historical) == 56
+    assert len({label for label, _candidate in historical}) == 56
+    for label, candidate in historical:
+        assert find_credential_material(candidate) is not None, label
 
 
 @pytest.mark.parametrize("candidate", _token_examples().values())
-@pytest.mark.parametrize("context", ["alone", "sentence", "json", "equals"])
+@pytest.mark.parametrize(
+    "context",
+    [
+        "alone",
+        "sentence",
+        "single_quotes",
+        "double_quotes",
+        "json",
+        "url_query",
+        "equals",
+        "colon",
+        "open_parenthesis",
+        "before_period",
+        "before_comma",
+        "before_semicolon",
+        "before_close_parenthesis",
+        "written_newline",
+    ],
+)
 def test_each_maker_is_found_at_an_allowed_left_boundary(candidate: str, context: str) -> None:
     value = {
         "alone": candidate,
         "sentence": f"Use {candidate} for this synthetic test.",
+        "single_quotes": f"'{candidate}'",
+        "double_quotes": f'"{candidate}"',
         "json": json.dumps({"value": candidate}),
+        "url_query": f"https://example.test/path?value={candidate}",
         "equals": f"value={candidate}",
+        "colon": f"value:{candidate}",
+        "open_parenthesis": f"value({candidate}",
+        "before_period": candidate + ".",
+        "before_comma": candidate + ",",
+        "before_semicolon": candidate + ";",
+        "before_close_parenthesis": candidate + ")",
+        "written_newline": r"\n" + candidate,
     }[context]
 
     assert find_credential_material(value) is not None
@@ -126,6 +284,18 @@ def test_marker_text_without_the_maker_shape_is_ordinary() -> None:
         assert find_credential_material(value) is None, value
 
 
+def test_sk_22_urlsafe_text_is_not_distinguishable_from_ordinary_language() -> None:
+    candidate = "sk-" + _repeat("classification-pipeline", 22)
+
+    assert find_credential_material(candidate) is None
+
+
+def test_bearer_without_an_authorization_header_does_not_make_a_key() -> None:
+    candidate = "Bearer " + _repeat("ordinary-description", 24)
+
+    assert find_credential_material(candidate) is None
+
+
 def test_azure_ad_client_secret_shape_does_not_match_ordinary_text() -> None:
     ordinary = "The design has 7Q~ as a notation, but it does not put that marker at the maker's fixed position inside a client secret."
 
@@ -144,8 +314,8 @@ def test_written_blank_is_an_allowed_left_boundary_without_decoding(written_blan
     "candidate",
     [
         _token_examples()["github_ghp_token"],
-        _token_examples()["openrouter_key"],
-        _token_examples()["slack_xoxe_token"],
+        _token_examples()["openai_project_key"],
+        _token_examples()["slack_workspace_token"],
     ],
 )
 @pytest.mark.parametrize("suffix", ("_", "-prod"))
@@ -164,17 +334,27 @@ def test_fixed_length_formats_reject_an_alphanumeric_suffix(suffix: str) -> None
 
 
 @pytest.mark.parametrize(
-    "value",
+    "candidate",
     [
-        "Proxy-Authorization: Bearer " + "aB3x" * 10,
-        json.dumps(json.dumps({"Authorization": "Bearer " + "aB3x" * 10})),
+        _shared_sk_examples()["sk_32_hex"],
+        _shared_sk_examples()["sk_32_lower_alphanumeric"],
+        _shared_sk_examples()["sk_48_alphanumeric"],
     ],
 )
-def test_authorization_bearer_forms_behind_supported_headers_are_found(value: str) -> None:
-    finding = find_credential_material(value)
+@pytest.mark.parametrize("suffix", ("-backup", "_old"))
+def test_ambiguous_fixed_sk_forms_reject_token_suffixes(candidate: str, suffix: str) -> None:
+    assert find_credential_material(candidate + suffix) is None
 
-    assert finding is not None
-    assert finding.pattern_name == "authorization_bearer"
+
+@pytest.mark.parametrize("candidate", _shared_sk_examples().values())
+def test_shared_sk_forms_accept_an_equals_delimiter(candidate: str) -> None:
+    assert find_credential_material(candidate + "=value") is not None
+
+
+@pytest.mark.parametrize("suffix", ("-backup", "_old", "=value"))
+def test_unmistakable_or_historical_fixed_forms_accept_non_alphanumeric_suffixes(suffix: str) -> None:
+    for pattern_name, candidate in _token_examples().items():
+        assert find_credential_material(candidate + suffix) is not None, pattern_name
 
 
 def test_base64_without_an_azure_marker_is_ordinary_except_in_a_declared_secret_field() -> None:

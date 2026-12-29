@@ -931,9 +931,10 @@ files:
     dict[str, Any]: 1
     mapping[str, JsonValue]: 6
   src/elspeth/web/composer/tools/_common.py:
-    Mapping[str, Any]: 36
+    Mapping[str, Any]: 34
     Mapping[str, object]: 6
-    dict[str, Any]: 12
+    PluginOptions: 1
+    dict[str, Any]: 11
     dict[str, object]: 1
     mapping[str, JsonValue]: 8
   src/elspeth/web/composer/tools/_dispatch.py:
@@ -1139,6 +1140,8 @@ files:
   src/elspeth/web/sessions/proposal_decoder.py:
     Mapping[str, Any]: 2
     mapping[str, JsonValue]: 2
+  src/elspeth/web/sessions/proposal_projection.py:
+    mapping[str, JsonValue]: 1
   src/elspeth/web/sessions/protocol.py:
     Mapping[str, Any]: 31
     Mapping[str, object]: 2
@@ -1172,14 +1175,14 @@ files:
     mapping[str, JsonValue]: 1
 totals:
   JsonSchemaNode: 5
-  Mapping[str, Any]: 624
+  Mapping[str, Any]: 622
   Mapping[str, object]: 359
   MutableMapping[str, Any]: 9
-  PluginOptions: 11
+  PluginOptions: 12
   UnparsedObject: 10
   boundary: 69
-  dict[str, Any]: 789
+  dict[str, Any]: 788
   dict[str, object]: 385
-  mapping[str, JsonValue]: 206
+  mapping[str, JsonValue]: 207
   mapping[str, wider Any]: 17
-  soft: 2209
+  soft: 2207

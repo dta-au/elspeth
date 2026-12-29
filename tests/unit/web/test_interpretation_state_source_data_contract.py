@@ -101,6 +101,7 @@ def _resolved_contract_options(acknowledged: list[str], *, extra: dict[str, Any]
                 "event_id": "11111111-1111-1111-1111-111111111111",
                 "accepted_value": draft,
                 "accepted_artifact_hash": source_data_contract_artifact_hash(acknowledged),
+                "settled_by_opt_out": False,
                 "resolved_prompt_template_hash": None,
             }
         ],
@@ -139,6 +140,7 @@ def _legacy_v1_contract_options(acknowledged: list[str]) -> dict[str, Any]:
                     }
                 ),
                 "resolved_prompt_template_hash": None,
+                "settled_by_opt_out": False,
             }
         ],
     }
@@ -388,6 +390,7 @@ class TestFanInSiteLifecycle:
                     "event_id": "11111111-1111-1111-1111-111111111111",
                     "accepted_value": draft,
                     "accepted_artifact_hash": source_data_contract_artifact_hash(["colour"]),
+                    "settled_by_opt_out": False,
                     "resolved_prompt_template_hash": None,
                 }
             ],

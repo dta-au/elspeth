@@ -39,6 +39,7 @@ const proposal: CompositionProposal = {
   summary: "Replace the pipeline with csv input, 1 transform, and 1 output.",
   rationale: "Requested by the current composer turn.",
   affects: ["graph", "validation", "yaml"],
+  declared_order: { sources: ["source"], branches: {} },
   arguments_redacted_json: { source: { plugin: "csv" } },
   base_state_id: null,
   committed_state_id: null,
@@ -507,6 +508,7 @@ describe("ToolCallCard proposal change surface (elspeth-10f76f9250)", () => {
       tool_call_id: "call-2",
       tool_name: "upsert_node",
       summary: "Swap the extract step to html_extract.",
+      declared_order: { sources: [], branches: {} },
       arguments_redacted_json: {
         id: "extract",
         node_type: "transform",
@@ -575,6 +577,7 @@ describe("ToolCallCard proposal change surface (elspeth-10f76f9250)", () => {
   it("does not apply ordinary base checks to canonical pipeline proposals", () => {
     render(<ToolCallCard toolCall={toolCall} proposal={{
       ...proposal, tool_name: "set_pipeline",
+      declared_order: { sources: [], branches: {} },
       arguments_redacted_json: { sources: {}, nodes: [], edges: [], outputs: [] },
       base_state_id: "older-state",
       pipeline_metadata: {
