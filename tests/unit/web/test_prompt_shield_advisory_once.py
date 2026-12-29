@@ -22,7 +22,7 @@ from elspeth.web.interpretation_state import (
     PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT,
     PROMPT_SHIELD_USER_TERM,
     PROMPT_SHIELD_WARNING_DRAFT,
-    prompt_shield_recommendation_warning_pairs,
+    prompt_shield_recommendation_warning_groups,
 )
 
 
@@ -212,8 +212,16 @@ def _entry_sha256(entry: ValidationEntry) -> str:
 def test_single_llm_graph_advisory_is_byte_identical_to_base() -> None:
     state = _llm_chain(1)
     (entry,) = _shield_warnings(state)
-    ((component, message),) = prompt_shield_recommendation_warning_pairs(state)
-    assert (entry.component, entry.message) == (component, message) == ("node:llm_001", message)
+    ((component, message),) = prompt_shield_recommendation_warning_groups(state)
+    assert (
+        (entry.component, entry.message)
+        == (component, message)
+        == (
+            "node:llm_001",
+            "LLM node 'llm_001' has no authorized prompt-injection shield in front of it — "
+            "whoever wrote the text, even in an upload, could steer the model, but you can go on.",
+        )
+    )
     assert _entry_sha256(entry) == _BASE_SINGLE_LOCAL_SHA256
 
 
@@ -229,8 +237,3 @@ def test_single_untrusted_llm_advisory_is_byte_identical_to_base() -> None:
     (entry,) = _shield_warnings(state)
     assert entry.component == "node:summarise"
     assert _entry_sha256(entry) == _BASE_SINGLE_UNTRUSTED_SHA256
-
-
-def test_per_node_pairs_function_is_unchanged() -> None:
-    pairs = prompt_shield_recommendation_warning_pairs(_llm_chain(25))
-    assert [component for component, _message in pairs] == [f"node:llm_{i:03d}" for i in range(1, 26)]

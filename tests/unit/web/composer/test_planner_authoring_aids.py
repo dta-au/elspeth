@@ -2183,7 +2183,6 @@ class TestPromptShieldRules:
 
         from elspeth.contracts.plugin_capabilities import PluginCapability
         from elspeth.web.interpretation_state import (
-            PROMPT_SHIELD_AVAILABLE_DRAFT,
             PROMPT_SHIELD_USER_TERM,
             PROMPT_SHIELD_WARNING_DRAFT,
         )
@@ -2214,7 +2213,7 @@ class TestPromptShieldRules:
         assert PROMPT_SHIELD_WARNING_DRAFT not in rendered
         assert "No prompt shield is selected" in rendered
         assert "steer the model" in rendered and "A person must acknowledge" in rendered
-        assert PROMPT_SHIELD_AVAILABLE_DRAFT not in rendered
+        assert "consider the available shield" not in rendered
 
     def test_rules_name_the_untrusted_producer_and_the_llm_attachment_point(self) -> None:
         """Both regimes name the untrusted producer and the llm attachment point.
@@ -2285,13 +2284,7 @@ class TestPromptShieldRules:
         assert "aws_textract_document_analysis" not in cleanup_rules
 
     def test_recommend_mode_draft_names_the_selected_shield_not_azure(self) -> None:
-        """A selected non-Azure shield's audit card must not claim azure_prompt_shield.
-
-        ``PROMPT_SHIELD_AVAILABLE_DRAFT`` used to hardcode "azure_prompt_shield"
-        in its text, and the planner is told to copy that draft verbatim into
-        the authored review row — so a deployment that selected a different
-        shield implementation got a review card recording the wrong control.
-        """
+        """Planner guidance must name only the selected shield."""
         from elspeth.web.composer.planner_authoring_aids import _prompt_shield_rules
 
         rendered = "\n".join(_prompt_shield_rules(shield_plugin="aws_bedrock_prompt_shield", untrusted_producers=("web_scrape",)))

@@ -195,12 +195,8 @@ def composer_pipeline_decision_user_term_error(*, user_term: str, context: str) 
 
 
 PROMPT_SHIELD_WARNING_DRAFT: Final[str] = "the writer could steer the model, but you can go on."
-PROMPT_SHIELD_AVAILABLE_DRAFT: Final[str] = "the writer could steer the model, so consider the available shield."
 PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT: Final[str] = (
     "whoever wrote the text, even in an upload, could steer the model, but you can go on."
-)
-PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT: Final[str] = (
-    "whoever wrote the text, even in an upload, could steer the model, so consider the available shield."
 )
 
 
@@ -878,7 +874,7 @@ def composition_review_contract_error(state: CompositionState) -> ReviewContract
 
     Only blocking contracts are aggregated here. The prompt-injection-shield
     recommendation is advisory, not blocking (see
-    :func:`prompt_shield_recommendation_warning_pairs`): an unshielded
+    :func:`prompt_shield_recommendation_warning_groups`): an unshielded
     LLM-over-untrusted-content composition surfaces a warning rather than
     failing the contract. Composition is therefore gated on the
     raw-HTML-cleanup review contract and on every staged pending
@@ -1066,35 +1062,6 @@ def _stored_review_preservation_outcome(previous: CompositionState, proposed: Co
     return None
 
 
-def prompt_shield_recommendation_warning_pairs(
-    state: CompositionState,
-    *,
-    shield_available: bool | None = None,
-) -> tuple[tuple[str, str], ...]:
-    """Return always-on advisory warnings for unshielded LLM nodes.
-
-    The review is now ALWAYS-ON per LLM node, decoupled from whether an
-    untrusted-content producer is upstream:
-
-    - **State A** (the shield covers the prompt on every input path) — silent, no warning.
-    - **State B** (``shield_available is True``) — an authorized shield IS
-      configured for this deployment; strong "wire it in" advisory.
-    - **State C** (``shield_available`` is ``False`` or ``None``) — no shield
-      available, or availability is undeterminable; high-risk "reconsider"
-      advisory. ``None`` is the FAIL-SAFE default because the pure
-      :meth:`CompositionState.validate` caller has no deployment/secret context
-      to distinguish B from C.
-
-    Advisory only — the caller appends these at "medium" severity into the
-    ``warnings`` list and they are excluded from the blocking contract.
-    """
-
-    return tuple(
-        (f"node:{item.node_id}", _prompt_shield_warning_message((item.node_id,), item.producer_names, item.draft, item.subject))
-        for item in _prompt_shield_findings(state, shield_available=shield_available)
-    )
-
-
 def prompt_shield_advice_state(config: ElspethSettings) -> CompositionState:
     """Project validated input routes for standalone YAML validation."""
     sources = {name: SourceSpec(src.plugin, src.on_success, {}, "discard") for name, src in config.sources.items()}
@@ -1137,7 +1104,6 @@ def with_card_advisories(state: CompositionState, validation: ValidationSummary)
 def prompt_shield_recommendation_warning_groups(
     state: CompositionState,
     *,
-    shield_available: bool | None = None,
     has_card: bool | None = False,
 ) -> tuple[tuple[str, str], ...]:
     """Return the prompt-shield advisory once per distinct text, naming every node.
@@ -1145,10 +1111,7 @@ def prompt_shield_recommendation_warning_groups(
     Web validation names only steps without cards. MCP adds the complement
     because it cannot show cards. Standalone YAML names both sets together.
 
-    :func:`prompt_shield_recommendation_warning_pairs` yields one near-identical
-    entry per unshielded LLM node, so a 25-LLM graph carried 13 KB of repeats
-    on every tool result and turn-start message. Here findings sharing the same
-    producer set and draft collapse into one entry:
+    Findings sharing the same subject, producer set and draft form one entry.
 
     - a group of ONE node keeps the per-node entry exactly (``node:<id>`` and
       the same message bytes);
@@ -1162,7 +1125,7 @@ def prompt_shield_recommendation_warning_groups(
     """
 
     grouped: dict[tuple[tuple[str, ...] | None, str, str], list[str]] = {}
-    for finding in _prompt_shield_findings(state, shield_available=shield_available, has_card=has_card):
+    for finding in _prompt_shield_findings(state, has_card=has_card):
         grouped.setdefault((finding.producer_names, finding.draft, finding.subject), []).append(finding.node_id)
     groups = sorted(((tuple(sorted(node_ids)), key) for key, node_ids in grouped.items()), key=lambda group: group[0])
     return tuple(
@@ -1224,7 +1187,7 @@ def with_prompt_shield_reviews(
             "aws_textract_inline_analysis",
         )
     )
-    findings = {f.node_id: f for f in _prompt_shield_findings(state, shield_available=available, has_card=None)}
+    findings = {f.node_id: f for f in _prompt_shield_findings(state, has_card=None)}
     changed: dict[str, NodeSpec] = {}
     for node in state.nodes:
         if node.id not in findings and (
@@ -1274,7 +1237,6 @@ def with_prompt_shield_reviews(
 def _prompt_shield_findings(
     state: CompositionState,
     *,
-    shield_available: bool | None,
     has_card: bool | None = False,
 ) -> tuple[_PromptShieldFinding, ...]:
     graph = _output_stream_graph(state.nodes, state.sources)
@@ -1288,19 +1250,15 @@ def _prompt_shield_findings(
         walk = _shield_upstream(node, graph)
         subject = _shield_subject(node, walk)
         if subject != "the text":
-            advice = "use prebuilt-read or prebuilt-layout and check the text" if document and shield_available else "you can go on"
             medium = "document" if document else "image"
-            draft = f"a shield cannot read the {medium}, so whoever supplies {subject} could steer the model, but {advice}."
+            draft = f"a shield cannot read the {medium}, so whoever supplies {subject} could steer the model, but you can go on."
             findings.append(_PromptShieldFinding(node.id, None, draft, subject))
             continue
         if walk.shielded:
             continue
         producer_names = tuple(sorted(walk.untrusted_plugins))
         detail = _shield_scope_detail(walk)
-        if producer_names:
-            draft = PROMPT_SHIELD_AVAILABLE_DRAFT if shield_available else PROMPT_SHIELD_WARNING_DRAFT
-        else:
-            draft = PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT if shield_available else PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT
+        draft = PROMPT_SHIELD_WARNING_DRAFT if producer_names else PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT
         if detail:
             findings.append(_PromptShieldFinding(node.id, None, f"{detail}, so {draft}"))
             continue
@@ -1397,85 +1355,6 @@ def _llm_has_authorized_shield_upstream(node: NodeSpec, graph: _OutputStreamGrap
     if node.plugin == "azure_content_understanding":
         return not _document_model(node)
     return node_has_capability(node, PluginCapability.LLM) and not llm_sends_images(node) and prompt_shield_input_gap(node, graph) is None
-
-
-def prompt_shield_state_for_node(
-    node: NodeSpec,
-    state: CompositionState,
-    *,
-    shield_available: bool,
-) -> str:
-    """Return the prompt-shield review state for ``node``: ``"A"`` / ``"B"`` / ``"C"``.
-
-    - ``"A"`` — every way in passes an authorized shield (silent).
-    - ``"B"`` — incomplete coverage, but an authorized shield IS available in this
-      deployment (``shield_available is True``): strong "wire it in" advisory.
-    - ``"C"`` — incomplete coverage and no shield available (``shield_available is
-      False``): high-risk "reconsider" advisory.
-
-    The caller resolves ``shield_available`` from the principal's frozen plugin
-    snapshot; the contract default when availability is undeterminable is
-    ``False`` (State C, fail-safe).
-    """
-
-    if not _document_model(node) and not node_has_capability(node, PluginCapability.LLM):
-        return "A"
-    graph = _output_stream_graph(state.nodes, state.sources)
-    if _llm_has_authorized_shield_upstream(node, graph):
-        return "A"
-    return "B" if shield_available else "C"
-
-
-@trust_boundary(
-    tier=3,
-    source="warnings, a Sequence[Mapping[str, Any]] of already-serialised confirm_wiring wire-turn "
-    "payload entries authored by the composer LLM tool call",
-    source_param="warnings",
-    suppresses=("R5",),
-    invariant="a non-string 'message' entry passes through unmodified rather than raising; this is a "
-    "cosmetic wording-refinement pass, not a security gate, so a malformed entry is inert",
-    non_raising=True,
-)
-def refine_prompt_shield_warnings_for_availability(
-    warnings: Sequence[Mapping[str, Any]],
-    *,
-    shield_available: bool,
-) -> list[dict[str, Any]]:
-    """Post-process already-serialised wire-turn warnings for B-vs-C shield state.
-
-    ``validate()`` always emits State-C wording (``PROMPT_SHIELD_WARNING_DRAFT``)
-    because it is called without deployment context.  This function upgrades
-    those entries to State-B wording (``PROMPT_SHIELD_AVAILABLE_DRAFT``) when the
-    route layer has confirmed that the authorized shield is present.
-
-    Non-shield warnings and the ``severity`` / ``component`` fields are
-    passed through unchanged.  The input sequence is not mutated.
-
-    Args:
-        warnings: Sequence of already-serialised warning dicts
-            (``{"component": str, "message": str, "severity": str}``).
-        shield_available: ``True`` iff the request snapshot selected a usable
-            prompt-shield implementation.
-    """
-    result: list[dict[str, Any]] = [dict(entry) for entry in warnings]
-    if not shield_available:
-        return result
-    # C->B upgrades per provenance variant; the replace pairs must stay
-    # variant-aligned so a local-content warning never acquires the
-    # producer-specific untrusted-content claim.
-    upgrades = (
-        (PROMPT_SHIELD_WARNING_DRAFT, PROMPT_SHIELD_AVAILABLE_DRAFT),
-        (PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT, PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT),
-    )
-    for entry in result:
-        message = entry["message"] if "message" in entry else None
-        if not isinstance(message, str):
-            continue
-        for c_draft, b_draft in upgrades:
-            if c_draft in message:
-                entry["message"] = message.replace(c_draft, b_draft)
-                break
-    return result
 
 
 def _llm_has_shield_recommendation(node: NodeSpec) -> bool:

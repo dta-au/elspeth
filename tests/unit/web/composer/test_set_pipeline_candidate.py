@@ -1452,7 +1452,7 @@ def test_authored_short_form_llm_review_is_canonicalized_not_a_keyerror(tmp_path
     The planner authors a web_scrape -> llm -> field_mapper pipeline and
     stages a ``prompt_injection_shield_recommendation`` review on the LLM node as
     ``{kind, user_term, draft}``. The candidate builder validated that node
-    through ``CompositionState.validate`` -> ``prompt_shield_recommendation_warning_pairs``
+    through ``CompositionState.validate`` -> ``prompt_shield_recommendation_warning_groups``
     -> ``_coerce_requirement``, which raised ``KeyError('id')`` and escaped as a
     raw 500 ("The operation failed.").
     """

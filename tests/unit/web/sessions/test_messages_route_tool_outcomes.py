@@ -718,12 +718,16 @@ def stored_tool_history_client(tmp_path: Path, request: pytest.FixtureRequest):
 
     with _lifespan_test_client(app) as client:
         app.state.composer_service = composer
-        yield client, engine, composer, *asyncio.run(seed())
+        yield client, engine, composer, *asyncio.run(seed()), request.param == "visible-companion"
 
 
-def _assert_isolated_listing(listing: Response) -> None:
+def _assert_isolated_listing(listing: Response, visible: bool) -> None:
     assert listing.status_code == 200
-    assert listing.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+    assert [row["role"] for row in listing.json()] == (["user", "assistant", "user"] if visible else ["user", "user"])
+    if visible:
+        assert listing.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+    else:
+        assert "X-Elspeth-Tool-Results-Unavailable" not in listing.headers
     assert [row["content"] for row in listing.json() if row["role"] == "user"] == ["Build it", "Continue"]
     for row in listing.json():
         if row["role"] == "assistant":
@@ -731,15 +735,15 @@ def _assert_isolated_listing(listing: Response) -> None:
             assert "outcome" not in row["tool_calls"][0]
 
 
-def _assert_damaged_tool_history_refusal(post: Response, listing: Response) -> None:
-    _assert_isolated_listing(listing)
+def _assert_damaged_tool_history_refusal(post: Response, listing: Response, visible: bool) -> None:
+    _assert_isolated_listing(listing, visible)
     assert post.status_code == 500
     assert post.json()["error_type"] == "audit_integrity_error"
     assert post.json()["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
 
 
 def test_fork_refuses_damaged_tool_history_before_creating_child(stored_tool_history_client) -> None:
-    client, engine, _, session_id, _, _, last_user_id = stored_tool_history_client
+    client, engine, _, session_id, _, _, last_user_id, visible = stored_tool_history_client
     url = f"/api/sessions/{session_id}"
     listing = client.get(f"{url}/messages")
     with engine.connect() as conn:
@@ -754,14 +758,14 @@ def test_fork_refuses_damaged_tool_history_before_creating_child(stored_tool_his
         },
     )
 
-    _assert_damaged_tool_history_refusal(response, listing)
+    _assert_damaged_tool_history_refusal(response, listing, visible)
     with engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(sessions_table)) == count_before
 
 
 @pytest.mark.parametrize("stored_tool_history_client", ["audit-only"], indirect=True)
 def test_fork_excludes_damaged_tool_history_after_the_target(stored_tool_history_client) -> None:
-    client, _, _, session_id, _, first_user_id, _ = stored_tool_history_client
+    client, _, _, session_id, _, first_user_id, _, _ = stored_tool_history_client
     response = client.post(
         f"/api/sessions/{session_id}/fork",
         json={"operation_id": str(uuid4()), "from_message_id": str(first_user_id), "new_message_content": "Try a new design"},
@@ -781,7 +785,7 @@ def test_fork_answers_typed_integrity_error_without_child_for_corrupt_tool_histo
     bytes no longer match their stored hash, gets the application's typed
     audit-integrity answer before any write, and no child session is created.
     """
-    client, engine, _, session_id, _, _, last_user_id = stored_tool_history_client
+    client, engine, _, session_id, _, _, last_user_id, _ = stored_tool_history_client
     with engine.connect() as conn:
         count_before = conn.scalar(select(func.count()).select_from(sessions_table))
 
@@ -815,7 +819,7 @@ def test_compose_accepts_then_fails_for_unreadable_tool_history(stored_tool_hist
     Nothing is written beyond the operation's bound user row (send appends it,
     recompose reuses the existing one), and no provider call is made.
     """
-    client, engine, composer, session_id, state_id, _, last_user_id = stored_tool_history_client
+    client, engine, composer, session_id, state_id, _, last_user_id, visible = stored_tool_history_client
     url = f"/api/sessions/{session_id}"
     listing = client.get(f"{url}/messages")
     provider = AsyncMock(
@@ -842,7 +846,7 @@ def test_compose_accepts_then_fails_for_unreadable_tool_history(stored_tool_hist
     settled = SettledComposerOperation(accepted, terminal)
     assert settled.final.json()["status"] == "failed"
     status, body = settled.error()
-    _assert_isolated_listing(listing)
+    _assert_isolated_listing(listing, visible)
     assert status == 500
     assert body["error_type"] == "audit_integrity_error"
     assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
@@ -1029,7 +1033,7 @@ async def test_only_the_unreadable_tool_result_is_withheld(test_client: TestClie
         assert tool_rows[1]["rejection"] is None
 
 
-def test_listing_keeps_the_neighbouring_audit_receipt() -> None:
+def test_listing_keeps_the_neighbouring_audit_receipt(monkeypatch: pytest.MonkeyPatch) -> None:
     from elspeth.web.sessions.protocol import ChatMessageRecord
 
     result = {"success": True, "validation": _validation().model_dump(), "affected_nodes": [], "version": 2, "data": {"transforms": []}}
@@ -1055,6 +1059,23 @@ def test_listing_keeps_the_neighbouring_audit_receipt() -> None:
     assert listing[0].content == content
     assert listing[1].tool_calls is None
     assert json.loads(listing[1].content) == {"error_type": "tool_result_unavailable"}
+
+    from elspeth.web.sessions.routes import messages
+
+    checked = []
+    admit = messages.require_readable_stored_tool_invocations
+
+    def track(records):
+        checked.extend(row.id for row in records)
+        return admit(records)
+
+    monkeypatch.setattr(messages, "require_readable_stored_tool_invocations", track)
+    for page, expected in (([good], 0), ([broken], 1), ([], 0)):
+        checked.clear()
+        visible, count = _project_listing(rows, page, state_versions_by_id={}, include_raw_content=True, rejections=None)
+        assert count == expected
+        assert checked == [row.id for row in page]
+        assert visible == [row for row in listing if row.id in {str(item.id) for item in page}]
 
 
 @pytest.mark.parametrize("damage", ["bare", "paired", "detached", "missing"])

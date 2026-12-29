@@ -1072,8 +1072,8 @@ files:
   src/elspeth/web/interpretation_state.py:
     Mapping[str, Any]: 16
     PluginOptions: 1
-    boundary: 10
-    dict[str, Any]: 5
+    boundary: 9
+    dict[str, Any]: 3
     mapping[str, JsonValue]: 1
   src/elspeth/web/plugin_policy/profiles.py:
     Mapping[str, object]: 2
@@ -1168,9 +1168,9 @@ totals:
   MutableMapping[str, Any]: 9
   PluginOptions: 18
   UnparsedObject: 10
-  boundary: 69
-  dict[str, Any]: 782
+  boundary: 68
+  dict[str, Any]: 780
   dict[str, object]: 381
   mapping[str, JsonValue]: 196
   mapping[str, wider Any]: 17
-  soft: 2134
+  soft: 2132

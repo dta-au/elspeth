@@ -23,7 +23,6 @@ from elspeth.web.interpretation_state import (
     keep_matching_shield_decisions,
     pipeline_decision_facts,
     prompt_shield_recommendation_warning_groups,
-    prompt_shield_state_for_node,
     reconcile_authoritative_reviews,
     with_prompt_shield_reviews,
 )
@@ -177,16 +176,20 @@ def test_an_image_needs_review_even_beside_a_working_text_shield() -> None:
 @pytest.mark.parametrize("analyzer,expected", [("prebuilt-read", False), ("prebuilt-layout", False), ("custom", True)])
 def test_document_review_depends_on_the_analyzer(analyzer: str, expected: bool) -> None:
     state = _state(_node("read", "azure_content_understanding", {"analyzer_id": analyzer, "source_field": "input_file"}))
-    warnings = prompt_shield_recommendation_warning_groups(state, shield_available=True)
+    warnings = prompt_shield_recommendation_warning_groups(state)
     assert bool(warnings) is expected
-    assert prompt_shield_state_for_node(state.nodes[0], state, shield_available=True) == ("B" if expected else "A")
+    _, snapshot = _trained_view()
+    cards = _cards(with_prompt_shield_reviews(state, snapshot))
+    assert bool(cards) is expected
     if expected:
         [(component, warning)] = warnings
         assert component == "node:read"
         assert warning.startswith("Azure Content Understanding node 'read'")
-        assert "prebuilt-read" in warning and "prebuilt-layout" in warning
-        [(_, without_shield)] = prompt_shield_recommendation_warning_groups(state, shield_available=False)
-        assert "prebuilt" not in without_shield and "you can go on" in without_shield
+        assert "prebuilt" not in warning and "you can go on" in warning
+        [draft] = cards
+        assert "prebuilt-read or prebuilt-layout" in draft
+        [unavailable] = _cards(with_prompt_shield_reviews(state, replace(snapshot, selected=())))
+        assert "prebuilt" not in unavailable and unavailable.endswith("You can go on.")
 
 
 def test_optional_shield_instructions_cover_every_model_without_asking() -> None:

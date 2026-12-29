@@ -26,7 +26,7 @@ from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     model_choice_artifact_hash,
     prompt_review_anchor_hash_from_options,
-    prompt_shield_recommendation_warning_pairs,
+    prompt_shield_recommendation_warning_groups,
 )
 from elspeth.web.plugin_policy.coverage import (
     ControlCoverageFinding,
@@ -762,7 +762,7 @@ def test_a_non_text_branch_leaves_the_join_unprotected(kind: JoinKind, connectio
     graph = build_output_stream_graph(state.nodes, state.sources)
     assert set(graph.consumers_by_stream) == {"rows", "checked", "joined"}
     assert producers_into(join, graph) == (shield, None)
-    assert [component for component, _ in prompt_shield_recommendation_warning_pairs(state)] == ["node:model"]
+    assert [component for component, _ in prompt_shield_recommendation_warning_groups(state)] == ["node:model"]
     assert [finding.component_id for finding in _shield_findings(state)] == ["model"]
 
 

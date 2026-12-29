@@ -105,6 +105,8 @@ def _project_listing(
             continue
         try:
             if row.role == "audit":
+                if row.id not in audit_ids:
+                    continue
                 require_readable_stored_tool_invocations((row,))
                 continue
             parent = row.parent_assistant_id
@@ -122,8 +124,7 @@ def _project_listing(
         except (AuditIntegrityError, ValidationError):
             unavailable += 1
             if row.role == "audit":
-                if row.id in audit_ids:
-                    unreadable_audits.add(row.id)
+                unreadable_audits.add(row.id)
                 continue
             if row.parent_assistant_id is not None and row.tool_call_id is not None:
                 unreadable.setdefault(row.parent_assistant_id, set()).add(row.tool_call_id)

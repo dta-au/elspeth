@@ -9,7 +9,7 @@ from tests.unit.web.plugin_policy.test_coverage import _model, _node, _shield, _
 
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.web.composer.state import NodeSpec
-from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM, prompt_shield_recommendation_warning_pairs
+from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM, prompt_shield_recommendation_warning_groups
 from elspeth.web.plugin_policy.coverage import control_coverage_findings
 from elspeth.web.plugin_policy.validation import _control_coverage_finding
 
@@ -69,7 +69,7 @@ def test_malformed_image_inputs_never_raise_or_count_as_covered(image_inputs: ob
 def test_recommended_shield_warns_that_images_are_not_checked() -> None:
     model = replace(_with_image_inputs([{"field": "page", "format": "png"}]), input="shielded")
 
-    ((component, message),) = prompt_shield_recommendation_warning_pairs(_state(_all_fields_shield(), model))
+    ((component, message),) = prompt_shield_recommendation_warning_groups(_state(_all_fields_shield(), model))
 
     assert (component, message) == (
         "node:judge",
@@ -85,7 +85,7 @@ def test_partial_shield_warning_also_names_unchecked_images() -> None:
         input="shielded",
     )
 
-    ((component, message),) = prompt_shield_recommendation_warning_pairs(_state(shield, model))
+    ((component, message),) = prompt_shield_recommendation_warning_groups(_state(shield, model))
 
     assert (component, message) == (
         "node:judge",
@@ -109,7 +109,7 @@ def test_existing_recommendation_card_does_not_gain_a_second_warning() -> None:
     }
     model = replace(model, options={**model.options, "interpretation_requirements": [requirement]})
 
-    assert prompt_shield_recommendation_warning_pairs(_state(model)) == ()
+    assert prompt_shield_recommendation_warning_groups(_state(model)) == ()
 
 
 def test_refusal_names_the_step_and_one_catalogue_neutral_repair() -> None:

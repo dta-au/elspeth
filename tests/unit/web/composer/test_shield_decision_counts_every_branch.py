@@ -20,8 +20,7 @@ from elspeth.web.interpretation_state import (
     open_unfit_reviews,
     pipeline_decision_artifact_hash,
     pipeline_decision_facts,
-    prompt_shield_recommendation_warning_pairs,
-    prompt_shield_state_for_node,
+    prompt_shield_recommendation_warning_groups,
     reconcile_authoritative_reviews,
 )
 from elspeth.web.plugin_policy.coverage import build_output_stream_graph, control_coverage_findings
@@ -112,7 +111,8 @@ def _model_of(state: CompositionState) -> NodeSpec:
 
 
 def _shield_state(state: CompositionState) -> str:
-    return prompt_shield_state_for_node(_model_of(state), state, shield_available=True)
+    graph = build_output_stream_graph(state.nodes, state.sources)
+    return "A" if _llm_has_authorized_shield_upstream(_model_of(state), graph) else "B"
 
 
 def _check_all_fields(state: CompositionState) -> CompositionState:
@@ -130,7 +130,7 @@ def _check_after_join(state: CompositionState) -> CompositionState:
 
 
 def _warnings(state: CompositionState) -> tuple[tuple[str, str], ...]:
-    return prompt_shield_recommendation_warning_pairs(state, shield_available=True)
+    return prompt_shield_recommendation_warning_groups(state)
 
 
 def _statuses(state: CompositionState) -> list[str]:
@@ -171,7 +171,7 @@ def test_shield_warning_and_card_follow_the_prompt_inputs(
         assert (_shield_state(state), _warnings(state), _statuses(after)) == ("A", (), [])
     else:
         assert (_shield_state(state), _statuses(after)) == ("B", ["pending"])
-        assert prompt_shield_state_for_node(_model_of(state), state, shield_available=False) == "C"
+        assert _warnings(state) == prompt_shield_recommendation_warning_groups(state, has_card=None)
         [(component, message)] = _warnings(state)
         assert component == "node:model" and reason in message
         facts = pipeline_decision_facts(_model_of(after), after, user_term=PROMPT_SHIELD_USER_TERM)
@@ -239,7 +239,7 @@ def test_one_shielded_branch_does_not_shield_the_other(kind: JoinKind, first: st
     state = state.with_node(replace(state.nodes[-2], input=input_name))
     assert not state.validate().errors
     assert _shield_state(state) == "B"
-    assert prompt_shield_state_for_node(_model_of(state), state, shield_available=False) == "C"
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD)
     [(component, message)] = _warnings(state)
     assert component == "node:model"
     assert "produced by web_scrape without" in message

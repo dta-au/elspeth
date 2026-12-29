@@ -26,8 +26,7 @@ from elspeth.web.interpretation_state import (
     PROMPT_SHIELD_WARNING_DRAFT,
     _llm_has_authorized_shield_upstream,
     _output_stream_graph,
-    prompt_shield_recommendation_warning_pairs,
-    prompt_shield_state_for_node,
+    prompt_shield_recommendation_warning_groups,
     reconcile_authoritative_reviews,
 )
 from elspeth.web.plugin_policy.coverage import node_has_capability, source_has_capability
@@ -232,7 +231,7 @@ def test_prompt_shield_advisory_traces_remote_content_for_alternate_llm_name(
     scrape = _upstream_transform(node_id="fetch", plugin="web_scrape", input_stream="node_in", on_success="remote_rows")
     node = replace(_llm_node(options={"prompt_template": "Summarise {{ row.content }}"}), input="remote_rows")
 
-    warnings = prompt_shield_recommendation_warning_pairs(_state(node, upstream_nodes=(scrape,)))
+    warnings = prompt_shield_recommendation_warning_groups(_state(node, upstream_nodes=(scrape,)))
 
     assert len(warnings) == 1
     assert warnings[0][0] == f"node:{node.id}"
@@ -254,7 +253,7 @@ def test_prompt_shield_advisory_credits_shield_for_alternate_llm_name(
     state = _state(node, upstream_nodes=(shield,))
 
     assert _llm_has_authorized_shield_upstream(node, _output_stream_graph(state.nodes, state.sources))
-    assert prompt_shield_recommendation_warning_pairs(state) == ()
+    assert prompt_shield_recommendation_warning_groups(state) == ()
 
 
 def test_prompt_shield_state_is_fail_safe_for_unshielded_alternate_llm_name(
@@ -262,7 +261,9 @@ def test_prompt_shield_state_is_fail_safe_for_unshielded_alternate_llm_name(
 ) -> None:
     node = _llm_node(options={"prompt_template": "Summarise {{ row.content }}"})
 
-    assert prompt_shield_state_for_node(node, state_of(node), shield_available=False) == "C"
+    [(component, warning)] = prompt_shield_recommendation_warning_groups(state_of(node))
+    assert component == f"node:{node.id}"
+    assert "no authorized prompt-injection shield" in warning
 
 
 def test_reconciliation_retires_moot_shield_review_for_alternate_llm_name(

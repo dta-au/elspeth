@@ -690,12 +690,6 @@ owed:
     closes_with: 'The tool contracts: each tool gets its own argument and result model.'
     sites:
       - {file: src/elspeth/web/composer/tools/_common.py, context: 'ToolResultAugmentations', position: 'annassign:runtime_preflight', form: 'erasure:JsonValue', boundary: false, count: 1}
-  - data: Validation entries of the composition state. ValidationEntryDict decides the keys.
-    closes_with: The typing of the reads of the draft.
-    sites:
-      - {file: src/elspeth/web/interpretation_state.py, context: 'refine_prompt_shield_warnings_for_availability', position: 'annassign:result', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/interpretation_state.py, context: 'refine_prompt_shield_warnings_for_availability', position: 'param:warnings', form: 'Mapping[str, Any]', boundary: true, count: 1}
-      - {file: src/elspeth/web/interpretation_state.py, context: 'refine_prompt_shield_warnings_for_availability', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
   - data: What a plugin class of ELSPETH declares for the Composer.
     closes_with: The typing of the reads of the draft.
     sites:
@@ -836,7 +830,6 @@ owed:
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionForkCreationTransaction.read_parent_message', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionForkCreationTransaction.read_parent_proposal', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionForkCreationTransaction.read_parent_proposal_creation_events', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionForkCreationTransaction.read_parent_proposal_rebase_events', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionForkCreationTransaction.read_parent_session', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionForkCreationTransaction.read_parent_state', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionForkCreationTransaction.require_parent_fork_receipt', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}

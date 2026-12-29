@@ -66,6 +66,7 @@ from elspeth.web.sessions.protocol import (
     CompositionStateNotFoundError,
     CompositionStateRecord,
     CompositionValidationError,
+    DamagedRunRow,
     IllegalRunTransitionError,
     MessageIngressFresh,
     RunAlreadyActiveError,
@@ -1086,9 +1087,7 @@ class TestUpdateRunStatusExpanded:
         assert fetched.rows_failed == 3
 
 
-class TestAdr019LegacyCounterReadCompatibility:
-    """Pre-ADR-019 sessions.db rows used disjoint routed/quarantine counters."""
-
+class TestStoredRunCounters:
     @staticmethod
     def _accounting_from_run(run: RunRecord) -> RunAccounting:
         return RunAccounting(
@@ -1122,60 +1121,31 @@ class TestAdr019LegacyCounterReadCompatibility:
             status=run.status,
             started_at=run.started_at,
             finished_at=run.finished_at,
-            accounting=TestAdr019LegacyCounterReadCompatibility._accounting_from_run(run),
+            accounting=TestStoredRunCounters._accounting_from_run(run),
             error=run.error,
             landscape_run_id=run.landscape_run_id,
         )
 
     @pytest.mark.asyncio
-    async def test_get_run_normalizes_legacy_gate_routed_success_counter(self, service) -> None:
+    @pytest.mark.parametrize("field", ["rows_routed_success", "rows_routed_failure", "rows_quarantined"])
+    async def test_refuses_counts_outside_their_totals_and_lists_the_neighbour(self, service, engine, field) -> None:
         session = await service.create_session("alice", "Pipeline", "local")
         state = await service.save_composition_state(session.id, CompositionStateData(is_valid=True), provenance="session_seed")
         run = await service.create_run(session.id, state.id)
         await service.update_run_status(run.id, "running")
         await service.update_run_status(
-            run.id,
-            "completed",
-            landscape_run_id="lscp-legacy-gate",
-            rows_processed=4,
-            rows_succeeded=0,
-            rows_failed=0,
-            rows_routed_success=4,
-            rows_routed_failure=0,
-            rows_quarantined=0,
+            run.id, "completed_with_failures", landscape_run_id="lscp-counts", rows_processed=4, rows_succeeded=1, rows_failed=1
         )
+        neighbour = await service.create_run(session.id, state.id)
+        with engine.begin() as conn:
+            conn.execute(runs_table.update().where(runs_table.c.id == str(run.id)).values({field: 2}))
 
-        fetched = await service.get_run(run.id)
-
-        assert fetched.rows_succeeded == 4
-        assert fetched.rows_routed_success == 4
-        response = self._status_response_from_run(fetched)
-        assert response.status == "completed"
-
-    @pytest.mark.asyncio
-    async def test_get_run_normalizes_legacy_quarantine_failure_counter(self, service) -> None:
-        session = await service.create_session("alice", "Pipeline", "local")
-        state = await service.save_composition_state(session.id, CompositionStateData(is_valid=True), provenance="session_seed")
-        run = await service.create_run(session.id, state.id)
-        await service.update_run_status(run.id, "running")
-        await service.update_run_status(
-            run.id,
-            "completed_with_failures",
-            landscape_run_id="lscp-legacy-quarantine",
-            rows_processed=3,
-            rows_succeeded=1,
-            rows_failed=0,
-            rows_routed_success=0,
-            rows_routed_failure=0,
-            rows_quarantined=2,
-        )
-
-        fetched = await service.get_run(run.id)
-
-        assert fetched.rows_failed == 2
-        assert fetched.rows_quarantined == 2
-        response = self._status_response_from_run(fetched)
-        assert response.status == "completed_with_failures"
+        for read in (service.get_run, service.find_run):
+            with pytest.raises(AuditIntegrityError, match=f"{field} must be a subset"):
+                await read(run.id)
+        listed = {row.id: row for row in await service.list_runs_for_session(session.id)}
+        assert isinstance(listed[run.id], DamagedRunRow)
+        assert listed[neighbour.id] == neighbour
 
     @pytest.mark.asyncio
     async def test_get_run_leaves_current_subset_counters_unchanged(self, service) -> None:
@@ -1199,6 +1169,7 @@ class TestAdr019LegacyCounterReadCompatibility:
 
         assert fetched.rows_succeeded == 4
         assert fetched.rows_routed_success == 2
+        assert self._status_response_from_run(fetched).status == "completed"
 
     @pytest.mark.asyncio
     async def test_update_not_found_raises(self, service) -> None:

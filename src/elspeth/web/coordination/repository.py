@@ -5298,33 +5298,6 @@ class _ForkCreationTransaction:
             .all()
         )
 
-    def read_parent_proposal_rebase_events(
-        self,
-        proposal_id: UUID,
-    ) -> tuple[Any, ...]:
-        """Read the appended ``proposal.rebased`` hops for one parent proposal.
-
-        The fork transaction's reader set is closed, so without this accessor
-        ``sessions/service.py::_effective_pipeline_proposal_base`` could not
-        run on the fork path and the anchor was held at the immutable creation
-        base — which refuses a parent whose pending proposal has been rebased,
-        the ordinary outcome of a local replan.
-        Scoped and shaped exactly like its ``proposal.created`` sibling.
-        """
-        self._require_active()
-        proposal_id_str = self._require_uuid(proposal_id, field_name="proposal_id")
-        return tuple(
-            _resolve_mutation_connection(self.__connection_token)
-            .execute(
-                select(proposal_events_table).where(
-                    proposal_events_table.c.session_id == self.__parent_session_id,
-                    proposal_events_table.c.proposal_id == proposal_id_str,
-                    proposal_events_table.c.event_type == "proposal.rebased",
-                )
-            )
-            .all()
-        )
-
     def count_parent_proposal_terminal_events(self, proposal_id: UUID) -> int:
         self._require_active()
         proposal_id_str = self._require_uuid(proposal_id, field_name="proposal_id")
