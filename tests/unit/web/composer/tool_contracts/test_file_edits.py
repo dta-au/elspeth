@@ -1133,7 +1133,8 @@ def test_rebind_table(blob_env: Any, setting: str, derived: bool, second: bytes,
         elif expected == "Send data_key":
             assert error.message == (
                 "The file is one JSON object. Nothing was changed. "
-                "Retry with all source options, including schema, and set format to 'json'. Send data_key for the list of rows."
+                "Retry with all source options except blob_ref, including schema, and set format to 'json'. "
+                "Send data_key for the list of rows."
                 " If it holds none, this source cannot read it as rows."
             )
             options = edits.OBSERVED | {"format": "json", "data_key": next(iter(json.loads(second)))}
@@ -1157,7 +1158,7 @@ def test_rebind_unreadable_encoding(blob_env: Any, codec: str, advice: str) -> N
     assert not result.success and result.updated_state is bound.updated_state
     assert result.validation.errors[0].message == (
         "The kept encoding cannot read the new file. Nothing was changed. "
-        f"Retry with all source options, including schema, and set encoding to {advice}."
+        f"Retry with all source options except blob_ref, including schema, and set encoding to {advice}."
         " If the encoding is right and the file is damaged, send the same encoding."
     )
     retry = facts._bind(blob_env, ONE, TABLE, bound.updated_state, options=edits.OBSERVED | {"encoding": codec})

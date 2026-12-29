@@ -714,7 +714,7 @@ Wire a blob as the pipeline source. For mixed documents with `set_source_from_bl
 | `source_name` | string | No | Name of the source to bind; default `"source"` |
 | `options` | object | No | Plugin options. When rebinding an existing source of the same plugin, omission keeps its configured options and the result names them once applied. Supplied options replace them all. Stored `delimiter` and `format` values stay, including ones inferred when first bound. When a CSV, JSON or text file changes, the kept options are checked against its first 8 KiB: settings that do not fit refuse the call with `source_options_file_mismatch`, which names them and changes nothing. When that part of the file does not show whether they fit, the options stay and a note says they were not checked. When the change needs approval, the proposal's summary carries the note. For headerless files (`columns`), check the layout yourself. The result also says when a column promise given for the earlier file was dropped. The file binding and its reviews follow the new file. `set_source_from_blobs` keeps and replaces options in the same way; it reads no file content, so it checks none. |
 
-For a layout or encoding refusal, retry with all source options, including `schema`, and the named correction.
+For a layout or encoding refusal, retry with all source options except `blob_ref`, including `schema`, and the named correction. If the file has one column, send the original delimiter to keep it that way.
 
 A sample ending inside a character does not prove an encoding mismatch.
 

@@ -19,13 +19,15 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.plugins.sources.csv_source import CSVSourceConfig
+from elspeth.plugins.sources.csv_source import CSVSource, CSVSourceConfig
 from elspeth.web.composer.source_rebind_fit import FileSample, RebindFit, csv_rebind_fit
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate, sources
+from elspeth.web.composer.tools._common import _source_options_for_prevalidation
 from elspeth.web.composer.tools.blobs import _locked_read_ready_blob
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.tools.sessions import SetPipelineCandidate
+from tests.fixtures.factories import make_source_context
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
 from tests.unit.web.composer.test_set_pipeline_candidate import _linear_args, _trained_context
 from tests.unit.web.composer.test_source_rebind_keeps_description import _empty_state, _execute, _upload_csv
@@ -112,13 +114,15 @@ def test_a_kept_setting_that_does_not_fit_the_new_file_is_refused(
     assert refused.success is False
     assert refused.updated_state is state
     (error,) = [error for error in refused.validation.errors if error.error_code == _CODE]
-    assert "Nothing was changed" in error.message
     separator = "\t" if filename.endswith(".tsv") else ","
     if misfits == ("delimiter",):
         assert error.message == (
-            f"Nothing was changed. To split the columns, send all options with schema and set delimiter to {separator!r}."
+            "The kept delimiter does not split the file. "
+            f"To split the columns, send all options except blob_ref and set delimiter to {separator!r}. "
+            "To keep one column, send all options except blob_ref with the original delimiter."
         )
     else:
+        assert "Nothing was changed" in error.message
         assert f"kept settings ({', '.join(misfits)})" in error.message
         assert "send options for it" in error.message
         if "delimiter" in misfits:
@@ -246,21 +250,65 @@ def test_options_that_only_seem_to_fit_are_reported_as_not_checked(
     assert ("not checked against the new file" not in " ".join(_hints(kept))) is checked
 
 
+def _read_options(env: dict[str, Any], state: CompositionState, component: str | None) -> dict[str, Any]:
+    read = _execute("get_pipeline_state", {} if component is None else {"component": component}, state, env)
+    assert read.success
+    data = read.to_dict()["data"]
+    source = data["source"] if component == "set_pipeline_arguments" else data["sources"]["source"]
+    options = source["options"]
+    assert ("blob_ref" in options) is (component != "set_pipeline_arguments")
+    return options
+
+
+@pytest.mark.parametrize("component", [None, "source", "set_pipeline_arguments"])
 @pytest.mark.parametrize(("plugin", "content"), [("csv", "a,b\ncafé,2\n"), ("json", '[{"a":"café"}]'), ("text", "café")])
-def test_kept_encoding_retry(blob_env: dict[str, Any], plugin: str, content: str) -> None:
+def test_kept_encoding_retry(blob_env: dict[str, Any], plugin: str, content: str, component: str | None) -> None:
     options = {**_OBSERVED, **({"column": "line"} if plugin == "text" else {})}
     state = _bound(blob_env, "a.csv", content.replace("é", "e"), {**options, "encoding": "ascii"}, plugin=plugin)
+    stored = _read_options(blob_env, state, component)
     new = _upload_csv(blob_env, "b.csv", content)
     result = _call(blob_env, state, new, plugin=plugin)
     assert not result.success and result.updated_state is state
     assert result.validation.errors[0].error_code == _CODE
+    message = result.validation.errors[0].message
+    if "except blob_ref" in message:
+        stored.pop("blob_ref", None)
+    retry = _call(blob_env, state, new, {**stored, "encoding": "utf-8"}, plugin=plugin)
+    assert retry.success, [error.message for error in retry.validation.errors]
+    saved = retry.updated_state.sources["source"].options
+    assert saved["encoding"] == "utf-8" and saved["blob_ref"] == new
+    assert options.items() <= deep_thaw(saved).items()
     assert result.validation.errors[0].message == (
         "The kept encoding cannot read the new file. Nothing was changed. "
-        "Retry with all source options, including schema, and set encoding to 'utf-8'. "
+        "Retry with all source options except blob_ref, including schema, and set encoding to 'utf-8'. "
         "If the encoding is right and the file is damaged, send the same encoding."
     )
-    retry = _call(blob_env, state, new, {**options, "encoding": "utf-8"}, plugin=plugin)
-    assert retry.success and retry.updated_state.sources["source"].options["encoding"] == "utf-8"
+
+
+@pytest.mark.parametrize("component", [None, "source", "set_pipeline_arguments"])
+@pytest.mark.parametrize("split", [True, False], ids=["split", "keep"])
+def test_delimiter_retry_reads_the_chosen_columns(blob_env: dict[str, Any], component: str | None, split: bool) -> None:
+    state = _bound(blob_env, "a.csv", "place\nPerth\n", {**_OBSERVED, "delimiter": ";"})
+    stored = _read_options(blob_env, state, component)
+    new = _upload_csv(blob_env, "b.csv", "city,region\nBrisbane,QLD\n")
+    refused = _call(blob_env, state, new)
+    assert not refused.success and refused.updated_state is state
+    (error,) = [entry for entry in refused.validation.errors if entry.error_code == _CODE]
+    assert error.message == (
+        "The kept delimiter does not split the file. To split the columns, send all options except blob_ref and set delimiter to ','. "
+        "To keep one column, send all options except blob_ref with the original delimiter."
+    )
+    stored.pop("blob_ref", None)
+    if split:
+        stored["delimiter"] = ","
+    retry = _call(blob_env, state, new, stored)
+    assert retry.success, [entry.message for entry in retry.validation.errors]
+    source = retry.updated_state.sources["source"]
+    assert source.options["blob_ref"] == new and source.options["delimiter"] == stored["delimiter"]
+    config = deep_thaw(_source_options_for_prevalidation(source.options))
+    reader = CSVSource({**config, "on_validation_failure": source.on_validation_failure})
+    expected = ["Brisbane", "QLD"] if split else ["Brisbane,QLD"]
+    assert [list(row.row.values()) for row in reader.load(make_source_context())] == [expected]
 
 
 def test_delimiter_and_encoding_are_both_named_and_repaired_together(blob_env: dict[str, Any]) -> None:

@@ -1046,7 +1046,7 @@ def _data_key_advice(plugin: str, options: PluginOptions, *, mime_type: str) -> 
     return " The file is stored as JSON Lines. If it is one JSON document, send format 'json'; otherwise leave data_key out."
 
 
-_RETRY_OPTIONS: Final = "Nothing was changed. Retry with all source options, including schema,"
+_RETRY_OPTIONS: Final = "Nothing was changed. Retry with all source options except blob_ref, including schema,"
 _JSON_MISFIT_TEXTS: Final[Mapping[JsonFormatMisfit, tuple[str, str, str]]] = MappingProxyType(
     {
         "not_one_document": (
@@ -1459,7 +1459,9 @@ def _check_kept_options(
         if "delimiter" in fit.misfits:
             delimiter = delimiter_for_filename(sample.filename) or ","
             if fit.misfits == ("delimiter",):
-                message = f"Nothing was changed. To split the columns, send all options with schema and set delimiter to {delimiter!r}."
+                message = "The kept delimiter does not split the file. "
+                message += f"To split the columns, send all options except blob_ref and set delimiter to {delimiter!r}. "
+                message += "To keep one column, send all options except blob_ref with the original delimiter."
                 return refuse(message, "source_options_file_mismatch")
             advice = f" To split the columns, send options with delimiter {delimiter!r}."
         return refuse(

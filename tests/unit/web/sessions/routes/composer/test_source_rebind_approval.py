@@ -99,7 +99,7 @@ async def test_missing_byte_order_mark_refuses_and_retries(
     (error,) = [entry for entry in answer["validation"]["errors"] if entry["error_code"] == "source_options_file_mismatch"]
     assert error["message"] == (
         "The kept encoding cannot read the new file. Nothing was changed. "
-        "Retry with all source options, including schema, and set encoding to 'utf-8'. "
+        "Retry with all source options except blob_ref, including schema, and set encoding to 'utf-8'. "
         "If the encoding is right and the file is damaged, send the same encoding."
     )
     assert (await _rebind_turn(harness, second, {**options, "encoding": "utf-8"}, plugin=plugin))["success"]
