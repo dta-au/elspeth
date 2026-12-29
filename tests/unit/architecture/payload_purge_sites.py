@@ -15,6 +15,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_ensure_output_directories", "filesystem", "sink_parent.mkdir(parents=True, exist_ok=True)"),
         ("_admit_cli_nonlive_run", "argument", "check_source[1] = config.payload_store"),
         ("_load_raw_yaml", "filesystem", "open(config_path)"),
+        ("_load_settings_with_secrets", "argument", "str[0] = payload_store.base_path"),
         ("explain", "import", "elspeth.core.payload_ledger.inspection.DiagnosticPayloadStore"),
         ("explain", "alias", "store_settings = explain_settings.payload_store"),
         ("explain", "construct", "DiagnosticPayloadStore(db, binding.root, run_id=resolved_run_id, policy=payload_policy(store_settings))"),
@@ -1094,7 +1095,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     "web/managed_launch.py": (("admit_managed_web", "route", "settings.get_payload_store_path()"),),
     "enroll.py": (
         ("", "import", "elspeth.core.payload_ledger.provisioning.provision_payload_root"),
-        ("enroll", "alias", "store = config.payload_store"),
+        ("enroll", "filesystem", "settings.open(encoding='utf-8')"),
         ("enroll", "filesystem", "database.parent.mkdir(mode=448, parents=True, exist_ok=True)"),
         ("enroll", "route", "provision_payload_root(db, root)"),
     ),
@@ -1554,7 +1555,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         (
             "RunLifecycleCoordinator.run",
             "store value",
-            "initialize_database_phase(config, payload_store, secret_resolutions, run_id=run_id, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, answered_beats=answered_beats, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=run_prompt_inputs, run_start_permit=run_start_permit, payload_admission=payload_admission, payload_context=payload_context, payload_dependencies=dependencies, pre_effect_guard=pre_effect_guard if run_start_permit is not None else None)",
+            "initialize_database_phase(config, payload_store, secret_occurrence_id, run_id=run_id, initiated_by_user_id=initiated_by_user_id, auth_provider_type=auth_provider_type, openrouter_catalog_sha256=openrouter_catalog_sha256, openrouter_catalog_source=openrouter_catalog_source, answered_beats=answered_beats, web_plugin_policy_evidence=web_plugin_policy_evidence, run_prompt_inputs=run_prompt_inputs, run_start_permit=run_start_permit, payload_admission=payload_admission, payload_context=payload_context, payload_dependencies=dependencies, pre_effect_guard=pre_effect_guard if run_start_permit is not None else None)",
         ),
         ("RunLifecycleCoordinator.run", "bind", "payload_store = factory.payload_store"),
         (
@@ -2917,7 +2918,19 @@ OTHER_TEXT: dict[str, tuple[str, ...]] = {
         "destination",
     ),
     "checkpoints": ("checkpoint_id", "run_id", "upstream_topology_hash", "barrier_scalars_json"),
-    "secret_resolutions": ("resolution_id", "run_id", "env_var_name", "source", "vault_url", "secret_name", "fingerprint"),
+    "secret_resolutions": (
+        "resolution_id",
+        "occurrence_id",
+        "occurrence_kind",
+        "run_id",
+        "env_var_name",
+        "source",
+        "vault_url",
+        "secret_name",
+        "outcome",
+        "failure_class",
+        "fingerprint",
+    ),
     "auth_events": (
         "event_id",
         "event_type",

@@ -28,6 +28,7 @@ from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.dag.models import EdgeContractError, GraphValidationError, GraphValidationWarning
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError, get_shared_plugin_manager
+from elspeth.web import landscape_access as landscape_access_module
 from elspeth.web.composer import yaml_generator as yaml_generator_module
 from elspeth.web.composer.state import (
     CompositionNormalizationMismatchError,
@@ -68,6 +69,13 @@ from elspeth.web.plugin_policy.models import (
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
 from elspeth.web.secrets.wiring_policy import SecretWiringComponentType, SecretWiringPolicy, SecretWiringRule
+from tests.helpers.secret_audit import recorded_web_secret_accesses
+
+
+@pytest.fixture(autouse=True)
+def _record_validation_secret_accesses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep unit validation on a real lifecycle repository without filesystem setup."""
+    monkeypatch.setattr(landscape_access_module, "web_secret_access_recorder", recorded_web_secret_accesses)
 
 
 def _wiring_rules(*rules: tuple[str, str, str, str]) -> SecretWiringPolicy:

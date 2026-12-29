@@ -13,15 +13,19 @@ from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.checkpoint.manager import CheckpointCorruptionError
+from elspeth.core.ids import generate_id
 from elspeth.core.landscape.database import LandscapeDB, sqlite_storage_is_away
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.secret_use_repository import SecretUseRepository
 from elspeth.core.payload_ledger.arbitration import transient_reason
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.schema_probe import postgres_engine_kwargs
 from elspeth.web.sessions.protocol import DamagedRunRecordError
 
 if TYPE_CHECKING:
+    from elspeth.contracts.audit import SecretResolutionOccurrenceKind
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
     from elspeth.web.config import WebSettings
 
 
@@ -52,6 +56,24 @@ def open_landscape_db(
         create_tables=create_tables,
         **postgres_engine_kwargs(url),
     )
+
+
+@contextmanager
+def web_secret_access_recorder(
+    settings: WebSettings,
+    occurrence_kind: SecretResolutionOccurrenceKind,
+    *,
+    run_id: str | None = None,
+) -> Iterator[SecretAccessRecorder]:
+    """Open one occurrence-scoped recorder against the deployment Landscape."""
+    from elspeth.contracts.audit import SecretAuditActivity
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
+
+    with open_landscape_db(settings) as db:
+        yield SecretAccessRecorder(
+            SecretUseRepository(db),
+            SecretAuditActivity(occurrence_id=generate_id(), occurrence_kind=occurrence_kind, run_id=run_id),
+        )
 
 
 @contextmanager

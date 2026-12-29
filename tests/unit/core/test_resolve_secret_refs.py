@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from copy import deepcopy
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any, cast
 
 import pytest
 from pydantic import BaseModel, ConfigDict, Field
@@ -32,7 +33,53 @@ from elspeth.core.secrets import (
     resolve_secret_refs,
 )
 
+if TYPE_CHECKING:
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
+
 _VALID_FINGERPRINT = "a" * 64
+
+
+class _SecretAttemptDouble:
+    def __init__(self, recorder: _SecretRecorderDouble) -> None:
+        self._recorder = recorder
+        self._settled = False
+
+    def success(self, **_kwargs: object) -> None:
+        self._settle()
+
+    def failure(self, *_args: object, **_kwargs: object) -> None:
+        self._settle()
+
+    def _settle(self) -> None:
+        assert not self._settled
+        self._settled = True
+        self._recorder.settled += 1
+
+
+class _SecretRecorderDouble:
+    def __init__(self) -> None:
+        self.begun = 0
+        self.settled = 0
+
+    def begin(self, _declaration: object) -> _SecretAttemptDouble:
+        self.begun += 1
+        return _SecretAttemptDouble(self)
+
+
+@pytest.fixture(autouse=True)
+def _record_resolver_accesses(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    """Keep the resolver unit tests on the mandatory audited call contract."""
+    recorder = _SecretRecorderDouble()
+    implementation = resolve_secret_refs
+
+    def audited(
+        config: dict[str, Any], resolver: Any, user_id: str, *, sites: AdmittedSecretSites
+    ) -> tuple[dict[str, Any], list[ResolvedSecret]]:
+        return implementation(config, resolver, user_id, sites=sites, recorder=cast("SecretAccessRecorder", recorder))
+
+    monkeypatch.setitem(globals(), "resolve_secret_refs", audited)
+    yield
+    assert recorder.settled == recorder.begun
 
 
 def test_aws_access_key_id_is_a_credential_field() -> None:

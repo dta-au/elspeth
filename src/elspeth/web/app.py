@@ -160,7 +160,7 @@ from elspeth.web.key_derivation import (
     derive_session_token_key,
     derive_user_secret_master_key,
 )
-from elspeth.web.landscape_access import open_landscape_db
+from elspeth.web.landscape_access import open_landscape_db, web_secret_access_recorder
 from elspeth.web.middleware.instance_identity import InstanceIdentityMiddleware
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter, SharedRateLimiter
 from elspeth.web.middleware.request_id import RequestIdMiddleware
@@ -2456,7 +2456,11 @@ def _create_app(
         server_secret_store,
         user_secrets_enabled=settings.user_secrets_enabled,
     )
-    app.state.scoped_secret_resolver = ScopedSecretResolver(app.state.secret_service, settings.auth_provider)
+    app.state.scoped_secret_resolver = ScopedSecretResolver(
+        app.state.secret_service,
+        settings.auth_provider,
+        secret_recorder_factory=lambda: web_secret_access_recorder(settings, "web_validate"),
+    )
     from elspeth.web.plugin_policy.availability import RequestPluginSnapshotFactory
 
     app.state.plugin_snapshot_factory = RequestPluginSnapshotFactory(
@@ -2468,6 +2472,7 @@ def _create_app(
         server_store=server_secret_store,
         user_store=user_secret_store,
         generation_key=derive_binding_generation_key(settings.secret_key),
+        secret_recorder_factory=lambda: web_secret_access_recorder(settings, "web_validate"),
     )
 
     # Interpretation-resolution state writes persist the full runtime-preflight

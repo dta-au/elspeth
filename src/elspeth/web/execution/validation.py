@@ -25,7 +25,7 @@ only to be rejected pre-token at /execute.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
@@ -698,17 +698,26 @@ def _validate_pipeline_impl(
             plugin_snapshot=plugin_snapshot,
         ),
     )
-    loaded = _apply_phase(
-        ledger,
-        load_runtime_settings(
-            provider_validated,
-            operator_settings=settings if isinstance(settings, WebSettings) else None,
-            secret_service=secret_service,
-            user_id=user_id,
-            load_settings_dict=dependencies.load_settings_dict,
-            reframe_missing_parts=_reframe_settings_missing_parts,
-        ),
-    )
+    secret_recording_scope: AbstractContextManager[SecretAccessRecorder | None]
+    if secret_service is not None and isinstance(settings, WebSettings):
+        from elspeth.web.landscape_access import web_secret_access_recorder
+
+        secret_recording_scope = web_secret_access_recorder(settings, "web_validate")
+    else:
+        secret_recording_scope = nullcontext(None)
+    with secret_recording_scope as secret_recorder:
+        loaded = _apply_phase(
+            ledger,
+            load_runtime_settings(
+                provider_validated,
+                operator_settings=settings if isinstance(settings, WebSettings) else None,
+                secret_service=secret_service,
+                user_id=user_id,
+                load_settings_dict=dependencies.load_settings_dict,
+                reframe_missing_parts=_reframe_settings_missing_parts,
+                secret_recorder=secret_recorder,
+            ),
+        )
     instantiated = _apply_phase(
         ledger,
         validate_runtime_plugins(
@@ -830,6 +839,7 @@ def validate_pipeline_for_trained_operator(
 
 
 if TYPE_CHECKING:
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
     from elspeth.web.catalog.protocol import CatalogService
 
 

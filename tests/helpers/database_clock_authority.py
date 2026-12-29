@@ -336,7 +336,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.finalize_run"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.record_preflight_results"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.record_run_source"),
-        ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.record_secret_resolutions"),
+        ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.link_secret_occurrence"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.record_source_field_resolution"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.set_export_failed_unless_completed"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.set_export_pending_unless_completed"),

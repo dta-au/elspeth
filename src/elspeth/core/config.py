@@ -2539,14 +2539,18 @@ class ElspethSettings(BaseModel):
 _ENV_VAR_PATTERN = ENV_VAR_REFERENCE_PATTERN
 
 
-def _expand_env_string(value: str) -> str:
+def _expand_env_string(value: str, *, secret_reader: Callable[[str], str | None] | None = None) -> str:
     """Expand ${VAR} patterns in a string."""
     import os
 
     def replacer(match: re.Match[str]) -> str:
         var_name = match.group(1)
         default = match.group(2)  # None if no default specified
-        if var_name in os.environ:
+        if secret_reader is not None:
+            secret_value = secret_reader(var_name)
+            if secret_value is not None:
+                return secret_value
+        elif var_name in os.environ:
             return os.environ[var_name]
         if default is not None:
             return default
@@ -2575,23 +2579,50 @@ def _expand_env_string(value: str) -> str:
     test_ref="tests/unit/core/test_config.py::TestExpandEnvValueBoundary::test_missing_env_var_without_default_raises",
     test_fingerprint="bca4e57aab8ee1e94e9cfb9b5e03625eae52368d2598c06ae9cbd93fcbd2a3a5",
 )
-def _expand_env_value(value: Any) -> Any:
+def _expand_env_value(
+    value: Any,
+    *,
+    path: tuple[str | int, ...] = (),
+    secret_paths: frozenset[tuple[str | int, ...]] = frozenset(),
+    secret_reader: Callable[[str], str | None] | None = None,
+) -> Any:
     """Expand env vars in a single raw-config value (recursive)."""
     if type(value) is LoweredLLMProfileAlias:
         # Preserve only the exact nominal proof produced by the trusted
         # profile-lowering pass immediately before environment expansion.
         return value
     if isinstance(value, str):
-        return _expand_env_string(value)
+        return _expand_env_string(value, secret_reader=secret_reader if path in secret_paths else None)
     elif isinstance(value, dict):
-        return {k: _expand_env_value(v) for k, v in value.items()}
+        return {
+            k: _expand_env_value(
+                v,
+                path=(*path, str(k)),
+                secret_paths=secret_paths,
+                secret_reader=secret_reader,
+            )
+            for k, v in value.items()
+        }
     elif isinstance(value, list):
-        return [_expand_env_value(item) for item in value]
+        return [
+            _expand_env_value(
+                item,
+                path=(*path, index),
+                secret_paths=secret_paths,
+                secret_reader=secret_reader,
+            )
+            for index, item in enumerate(value)
+        ]
     else:
         return value
 
 
-def _expand_env_vars(config: dict[str, Any]) -> dict[str, Any]:
+def _expand_env_vars(
+    config: dict[str, Any],
+    *,
+    secret_paths: frozenset[tuple[str | int, ...]] = frozenset(),
+    secret_reader: Callable[[str], str | None] | None = None,
+) -> dict[str, Any]:
     """Recursively expand ${VAR} and ${VAR:-default} patterns in config values.
 
     Args:
@@ -2600,7 +2631,15 @@ def _expand_env_vars(config: dict[str, Any]) -> dict[str, Any]:
     Returns:
         New dict with environment variables expanded
     """
-    return {k: _expand_env_value(v) for k, v in config.items()}
+    return {
+        k: _expand_env_value(
+            v,
+            path=(str(k),),
+            secret_paths=secret_paths,
+            secret_reader=secret_reader,
+        )
+        for k, v in config.items()
+    }
 
 
 def _lower_llm_profile_node_options(

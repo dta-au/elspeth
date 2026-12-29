@@ -4,9 +4,13 @@ from __future__ import annotations
 
 import threading
 import time
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from typing import TYPE_CHECKING
 
 import structlog
 
+from elspeth.contracts.audit import SecretDeclaration
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.secrets import (
     CreateSecretResult,
@@ -20,6 +24,9 @@ from elspeth.contracts.secrets import (
 from elspeth.core.security.secret_loader import SecretNotFoundError
 from elspeth.web.secrets.server_store import ServerSecretStore
 from elspeth.web.secrets.user_store import UserSecretStore
+
+if TYPE_CHECKING:
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
 
 _slog = structlog.get_logger()
 
@@ -166,18 +173,31 @@ class WebSecretService:
 
     # -- Resolution methods ------------------------------------------------
 
-    def list_refs(self, user_id: str, *, auth_provider_type: AuthProviderType) -> list[SecretInventoryItem]:
+    def list_refs(
+        self,
+        user_id: str,
+        *,
+        auth_provider_type: AuthProviderType,
+        recorder: SecretAccessRecorder | None = None,
+    ) -> list[SecretInventoryItem]:
         """Merge user and server inventories; user scope wins on name clash."""
         user_items = (
             {item.name: item for item in self._user_store.list_secrets(user_id=user_id, auth_provider_type=auth_provider_type)}
             if self._user_secrets_enabled
             else {}
         )
-        server_items = {item.name: item for item in self._server_store.list_secrets()}
+        server_items = {item.name: item for item in self._server_store.list_secrets(recorder=recorder)}
         merged = {**server_items, **user_items}  # user scope wins
         return sorted(merged.values(), key=lambda x: x.name)
 
-    def has_ref(self, user_id: str, name: str, *, auth_provider_type: AuthProviderType) -> bool:
+    def has_ref(
+        self,
+        user_id: str,
+        name: str,
+        *,
+        auth_provider_type: AuthProviderType,
+        recorder: SecretAccessRecorder | None = None,
+    ) -> bool:
         """Check whether *name* is resolvable in either scope.
 
         User scope shadows server scope by name: if the user has stored a
@@ -186,8 +206,22 @@ class WebSecretService:
         list_refs(), where user scope also wins on name clash.
         """
         if self._has_user_record(user_id, name, auth_provider_type=auth_provider_type):
-            return self._user_store.has_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
-        return self._server_store.has_secret(name)
+            attempt = None if recorder is None else recorder.begin(SecretDeclaration(env_var_name=name, source="user"))
+            available = self._user_store.has_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
+            if attempt is not None:
+                if available:
+                    attempt.success(source="user")
+                else:
+                    attempt.failure("invalid_response", source="user")
+            return available
+        attempt = None if recorder is None else recorder.begin(SecretDeclaration(env_var_name=name, source="env"))
+        available = self._server_store.has_secret(name)
+        if attempt is not None:
+            if available:
+                attempt.success(source="env")
+            else:
+                attempt.failure("not_found", source="env")
+        return available
 
     def resolve(self, user_id: str, name: str, *, auth_provider_type: AuthProviderType) -> ResolvedSecret | None:
         """Resolve a secret, trying user scope first then server.
@@ -297,6 +331,7 @@ class WebSecretService:
         name: str,
         *,
         auth_provider_type: AuthProviderType,
+        recorder: SecretAccessRecorder,
     ) -> bool:
         """Typed-error variant of :meth:`has_ref` for the HTTP validate route.
 
@@ -325,19 +360,31 @@ class WebSecretService:
             # FingerprintKeyMissingError and SecretDecryptionError can
             # surface.  The plaintext is immediately discarded — this
             # method is security-equivalent to has_ref (no value leak).
+            attempt = recorder.begin(SecretDeclaration(env_var_name=name, source="user"))
             try:
-                self._user_store.get_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
+                _value, ref = self._user_store.get_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
             except SecretNotFoundError:
+                attempt.failure("not_found", source="user")
                 return False
+            except Exception:
+                attempt.failure("invalid_response", source="user")
+                raise
+            attempt.success(source="user", fingerprint=ref.fingerprint)
             return True
         # No user-scope row — check server scope.  A server-scope row
         # with fingerprint key unset will raise FingerprintKeyMissingError
         # (propagates); allowlist / env misses raise SecretNotFoundError
         # (absorbed into False below).
+        attempt = recorder.begin(SecretDeclaration(env_var_name=name, source="env"))
         try:
-            self._server_store.get_secret(name)
+            _value, ref = self._server_store.get_secret(name)
         except SecretNotFoundError:
+            attempt.failure("not_found", source="env")
             return False
+        except Exception:
+            attempt.failure("invalid_response", source="env")
+            raise
+        attempt.success(source="env", fingerprint=ref.fingerprint)
         return True
 
     def has_ref_scoped(
@@ -347,6 +394,7 @@ class WebSecretService:
         scope: SecretScope,
         *,
         auth_provider_type: AuthProviderType,
+        recorder: SecretAccessRecorder | None = None,
     ) -> bool:
         """Check whether *name* is resolvable in exactly the selected store.
 
@@ -360,9 +408,23 @@ class WebSecretService:
         if scope == "user":
             if not self._user_secrets_enabled:
                 return False
-            return self._user_store.has_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
+            attempt = None if recorder is None else recorder.begin(SecretDeclaration(env_var_name=name, source="user"))
+            available = self._user_store.has_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
+            if attempt is not None:
+                if available:
+                    attempt.success(source="user")
+                else:
+                    attempt.failure("not_found", source="user")
+            return available
         if scope == "server":
-            return self._server_store.has_secret(name)
+            attempt = None if recorder is None else recorder.begin(SecretDeclaration(env_var_name=name, source="env"))
+            available = self._server_store.has_secret(name)
+            if attempt is not None:
+                if available:
+                    attempt.success(source="env")
+                else:
+                    attempt.failure("not_found", source="env")
+            return available
         return False
 
     # -- REST API helpers (not part of WebSecretResolver) --------------------
@@ -417,18 +479,40 @@ class ScopedSecretResolver(ScopedSecretResolverContract):
     is deployment-level (the same for all requests to a given server).
     """
 
-    def __init__(self, service: WebSecretService, auth_provider_type: AuthProviderType) -> None:
+    def __init__(
+        self,
+        service: WebSecretService,
+        auth_provider_type: AuthProviderType,
+        *,
+        secret_recorder_factory: Callable[[], AbstractContextManager[SecretAccessRecorder]] | None = None,
+    ) -> None:
         self._service = service
         self._auth_provider_type = auth_provider_type
+        self._secret_recorder_factory = secret_recorder_factory
 
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
-        return self._service.list_refs(user_id, auth_provider_type=self._auth_provider_type)
+        if self._secret_recorder_factory is None:
+            return self._service.list_refs(user_id, auth_provider_type=self._auth_provider_type)
+        with self._secret_recorder_factory() as recorder:
+            return self._service.list_refs(user_id, auth_provider_type=self._auth_provider_type, recorder=recorder)
 
     def has_ref(self, user_id: str, name: str) -> bool:
-        return self._service.has_ref(user_id, name, auth_provider_type=self._auth_provider_type)
+        if self._secret_recorder_factory is None:
+            return self._service.has_ref(user_id, name, auth_provider_type=self._auth_provider_type)
+        with self._secret_recorder_factory() as recorder:
+            return self._service.has_ref(user_id, name, auth_provider_type=self._auth_provider_type, recorder=recorder)
 
     def has_ref_scoped(self, user_id: str, name: str, scope: SecretScope) -> bool:
-        return self._service.has_ref_scoped(user_id, name, scope, auth_provider_type=self._auth_provider_type)
+        if self._secret_recorder_factory is None:
+            return self._service.has_ref_scoped(user_id, name, scope, auth_provider_type=self._auth_provider_type)
+        with self._secret_recorder_factory() as recorder:
+            return self._service.has_ref_scoped(
+                user_id,
+                name,
+                scope,
+                auth_provider_type=self._auth_provider_type,
+                recorder=recorder,
+            )
 
     def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
         return self._service.resolve(user_id, name, auth_provider_type=self._auth_provider_type)

@@ -6,9 +6,9 @@ them into environment variables before config resolution.
 IMPORTANT: This module reuses the existing KeyVaultSecretLoader from
 secret_loader.py to avoid code duplication and maintain consistent caching.
 
-Resolution records are returned with keyed fingerprints (not plaintext values)
-for deferred audit recording. Fingerprinting happens immediately after each
-secret is loaded — plaintext values never leave this module.
+Each access is begun durably before lookup and settled immediately with a
+closed outcome. Fingerprinting happens immediately after each secret is loaded;
+plaintext values never leave this module.
 
 Usage:
     from elspeth.core.config import SecretsConfig
@@ -19,21 +19,48 @@ Usage:
         vault_url="https://my-vault.vault.azure.net",
         mapping={"AZURE_OPENAI_KEY": "azure-openai-key"},
     )
-    resolutions = load_secrets_from_config(config)
+    load_secrets_from_config(config, recorder=recorder)
     # Now os.environ["AZURE_OPENAI_KEY"] contains the secret value
-    # resolutions contain fingerprints (not values) for audit recording
 """
 
 from __future__ import annotations
 
 import os
-import time
 from typing import TYPE_CHECKING, Literal
 
-from elspeth.contracts import SecretResolutionInput
+from elspeth.contracts.audit import BootstrapSecretAccess, SecretDeclaration
 
 if TYPE_CHECKING:
     from elspeth.core.config import SecretsConfig
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
+
+
+def load_bootstrap_secret(config: SecretsConfig, env_var_name: str) -> BootstrapSecretAccess:
+    """Read a secret needed to open Landscape; its audit row is written first after open."""
+    if config.source != "keyvault" or env_var_name not in config.mapping:
+        return BootstrapSecretAccess(
+            declaration=SecretDeclaration(env_var_name=env_var_name, source="env"),
+            value=os.environ.get(env_var_name),
+        )
+
+    assert config.vault_url is not None
+    _enforce_vault_url_allowlist(config.vault_url)
+    from elspeth.core.security.secret_loader import KeyVaultSecretLoader, SecretNotFoundError
+
+    secret_name = config.mapping[env_var_name]
+    declaration = SecretDeclaration(
+        env_var_name=env_var_name,
+        source="keyvault",
+        vault_url=config.vault_url,
+        secret_name=secret_name,
+    )
+    try:
+        value, _reference = KeyVaultSecretLoader(vault_url=config.vault_url).get_secret(secret_name)
+    except SecretNotFoundError:
+        return BootstrapSecretAccess(declaration=declaration, value=None)
+    rendered = str(value)
+    os.environ[env_var_name] = rendered
+    return BootstrapSecretAccess(declaration=declaration, value=rendered)
 
 
 class SecretLoadError(Exception):
@@ -112,7 +139,22 @@ def _classify_azure_secret_error(exc: Exception) -> _AzureSecretErrorKind | None
     return None
 
 
-def load_secrets_from_config(config: SecretsConfig) -> list[SecretResolutionInput]:
+def _read_environment_secret(recorder: SecretAccessRecorder, name: str) -> str | None:
+    attempt = recorder.begin(SecretDeclaration(env_var_name=name, source="env"))
+    value = os.environ.get(name)
+    if value is None or value == "":
+        attempt.failure("not_found", source="env")
+        return None
+    attempt.success(source="env")
+    return value
+
+
+def load_secrets_from_config(
+    config: SecretsConfig,
+    *,
+    recorder: SecretAccessRecorder,
+    skip_env_vars: frozenset[str] = frozenset(),
+) -> None:
     """Load secrets from configured source and inject into environment.
 
     When source is 'env', this function does nothing (secrets come from
@@ -126,19 +168,12 @@ def load_secrets_from_config(config: SecretsConfig) -> list[SecretResolutionInpu
     Args:
         config: SecretsConfig specifying source and mapping
 
-    Returns:
-        List of resolution records for deferred audit recording.
-        Each record contains: env_var_name, source, vault_url, secret_name,
-        timestamp, latency_ms, fingerprint (64-character keyed hex digest).
-
-        Plaintext secret values are NOT included in the returned records.
-
     Raises:
         SecretLoadError: If any secret cannot be loaded (fail fast)
     """
     if config.source == "env":
         # Nothing to do - secrets are already in environment
-        return []
+        return
 
     # source == "keyvault"
     # Security gate (elspeth-7572facbc6): enforce the deployment-owned exact-URL
@@ -151,9 +186,10 @@ def load_secrets_from_config(config: SecretsConfig) -> list[SecretResolutionInpu
     # Audit recording requires ELSPETH_FINGERPRINT_KEY to compute secret fingerprints.
     # Without it, secrets would be fetched but audit recording would fail later,
     # leaving secret resolution events unrecorded (violates auditability standard).
-    fingerprint_key_available = (
-        "ELSPETH_FINGERPRINT_KEY" in os.environ and os.environ["ELSPETH_FINGERPRINT_KEY"] != ""
-    ) or "ELSPETH_FINGERPRINT_KEY" in config.mapping
+    fingerprint_key_value = None
+    if "ELSPETH_FINGERPRINT_KEY" in skip_env_vars or "ELSPETH_FINGERPRINT_KEY" not in config.mapping:
+        fingerprint_key_value = _read_environment_secret(recorder, "ELSPETH_FINGERPRINT_KEY")
+    fingerprint_key_available = fingerprint_key_value is not None or "ELSPETH_FINGERPRINT_KEY" in config.mapping
     if not fingerprint_key_available:
         raise SecretLoadError(
             "ELSPETH_FINGERPRINT_KEY is required when loading secrets from Key Vault.\n"
@@ -184,14 +220,12 @@ def load_secrets_from_config(config: SecretsConfig) -> list[SecretResolutionInpu
     # Load each mapped secret, fingerprint immediately, collect resolution records.
     # Plaintext values are fingerprinted and discarded within this loop iteration —
     # they never accumulate in the resolutions list.
-    from elspeth.contracts.security import get_fingerprint_key, secret_fingerprint
-
-    resolutions: list[SecretResolutionInput] = []
+    from elspeth.contracts.security import secret_fingerprint
 
     # Fingerprint key is available after loading ELSPETH_FINGERPRINT_KEY
     # (either from env or from Key Vault earlier in this loop).
     # Defer key acquisition until the first non-fingerprint-key secret.
-    fingerprint_key: bytes | None = None
+    fingerprint_key: bytes | None = None if fingerprint_key_value is None else fingerprint_key_value.encode()
 
     # Ensure ELSPETH_FINGERPRINT_KEY is loaded first when present in mapping.
     # Without this, a mapping where ELSPETH_FINGERPRINT_KEY appears after other
@@ -202,19 +236,28 @@ def load_secrets_from_config(config: SecretsConfig) -> list[SecretResolutionInpu
     if _FP_KEY in config.mapping:
         ordered_mapping.append((_FP_KEY, config.mapping[_FP_KEY]))
     for env_var_name, keyvault_secret_name in config.mapping.items():
-        if env_var_name != _FP_KEY:
+        if env_var_name != _FP_KEY and env_var_name not in skip_env_vars:
             ordered_mapping.append((env_var_name, keyvault_secret_name))
+    if _FP_KEY in skip_env_vars:
+        ordered_mapping = [item for item in ordered_mapping if item[0] != _FP_KEY]
 
     # Phase 1: Fetch all secrets and compute fingerprints WITHOUT mutating os.environ.
     # This ensures that a failure partway through does not leave partial state.
     pending_env: list[tuple[str, str]] = []  # (env_var_name, secret_value)
 
     for env_var_name, keyvault_secret_name in ordered_mapping:
-        timestamp = time.time()  # Wall-clock for audit record
-        start_perf = time.perf_counter()  # Monotonic for latency measurement
+        value_received = False
+        attempt = recorder.begin(
+            SecretDeclaration(
+                env_var_name=env_var_name,
+                source="keyvault",
+                vault_url=config.vault_url,
+                secret_name=keyvault_secret_name,
+            )
+        )
         try:
             secret_value, _ref = loader.get_secret(keyvault_secret_name)
-            latency_ms = (time.perf_counter() - start_perf) * 1000
+            value_received = True
 
             # Stage the env var for atomic application later
             pending_env.append((env_var_name, str(secret_value)))
@@ -227,22 +270,14 @@ def load_secrets_from_config(config: SecretsConfig) -> list[SecretResolutionInpu
                 if env_var_name == _FP_KEY:
                     fingerprint_key = str(secret_value).encode()
                 else:
-                    fingerprint_key = get_fingerprint_key()
+                    if fingerprint_key_value is None:
+                        raise ValueError("fingerprint key is unavailable")
+                    fingerprint_key = fingerprint_key_value.encode()
             fp = secret_fingerprint(str(secret_value), key=fingerprint_key)
-
-            resolutions.append(
-                SecretResolutionInput(
-                    env_var_name=env_var_name,
-                    source="keyvault",
-                    vault_url=config.vault_url,
-                    secret_name=keyvault_secret_name,
-                    timestamp=timestamp,
-                    resolution_latency_ms=latency_ms,
-                    fingerprint=fp,
-                )
-            )
+            attempt.success(source="keyvault", fingerprint=fp)
 
         except SecretNotFoundError as e:
+            attempt.failure("not_found", source="keyvault")
             # P0-2: Catch specific exception for missing secrets
             raise SecretLoadError(
                 f"Secret '{keyvault_secret_name}' not found in Key Vault ({config.vault_url})\n"
@@ -250,9 +285,14 @@ def load_secrets_from_config(config: SecretsConfig) -> list[SecretResolutionInpu
                 f"Verify the secret exists: az keyvault secret show --vault-name <vault> --name {keyvault_secret_name}"
             ) from e
         except ImportError as e:
+            attempt.failure("invalid_response", source="keyvault")
             # Azure SDK not installed
             raise SecretLoadError("Azure Key Vault packages not installed. Install with: uv pip install 'elspeth[azure]'") from e
         except ValueError as e:
+            if value_received:
+                attempt.success(source="keyvault")
+            else:
+                attempt.failure("invalid_response", source="keyvault")
             raise SecretLoadError(
                 f"Fingerprint computation failed for secret '{keyvault_secret_name}' "
                 f"(env var: {env_var_name})\n"
@@ -262,6 +302,7 @@ def load_secrets_from_config(config: SecretsConfig) -> list[SecretResolutionInpu
         except Exception as e:
             azure_error_kind = _classify_azure_secret_error(e)
             if azure_error_kind == "auth":
+                attempt.failure("access_refused", source="keyvault")
                 raise SecretLoadError(
                     f"Failed to authenticate to Key Vault ({config.vault_url})\n"
                     f"DefaultAzureCredential could not find valid credentials.\n"
@@ -269,15 +310,15 @@ def load_secrets_from_config(config: SecretsConfig) -> list[SecretResolutionInpu
                     f"Error: {e}"
                 ) from e
             if azure_error_kind == "request":
+                attempt.failure("transport_error", source="keyvault")
                 raise SecretLoadError(
                     f"Failed to load secret '{keyvault_secret_name}' from Key Vault ({config.vault_url})\n"
                     f"Mapped from: {env_var_name}\n"
                     f"Error: {e}"
                 ) from e
+            attempt.failure("invalid_response", source="keyvault")
             raise
 
     # Phase 2: All secrets fetched successfully — apply to os.environ atomically.
     for env_var_name, secret_value in pending_env:
         os.environ[env_var_name] = secret_value
-
-    return resolutions

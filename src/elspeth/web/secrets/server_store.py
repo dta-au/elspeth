@@ -7,11 +7,16 @@ Does NOT dump arbitrary env vars to the browser.
 from __future__ import annotations
 
 import os
+from typing import TYPE_CHECKING
 
+from elspeth.contracts.audit import SecretDeclaration
 from elspeth.contracts.secrets import FingerprintKeyMissingError, SecretInventoryItem
 from elspeth.core.security.secret_loader import SecretNotFoundError, SecretRef
 from elspeth.web.secrets.user_store import _compute_fingerprint, _fingerprint_key_available
 from elspeth.web.validation import validate_secret_name
+
+if TYPE_CHECKING:
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
 
 _RESERVED_PREFIX = "ELSPETH_"
 """Server secrets are for third-party API keys, not ELSPETH internals.
@@ -110,7 +115,7 @@ class ServerSecretStore:
         fp = _compute_fingerprint(name, value)
         return value, SecretRef(name=name, fingerprint=fp, source="env")
 
-    def list_secrets(self) -> list[SecretInventoryItem]:
+    def list_secrets(self, *, recorder: SecretAccessRecorder | None = None) -> list[SecretInventoryItem]:
         """Return metadata for every allowlisted name (never exposes values).
 
         The ``available`` flag requires both the env var being set AND
@@ -143,7 +148,10 @@ class ServerSecretStore:
                     )
                 )
                 continue
+            attempt = None if recorder is None else recorder.begin(SecretDeclaration(env_var_name=name, source="env"))
             if _env_secret_value(name) is None:
+                if attempt is not None:
+                    attempt.failure("not_found", source="env")
                 items.append(
                     SecretInventoryItem(
                         name=name,
@@ -154,6 +162,8 @@ class ServerSecretStore:
                     )
                 )
                 continue
+            if attempt is not None:
+                attempt.success(source="env")
             items.append(
                 SecretInventoryItem(
                     name=name,

@@ -6,6 +6,8 @@ import ast
 import asyncio
 import inspect
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,11 +21,17 @@ import sqlalchemy as sa
 from fastapi import Request, Response
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.audit import SecretAuditActivity
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
+from elspeth.core.ids import generate_id
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.secret_use_repository import SecretUseRepository
 from elspeth.core.secrets import resolve_secret_refs
+from elspeth.core.security.secret_audit import SecretAccessRecorder
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.web import landscape_access as landscape_access_module
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.blobs.service import content_hash as blob_content_hash
 from elspeth.web.catalog import routes as catalog_routes
@@ -64,9 +72,22 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.helpers import execution_custody
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import recorded_web_secret_accesses
 from tests.helpers.tree_gate import iter_gate_files, iter_gate_sources
 
 execution_fixture = execution_custody.execution_fixture
+
+
+@contextmanager
+def _secret_recorder() -> Iterator[SecretAccessRecorder]:
+    db = LandscapeDB.from_url("sqlite:///:memory:")
+    try:
+        yield SecretAccessRecorder(
+            SecretUseRepository(db),
+            SecretAuditActivity(occurrence_id=generate_id(), occurrence_kind="web_validate", run_id=None),
+        )
+    finally:
+        db.close()
 
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -617,6 +638,7 @@ def test_trained_operator_user_id_stays_restricted_through_request_factory_and_c
         server_store=server_store,
         user_store=user_store,
         generation_key=b"trained-operator-user-generation-key",
+        secret_recorder_factory=_secret_recorder,
     )
     user = UserIdentity(user_id="trained-operator", username="trained-operator")
     snapshot = factory(user)
@@ -885,6 +907,7 @@ def test_server_profile_scope_survives_lowering_and_same_name_user_shadow(
         server_store=server_store,
         user_store=user_store,
         generation_key=b"profile-scope-test-generation-key",
+        secret_recorder_factory=_secret_recorder,
     ).for_user_id("alice")
     authored = CompositionState(
         source=SourceSpec(
@@ -939,12 +962,14 @@ def test_server_profile_scope_survives_lowering_and_same_name_user_shadow(
         ("SHARED_LLM_KEY", "server", "operator_profile")
     ]
 
-    resolved, evidence = resolve_secret_refs(
-        dict(generate_pipeline_dict(lowering.executable_state)),
-        resolver,
-        "alice",
-        sites=admission.sites,
-    )
+    with _secret_recorder() as recorder:
+        resolved, evidence = resolve_secret_refs(
+            dict(generate_pipeline_dict(lowering.executable_state)),
+            resolver,
+            "alice",
+            sites=admission.sites,
+            recorder=recorder,
+        )
     _server_value, server_ref = server_store.get_secret("SHARED_LLM_KEY")
 
     # The user's secret of the same name never shadows the server scope the profile pinned.
@@ -958,6 +983,8 @@ def test_validate_pipeline_resolves_server_profile_before_plugin_construction(
 ) -> None:
     from elspeth.web.composer import yaml_generator
     from elspeth.web.execution import validation as validation_module
+
+    monkeypatch.setattr(landscape_access_module, "web_secret_access_recorder", recorded_web_secret_accesses)
 
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "profile-validation-fingerprint-key")
     monkeypatch.setenv("SHARED_LLM_KEY", "server-value")
@@ -1006,6 +1033,7 @@ def test_validate_pipeline_resolves_server_profile_before_plugin_construction(
         server_store=server_store,
         user_store=user_store,
         generation_key=b"profile-validation-generation-key",
+        secret_recorder_factory=_secret_recorder,
     ).for_user_id("alice")
 
     scoped_resolutions = []

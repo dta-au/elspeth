@@ -19,7 +19,6 @@ data is returned.  Both variants are kept for:
 
 from __future__ import annotations
 
-import time
 from typing import TYPE_CHECKING
 
 from elspeth.contracts import (
@@ -27,9 +26,8 @@ from elspeth.contracts import (
     CallType,
     ExportStatus,
     RunStatus,
-    SecretResolutionInput,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration, TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token
 
@@ -44,16 +42,20 @@ pytest_plugins = ["tests.fixtures.multi_run"]
 # ---------------------------------------------------------------------------
 
 
-def _make_secret_resolution(env_var: str, fingerprint_byte: str = "a") -> SecretResolutionInput:
-    return SecretResolutionInput(
-        env_var_name=env_var,
-        source="keyvault",
-        vault_url="https://test.vault.azure.net",
-        secret_name=f"secret-{env_var}",
-        timestamp=time.time(),
-        resolution_latency_ms=1.0,
-        fingerprint=fingerprint_byte * 64,
+def _record_secret_resolution(fix: MultiRunFixture, run_id: str, env_var: str, fingerprint_byte: str) -> None:
+    from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+
+    repository = SecretUseRepository(fix.db)
+    resolution_id = repository.begin(
+        SecretAuditActivity(occurrence_id=f"occ-{run_id}", occurrence_kind="run", run_id=run_id),
+        SecretDeclaration(
+            env_var_name=env_var,
+            source="keyvault",
+            vault_url="https://test.vault.azure.net",
+            secret_name=f"secret-{env_var}",
+        ),
     )
+    repository.settle_success(resolution_id, source="keyvault", fingerprint=fingerprint_byte * 64, resolution_latency_ms=1.0)
 
 
 def _finish_run_claims(fix: MultiRunFixture, suffix: str) -> None:
@@ -186,15 +188,9 @@ class TestGetSecretResolutionsForRunWhereExactness:
     def test_returns_only_target_run_resolutions(self, multi_run_landscape: MultiRunFixture) -> None:
         fix = multi_run_landscape
 
-        fix.factory.run_lifecycle.record_secret_resolutions(
-            [_make_secret_resolution("KEY_A", "a")], coordination_token=leader_coordination_token(fix.factory, "run-A")
-        )
-        fix.factory.run_lifecycle.record_secret_resolutions(
-            [_make_secret_resolution("KEY_B", "b")], coordination_token=leader_coordination_token(fix.factory, "run-B")
-        )
-        fix.factory.run_lifecycle.record_secret_resolutions(
-            [_make_secret_resolution("KEY_C", "c")], coordination_token=leader_coordination_token(fix.factory, "run-C")
-        )
+        _record_secret_resolution(fix, "run-A", "KEY_A", "a")
+        _record_secret_resolution(fix, "run-B", "KEY_B", "b")
+        _record_secret_resolution(fix, "run-C", "KEY_C", "c")
 
         resolutions = fix.factory.run_lifecycle.get_secret_resolutions_for_run("run-B")
 

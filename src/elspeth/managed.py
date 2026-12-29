@@ -54,19 +54,17 @@ def managed_pipeline_launch(database: str | None) -> Iterator[None]:
             _deployment.reset(token)
 
 
-def admit_pipeline_stores(landscape: LandscapeSettings, payloads: PayloadStoreSettings) -> None:
+def admit_pipeline_stores(landscape: LandscapeSettings, payloads: PayloadStoreSettings, *, passphrase: str | None) -> None:
     """Check the effective settings before any managed pipeline opens either store."""
     active = _deployment.get()
     if active is None:
         return
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
     if payloads.shared or payloads.backend != "filesystem":
         raise ActivationError("Managed deployment requires local filesystem storage")
     active.require_payload_root(payloads.base_path.expanduser())
-    active.verify_existing(landscape_url=landscape.url, passphrase=resolve_audit_passphrase(landscape))
+    active.verify_existing(landscape_url=landscape.url, passphrase=passphrase)
 
 
-def admit_pipeline_settings(config: ElspethSettings) -> None:
+def admit_pipeline_settings(config: ElspethSettings, *, passphrase: str | None) -> None:
     """Check the exact settings object that will be used for execution."""
-    admit_pipeline_stores(config.landscape, config.payload_store)
+    admit_pipeline_stores(config.landscape, config.payload_store, passphrase=passphrase)

@@ -10,7 +10,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy, deepcopy
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from elspeth.contracts import credential_material as _credential_material
 from elspeth.contracts.emitted_option import EmittedOptionValue
@@ -30,6 +30,9 @@ from elspeth.contracts.secrets import (
     WebSecretResolver,
 )
 from elspeth.contracts.trust_boundary import trust_boundary
+
+if TYPE_CHECKING:
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
 
 SECRET_FIELD_NAMES = _credential_material.SECRET_FIELD_NAMES
 SECRET_FIELD_SUFFIXES = _credential_material.SECRET_FIELD_SUFFIXES
@@ -66,6 +69,7 @@ def resolve_secret_refs(
     user_id: str,
     *,
     sites: AdmittedSecretSites,
+    recorder: SecretAccessRecorder,
 ) -> tuple[dict[str, Any], list[ResolvedSecret]]:
     """Resolve secrets at the admitted positions of a generated pipeline document, and nowhere else.
 
@@ -85,10 +89,20 @@ def resolve_secret_refs(
     missing: list[str] = []
 
     def resolve(site: AdmittedSecretSite, _held: object) -> str | None:
-        resolved = _resolve_marker(resolver, user_id, site.secret_name, site.requested_scope)
+        from elspeth.contracts.audit import SecretDeclaration
+
+        attempt = recorder.begin(SecretDeclaration(env_var_name=site.secret_name, source=None))
+        try:
+            resolved = _resolve_marker(resolver, user_id, site.secret_name, site.requested_scope)
+        except Exception:
+            attempt.failure("invalid_response", source=None)
+            raise
         if resolved is None:
+            attempt.failure("not_found", source=None)
             missing.append(site.secret_name)
             return None
+        source: Literal["user", "env"] = "user" if resolved.scope == "user" else "env"
+        attempt.success(source=source, fingerprint=resolved.fingerprint)
         resolutions.append(resolved)
         return resolved.value
 

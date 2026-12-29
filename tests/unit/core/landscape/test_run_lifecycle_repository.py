@@ -28,11 +28,10 @@ from elspeth.contracts import (
     NodeType,
     ReproducibilityGrade,
     RunStatus,
-    SecretResolutionInput,
     TerminalOutcome,
     TerminalPath,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration, TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
 from elspeth.contracts.declaration_contracts import (
@@ -1153,88 +1152,43 @@ class TestExportStatusCompletedWinnerCompareAndSet:
 
 
 # ---------------------------------------------------------------------------
-# record_secret_resolutions — atomicity
+# link_secret_occurrence — leader-fenced run association
 # ---------------------------------------------------------------------------
 
 
-class TestRecordSecretResolutions:
-    """Direct tests for record_secret_resolutions atomicity."""
-
+class TestLinkSecretOccurrence:
     @staticmethod
-    def _make_resolution(env_var: str = "API_KEY") -> SecretResolutionInput:
-        return SecretResolutionInput(
-            env_var_name=env_var,
-            source="keyvault",
-            vault_url="https://vault.example.com",
-            secret_name=f"{env_var.lower()}-secret",
-            timestamp=1709100000.0,
-            resolution_latency_ms=42.5,
-            fingerprint="a" * 64,  # Valid 64-char lowercase hex (HMAC-SHA256)
-        )
+    def _begin_accesses(db: LandscapeDB, occurrence_id: str, *names: str) -> None:
+        from elspeth.core.landscape.secret_use_repository import SecretUseRepository
 
-    def test_all_resolutions_committed(self) -> None:
-        """Normal path: all resolutions stored atomically."""
+        secret_uses = SecretUseRepository(db)
+        for name in names:
+            secret_uses.begin(
+                SecretAuditActivity(occurrence_id=occurrence_id, occurrence_kind="run", run_id=None),
+                SecretDeclaration(env_var_name=name, source="env"),
+            )
+
+    def test_all_occurrence_rows_linked(self) -> None:
         db, repo = _make_repo()
-        resolutions = [
-            self._make_resolution("KEY_1"),
-            self._make_resolution("KEY_2"),
-            self._make_resolution("KEY_3"),
-        ]
-        repo.record_secret_resolutions(resolutions, coordination_token=leader_token_for(db, "run-1"))
+        self._begin_accesses(db, "occ-1", "KEY_1", "KEY_2", "KEY_3")
+
+        repo.link_secret_occurrence("occ-1", coordination_token=leader_token_for(db, "run-1"))
+
         stored = repo.get_secret_resolutions_for_run("run-1")
         assert len(stored) == 3
         assert {r.env_var_name for r in stored} == {"KEY_1", "KEY_2", "KEY_3"}
 
-    def test_empty_list_is_noop(self) -> None:
-        """Empty resolutions list should not error."""
+    def test_missing_occurrence_fails_closed(self) -> None:
         db, repo = _make_repo()
-        repo.record_secret_resolutions([], coordination_token=leader_token_for(db, "run-1"))
-        stored = repo.get_secret_resolutions_for_run("run-1")
-        assert len(stored) == 0
+        with pytest.raises(AuditIntegrityError, match="No unlinked secret access"):
+            repo.link_secret_occurrence("missing", coordination_token=leader_token_for(db, "run-1"))
 
     def test_nonexistent_run_is_refused_by_the_fence(self) -> None:
-        """A run with no seat is refused by the fence before the batch INSERT runs."""
-        _, repo = _make_repo()
-        with pytest.raises(RunLeadershipLostError):
-            repo.record_secret_resolutions([self._make_resolution()], coordination_token=_ghost_token())
-
-    def test_atomicity_on_failure(self) -> None:
-        """If any insert fails, no resolutions should be persisted.
-
-        We simulate failure by inserting a duplicate resolution_id mid-batch.
-        Since record_secret_resolutions uses a single transaction, the entire
-        batch should roll back.
-        """
-        from unittest.mock import patch
-
-        from elspeth.core.landscape._helpers import generate_id as real_generate_id
-
         db, repo = _make_repo()
-        resolutions = [
-            self._make_resolution("KEY_1"),
-            self._make_resolution("KEY_2"),
-        ]
-
-        # Make generate_id return the same ID twice to trigger a PK violation
-        call_count = 0
-        fixed_id = real_generate_id()
-
-        def duplicate_id() -> str:
-            nonlocal call_count
-            call_count += 1
-            if call_count <= 2:
-                return fixed_id  # Same ID for both — second will violate PK
-            return real_generate_id()
-
-        with (
-            patch("elspeth.core.landscape.run_lifecycle_repository.generate_id", side_effect=duplicate_id),
-            pytest.raises(LandscapeRecordError, match=r"record_secret_resolutions failed \(run_id=run-1\)"),
-        ):
-            repo.record_secret_resolutions(resolutions, coordination_token=leader_token_for(db, "run-1"))
-
-        # Verify atomicity: zero records should be stored
-        stored = repo.get_secret_resolutions_for_run("run-1")
-        assert len(stored) == 0
+        self._begin_accesses(db, "occ-1", "KEY")
+        with pytest.raises(RunLeadershipLostError):
+            repo.link_secret_occurrence("occ-1", coordination_token=_ghost_token())
+        assert repo.get_secret_resolutions_for_run("run-1") == []
 
 
 # ---------------------------------------------------------------------------

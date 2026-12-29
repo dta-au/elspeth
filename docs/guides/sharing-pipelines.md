@@ -80,7 +80,7 @@ See [payload storage and capacity](../runbooks/database-maintenance.md#payload-r
 
 Since 0.8.1, shareable-review state is part of the broader web session
 database contract. ELSPETH 0.8.21 expects `SESSION_SCHEMA_EPOCH=85`
-and `SQLITE_SCHEMA_EPOCH=57`. Confirm both against the deployed service's
+and `SQLITE_SCHEMA_EPOCH=58`. Confirm both against the deployed service's
 live schema constants before a fresh installation.
 
 Sessions epoch 85 records the version of the credential check as 3 and stores

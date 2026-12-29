@@ -119,10 +119,11 @@ ELSPETH refuses Sessions stores from earlier releases on open. It also
 refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds.
 ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
 It also refuses Landscape epochs 52 through 56 from earlier 0.8.21 builds.
+The 0.8.22 development tree also refuses Landscape epoch 57.
 Preserve the old installation with its databases and payload folder.
-Provision a fresh Landscape database (epoch 57), an empty payload folder
+Provision a fresh Landscape database (epoch 58), an empty payload folder
 and a fresh Sessions store (epoch 85) together. This includes upgrades
-from Landscape epoch 56 and earlier builds of Sessions epoch 85, where
+from Landscape epoch 57 and earlier builds of Sessions epoch 85, where
 `shared_imports` had a different layout. There is no migration.
 Reissue review links in version 3 and republish library entries you need.
 Finish pending audit exports with the earlier application and retain it to

@@ -1222,12 +1222,16 @@ def test_known_secret_env_marker_cannot_bypass_unavailable_web_secret_contract(
     }
 
     with pytest.raises(SecretResolutionError) as exc_info:
-        resolve_secret_refs(
-            {"api_key": f"${{{secret_name}}}"},
-            resolver,
-            EVAL_USER_ID,
-            sites=AdmittedSecretSites((AdmittedSecretSite(("api_key",), secret_name, None, "env", "authored"),)),
-        )
+        from tests.helpers.secret_audit import recorded_secret_accesses
+
+        with recorded_secret_accesses() as recorder:
+            resolve_secret_refs(
+                {"api_key": f"${{{secret_name}}}"},
+                resolver,
+                EVAL_USER_ID,
+                sites=AdmittedSecretSites((AdmittedSecretSite(("api_key",), secret_name, None, "env", "authored"),)),
+                recorder=recorder,
+            )
 
     assert exc_info.value.missing == [secret_name]
 

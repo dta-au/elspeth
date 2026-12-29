@@ -785,6 +785,7 @@ _PAYLOAD_LEDGER_TABLES = (
     "sidecar_journal_receipts",
 )
 _REQUIRED_COLUMNS += tuple((name, column.name) for name in _PAYLOAD_LEDGER_TABLES for column in metadata.tables[name].columns)
+_REQUIRED_COLUMNS += tuple(("secret_resolutions", column.name) for column in metadata.tables["secret_resolutions"].columns)
 
 # Required foreign keys for audit integrity (Tier 1 trust).
 # Format: (table_name, column_name, referenced_table)
@@ -1040,6 +1041,15 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("aggregation_result_members", "ck_aggregation_result_members_error_hash_hex"),
     # Epoch 45: the collector group-failure reason is a closed vocabulary.
     ("collector_group_failures", "ck_collector_group_failures_failure_reason"),
+    ("secret_resolutions", "ck_secret_resolutions_names_nonempty"),
+    ("secret_resolutions", "ck_secret_resolutions_occurrence_kind"),
+    ("secret_resolutions", "ck_secret_resolutions_source"),
+    ("secret_resolutions", "ck_secret_resolutions_outcome"),
+    ("secret_resolutions", "ck_secret_resolutions_failure_class"),
+    ("secret_resolutions", "ck_secret_resolutions_source_fields"),
+    ("secret_resolutions", "ck_secret_resolutions_lifecycle"),
+    ("secret_resolutions", "ck_secret_resolutions_latency"),
+    ("secret_resolutions", "ck_secret_resolutions_fingerprint_hex"),
 )
 
 # Required indexes (including partial unique indexes) for audit integrity.
@@ -1101,6 +1111,8 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
     ("routing_events", "ix_routing_events_reason_ref"),
     ("coalesce_effects", "ix_coalesce_effects_expected_token_data_ref"),
     ("sink_effect_members", "ix_sink_effect_members_payload_hash"),
+    ("secret_resolutions", "ix_secret_resolutions_run"),
+    ("secret_resolutions", "ix_secret_resolutions_occurrence"),
 )
 
 # PostgreSQL tgtype bits: ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16.
@@ -1115,6 +1127,8 @@ _REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyTy
         "trg_run_prompt_inputs_no_update": ("run_prompt_inputs", "elspeth_run_prompt_inputs_no_update", 19),
         "trg_payload_uses_insert": ("payload_uses", "fn_payload_uses_guard", 7),
         "trg_run_payload_update": ("runs", "fn_run_payload_guard", 19),
+        "trg_secret_resolutions_update": ("secret_resolutions", "fn_secret_resolutions_guard", 19),
+        "trg_secret_resolutions_delete": ("secret_resolutions", "fn_secret_resolutions_guard", 11),
         **{
             f"trg_{table}_{action}": (table, f"fn_{table}_guard", bits)
             for table in _PAYLOAD_LEDGER_TABLES

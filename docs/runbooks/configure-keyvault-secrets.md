@@ -349,7 +349,8 @@ elspeth run \
 
 ### 5.3 Full Pipeline Test
 
-Validation and dry runs do not write secret resolutions.
+Validation and dry runs write the same begin/outcome secret-access evidence
+as execution. They do not create a run merely to hold that evidence.
 
 ```bash
 # Run the actual pipeline
@@ -366,7 +367,10 @@ elspeth run --settings settings.yaml --execute
 # Query the audit database for secret resolutions
 sqlite3 runs/audit.db "
   SELECT
+    occurrence_kind,
     secret_name,
+    outcome,
+    failure_class,
     fingerprint,
     resolution_latency_ms,
     timestamp
@@ -376,7 +380,10 @@ sqlite3 runs/audit.db "
 "
 
 # Output shows:
+# - occurrence_kind: which command, request or worker made the access
 # - secret_name: The vault secret name (e.g., 'azure-openai-key')
+# - outcome: pending, success or failure; pending has no terminal meaning
+# - failure_class: closed failure category, present only on failure
 # - fingerprint: HMAC fingerprint of the secret value (not the value itself)
 # - resolution_latency_ms: Time to fetch from Key Vault (useful for performance debugging)
 # - timestamp: When the fetch started (Unix seconds)

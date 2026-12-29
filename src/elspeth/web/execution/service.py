@@ -44,7 +44,6 @@ from sqlalchemy.exc import TimeoutError as SQLAlchemyTimeoutError
 
 from elspeth.config_loading import load_settings_from_config_dict, load_settings_from_yaml_string
 from elspeth.contracts import hashing
-from elspeth.contracts.audit import SecretResolutionInput
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities
@@ -1975,12 +1974,16 @@ class ExecutionServiceImpl:
         admitted_secret_sites = frozen.admitted_secret_sites
         if self._secret_service is not None and admitted_secret_sites is not None and admitted_secret_sites.sites:
             # Only the admitted positions; the frozen settings carry them.
-            executable_config, _ = resolve_secret_refs(
-                executable_config,
-                self._secret_service,
-                user_id,
-                sites=admitted_secret_sites,
-            )
+            from elspeth.web.landscape_access import web_secret_access_recorder
+
+            with web_secret_access_recorder(self._settings, "web_launch") as secret_recorder:
+                executable_config, _ = resolve_secret_refs(
+                    executable_config,
+                    self._secret_service,
+                    user_id,
+                    sites=admitted_secret_sites,
+                    recorder=secret_recorder,
+                )
         # Before any blob is substituted: afterwards a literal and an attached
         # upload are both strings.
         file_inject_refusals = file_inject_runtime_config_refusals(executable_config)
@@ -3581,21 +3584,28 @@ class ExecutionServiceImpl:
             if reference.blob_id not in parsed_blob_ids:
                 parsed_blob_ids.append(reference.blob_id)
         implementation = await run_sync_in_worker(runtime_implementation_fingerprint, plugin_snapshot)
-        envelope = await run_sync_in_worker(
-            capture_execution_envelope,
-            frozen_run_settings,
-            user_id=user_id,
-            auth_provider_type=auth_provider_type,
-            resolver=self._secret_service,
-            implementation_fingerprint=implementation,
-            deployment_generation=implementation,
-            secret_wiring_hash=secret_wiring_policy.canonical_hash,
-            retained_inputs=retained_inputs,
-            blob_inputs=tuple(retained_blobs),
-            openrouter_catalog_sha256=self._openrouter_catalog_sha256,
-            openrouter_catalog_source=self._openrouter_catalog_source,
-            web_plugin_policy_evidence=_build_web_plugin_policy_evidence(snapshot=plugin_snapshot, policy=self._web_plugin_policy),
-        )
+
+        def _capture_with_secret_audit() -> ExecutionEnvelope:
+            from elspeth.web.landscape_access import web_secret_access_recorder
+
+            with web_secret_access_recorder(self._settings, "web_launch") as secret_recorder:
+                return capture_execution_envelope(
+                    frozen_run_settings,
+                    user_id=user_id,
+                    auth_provider_type=auth_provider_type,
+                    resolver=self._secret_service,
+                    implementation_fingerprint=implementation,
+                    deployment_generation=implementation,
+                    secret_wiring_hash=secret_wiring_policy.canonical_hash,
+                    secret_recorder=secret_recorder,
+                    retained_inputs=retained_inputs,
+                    blob_inputs=tuple(retained_blobs),
+                    openrouter_catalog_sha256=self._openrouter_catalog_sha256,
+                    openrouter_catalog_source=self._openrouter_catalog_source,
+                    web_plugin_policy_evidence=_build_web_plugin_policy_evidence(snapshot=plugin_snapshot, policy=self._web_plugin_policy),
+                )
+
+        envelope = await run_sync_in_worker(_capture_with_secret_audit)
         execution_input = build_run_execution_input(envelope, frozen_run_settings, implementation, implementation, retained_inputs)
 
         await run_sync_in_worker(session_operation_lease.guard_external_effect)
@@ -4181,21 +4191,27 @@ class ExecutionServiceImpl:
             ):
                 raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)
 
-        return await run_sync_in_worker(
-            restore_execution_envelope,
-            execution_input.envelope_json,
-            current_snapshot=snapshot,
-            user_id=user_id,
-            auth_provider_type=auth_provider_type,
-            resolver=self._secret_service,
-            implementation_fingerprint=implementation,
-            deployment_generation=implementation,
-            secret_wiring_hash=self._secret_wiring_policy.canonical_hash,
-            configured_profiles=frozenset()
-            if self._operator_profile_registry is None
-            else self._operator_profile_registry.configured_profiles,
-            blob_verifier=verify_blob,
-        )
+        def _restore_with_secret_audit() -> RestoredExecutionEnvelope:
+            from elspeth.web.landscape_access import web_secret_access_recorder
+
+            with web_secret_access_recorder(self._settings, "web_launch", run_id=run.landscape_run_id) as secret_recorder:
+                return restore_execution_envelope(
+                    execution_input.envelope_json,
+                    current_snapshot=snapshot,
+                    user_id=user_id,
+                    auth_provider_type=auth_provider_type,
+                    resolver=self._secret_service,
+                    implementation_fingerprint=implementation,
+                    deployment_generation=implementation,
+                    secret_wiring_hash=self._secret_wiring_policy.canonical_hash,
+                    secret_recorder=secret_recorder,
+                    configured_profiles=frozenset()
+                    if self._operator_profile_registry is None
+                    else self._operator_profile_registry.configured_profiles,
+                    blob_verifier=verify_blob,
+                )
+
+        return await run_sync_in_worker(_restore_with_secret_audit)
 
     async def _record_recovery_refusal(
         self, run_id: UUID, session_operation_lease: SessionOperationLease, error: ExecutionEnvelopeRefused
@@ -4858,7 +4874,20 @@ class ExecutionServiceImpl:
                 file_inject_refusals = file_inject_runtime_config_refusals(resolved_dict)
                 if file_inject_refusals:
                     raise InlineBlobPromptSurfaceAdmissionError(file_inject_admission_message(file_inject_refusals))
-            secret_resolution_inputs: list[SecretResolutionInput] = []
+            if landscape_db is None:
+                landscape_db = open_landscape_db(self._settings)
+            from elspeth.contracts.audit import SecretAuditActivity
+            from elspeth.core.ids import generate_id
+            from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+            from elspeth.core.security.secret_audit import SecretAccessRecorder
+
+            active_worker_secret_occurrence_id = generate_id()
+            worker_secret_occurrence_id: str | None = active_worker_secret_occurrence_id
+            worker_secret_repository = SecretUseRepository(landscape_db)
+            worker_secret_recorder = SecretAccessRecorder(
+                worker_secret_repository,
+                SecretAuditActivity(occurrence_id=active_worker_secret_occurrence_id, occurrence_kind="web_worker", run_id=None),
+            )
             inline_blob_candidate = (
                 bool(_discover_blob_content_refs(executable_config))
                 if executable_config is not None
@@ -4907,40 +4936,9 @@ class ExecutionServiceImpl:
                         runtime_secret_resolver,
                         user_id,
                         sites=runtime_secret_sites,
+                        recorder=worker_secret_recorder,
                     )
-
-                    # Map ResolvedSecret.scope (web domain) to
-                    # SecretResolutionInput.source (audit domain).
-                    # "server" secrets are env vars on the host → audit source "env".
-                    _SCOPE_TO_AUDIT_SOURCE: dict[str, str] = {
-                        "user": "user",
-                        "server": "env",
-                    }
-                    for rs in resolutions:
-                        # Offensive lookup against our own code-controlled
-                        # mapping: rs.scope is a typed SecretScope Literal, so
-                        # an unmapped scope (e.g. a valid "org" with no audit
-                        # mapping added yet) is a programmer coverage gap, not
-                        # external absence. Direct subscript surfaces it as a
-                        # KeyError, re-raised as a meaningful ValueError.
-                        try:
-                            audit_source = _SCOPE_TO_AUDIT_SOURCE[rs.scope]
-                        except KeyError as exc:
-                            raise ValueError(
-                                f"No audit source mapping for secret scope {rs.scope!r} "
-                                f"(secret: {rs.name!r}) — add mapping to _SCOPE_TO_AUDIT_SOURCE"
-                            ) from exc
-                        secret_resolution_inputs.append(
-                            SecretResolutionInput(
-                                env_var_name=rs.name,
-                                source=audit_source,
-                                vault_url=None,
-                                secret_name=None,
-                                timestamp=time.time(),
-                                resolution_latency_ms=0.0,
-                                fingerprint=rs.fingerprint,
-                            )
-                        )
+                    del resolutions
 
                 inline_refs = _discover_blob_content_refs(resolved_dict) if inline_blob_candidate else []
                 if inline_refs:
@@ -5228,6 +5226,12 @@ class ExecutionServiceImpl:
                         (blob_id, cast(str, rows_records_by_id[blob_id].content_hash)) for blob_id in unique_rows_blob_ids
                     ]
 
+            if worker_secret_repository.get_for_occurrence(active_worker_secret_occurrence_id):
+                if worker_secret_repository.link_occurrence_to_existing_run(active_worker_secret_occurrence_id, run_id):
+                    worker_secret_occurrence_id = None
+            else:
+                worker_secret_occurrence_id = None
+
             if frozen_run_settings is not None:
                 # Rebuild the principal snapshot after secret resolution and
                 # immediately before runtime config use. A queued run must not
@@ -5343,8 +5347,7 @@ class ExecutionServiceImpl:
             # These are the first durable runtime resources. The exact sink
             # instances have already earned admission above.
             session_operation_lease.guard_external_effect()
-            if landscape_db is None:
-                landscape_db = open_landscape_db(self._settings)
+            assert landscape_db is not None
             if resume_existing:
                 # Replay committed outcomes before the resumed executor can
                 # request another admission. This is independent of whether
@@ -5622,7 +5625,7 @@ class ExecutionServiceImpl:
                         payload_context=payload_context,
                         audit_export_content_store=audit_export_content_store,
                         audit_export_content_store_resolver=audit_export_content_store_resolver,
-                        secret_resolutions=secret_resolution_inputs or None,
+                        secret_occurrence_id=worker_secret_occurrence_id,
                         shutdown_event=shutdown_event,  # B2: NEVER omit this
                         sink_factory=make_policy_bound_sink_factory(
                             settings,

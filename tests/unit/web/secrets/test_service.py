@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import threading
+from collections.abc import Iterator
 from unittest.mock import patch
 
 import pytest
 import sqlalchemy as sa
 
+from elspeth.contracts.audit import SecretAuditActivity
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.secrets import (
     CreateSecretResult,
@@ -15,6 +17,10 @@ from elspeth.contracts.secrets import (
     SecretDecryptionError,
     SecretScope,
 )
+from elspeth.core.ids import generate_id
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+from elspeth.core.security.secret_audit import SecretAccessRecorder
 from elspeth.core.security.secret_loader import SecretNotFoundError
 from elspeth.web.secrets.server_store import ServerSecretStore
 from elspeth.web.secrets.service import UserSecretsDisabledError, WebSecretService
@@ -28,6 +34,38 @@ from tests.fixtures.identities import ensure_test_identity
 def _ensure_fingerprint_key(monkeypatch: pytest.MonkeyPatch) -> None:
     """Provide ELSPETH_FINGERPRINT_KEY — required by _compute_fingerprint()."""
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-service-fp-key")
+
+
+@pytest.fixture(autouse=True)
+def _record_validation_accesses(monkeypatch: pytest.MonkeyPatch) -> Iterator[SecretAccessRecorder]:
+    db = LandscapeDB.from_url("sqlite:///:memory:")
+    recorder = SecretAccessRecorder(
+        SecretUseRepository(db),
+        SecretAuditActivity(occurrence_id=generate_id(), occurrence_kind="web_validate", run_id=None),
+    )
+    implementation = WebSecretService.check_user_ref_resolvable
+
+    def audited(
+        service: WebSecretService,
+        user_id: str,
+        name: str,
+        *,
+        auth_provider_type: AuthProviderType,
+        recorder: SecretAccessRecorder = recorder,
+    ) -> bool:
+        return implementation(
+            service,
+            user_id,
+            name,
+            auth_provider_type=auth_provider_type,
+            recorder=recorder,
+        )
+
+    monkeypatch.setattr(WebSecretService, "check_user_ref_resolvable", audited)
+    try:
+        yield recorder
+    finally:
+        db.close()
 
 
 @pytest.fixture()
@@ -213,6 +251,15 @@ class TestCheckUserRefResolvable:
     API consumers get actionable status codes.  ``check_user_ref_resolvable``
     is the adapter that provides that separate contract.
     """
+
+    def test_success_is_settled_in_landscape(
+        self,
+        service: WebSecretService,
+        _record_validation_accesses: SecretAccessRecorder,
+    ) -> None:
+        assert service.check_user_ref_resolvable("u1", "TEST_KEY", auth_provider_type="local") is True
+        rows = _record_validation_accesses.repository.get_for_occurrence(_record_validation_accesses.activity.occurrence_id)
+        assert [(row.env_var_name, row.source, row.outcome) for row in rows] == [("TEST_KEY", "env", "success")]
 
     def test_returns_true_for_resolvable_user_secret(self, service: WebSecretService, user_store: UserSecretStore) -> None:
         user_store.set_secret("RESOLVABLE", value="v", user_id="u1", auth_provider_type="local")

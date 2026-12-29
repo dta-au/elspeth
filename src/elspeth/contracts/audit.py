@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, TypedDict
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, Self, TypedDict, get_args
 
 from pydantic import JsonValue
 
@@ -1938,137 +1938,138 @@ class Operation:
         }
 
 
+SecretResolutionSource = Literal["env", "keyvault", "user"]
+SecretResolutionOutcome = Literal["pending", "success", "failure"]
+SecretResolutionFailureClass = Literal["not_found", "access_refused", "transport_error", "invalid_response"]
+SecretResolutionOccurrenceKind = Literal[
+    "run",
+    "validate",
+    "explain",
+    "resume",
+    "export_resume",
+    "abandon",
+    "join",
+    "web_validate",
+    "web_launch",
+    "web_worker",
+    "enroll",
+]
+
+_SECRET_RESOLUTION_SOURCES = frozenset(get_args(SecretResolutionSource))
+_SECRET_RESOLUTION_OUTCOMES = frozenset(get_args(SecretResolutionOutcome))
+_SECRET_RESOLUTION_FAILURE_CLASSES = frozenset(get_args(SecretResolutionFailureClass))
+_SECRET_RESOLUTION_OCCURRENCE_KINDS = frozenset(get_args(SecretResolutionOccurrenceKind))
+
+
+def _require_secret_control_name(value: str, field_name: str) -> None:
+    if type(value) is not str or not value or "\x00" in value:
+        raise ValueError(f"{field_name} must be non-empty text without NUL")
+
+
+@dataclass(frozen=True, slots=True)
+class SecretAuditActivity:
+    """One command, request, server or worker occurrence that may access secrets."""
+
+    occurrence_id: str
+    occurrence_kind: SecretResolutionOccurrenceKind
+    run_id: str | None
+
+    def __post_init__(self) -> None:
+        _require_secret_control_name(self.occurrence_id, "SecretAuditActivity.occurrence_id")
+        if self.occurrence_kind not in _SECRET_RESOLUTION_OCCURRENCE_KINDS:
+            raise ValueError(f"Unsupported secret occurrence kind: {self.occurrence_kind!r}")
+        if self.run_id is not None:
+            _require_secret_control_name(self.run_id, "SecretAuditActivity.run_id")
+
+
+@dataclass(frozen=True, slots=True)
+class SecretDeclaration:
+    """Trusted declaration of one secret access; never a recognised value."""
+
+    env_var_name: str
+    source: SecretResolutionSource | None
+    vault_url: str | None = None
+    secret_name: str | None = None
+
+    def __post_init__(self) -> None:
+        _require_secret_control_name(self.env_var_name, "SecretDeclaration.env_var_name")
+        if self.source is not None and self.source not in _SECRET_RESOLUTION_SOURCES:
+            raise ValueError(f"Unsupported secret source: {self.source!r}")
+        if self.source == "keyvault":
+            if self.vault_url is None or self.secret_name is None:
+                raise ValueError("Key Vault declarations require vault_url and secret_name")
+            _require_secret_control_name(self.vault_url, "SecretDeclaration.vault_url")
+            _require_secret_control_name(self.secret_name, "SecretDeclaration.secret_name")
+        elif self.vault_url is not None or self.secret_name is not None:
+            raise ValueError("Only Key Vault declarations carry vault_url and secret_name")
+
+
+@dataclass(frozen=True, slots=True)
+class BootstrapSecretAccess:
+    """One store-opening access retained only until its Landscape is open."""
+
+    declaration: SecretDeclaration
+    value: str | None = field(repr=False)
+
+
 @dataclass(frozen=True, slots=True)
 class SecretResolution:
-    """Record of a secret loaded from Key Vault for audit trail.
-
-    These records enable auditors to answer: "Which Key Vault and which
-    secret was used for this pipeline run?" without exposing actual secret
-    values (only HMAC fingerprints are stored).
-
-    Secret resolutions are recorded at run start, before processing begins.
-    They capture the provenance of secrets loaded from external vaults.
-
-    Attributes:
-        resolution_id: Unique identifier for this resolution event
-        run_id: Run that used this secret
-        timestamp: When the secret was loaded (epoch seconds, may be before run start)
-        env_var_name: Environment variable the secret was injected into
-        source: Source type ('keyvault', 'env', or 'user')
-        vault_url: Key Vault URL (None if source != keyvault)
-        secret_name: Secret name in the vault
-        fingerprint: HMAC-SHA256 fingerprint of the secret value (not the value itself)
-        resolution_latency_ms: Time to fetch from vault (None if not measured)
-    """
-
-    _ALLOWED_SOURCES: ClassVar[frozenset[str]] = frozenset({"keyvault", "env", "user"})
+    """Owned read model for one begun secret access and its optional settlement."""
 
     resolution_id: str
-    run_id: str
-    timestamp: float  # Epoch seconds - may be before run start
+    occurrence_id: str
+    occurrence_kind: SecretResolutionOccurrenceKind
+    run_id: str | None
+    timestamp: float
+    settled_at: float | None
     env_var_name: str
-    source: str  # 'keyvault', 'env', or 'user'
-    fingerprint: str  # HMAC fingerprint, NOT the secret value
+    source: SecretResolutionSource | None
+    outcome: SecretResolutionOutcome
+    failure_class: SecretResolutionFailureClass | None
+    fingerprint: str | None
     vault_url: str | None = None
     secret_name: str | None = None
     resolution_latency_ms: float | None = None
 
     def __post_init__(self) -> None:
-        """Validate Tier 1 invariants for secret provenance records.
-
-        Per docs/guides/data-trust-and-error-handling.md §The Three-Tier Trust
-        Model: the audit database is OUR data. If we read garbage from it,
-        something catastrophic happened - crash immediately.
-
-        Invariants:
-        - resolution_id, run_id, env_var_name, source, fingerprint must be non-empty strings
-        - source must be a known value ('keyvault')
-        - fingerprint must be 64-char lowercase hex (HMAC-SHA256)
-        - timestamp must be finite
-        - resolution_latency_ms must be non-negative when present
-        - keyvault source requires non-empty vault_url and secret_name
-        """
-        import math
-
-        if not self.resolution_id:
-            raise ValueError("SecretResolution: resolution_id is required and cannot be empty")
-        if not self.run_id:
-            raise ValueError("SecretResolution: run_id is required and cannot be empty")
-        if not self.env_var_name:
-            raise ValueError("SecretResolution: env_var_name is required and cannot be empty")
-        if not self.source:
-            raise ValueError("SecretResolution: source is required and cannot be empty")
-        if self.source not in self._ALLOWED_SOURCES:
-            raise ValueError(f"SecretResolution: source must be one of {sorted(self._ALLOWED_SOURCES)}, got {self.source!r}")
-        if not self.fingerprint:
-            raise ValueError("SecretResolution: fingerprint is required and cannot be empty")
-        if len(self.fingerprint) != 64 or not all(c in "0123456789abcdef" for c in self.fingerprint):
-            raise ValueError(
-                f"SecretResolution: fingerprint must be 64-char lowercase hex (HMAC-SHA256), "
-                f"got {self.fingerprint!r} (length={len(self.fingerprint)})"
-            )
-        if not isinstance(self.timestamp, (int, float)) or math.isinf(self.timestamp) or math.isnan(self.timestamp):
-            raise ValueError(f"SecretResolution: timestamp must be a finite number, got {self.timestamp!r}")
-        if self.resolution_latency_ms is not None and self.resolution_latency_ms < 0:
-            raise ValueError(f"SecretResolution: resolution_latency_ms must be non-negative, got {self.resolution_latency_ms!r}")
+        _require_secret_control_name(self.resolution_id, "SecretResolution.resolution_id")
+        _require_secret_control_name(self.occurrence_id, "SecretResolution.occurrence_id")
+        _require_secret_control_name(self.env_var_name, "SecretResolution.env_var_name")
+        if self.run_id is not None:
+            _require_secret_control_name(self.run_id, "SecretResolution.run_id")
+        if self.occurrence_kind not in _SECRET_RESOLUTION_OCCURRENCE_KINDS:
+            raise ValueError(f"Unsupported secret occurrence kind: {self.occurrence_kind!r}")
+        if self.source is not None and self.source not in _SECRET_RESOLUTION_SOURCES:
+            raise ValueError(f"Unsupported secret source: {self.source!r}")
+        if self.outcome not in _SECRET_RESOLUTION_OUTCOMES:
+            raise ValueError(f"Unsupported secret resolution outcome: {self.outcome!r}")
+        if self.failure_class is not None and self.failure_class not in _SECRET_RESOLUTION_FAILURE_CLASSES:
+            raise ValueError(f"Unsupported secret failure class: {self.failure_class!r}")
+        for field_name, value in (("timestamp", self.timestamp), ("settled_at", self.settled_at)):
+            if value is not None and (type(value) not in (int, float) or math.isinf(value) or math.isnan(value)):
+                raise ValueError(f"SecretResolution.{field_name} must be finite")
+        if self.resolution_latency_ms is not None and (
+            isinstance(self.resolution_latency_ms, bool)
+            or not isinstance(self.resolution_latency_ms, (int, float))
+            or math.isinf(self.resolution_latency_ms)
+            or math.isnan(self.resolution_latency_ms)
+            or self.resolution_latency_ms < 0
+        ):
+            raise ValueError("SecretResolution.resolution_latency_ms must be finite and non-negative")
+        if self.fingerprint is not None and (
+            len(self.fingerprint) != 64 or not all(character in "0123456789abcdef" for character in self.fingerprint)
+        ):
+            raise ValueError("SecretResolution.fingerprint must be 64-character lowercase hexadecimal text")
         if self.source == "keyvault":
-            if not self.vault_url:
-                raise ValueError("SecretResolution: vault_url is required when source='keyvault'")
-            if not self.secret_name:
-                raise ValueError("SecretResolution: secret_name is required when source='keyvault'")
-
-
-@dataclass(frozen=True, slots=True)
-class SecretResolutionInput:
-    """Write-side DTO for secret resolution records.
-
-    Used at the Tier 1 boundary when recording secret resolutions into the
-    audit trail. Replaces the previous dict[str, Any] pattern with compile-time
-    key validation. The resolution_id and run_id are assigned at record time,
-    not at creation time.
-
-    Follows the TokenUsage precedent (commit dffe74a6) for typed audit inputs.
-    """
-
-    _ALLOWED_SOURCES: ClassVar[frozenset[str]] = frozenset({"keyvault", "env", "user"})
-
-    env_var_name: str
-    source: str
-    vault_url: str | None
-    secret_name: str | None
-    timestamp: float
-    resolution_latency_ms: float
-    fingerprint: str
-
-    def __post_init__(self) -> None:
-        """Validate write-side invariants before audit trail insertion.
-
-        Lightweight checks for security-critical invariants. The full
-        set of business rule validations lives on the read-side
-        SecretResolution. These checks prevent:
-        - Plaintext secrets being written as fingerprints (security)
-        - Invalid source values persisting undetected (Tier 1 integrity)
-        - Key Vault rows that cannot round-trip through the read-side contract
-        - Non-finite timestamps persisting into Tier 1 audit data
-        - Non-negative latency invariant (data quality)
-        """
-        import math
-
-        if not self.env_var_name:
-            raise ValueError("SecretResolutionInput: env_var_name is required and cannot be empty")
-        if not self.source or self.source not in self._ALLOWED_SOURCES:
-            raise ValueError(f"SecretResolutionInput: source must be one of {sorted(self._ALLOWED_SOURCES)}, got {self.source!r}")
-        if len(self.fingerprint) != 64 or not all(c in "0123456789abcdef" for c in self.fingerprint):
-            raise ValueError(
-                f"SecretResolutionInput: fingerprint must be 64-char lowercase hex (HMAC-SHA256), "
-                f"got {self.fingerprint!r} (length={len(self.fingerprint)})"
-            )
-        if not isinstance(self.timestamp, (int, float)) or math.isinf(self.timestamp) or math.isnan(self.timestamp):
-            raise ValueError(f"SecretResolutionInput: timestamp must be a finite number, got {self.timestamp!r}")
-        if self.resolution_latency_ms < 0:
-            raise ValueError(f"SecretResolutionInput: resolution_latency_ms must be non-negative, got {self.resolution_latency_ms!r}")
-        if self.source == "keyvault":
-            if not self.vault_url:
-                raise ValueError("SecretResolutionInput: vault_url is required when source='keyvault'")
-            if not self.secret_name:
-                raise ValueError("SecretResolutionInput: secret_name is required when source='keyvault'")
+            if self.vault_url is None or self.secret_name is None:
+                raise ValueError("Key Vault resolutions require vault_url and secret_name")
+        elif self.vault_url is not None or self.secret_name is not None:
+            raise ValueError("Only Key Vault resolutions carry vault_url and secret_name")
+        if self.outcome == "pending":
+            if any(value is not None for value in (self.settled_at, self.failure_class, self.fingerprint, self.resolution_latency_ms)):
+                raise ValueError("Pending secret resolutions cannot carry terminal facts")
+        elif self.outcome == "success":
+            if self.settled_at is None or self.failure_class is not None or self.source is None:
+                raise ValueError("Successful secret resolutions require settlement and source, without a failure class")
+        elif self.settled_at is None or self.failure_class is None or self.fingerprint is not None:
+            raise ValueError("Failed secret resolutions require settlement and a closed failure class, without a fingerprint")

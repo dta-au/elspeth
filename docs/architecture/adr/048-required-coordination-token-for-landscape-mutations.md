@@ -562,7 +562,7 @@ scope, for the same reason its method name is not its owner (A6).
 | 4 | `record_run_source` | RunLifecycleRepository | LEADER | `CoordinationToken` | leader epoch CAS |  |
 | 5 | `update_run_source_contract` | RunLifecycleRepository | LEADER | `CoordinationToken` | leader epoch CAS |  |
 | 6 | `update_run_status` | RunLifecycleRepository | LEADER | `CoordinationToken` | leader epoch CAS | NO production caller — the six web reaches are Sessions writes (§4 correction) |
-| 7 | `record_secret_resolutions` | RunLifecycleRepository | LEADER | `CoordinationToken` | leader epoch CAS |  |
+| 7 | `link_secret_occurrence` | RunLifecycleRepository | LEADER | `CoordinationToken` | leader epoch CAS | links pre-run access rows to the admitted run |
 | 8 | `record_preflight_results` | RunLifecycleRepository | LEADER | `CoordinationToken` | leader epoch CAS |  |
 | 9 | `record_readiness_check` | RunLifecycleRepository | LEADER | `CoordinationToken` | leader epoch CAS | R7.8 latent trap; the follower arm is silently skipped — elspeth-df7daf5667 |
 | 10 | `set_export_status` | RunLifecycleRepository | LEADER | `CoordinationToken` | leader epoch CAS |  |

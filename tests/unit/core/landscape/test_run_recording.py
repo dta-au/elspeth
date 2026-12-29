@@ -19,7 +19,8 @@ import json
 
 import pytest
 
-from elspeth.contracts import ExportStatus, NodeType, RunStatus, SecretResolutionInput
+from elspeth.contracts import ExportStatus, NodeType, RunStatus
+from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape import LandscapeDB
@@ -218,19 +219,20 @@ class TestSecretResolutions:
     """Tests for record/get_secret_resolutions — Key Vault audit records."""
 
     def test_roundtrip(self) -> None:
-        _db, factory = _setup()
-        resolutions = [
-            SecretResolutionInput(
+        db, factory = _setup()
+        from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+
+        secret_uses = SecretUseRepository(db)
+        resolution_id = secret_uses.begin(
+            SecretAuditActivity(occurrence_id="occ-1", occurrence_kind="run", run_id="run-1"),
+            SecretDeclaration(
                 env_var_name="API_KEY",
                 source="keyvault",
                 vault_url="https://vault.example.com",
                 secret_name="api-key",
-                timestamp=1705320000.0,
-                resolution_latency_ms=150.0,
-                fingerprint="a" * 64,
             ),
-        ]
-        factory.run_lifecycle.record_secret_resolutions(resolutions, coordination_token=leader_coordination_token(factory, "run-1"))
+        )
+        secret_uses.settle_success(resolution_id, source="keyvault", fingerprint="a" * 64, resolution_latency_ms=150.0)
         results = factory.run_lifecycle.get_secret_resolutions_for_run("run-1")
         assert len(results) == 1
         assert results[0].env_var_name == "API_KEY"

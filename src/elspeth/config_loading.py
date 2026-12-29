@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from io import StringIO
 from pathlib import Path
@@ -28,6 +28,7 @@ from elspeth.core.config import (
     PayloadStoreSettings,
     TemplateOptionMaterializer,
     _expand_config_templates,
+    _expand_env_string,
     _expand_env_vars,
     _lower_llm_profile_nodes,
     _lowercase_schema_keys,
@@ -481,16 +482,76 @@ def _merge_file_and_variables(config_path: Path) -> Settings:
     return {key: value for key, value in normalized.items() if key in known_fields}
 
 
-def load_store_settings(config_path: Path) -> tuple[LandscapeSettings, PayloadStoreSettings]:
+def load_store_settings(
+    config_path: Path,
+    *,
+    landscape_secret_reader: Callable[[str], str | None] | None = None,
+) -> tuple[LandscapeSettings, PayloadStoreSettings]:
     """Say where the audit database and the payloads of :func:`load_settings` are, before any secret is loaded.
 
     A ``${VAR}`` in a value is still text here.
     """
     merged = _merge_file_and_variables(config_path)
+    landscape_value = merged.get("landscape", {})
+    if landscape_secret_reader is not None and isinstance(landscape_value, Mapping):
+        landscape_value = dict(landscape_value)
+        raw_url = landscape_value.get("url")
+        if isinstance(raw_url, str):
+            landscape_value["url"] = _expand_env_string(raw_url, secret_reader=landscape_secret_reader)
     return (
-        LandscapeSettings.model_validate(merged.get("landscape", {})),
+        LandscapeSettings.model_validate(landscape_value),
         PayloadStoreSettings.model_validate(merged.get("payload_store", {})),
     )
+
+
+def declared_cli_secret_env_paths(config_path: Path) -> frozenset[tuple[str | int, ...]]:
+    """Return exact config positions declared secret by owned settings/plugin types.
+
+    This uses declarations on system plugin classes and the owned LLM/store
+    settings. It never infers from a field name or from the shape of a value.
+    """
+    from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+
+    normalized = _lowercase_schema_keys(_merge_file_and_variables(config_path))
+    manager = get_shared_plugin_manager()
+    paths: set[tuple[str | int, ...]] = {("landscape", "url")}
+    profiles_obj = normalized.get("llm_profiles")
+    profiles = profiles_obj if isinstance(profiles_obj, Mapping) else {}
+    default_profile = normalized.get("default_llm_profile")
+
+    lookups = {
+        "sources": manager.get_source_by_name,
+        "transforms": manager.get_transform_by_name,
+        "aggregations": manager.get_transform_by_name,
+        "collectors": manager.get_transform_by_name,
+        "sinks": manager.get_sink_by_name,
+    }
+    for section, lookup in lookups.items():
+        entries = normalized.get(section)
+        positioned: tuple[tuple[str | int, object], ...]
+        if isinstance(entries, Mapping):
+            positioned = tuple((str(name), entry) for name, entry in entries.items())
+        elif isinstance(entries, list):
+            positioned = tuple((index, entry) for index, entry in enumerate(entries))
+        else:
+            continue
+        for entry_position, entry in positioned:
+            if not isinstance(entry, Mapping):
+                continue
+            plugin_name = entry.get("plugin")
+            options = entry.get("options")
+            if not isinstance(plugin_name, str) or not isinstance(options, Mapping):
+                continue
+            plugin_class = lookup(plugin_name)
+            for field_name in plugin_class.discovery_secret_requirements:
+                paths.add((section, entry_position, "options", field_name))
+            if plugin_name != "llm":
+                continue
+            profile_name = options.get("profile", default_profile)
+            profile = profiles.get(profile_name) if isinstance(profile_name, str) else None
+            if isinstance(profile, Mapping) and profile.get("credential_ref") is not None:
+                paths.add((section, entry_position, "options", "api_key"))
+    return frozenset(paths)
 
 
 def load_settings(
@@ -498,6 +559,8 @@ def load_settings(
     *,
     source_settings: object | None = None,
     power_automate_archive: PowerAutomateArchive | None = None,
+    secret_env_paths: frozenset[tuple[str | int, ...]] = frozenset(),
+    secret_env_reader: Callable[[str], str | None] | None = None,
 ) -> ElspethSettings:
     """Load settings from YAML file with environment variable overrides.
 
@@ -535,7 +598,7 @@ def load_settings(
     raw_config = _lower_llm_profile_nodes(raw_config, materialize=True)
 
     # Expand ${VAR} and ${VAR:-default} patterns in config values
-    raw_config = _expand_env_vars(raw_config)
+    raw_config = _expand_env_vars(raw_config, secret_paths=secret_env_paths, secret_reader=secret_env_reader)
 
     # Expand template files in plugin options before validation
     # NOTE: Secrets are NOT fingerprinted here - they stay available for runtime.

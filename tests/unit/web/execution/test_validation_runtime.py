@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from typing import Any, Never, cast
 from unittest.mock import ANY, MagicMock, create_autospec
@@ -73,6 +73,20 @@ from elspeth.web.execution.schemas import (
     ValidationWarning,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
+from tests.helpers.secret_audit import recorded_secret_accesses
+
+
+@pytest.fixture(autouse=True)
+def _record_runtime_secret_accesses(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    implementation = load_runtime_settings
+    with recorded_secret_accesses() as recorder:
+
+        def audited(*args: Any, **kwargs: Any) -> Any:
+            kwargs.setdefault("secret_recorder", recorder)
+            return implementation(*args, **kwargs)
+
+        monkeypatch.setitem(globals(), "load_runtime_settings", audited)
+        yield
 
 
 def _state(*, version: int = 1) -> CompositionState:
@@ -1041,7 +1055,14 @@ def test_settings_failure_never_echoes_a_value_resolved_at_an_admitted_site(verb
     # Both failures must contain the resolved input. The production model hides
     # it in str(exc). The verbose control detects a formatter using str(exc).
     loader = _load_verbose_settings if verbose else load_settings_from_config_dict
-    resolved, _ = resolve_secret_refs(load_bounded_pipeline_yaml(_ECHO_PIPELINE), resolver, "user", sites=sites)
+    with recorded_secret_accesses() as recorder:
+        resolved, _ = resolve_secret_refs(
+            load_bounded_pipeline_yaml(_ECHO_PIPELINE),
+            resolver,
+            "user",
+            sites=sites,
+            recorder=recorder,
+        )
     with pytest.raises(PydanticValidationError) as raw:
         loader(resolved, expand_env_vars=False)
     (sinks_error,) = (error for error in raw.value.errors() if error["loc"] == ("sinks",))

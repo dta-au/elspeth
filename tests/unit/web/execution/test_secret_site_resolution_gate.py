@@ -98,6 +98,36 @@ VALUE_RETURNING_RESOLVER_CALLS = frozenset(
     }
 )
 
+CONFIG_SECRET_LOADER_CALLERS = (
+    ("load_bootstrap_secret", "cli.py", "_load_settings_with_secrets.bootstrap_reader"),
+    ("load_bootstrap_secret", "enroll.py", "enroll.bootstrap_reader"),
+    ("load_secrets_from_config", "cli.py", "_load_settings_with_secrets"),
+    ("load_secrets_from_config", "enroll.py", "enroll"),
+)
+
+SECRET_STORE_ACCESS_CALLS = (
+    ("get_secret", "core/security/config_secrets.py", "load_bootstrap_secret"),
+    ("get_secret", "core/security/config_secrets.py", "load_secrets_from_config"),
+    ("get_secret", "core/security/secret_loader.py", "CachedSecretLoader.get_secret"),
+    ("get_secret", "core/security/secret_loader.py", "KeyVaultSecretLoader.get_secret"),
+    ("get_secret", "core/security/secret_loader.py", "KeyVaultSecretLoader._fetch_secret"),
+    ("get_secret", "core/security/secret_loader.py", "CompositeSecretLoader.get_secret"),
+    ("get_secret", "web/plugin_policy/availability.py", "_BoundSecretInventory.server_generation"),
+    ("get_secret", "web/plugin_policy/availability.py", "_BoundSecretInventory.user_generation"),
+    ("get_secret", "web/secrets/service.py", "WebSecretService.resolve"),
+    ("get_secret", "web/secrets/service.py", "WebSecretService.resolve"),
+    ("get_secret", "web/secrets/service.py", "WebSecretService.resolve_scoped"),
+    ("get_secret", "web/secrets/service.py", "WebSecretService.resolve_scoped"),
+    ("get_secret", "web/secrets/service.py", "WebSecretService.check_user_ref_resolvable"),
+    ("get_secret", "web/secrets/service.py", "WebSecretService.check_user_ref_resolvable"),
+    ("has_secret", "web/secrets/service.py", "WebSecretService.has_ref"),
+    ("has_secret", "web/secrets/service.py", "WebSecretService.has_ref"),
+    ("has_secret", "web/secrets/service.py", "WebSecretService.has_ref_scoped"),
+    ("has_secret", "web/secrets/service.py", "WebSecretService.has_ref_scoped"),
+    ("list_secrets", "web/secrets/service.py", "WebSecretService.list_refs"),
+    ("list_secrets", "web/secrets/service.py", "WebSecretService.list_refs"),
+)
+
 
 # The judged-site producers and the one marker lookup: a new caller could
 # admit or resolve outside the reviewed paths, so their callers are pinned too.
@@ -113,9 +143,13 @@ ADMISSION_AND_MARKER_CALLERS = frozenset(
 )
 
 _ADMISSION_AND_MARKER_FUNCTIONS = frozenset({"_resolve_marker", "admit_secret_sites", "admit_frozen_secret_sites"})
-_PINNED_FUNCTIONS = frozenset({"resolve_secret_refs", "replace_at_admitted_sites"}) | _ADMISSION_AND_MARKER_FUNCTIONS
+_CONFIG_SECRET_LOADERS = frozenset({"load_bootstrap_secret", "load_secrets_from_config"})
+_PINNED_FUNCTIONS = (
+    frozenset({"resolve_secret_refs", "replace_at_admitted_sites"}) | _ADMISSION_AND_MARKER_FUNCTIONS | _CONFIG_SECRET_LOADERS
+)
 _PINNED_NAMES = _PINNED_FUNCTIONS | {"AdmittedSecretSites", "AdmittedSecretSite"}
 _VALUE_RETURNING_METHODS = frozenset({"resolve", "resolve_scoped"})
+_SECRET_STORE_ACCESS_METHODS = frozenset({"get_secret", "has_secret", "list_secrets"})
 
 
 class _Census(ast.NodeVisitor):
@@ -130,6 +164,8 @@ class _Census(ast.NodeVisitor):
         self.value_calls: list[tuple[str, str, str]] = []
         self.import_receipt_calls = 0
         self.admission_calls: list[tuple[str, str, str]] = []
+        self.config_secret_loader_calls: list[tuple[str, str, str, frozenset[str]]] = []
+        self.secret_store_access_calls: list[tuple[str, str, str]] = []
         self.other_uses: list[tuple[str, str, str]] = []
 
     def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
@@ -182,6 +218,9 @@ class _Census(ast.NodeVisitor):
             self.constructions.append((name, self.relative, qualified))
         if name in _ADMISSION_AND_MARKER_FUNCTIONS:
             self.admission_calls.append((name, self.relative, qualified))
+        if name in _CONFIG_SECRET_LOADERS:
+            keywords = frozenset(keyword.arg for keyword in node.keywords if keyword.arg is not None)
+            self.config_secret_loader_calls.append((name, self.relative, qualified, keywords))
         # Unpacked arguments (``*args``, ``**kwargs``) can carry a principal
         # and a name, so such a ``resolve`` call counts as a value lookup.
         unpacked = any(isinstance(arg, ast.Starred) for arg in node.args) or any(keyword.arg is None for keyword in node.keywords)
@@ -197,6 +236,8 @@ class _Census(ast.NodeVisitor):
                 self.import_receipt_calls += 1
             else:
                 self.value_calls.append((func.attr, self.relative, qualified))
+        if isinstance(func, ast.Attribute) and func.attr in _SECRET_STORE_ACCESS_METHODS:
+            self.secret_store_access_calls.append((func.attr, self.relative, qualified))
         # A literal attribute lookup reaches the same callable without an
         # attribute call: refused outright, like any other indirect use.
         if (
@@ -244,6 +285,13 @@ def test_every_resolve_secret_refs_call_passes_admitted_sites() -> None:
     assert missing == []
 
 
+def test_every_resolve_secret_refs_call_passes_a_secret_access_recorder() -> None:
+    missing = [
+        (relative, qualified) for relative, qualified, keywords in _resolve_secret_refs_calls(PACKAGE_ROOT) if "recorder" not in keywords
+    ]
+    assert missing == []
+
+
 def test_admitted_site_walk_callers_are_exactly_the_reviewed_sites() -> None:
     found = Counter(call for census in _census(PACKAGE_ROOT) for call in census.walk_calls)
     assert found == Counter(ADMITTED_SITE_WALK_CALLERS)
@@ -259,6 +307,30 @@ def test_value_returning_resolver_calls_are_exactly_the_reviewed_set() -> None:
     found = Counter(call for census in censuses for call in census.value_calls)
     assert found == Counter(VALUE_RETURNING_RESOLVER_CALLS)
     assert sum(census.import_receipt_calls for census in censuses) == 1
+
+
+def test_config_secret_loader_callers_are_exactly_the_reviewed_wrappers() -> None:
+    found = Counter(
+        (name, relative, qualified)
+        for census in _census(PACKAGE_ROOT)
+        for name, relative, qualified, _keywords in census.config_secret_loader_calls
+    )
+    assert found == Counter(CONFIG_SECRET_LOADER_CALLERS)
+
+
+def test_config_secret_loading_after_landscape_open_always_has_a_recorder() -> None:
+    missing = [
+        (relative, qualified)
+        for census in _census(PACKAGE_ROOT)
+        for name, relative, qualified, keywords in census.config_secret_loader_calls
+        if name == "load_secrets_from_config" and "recorder" not in keywords
+    ]
+    assert missing == []
+
+
+def test_secret_store_accesses_are_exactly_the_reviewed_chains() -> None:
+    found = Counter(call for census in _census(PACKAGE_ROOT) for call in census.secret_store_access_calls)
+    assert found == Counter(SECRET_STORE_ACCESS_CALLS)
 
 
 def test_shared_import_receipt_pin_still_counts_value_lookups(tmp_path: Path) -> None:
@@ -309,6 +381,8 @@ def test_census_catches_a_planted_resolution_site(tmp_path: Path) -> None:
         "    AdmittedSecretSites(tuple(walk(config)))\n"
         "    replace_at_admitted_sites(config, sites, write)\n"
         "    config['k'] = resolver.resolve(user, 'NAME').value\n"
+        "    load_secrets_from_config(config)\n"
+        "    loader.get_secret('NAME')\n"
         "    return Path('x').resolve()\n",
         encoding="utf-8",
     )
@@ -322,6 +396,10 @@ def test_census_catches_a_planted_resolution_site(tmp_path: Path) -> None:
     assert {call for census in censuses for call in census.walk_calls} == {("web/execution/planted.py", "run")}
     # Path.resolve() with no arguments is not a value lookup (known negative).
     assert {call for census in censuses for call in census.value_calls} == {("resolve", "web/execution/planted.py", "run")}
+    assert [call[:3] for census in censuses for call in census.config_secret_loader_calls] == [
+        ("load_secrets_from_config", "web/execution/planted.py", "run")
+    ]
+    assert [call for census in censuses for call in census.secret_store_access_calls] == [("get_secret", "web/execution/planted.py", "run")]
 
 
 def test_census_catches_keyword_alias_repeat_and_indirect_forms(tmp_path: Path) -> None:

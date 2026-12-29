@@ -6,6 +6,7 @@ import sys
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -32,16 +33,33 @@ from elspeth.web.execution.envelope import (
     RetainedBlobInput,
     RunExecutionInput,
     build_run_execution_input,
-    capture_execution_envelope,
     discover_execution_blob_inputs,
     read_cancelled_execution_envelope,
-    restore_execution_envelope,
     validate_run_execution_input,
+)
+from elspeth.web.execution.envelope import (
+    capture_execution_envelope as _capture_execution_envelope,
+)
+from elspeth.web.execution.envelope import (
+    restore_execution_envelope as _restore_execution_envelope,
 )
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.retained_inputs import retain_execution_inputs, retain_source_file
 from elspeth.web.plugin_policy.models import PluginAvailability, PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
+from tests.helpers.secret_audit import recorded_secret_accesses
+
+
+def capture_execution_envelope(*args: Any, **kwargs: Any) -> ExecutionEnvelope:
+    with recorded_secret_accesses("web_launch") as recorder:
+        kwargs["secret_recorder"] = recorder
+        return _capture_execution_envelope(*args, **kwargs)
+
+
+def restore_execution_envelope(*args: Any, **kwargs: Any) -> Any:
+    with recorded_secret_accesses("web_launch") as recorder:
+        kwargs["secret_recorder"] = recorder
+        return _restore_execution_envelope(*args, **kwargs)
 
 
 class SecretStore(ScopedSecretResolverContract):
@@ -214,9 +232,14 @@ def test_round_trip_pins_secret_material_in_memory_only() -> None:
     assert restored.settings == admitted
     store.secret = ResolvedSecret("ACCESS", "rotated-value", "server", "e" * 64)
     assert restored.settings.admitted_secret_sites is not None
-    config, secrets = resolve_secret_refs(
-        deep_thaw(restored.settings.executable_config), restored.secret_resolver, "user", sites=restored.settings.admitted_secret_sites
-    )
+    with recorded_secret_accesses() as recorder:
+        config, secrets = resolve_secret_refs(
+            deep_thaw(restored.settings.executable_config),
+            restored.secret_resolver,
+            "user",
+            sites=restored.settings.admitted_secret_sites,
+            recorder=recorder,
+        )
     assert config["source"]["api_key"] == "private-runtime-material"
     assert secrets[0].fingerprint == "a" * 64
     assert restored.secret_resolver.resolve("other-user", "ACCESS") is None
@@ -508,9 +531,14 @@ def test_capture_and_restore_each_ask_once_per_admitted_reference() -> None:
     )
     assert store.lookups == ["ACCESS"]
     assert restored.settings.admitted_secret_sites is not None
-    resolved, _ = resolve_secret_refs(
-        deep_thaw(restored.settings.executable_config), restored.secret_resolver, "user", sites=restored.settings.admitted_secret_sites
-    )
+    with recorded_secret_accesses() as recorder:
+        resolved, _ = resolve_secret_refs(
+            deep_thaw(restored.settings.executable_config),
+            restored.secret_resolver,
+            "user",
+            sites=restored.settings.admitted_secret_sites,
+            recorder=recorder,
+        )
     assert resolved == {"api_key": "private-runtime-material", "note": {"secret_ref": "ACCESS"}, "items": [{"secret_ref": "ACCESS"}]}
 
 

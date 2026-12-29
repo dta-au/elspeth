@@ -1,6 +1,6 @@
 # Landscape System Architecture
 
-Maintained subsystem reference for 0.8.21.
+Maintained subsystem reference for 0.8.22.
 
 Landscape is ELSPETH's audit database and lineage read model. It records run
 configuration, source rows, DAG nodes and edges, token lineage, node execution
@@ -16,8 +16,10 @@ Landscape subsystem.
 
 [`schema.py`](../../src/elspeth/core/landscape/schema.py) owns the SQLAlchemy
 metadata, constraints, indexes, and `SQLITE_SCHEMA_EPOCH`. The current release
-requires Landscape epoch 57 and Sessions epoch 85. Startup accepts an empty
-unstamped target or the exact current schema. Epoch 57 records each run's
+requires Landscape epoch 58 and Sessions epoch 85. Startup accepts an empty
+unstamped target or the exact current schema. Epoch 58 records each declared
+secret access as a committed begin followed by one terminal outcome, and it
+can link an access made before run creation to that run. Epoch 57 records each run's
 payload mode. Runs with a payload store also record the namespace and
 input roles. Provision both databases and the payload folder together.
 Earlier epoch-85 Sessions stores have a different `shared_imports` layout.

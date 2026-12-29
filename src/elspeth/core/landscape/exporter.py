@@ -776,15 +776,20 @@ class LandscapeExporter:
             }
             yield policy_record
 
-        # Secret resolutions (run-level provenance for Key Vault secrets)
+        # Declared secret-access lifecycle evidence linked to this run.
         for resolution in self._read_model.get_secret_resolutions_for_run(run_id):
             secret_record: SecretResolutionExportRecord = {
                 "record_type": "secret_resolution",
                 "run_id": run_id,
                 "resolution_id": resolution.resolution_id,
+                "occurrence_id": resolution.occurrence_id,
+                "occurrence_kind": resolution.occurrence_kind,
                 "timestamp": resolution.timestamp,
+                "settled_at": resolution.settled_at,
                 "env_var_name": resolution.env_var_name,
                 "source": resolution.source,
+                "outcome": resolution.outcome,
+                "failure_class": resolution.failure_class,
                 "vault_url": resolution.vault_url,
                 "secret_name": resolution.secret_name,
                 "fingerprint": resolution.fingerprint,

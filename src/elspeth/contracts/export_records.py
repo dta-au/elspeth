@@ -82,9 +82,14 @@ class SecretResolutionExportRecord(TypedDict):
     record_type: Literal["secret_resolution"]
     run_id: str
     resolution_id: str
+    occurrence_id: str
+    occurrence_kind: str
     timestamp: float  # Epoch seconds — not ISO-formatted, stored raw
+    settled_at: float | None
     env_var_name: str
-    source: str
+    source: str | None
+    outcome: str
+    failure_class: str | None
     vault_url: str | None
     secret_name: str | None
     fingerprint: str | None

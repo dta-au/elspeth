@@ -70,7 +70,9 @@ def test_current_epoch_and_required_landscape_shape() -> None:
     # Epoch 54 binds an error handoff to the decision that produced it.
     # Epoch 55 lets the end of a payload pin and of a RUN reservation move later.
     # Epoch 56 records a source that was not read to its end as cut_short.
-    assert SQLITE_SCHEMA_EPOCH == 57
+    # Epoch 57 records immutable payload use/refusal and damaged file events.
+    # Epoch 58 records every declared secret access as a begin and settlement.
+    assert SQLITE_SCHEMA_EPOCH == 58
     assert ("runs", "rate_limit_policy_json") in set(_REQUIRED_COLUMNS)
     assert ("calls", "limiter_wait_ms") in set(_REQUIRED_COLUMNS)
     assert ("calls", "calls_limiter_wait_nonnegative") in set(_REQUIRED_CHECK_CONSTRAINTS)
@@ -103,8 +105,8 @@ def test_epoch_54_requires_pending_decision_shape() -> None:
             assert f"'{kind}'" in ddl
 
 
-@pytest.mark.parametrize("prior", [54, 56])
-def test_epoch_57_refuses_prior_landscape_without_restamping(tmp_path: Path, prior: int) -> None:
+@pytest.mark.parametrize("prior", [54, 56, 57])
+def test_epoch_58_refuses_prior_landscape_without_restamping(tmp_path: Path, prior: int) -> None:
     url = f"sqlite:///{tmp_path / 'prior.db'}"
     with LandscapeDB.from_url(url) as db, db.engine.begin() as conn:
         conn.execute(schema_identity_table.update().values(schema_epoch=prior))

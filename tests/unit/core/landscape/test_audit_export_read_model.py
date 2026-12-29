@@ -139,11 +139,16 @@ def test_public_signed_export_uses_one_snapshot_for_terminal_witness_and_records
             writer.execute(
                 secret_resolutions_table.insert().values(
                     resolution_id="later-secret",
+                    occurrence_id="later-occurrence",
+                    occurrence_kind="run",
                     run_id="completed",
                     timestamp=1234.5,
+                    settled_at=1234.6,
                     env_var_name="LATER_SECRET",
                     source="env",
+                    outcome="success",
                     fingerprint="f" * 64,
+                    resolution_latency_ms=0.1,
                 )
             )
 
@@ -167,11 +172,16 @@ def test_public_unsigned_record_iterator_uses_one_snapshot(tmp_path: Path) -> No
             writer.execute(
                 secret_resolutions_table.insert().values(
                     resolution_id="later-secret",
+                    occurrence_id="later-occurrence",
+                    occurrence_kind="run",
                     run_id="completed",
                     timestamp=1234.5,
+                    settled_at=1234.6,
                     env_var_name="LATER_SECRET",
                     source="env",
+                    outcome="success",
                     fingerprint="f" * 64,
+                    resolution_latency_ms=0.1,
                 )
             )
 
@@ -257,11 +267,16 @@ def test_export_enumerations_break_timestamp_ties_by_primary_key() -> None:
                 writer.execute(
                     secret_resolutions_table.insert().values(
                         resolution_id=f"res-{suffix}",
+                        occurrence_id=f"occ-{suffix}",
+                        occurrence_kind="run",
                         run_id=run.run_id,
                         timestamp=1234.5,
+                        settled_at=1234.6,
                         env_var_name="TIE_VAR",
                         source="env",
+                        outcome="success",
                         fingerprint="f" * 64,
+                        resolution_latency_ms=0.1,
                     )
                 )
                 writer.execute(
