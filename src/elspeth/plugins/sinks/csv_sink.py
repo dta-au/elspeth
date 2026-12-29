@@ -86,6 +86,7 @@ from elspeth.plugins.sinks._audit_export_bundle_effects import (
     prepare_audit_export_bundle,
     reconcile_audit_export_bundle,
 )
+from elspeth.plugins.sinks._csv_cells import CSVCellError, csv_cell
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._local_file_effects import (
     commit_local_effect,
@@ -425,7 +426,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:da020614794cae97"
+    source_file_hash: str | None = "sha256:7c8305c86dc9907e"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -780,7 +781,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                     rows[-1]["disposition_kind"] = "error" if type(routing.disposition_reason) is SinkEffectErrorReason else "gate_route"
                     rows[-1]["disposition_reason"] = routing.disposition_reason.text
         else:
-            rows = [deep_thaw(member.row) for member in emitted_members]
+            rows = [dict(member.row) for member in emitted_members]
 
         if baseline_nonempty:
             validation = self._validate_header(existing_headers)
@@ -865,9 +866,9 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                 writer = csv.DictWriter(row_buffer, fieldnames=data_fields, delimiter=self._delimiter)
                 try:
                     if self._neutralize_formulas:
-                        writer.writerow({key: neutralize_csv_formula(value) for key, value in row.items()})
+                        writer.writerow({key: neutralize_csv_formula(csv_cell(value)) for key, value in row.items()})
                     else:
-                        writer.writerow(row)
+                        writer.writerow({key: csv_cell(value) for key, value in row.items()})
                     row_text = row_buffer.getvalue()
                     row_text.encode(self._encoding)
                 except UnicodeEncodeError:
@@ -885,8 +886,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue
-                except csv.Error:
-                    reason = "CSV serialization failed: csv.Error"
+                except (csv.Error, CSVCellError) as exc:
+                    reason = str(exc) if type(exc) is CSVCellError else "CSV serialization failed: csv.Error"
                     if current_member is None:
                         raise ValueError(f"Predecessor CSV snapshot is incompatible: {reason}") from None
                     self._divert_row(row, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.ENCODING)

@@ -65,6 +65,7 @@ from elspeth.plugins.infrastructure.display_headers import (
 from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.templates import TemplateError, create_sandboxed_environment
+from elspeth.plugins.sinks._csv_cells import CSVCellError, csv_cell
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._remote_object_effects import (
     RemoteObjectEffectError,
@@ -384,7 +385,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ddb0e1b214f156ff"
+    source_file_hash: str | None = "sha256:a54ebf497bf758e3"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -678,16 +679,18 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
         diversion_attribution: list[DiversionAttribution] = []
         diverted_keys: set[tuple[str, str]] = set()
         for member in effect_input.members:
-            row = deep_thaw(member.row)
+            row = dict(member.row) if self._format == "csv" else deep_thaw(member.row)
             output_row = apply_display_headers(self, [row])[0] if self._format in {"json", "jsonl"} else row
             try:
                 self._serialize_rows([output_row])
-            except AzureBlobRecordSerializationError as exc:
+            except (AzureBlobRecordSerializationError, CSVCellError) as exc:
                 reason = (
                     f"CSV encoding ({self._csv_options.encoding}) failed: {exc}"
                     if self._format == "csv"
                     else f"JSON serialization failed: {exc}"
                 )
+                if type(exc) is CSVCellError:
+                    reason = str(exc)
                 self._divert_row(row, row_index=member.ordinal, reason=reason, kind=exc.kind)
                 diverted.append(member.ordinal)
                 diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=reason))
@@ -695,7 +698,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
             else:
                 accepted.append(member.ordinal)
         rows = [
-            deep_thaw(member.row)
+            dict(member.row) if self._format == "csv" else deep_thaw(member.row)
             for member in effect_input.target_snapshot_members
             if (member.token_id, member.row_id) not in diverted_keys
         ]
@@ -991,7 +994,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
 
         for row in rows:
             try:
-                writer.writerow(row)
+                writer.writerow({key: csv_cell(value) for key, value in row.items()})
                 chunk = encoder.encode(output.getvalue())
                 output.seek(0)
                 output.truncate(0)

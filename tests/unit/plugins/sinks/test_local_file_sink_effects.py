@@ -302,7 +302,7 @@ def test_csv_effect_thaws_nested_values_before_serialization(tmp_path: Path) -> 
     plan = _prepare(sink, effect_id="b1" * 32, rows=[{"id": 1, "metadata": {"tags": ["a", "b"]}}])
 
     with _stage_path(plan).open(newline="", encoding="utf-8") as stream:
-        assert list(csv.DictReader(stream)) == [{"id": "1", "metadata": "{'tags': ['a', 'b']}"}]
+        assert list(csv.DictReader(stream)) == [{"id": "1", "metadata": '{"tags": ["a", "b"]}'}]
 
 
 def test_local_effect_evidence_rejects_missing_or_unmatched_diversion_attribution(tmp_path: Path) -> None:
