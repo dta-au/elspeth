@@ -26,6 +26,7 @@ from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.integration.web.composer.parity.conftest import PARITY_FIXTURES
 
 execution_fixture = execution_custody.execution_fixture
@@ -157,10 +158,10 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
             broadcaster=MagicMock(spec=ProgressBroadcaster),
             settings=app_state.settings,
             session_service=session_service,
+            secret_service=scoped_secret_service_without_secrets(app_state.session_engine),
             yaml_generator=real_yaml_generator,
             telemetry=build_sessions_telemetry(),
             blob_service=None,
-            secret_service=None,
             plugin_snapshot_factory=lambda user_id: app_state.plugin_snapshot_factory(UserIdentity(user_id=user_id, username=user_id)),
             operator_profile_registry=app_state.operator_profile_registry,
             web_plugin_policy=app_state.web_plugin_policy,

@@ -72,7 +72,7 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.helpers import execution_custody
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.execution_custody import ExecutionTestCustody
-from tests.helpers.secret_audit import recorded_scoped_secret_accesses, recorded_web_secret_accesses
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses, recorded_web_secret_accesses, scoped_secret_service_without_secrets
 from tests.helpers.tree_gate import iter_gate_files, iter_gate_sources
 
 execution_fixture = execution_custody.execution_fixture
@@ -800,6 +800,7 @@ def test_web_services_reject_explicit_none_policy_context(execution_fixture: Exe
                 broadcaster=unused_dependency,
                 settings=unused_dependency,
                 session_service=unused_dependency,
+                secret_service=scoped_secret_service_without_secrets(),
                 yaml_generator=unused_dependency,
                 telemetry=unused_dependency,
                 plugin_snapshot_factory=None,
@@ -816,6 +817,7 @@ def test_web_services_reject_explicit_none_policy_context(execution_fixture: Exe
                 broadcaster=unused_dependency,
                 settings=unused_dependency,
                 session_service=unused_dependency,
+                secret_service=scoped_secret_service_without_secrets(),
                 yaml_generator=unused_dependency,
                 telemetry=unused_dependency,
                 plugin_snapshot_factory=unexpected_snapshot_request,
@@ -832,6 +834,7 @@ def test_web_services_reject_explicit_none_policy_context(execution_fixture: Exe
                 broadcaster=unused_dependency,
                 settings=unused_dependency,
                 session_service=unused_dependency,
+                secret_service=scoped_secret_service_without_secrets(),
                 yaml_generator=unused_dependency,
                 telemetry=unused_dependency,
                 plugin_snapshot_factory=unexpected_snapshot_request,

@@ -30,6 +30,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -79,6 +80,7 @@ def _execution_service(
             broadcaster=ProgressBroadcaster(loop),
             settings=_settings(tmp_path),
             session_service=session_service,
+            secret_service=scoped_secret_service_without_secrets(session_service._engine),
             yaml_generator=_UnusedYamlGenerator(),
             telemetry=build_sessions_telemetry(),
             execution_lease_release_registry=execution_fixture.registry(execution_fixture.loop),

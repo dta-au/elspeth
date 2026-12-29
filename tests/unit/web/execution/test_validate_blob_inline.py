@@ -38,6 +38,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import PROMPT_KEY_RULE, scoped_secret_service_for_inline_prompt, scoped_secret_service_without_secrets
 
 execution_fixture = execution_custody.execution_fixture
 
@@ -441,9 +442,11 @@ async def test_execution_service_validate_state_passes_blob_metadata_bridge(
                     composer_max_discovery_turns=5,
                     composer_timeout_seconds=30.0,
                     composer_rate_limit_per_minute=60,
+                    secret_wiring_allowlist=(PROMPT_KEY_RULE,),
                     shareable_link_signing_key=SecretBytes(b"\x00" * 32),
                 ),
                 session_service=cast(Any, _UnusedSessionService()),
+                secret_service=scoped_secret_service_for_inline_prompt(),
                 yaml_generator=composer_yaml_generator,
                 telemetry=build_sessions_telemetry(),
                 blob_service=cast(Any, blob_service),
@@ -489,9 +492,11 @@ async def test_execution_service_validate_state_treats_cross_session_inline_blob
                     composer_max_discovery_turns=5,
                     composer_timeout_seconds=30.0,
                     composer_rate_limit_per_minute=60,
+                    secret_wiring_allowlist=(PROMPT_KEY_RULE,),
                     shareable_link_signing_key=SecretBytes(b"\x00" * 32),
                 ),
                 session_service=cast(Any, _UnusedSessionService()),
+                secret_service=scoped_secret_service_for_inline_prompt(),
                 yaml_generator=composer_yaml_generator,
                 telemetry=build_sessions_telemetry(),
                 blob_service=cast(Any, blob_service),
@@ -553,6 +558,7 @@ async def test_execution_service_preflight_reads_uploaded_reference_table_under_
                     shareable_link_signing_key=SecretBytes(b"\x00" * 32),
                 ),
                 session_service=cast(Any, _UnusedSessionService()),
+                secret_service=scoped_secret_service_without_secrets(engine),
                 yaml_generator=composer_yaml_generator,
                 telemetry=build_sessions_telemetry(),
                 blob_service=cast(Any, blob_service),

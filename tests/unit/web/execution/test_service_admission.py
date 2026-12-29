@@ -42,6 +42,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginI
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
 from elspeth.web.sessions.converters import state_from_committed_record
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.helpers.session_fences import make_blob_read_context
 from tests.unit.web.execution import test_service as _service_tests
 from tests.unit.web.execution.test_service import (
@@ -1089,7 +1090,7 @@ class TestPowerAutomateCurrentAddress:
 
 class TestExecutionFanoutGuard:
     @pytest.mark.asyncio
-    async def test_launch_uses_the_managed_identity_address_admitted_without_a_secret_service(
+    async def test_launch_uses_the_managed_identity_address_admitted_without_a_user_id(
         self,
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
@@ -1134,7 +1135,7 @@ class TestExecutionFanoutGuard:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("managed_identity_value", ["yes", 1])
-    async def test_launch_rechecks_blob_managed_identity_origin_without_a_secret_service(
+    async def test_launch_rechecks_blob_managed_identity_origin_without_a_user_id(
         self,
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
@@ -1190,6 +1191,8 @@ class TestExecutionFanoutGuard:
             pass
 
         class _Store(WebSecretResolver):
+            access_recorder = staticmethod(recorded_scoped_secret_accesses)
+
             def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
                 return [SecretInventoryItem("BLOB_KEY", "user", True)]
 
@@ -2151,6 +2154,8 @@ class TestGovernedExecutionAdmission:
         lookups: list[str] = []
 
         class _Store(WebSecretResolver):
+            access_recorder = staticmethod(recorded_scoped_secret_accesses)
+
             def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
                 return [SecretInventoryItem("ACCESS", "user", True)]
 
@@ -2215,6 +2220,8 @@ class TestGovernedExecutionAdmission:
         service.set_openrouter_catalog_snapshot(sha256="b" * 64, source="bundled")
 
         class _Store(WebSecretResolver):
+            access_recorder = staticmethod(recorded_scoped_secret_accesses)
+
             def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
                 return [SecretInventoryItem("ACCESS", "user", True)]
 

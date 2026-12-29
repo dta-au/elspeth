@@ -22,19 +22,23 @@ from pydantic import SecretBytes
 
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.enums import CreationModality
-from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem
+from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem, SecretScope
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.config import COMPOSER_REQUEST_BYTES_PER_PROMPT_TOKEN, WebSettings
 from elspeth.web.execution.validation import validate_pipeline_for_trained_operator
+from elspeth.web.secrets.service import ScopedSecretResolver
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 
 _SESSION_ID = "0f0e0d0c-0b0a-4909-8807-060504030201"
 _BLOB_ID = UUID("11111111-2222-4333-8444-555555555555")
 
 
-class _RecordingSecrets:
+class _RecordingSecrets(ScopedSecretResolver):
     def __init__(self) -> None:
+        # The double carries its own values; preflight admits the resolver by its type.
+        self._secret_recorder_factory = recorded_scoped_secret_accesses
         self.values = {"AUTH_KEY": f"authvalue{pysecrets.token_hex(8)}", "FILE_SECRET": f"filevalue{pysecrets.token_hex(8)}"}
         self.resolved: list[str] = []
 
@@ -45,6 +49,9 @@ class _RecordingSecrets:
         ]
 
     def has_ref(self, user_id: str, name: str) -> bool:
+        return name in self.values
+
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
         return name in self.values
 
     def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:

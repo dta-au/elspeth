@@ -40,6 +40,7 @@ import tests.integration.pipeline.test_composer_runtime_agreement as agreement
 from elspeth.contracts import CallType
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.identity import TokenInfo
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
 from elspeth.plugins.transforms.llm.transform import LLMTransform
@@ -49,6 +50,7 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.errors import UnresolvedInterpretationPlaceholderError
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.secrets.wiring_policy import runtime_secret_wiring_policy
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.prompt_file_approval import _blob_record, _read_custody_bytes
 from elspeth.web.sessions.prompt_file_review import PromptReviewSnapshot
@@ -57,6 +59,7 @@ from tests.fixtures.factories import make_context
 from tests.fixtures.mock_audit import mock_audit_authority
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import PROMPT_KEY_RULE, scoped_secret_service_for_inline_prompt
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.plugins.llm.test_openrouter import InMemoryAuditWriter
 from tests.unit.web.blobs.test_prompt_editor import _approve_card, _live_prompt_setup, _patch_and_save, _save, _save_editor_state
@@ -132,7 +135,8 @@ def _openrouter_http_reply(content: str) -> Iterator[list[dict[str, Any]]]:
 def _audited_llm_call(options: dict[str, Any]) -> tuple[Any, LLMTransform]:
     """Run one row through a real transform built from runtime options; return its LLM audit call."""
     writer = InMemoryAuditWriter()
-    transform = LLMTransform({**options, "api_key": "test-key"})
+    assert options["api_key"] == "test-key"
+    transform = LLMTransform(options)
     transform.on_start(make_context(**mock_audit_authority("test-run"), landscape=writer))
     collector = CollectorOutputPort()
     transform.connect_output(collector, max_pending=1)
@@ -215,6 +219,8 @@ def _harness(tmp_path: Path, execution_fixture: ExecutionTestCustody) -> _Harnes
         tmp_path / "service", execution_fixture=execution_fixture
     )
     service.set_openrouter_catalog_snapshot(sha256="b" * 64, source="bundled")
+    service._secret_service = scoped_secret_service_for_inline_prompt()
+    service._secret_wiring_policy = runtime_secret_wiring_policy((PROMPT_KEY_RULE,))
     return _Harness(service, session_service, loop)
 
 
@@ -269,7 +275,7 @@ def _run_worker(
     execution_fixture: ExecutionTestCustody,
     monkeypatch: pytest.MonkeyPatch,
     approved: _ApprovedSession,
-    pipeline_yaml: str,
+    frozen: FrozenRunSettings,
 ) -> dict[str, Any]:
     """Drive ``_run_pipeline`` for the approved revision; stop after the provider call is audited."""
     service, session_service, loop = harness.service, harness.session_service, harness.loop
@@ -302,14 +308,22 @@ def _run_worker(
 
     lease: SessionOperationLease | None = None
     with (
-        patch("elspeth.web.execution.service.open_landscape_db"),
+        patch("elspeth.web.execution.service.open_landscape_db", side_effect=lambda _: LandscapeDB.from_url("sqlite:///:memory:")),
         patch("elspeth.web.execution.service._stage_web_payloads"),
         patch("elspeth.web.execution.service.load_settings_from_config_dict", side_effect=provider_boundary),
     ):
         try:
             lease = agreement._execute_lease(loop, session_service.run.session_id, service=service, execution_fixture=execution_fixture)
             with pytest.raises(_StopAtProviderBoundary):
-                service._run_pipeline(str(uuid4()), pipeline_yaml, threading.Event(), session_operation_lease=lease)
+                service._run_pipeline(
+                    str(uuid4()),
+                    yaml.safe_dump(deep_thaw(frozen.executable_config)),
+                    threading.Event(),
+                    frozen_run_settings=frozen,
+                    user_id="alice",
+                    auth_provider_type="local",
+                    session_operation_lease=lease,
+                )
         finally:
             agreement._close_direct_runtime_probe(loop, lease, execution_fixture, sys.exc_info()[1])
     monkeypatch.undo()
@@ -337,7 +351,7 @@ def test_governed_file_prompt_worker_config_matches_frozen_config_and_audits_has
     assert _first_options(frozen["config"])["approved_prompt_artifact_hash"] == expected
 
     # The governed worker runs the frozen executable config.
-    worker = _run_worker(harness, execution_fixture, monkeypatch, approved, yaml.safe_dump(deep_thaw(frozen["frozen"].executable_config)))
+    worker = _run_worker(harness, execution_fixture, monkeypatch, approved, frozen["frozen"])
     (snapshot,) = worker["admitted"][-1]
     assert (snapshot.node_id, snapshot.effective_artifact_hash) == ("first", expected)
     # The provider's own audit write: what lands in calls.approved_prompt_artifact_hash.

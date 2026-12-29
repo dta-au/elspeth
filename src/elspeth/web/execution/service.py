@@ -1754,7 +1754,7 @@ class ExecutionServiceImpl:
         telemetry: _SessionsTelemetry,
         execution_lease_release_registry: ExecutionLeaseReleaseRegistry,
         blob_service: BlobServiceProtocol | None = None,
-        secret_service: RecordedWebSecretResolver | None = None,
+        secret_service: RecordedWebSecretResolver,
         plugin_snapshot_factory: Callable[[str], PluginAvailabilitySnapshot] | None,
         operator_profile_registry: OperatorProfileRegistry | None,
         web_plugin_policy: WebPluginPolicy | None,
@@ -1864,12 +1864,13 @@ class ExecutionServiceImpl:
             raise
 
     @classmethod
-    def for_trained_operator(cls, **kwargs: Any) -> ExecutionServiceImpl:
+    def for_trained_operator(cls, *, secret_service: RecordedWebSecretResolver, **kwargs: Any) -> ExecutionServiceImpl:
         """Explicit non-web composition root with unrestricted local policy context."""
         from elspeth.web.dependencies import create_catalog_service
 
         catalog, snapshot = _trained_operator_catalog_and_snapshot(kwargs, create_catalog_service)
         return cls(
+            secret_service=secret_service,
             plugin_snapshot_factory=lambda _user_id: snapshot,
             operator_profile_registry=None,
             web_plugin_policy=None,
@@ -2001,7 +2002,7 @@ class ExecutionServiceImpl:
                     digest = hashlib.file_digest(stream, "sha256").hexdigest()
             options["path"] = str(retained_root / f"{digest}{source_path.suffix}")
         admitted_secret_sites = frozen.admitted_secret_sites
-        if self._secret_service is not None and admitted_secret_sites is not None and admitted_secret_sites.sites:
+        if admitted_secret_sites is not None and admitted_secret_sites.sites:
             # Only the admitted positions; the frozen settings carry them.
             with self._secret_service.access_recorder("web_launch") as secret_recorder:
                 executable_config, _ = resolve_secret_refs(
@@ -3484,7 +3485,7 @@ class ExecutionServiceImpl:
         # deployment settings, which are server-authored and need no
         # per-run user approval — and must never appear in this disclosure.
         secret_guard_env_ref_names: frozenset[str] = frozenset()
-        if self._secret_service is not None and user_id is not None:
+        if user_id is not None:
             secret_guard_env_ref_names = frozenset(item.name for item in self._secret_service.list_refs(user_id))
         secret_guard = evaluate_execution_secret_guard(
             composition_state,
@@ -3616,7 +3617,6 @@ class ExecutionServiceImpl:
         implementation = await run_sync_in_worker(runtime_implementation_fingerprint, plugin_snapshot)
 
         def _capture_with_secret_audit() -> tuple[ExecutionEnvelope, str | None]:
-            assert self._secret_service is not None
             with self._secret_service.access_recorder("web_launch") as secret_recorder:
                 captured = capture_execution_envelope(
                     frozen_run_settings,
@@ -4224,7 +4224,6 @@ class ExecutionServiceImpl:
                 raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)
 
         def _restore_with_secret_audit() -> RestoredExecutionEnvelope:
-            assert self._secret_service is not None
             with self._secret_service.access_recorder("web_launch", run.landscape_run_id) as secret_recorder:
                 return restore_execution_envelope(
                     execution_input.envelope_json,
@@ -4514,9 +4513,7 @@ class ExecutionServiceImpl:
         does not register refuses the session here, before any validation.
         """
         refuse_unregistered_stored_decision_reviews(state)
-        secret_inventory = (
-            frozenset(self._secret_service.list_refs(user_id)) if self._secret_service is not None and user_id is not None else frozenset()
-        )
+        secret_inventory = frozenset(self._secret_service.list_refs(user_id)) if user_id is not None else frozenset()
         env_ref_names = frozenset(item.name for item in secret_inventory)
         plugin_snapshot = self._plugin_snapshot_for_user(user_id, operation="validation")
 
@@ -4667,8 +4664,7 @@ class ExecutionServiceImpl:
         B2 fix: shutdown_event is ALWAYS passed to orchestrator.run().
         B3 fix: LandscapeDB and PayloadStore from WebSettings resolvers.
 
-        Secret resolution: If secret_service and user_id are available,
-        resolves {"secret_ref": "NAME"} patterns in the YAML config before
+        For an authenticated user, resolve admitted secret references before
         loading settings. Resolved values exist only in the worker thread's
         local memory — never persisted.
         """
@@ -4946,7 +4942,7 @@ class ExecutionServiceImpl:
             # config tree is loaded even when nothing else needs one.
             needs_config_tree = (
                 executable_config is not None
-                or (self._secret_service is not None and user_id is not None)
+                or user_id is not None
                 or inline_blob_candidate
                 or blob_rows_candidate
                 or FILE_INJECT_PLUGIN in pipeline_yaml
@@ -4971,7 +4967,7 @@ class ExecutionServiceImpl:
                 # evidence was judged, so nothing resolves and every reference
                 # stays the literal text it is.
                 runtime_secret_sites = None if frozen_run_settings is None else frozen_run_settings.admitted_secret_sites
-                if runtime_secret_resolver is not None and user_id is not None and runtime_secret_sites is not None:
+                if user_id is not None and runtime_secret_sites is not None:
                     from elspeth.core.secrets import resolve_secret_refs
 
                     resolved_dict, resolutions = resolve_secret_refs(

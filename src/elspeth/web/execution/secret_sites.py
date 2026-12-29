@@ -349,19 +349,17 @@ def admit_frozen_secret_sites(
     authored: CompositionState,
     lowered: CompositionState,
     operator_profile_references: tuple[OperatorProfileSecretReference, ...],
-    secret_service: WebSecretResolver | None,
+    secret_service: WebSecretResolver,
     user_id: str | None,
     secret_wiring_policy: SecretWiringPolicy | None,
 ) -> AdmittedSecretSites | None:
     """Recompute admission for the exact state pair a run's frozen document is generated from.
 
-    ``None`` when there is no secret service or principal, after enforcing
+    ``None`` when there is no principal, after enforcing
     secretless wiring rules that need no inventory. Other refusals require the
     service-backed evidence used by preflight.
     """
-    inventory_names = (
-        frozenset() if secret_service is None or user_id is None else frozenset(item.name for item in secret_service.list_refs(user_id))
-    )
+    inventory_names = frozenset() if user_id is None else frozenset(item.name for item in secret_service.list_refs(user_id))
     admission = admit_secret_sites(
         authored=authored,
         lowered=lowered,
@@ -369,12 +367,11 @@ def admit_frozen_secret_sites(
         inventory_names=inventory_names,
         secret_wiring_policy=secret_wiring_policy,
     )
-    without_service = secret_service is None or user_id is None
-    unauthorized = unauthorized_wirings_without_service(admission, secret_wiring_policy) if without_service else admission.unauthorized
-    if unauthorized or (admission.refused and not without_service):
+    unauthorized = unauthorized_wirings_without_service(admission, secret_wiring_policy) if user_id is None else admission.unauthorized
+    if unauthorized or (admission.refused and user_id is not None):
         denials = "; ".join(item.denial for item in unauthorized)
         detail = f": {denials}" if denials else ""
         raise SecretSiteAdmissionDiverged(f"Secret-site admission refused a state its preflight admitted{detail}")
-    if without_service:
+    if user_id is None:
         return None
     return admission.sites

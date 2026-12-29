@@ -34,6 +34,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.session_fences import seed_session_operation_fence
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.conftest import _make_session
@@ -64,6 +65,7 @@ def _construct(custody: ExecutionTestCustody, root: Path):
                 broadcaster=ProgressBroadcaster(asyncio.get_running_loop()),
                 settings=_settings(root, composer_boot_probe_enabled=False),
                 session_service=sessions,
+                secret_service=scoped_secret_service_without_secrets(engine),
                 yaml_generator=yaml_generator,
                 telemetry=build_sessions_telemetry(),
                 execution_lease_release_registry=registry,

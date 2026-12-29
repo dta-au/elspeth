@@ -8,6 +8,7 @@ from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
@@ -32,7 +33,7 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.repository import _RepositoryRunMutations
 from elspeth.web.coordination.run_recovery_authority import _recoverable_run_predicate
 from elspeth.web.execution import recovery as recovery_module
-from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused, RunExecutionInput
+from elspeth.web.execution.envelope import EnvelopeRecoveryReason, ExecutionEnvelopeRefused, PinnedSecretResolver, RunExecutionInput
 from elspeth.web.execution.recovery import (
     _INTERRUPTION_LOOKUP_LEADERSHIPS,
     RecoveryObservation,
@@ -64,6 +65,7 @@ from tests.fixtures.run_payload_admission import WEB_POLICY, promoted
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.recovery_doubles import execution_service_double
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.session_fences import seed_live_operation_context
 from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
@@ -2120,6 +2122,7 @@ def _resume_worker(world: _World, execution_fixture: ExecutionTestCustody, tmp_p
             broadcaster=Mock(spec=ProgressBroadcaster),
             settings=settings,
             session_service=world.sessions,
+            secret_service=scoped_secret_service_without_secrets(world.engine),
             yaml_generator=_YamlGeneratorStub(),
             telemetry=build_sessions_telemetry(),
             execution_lease_release_registry=execution_fixture.registry(asyncio.get_running_loop()),
@@ -2128,10 +2131,20 @@ def _resume_worker(world: _World, execution_fixture: ExecutionTestCustody, tmp_p
     )
 
 
+def _worker_envelope() -> SimpleNamespace:
+    """These workers load YAML for the test owner and have no pinned secrets."""
+    return SimpleNamespace(
+        settings=None,
+        secret_resolver=PinnedSecretResolver("alice", ()),
+        openrouter_catalog_sha256="0" * 64,
+        openrouter_catalog_source="bundled",
+        web_plugin_policy_evidence=None,
+    )
+
+
 async def _run_refused_resume(execution: ExecutionServiceImpl, world: _World, refusal: BaseException) -> object:
     """Drive the real worker's resume; ``refusal`` is raised at its first Landscape read (the admission observe)."""
     import threading
-    from types import SimpleNamespace
     from unittest.mock import patch
 
     from tests.unit.web.execution.test_service import _TEST_PIPELINE_YAML
@@ -2146,7 +2159,7 @@ async def _run_refused_resume(execution: ExecutionServiceImpl, world: _World, re
                 **_worker_args(world.lease),
                 durable_admission=True,
                 resume_existing=True,
-                restored_envelope=SimpleNamespace(settings=None),
+                restored_envelope=_worker_envelope(),
             )
     observe.assert_called_once()
     return result
@@ -2206,7 +2219,6 @@ async def test_resume_worker_losing_membership_leaves_the_owner_to_settle(
 ) -> None:
     """A departed worker cannot close outputs or replace a peer's decision."""
     import threading
-    from types import SimpleNamespace
     from unittest.mock import patch
 
     from elspeth.contracts.errors import RunWorkerEvictedError
@@ -2243,7 +2255,7 @@ async def test_resume_worker_losing_membership_leaves_the_owner_to_settle(
                 **_worker_args(world.lease),
                 durable_admission=True,
                 resume_existing=True,
-                restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),
+                restored_envelope=_worker_envelope(),
             )
     resume.assert_called_once()
     assert result is None
@@ -2270,7 +2282,6 @@ async def test_fresh_web_run_defers_only_its_own_membership_loss(
 ) -> None:
     """Run through the orchestrator, losing the current seat at the first source."""
     import threading
-    from types import SimpleNamespace
     from unittest.mock import patch
 
     from elspeth.contracts.errors import RunMembershipLostError
@@ -2312,12 +2323,7 @@ async def test_fresh_web_run_defers_only_its_own_membership_loss(
                 threading.Event(),
                 **_worker_args(world.lease),
                 durable_admission=True,
-                restored_envelope=SimpleNamespace(
-                    settings=None,
-                    openrouter_catalog_sha256="0" * 64,
-                    openrouter_catalog_source="bundled",
-                    web_plugin_policy_evidence=None,
-                ),
+                restored_envelope=_worker_envelope(),
             )
             if case == "foreign":
                 with pytest.raises(RunMembershipLostError, match="another-run"):
@@ -2345,7 +2351,6 @@ async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_dr
 ) -> None:
     """A leaderless run with a complete source reaches engine admission and settles through the worker."""
     import threading
-    from types import SimpleNamespace
     from unittest.mock import patch
 
     from elspeth.core.checkpoint import RecoveryManager
@@ -2370,7 +2375,7 @@ async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_dr
                 **_worker_args(world.lease),
                 durable_admission=True,
                 resume_existing=True,
-                restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),
+                restored_envelope=_worker_envelope(),
             )
     assert result is None
     get_point.assert_called_once()
@@ -2387,7 +2392,6 @@ async def test_a_run_whose_saved_progress_is_gone_ends_with_its_message(
 ) -> None:
     """The real worker finds no checkpoint, and the run ends instead of staying recovery-required."""
     import threading
-    from types import SimpleNamespace
 
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.core.landscape.schema import checkpoints_table
@@ -2408,7 +2412,7 @@ async def test_a_run_whose_saved_progress_is_gone_ends_with_its_message(
             **_worker_args(world.lease),
             durable_admission=True,
             resume_existing=True,
-            restored_envelope=SimpleNamespace(settings=None, openrouter_catalog_sha256="0" * 64, openrouter_catalog_source="bundled"),
+            restored_envelope=_worker_envelope(),
         )
 
     assert result is None

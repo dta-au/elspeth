@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import select, update
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.sessions.routes.composer.test_automatic_decisions_in_a_turn import (
     PLAIN,
@@ -116,12 +117,13 @@ async def _refused(harness: _Harness, parked: tuple[Write, int]) -> None:
 
 def _install_execution(harness: _Harness, custody: ExecutionTestCustody, *, prompt: bool = False) -> None:
     app = harness.app
-    resolver = None
     if prompt:
         name = "OPENROUTER_API_KEY"
         rule = _rule(secret=name, component_type="transform", plugin="llm", option_key="api_key")
         app.state.settings = app.state.settings.model_copy(update={"secret_wiring_allowlist": (rule,)})
         resolver = _secret_service(app, {name: "fixture"})
+    else:
+        resolver = scoped_secret_service_without_secrets(harness.service._engine)
     registry = custody.registry(custody.loop)
     app.state.execution_lease_release_registry = registry
     app.state.execution_service = custody.bind(
