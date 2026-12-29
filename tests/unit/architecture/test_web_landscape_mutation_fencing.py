@@ -6787,7 +6787,8 @@ _reserve_CANCEL_CONSUMERS = {
     # The retained history says whether the previous turn ended unfinished, and
     # a refused key leaves no exception text in the progress evidence. No
     # cancellation or history step changed.
-    "src/elspeth/web/sessions/composer_turn.py": "392cf6e0a8e709c98d0f3bc3e9334a69071f550e95840ac8c11c079ddd6623ac",
+    # The stored-data error the turn re-raises has a new class name.
+    "src/elspeth/web/sessions/composer_turn.py": "a3e68985c49357e24b3043ea0a015433457bc28af6cc6315ef90179747f2372a",
     "src/elspeth/web/sessions/composer_async_worker.py": "7bd9c6e16f130f0d7e3f03316a02816248d24350b4af68ee14c337421f10113a",
 }
 
