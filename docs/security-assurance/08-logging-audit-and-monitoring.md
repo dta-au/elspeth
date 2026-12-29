@@ -293,6 +293,9 @@ Neither contains a value, value length or provider error text. Key handling is i
 [07](07-secrets-and-key-management.md) [EV-309].
 A check whether a declared name is available returns metadata and creates no
 `secret_resolutions` row.
+An execution-envelope read that cannot use the configured fingerprint key or
+decrypt the selected user secret emits one value-free operator event naming
+the occurrence kind and principal.
 Loading secrets from Azure Key Vault is refused before any vault call unless
 the fingerprint key is available, so a writable-Landscape access cannot fetch
 a value without recording its keyed fingerprint.

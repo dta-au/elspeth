@@ -4617,7 +4617,28 @@ class TestCollectSecretRefs:
 class TestValidatePipelineSecretRefs:
     """Secret ref validation check in validate_pipeline_for_trained_operator()."""
 
-    def test_org_scope_is_reported_as_unresolved(self) -> None:
+    def test_org_scope_is_reported_as_unresolved(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.web.secrets.server_store import ServerSecretStore
+        from elspeth.web.secrets.service import ScopedSecretResolver, WebSecretService
+        from elspeth.web.secrets.user_store import UserSecretStore
+        from elspeth.web.sessions.engine import create_session_engine
+        from elspeth.web.sessions.schema import initialize_session_schema
+        from tests.fixtures.identities import ensure_test_identity
+
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-validation-fingerprint-key")
+        engine = create_session_engine("sqlite:///:memory:")
+        initialize_session_schema(engine)
+        with engine.begin() as connection:
+            ensure_test_identity(connection, identity_id="user-1")
+        service = WebSecretService(
+            user_store=UserSecretStore(engine=engine, master_key="test-validation-master-key"),
+            server_store=ServerSecretStore(allowlist=()),
+        )
+        resolver = ScopedSecretResolver(
+            service,
+            "local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
         state = _make_state(
             source_options={"api_key": {"secret_ref": "ORG_KEY", "secret_scope": "org"}},
         )
@@ -4626,7 +4647,7 @@ class TestValidatePipelineSecretRefs:
             state,
             _make_settings(),
             MagicMock(spec=YamlGenerator),
-            secret_service=FakeSecretService(available_refs={"ORG_KEY"}),
+            secret_service=resolver,
             user_id="user-1",
         )
 

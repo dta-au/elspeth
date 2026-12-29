@@ -26,8 +26,14 @@ from elspeth.core.config import SecretsConfig
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.secret_use_repository import SecretUseRepository
-from elspeth.core.security.config_secrets import SecretLoadError, load_bootstrap_secret, load_secrets_from_config
+from elspeth.core.security.config_secrets import SecretLoadError
+from elspeth.core.security.config_secrets import load_secrets_from_config as _load_secrets_from_config
 from elspeth.core.security.secret_audit import SecretAccessRecorder
+
+
+def load_secrets_from_config(config: SecretsConfig) -> list[SecretResolution]:
+    """Test adapter installed by the audit fixture before every loader call."""
+    raise AssertionError(f"audit fixture not installed for {config.source}")
 
 
 @pytest.fixture(autouse=True)
@@ -46,7 +52,7 @@ def _record_config_secret_accesses(monkeypatch: pytest.MonkeyPatch) -> Iterator[
         repository,
         SecretAuditActivity(occurrence_id=generate_id(), occurrence_kind="validate", run_id=None),
     )
-    implementation = load_secrets_from_config
+    implementation = _load_secrets_from_config
 
     def audited(config: SecretsConfig) -> list[SecretResolution]:
         before = {row.resolution_id for row in repository.get_for_occurrence(recorder.activity.occurrence_id)}
@@ -167,22 +173,6 @@ class TestEnvSource:
 
 class TestKeyVaultSource:
     """Test behavior when source is 'keyvault'."""
-
-    def test_bootstrap_requires_fingerprint_key_before_vault_lookup(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
-        config = SecretsConfig(
-            source="keyvault",
-            vault_url="https://test-vault.vault.azure.net",
-            mapping={"LANDSCAPE_KEY": "landscape-key"},
-        )
-
-        with (
-            patch("elspeth.core.security.secret_loader.KeyVaultSecretLoader") as loader,
-            pytest.raises(SecretLoadError, match="required before loading"),
-        ):
-            load_bootstrap_secret(config, "LANDSCAPE_KEY")
-
-        loader.assert_not_called()
 
     def test_successful_lookup_with_failed_settlement_stays_pending(
         self,

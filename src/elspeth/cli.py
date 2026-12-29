@@ -108,6 +108,8 @@ __all__ = [
     "load_settings",  # Re-exported from config for convenience
 ]
 
+_COMMAND_SECRET_WRITE_LIMIT_SECONDS = 2
+
 
 @dataclass(frozen=True, slots=True)
 class _LaunchOptions:
@@ -1048,9 +1050,14 @@ def _open_command_access_store(url: str, passphrase: str | None, *, no_wait: boo
     """Open an existing command-selected store without creating or changing it."""
     from elspeth.core.landscape import LandscapeDB
 
-    with LandscapeDB.checked_existing_or_empty(url, passphrase=passphrase) as existing:
-        if existing is None:
-            return None
+    parsed = parse_database_url(url)
+    if parsed.get_backend_name() == "postgresql":
+        own_options = " ".join(parsed.normalized_query.get("options", ()))  # connect_args replace the options of the URL
+        postgres_connect_args = {
+            "connect_timeout": _COMMAND_SECRET_WRITE_LIMIT_SECONDS,
+            "options": f"{own_options} -c lock_timeout={_COMMAND_SECRET_WRITE_LIMIT_SECONDS * 1000}".lstrip(),
+        }
+        return LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, connect_args=postgres_connect_args)
     if no_wait and passphrase is None:
         return LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False, connect_args={"timeout": 0.001})
     return LandscapeDB.from_url(url, passphrase=passphrase, create_tables=False)
@@ -1172,14 +1179,17 @@ def _record_secret_accesses(
 
 def _flush_command_accesses_to_existing_store(config: ElspethSettings, passphrase: str | None) -> None:
     """Write before dependency starts when the command's normal preflight finds a store."""
+    accesses = current_accesses()
+    if not accesses.waiting_accesses:
+        return
     try:
-        db = _open_command_access_store(config.landscape.url, passphrase)
+        db = _open_command_access_store(config.landscape.url, passphrase, no_wait=True)
     except Exception:
         return
     if db is None:
         return
     with db:
-        current_accesses().write(db)
+        accesses.write(db, no_wait=True)
 
 
 def _execution_sinks_for_graph(
@@ -2470,6 +2480,7 @@ def _execute_pipeline_with_instances(
                 openrouter_catalog_sha256=catalog_sha,
                 openrouter_catalog_source=catalog_source,
             )
+            current_accesses().run_id = result.run_id
 
             failures = _completion_failures(db, result.run_id, result.status)
             if output_format == "console":

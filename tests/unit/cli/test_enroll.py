@@ -88,6 +88,18 @@ def test_enrollment_ignores_dotenv(tmp_path: Path) -> None:
     assert not target.record_path.exists()
 
 
+def test_enrollment_leaves_unknown_plugin_handling_to_runtime_use(tmp_path: Path) -> None:
+    _target, settings, env = _operator(tmp_path, f"sqlite:///{tmp_path}/audit.db")
+    document = yaml.safe_load(settings.read_text(encoding="utf-8"))
+    first_source = next(iter(document["sources"].values()))
+    first_source["plugin"] = "not-installed"
+    settings.write_text(yaml.safe_dump(document), encoding="utf-8")
+
+    result = _run(settings, env)
+
+    assert result.returncode == 0, result.stderr
+
+
 def test_enrollment_logs_store_opening_secret_when_landscape_open_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
@@ -56,7 +56,7 @@ class CommandSecretAccess:
 class CommandSecretAccesses:
     """Collect one command's accesses and emit them once without changing its outcome."""
 
-    __slots__ = ("_store_opener", "_waiting", "activity", "occurrence_id", "run_id", "store_url_override")
+    __slots__ = ("_store_opener", "_waiting", "_written", "activity", "occurrence_id", "run_id", "store_url_override")
 
     def __init__(
         self,
@@ -70,6 +70,7 @@ class CommandSecretAccesses:
         self.store_url_override = store_url_override
         self.occurrence_id: str | None = None
         self._waiting: list[CommandSecretAccess] = []
+        self._written = 0
         self._store_opener: Callable[[], LandscapeDB | None] | None = None
 
     @property
@@ -90,46 +91,68 @@ class CommandSecretAccesses:
     def environment(self, name: str) -> str | None:
         """Read one environment value named by a trusted declaration."""
         access = self.begin(SecretDeclaration(env_var_name=name, source="env"))
-        try:
-            value = os.environ.get(name)
-        except BaseException:
-            access.failure("invalid_response", source="env")
-            raise
+        value = os.environ.get(name)
         if value is None or value == "":
             access.failure("not_found", source="env")
         else:
             access.success(source="env")
         return value
 
-    def _settle_interrupted(self) -> None:
-        for access in self._waiting:
-            if access.settled_at is None:
-                access.failure("invalid_response", source=access.declaration.source)
-
     def _log_waiting(self) -> None:
-        self._settle_interrupted()
-        for access in self._waiting:
-            record_secret_access_without_landscape(
-                access.declaration,
-                occurrence_kind=self.activity.occurrence_kind,
-                outcome=SecretLogOutcome.FAILURE if access.failure_class is not None else SecretLogOutcome.SUCCESS,
-            )
+        interrupted: BaseException | None = None
+        for access in tuple(self._waiting):
+            if access.settled_at is None:
+                outcome = SecretLogOutcome.PENDING
+            elif access.failure_class is not None:
+                outcome = SecretLogOutcome.FAILURE
+            else:
+                outcome = SecretLogOutcome.SUCCESS
+            try:
+                record_secret_access_without_landscape(
+                    access.declaration,
+                    occurrence_kind=self.activity.occurrence_kind,
+                    outcome=outcome,
+                )
+            except BaseException as exc:
+                if interrupted is None:
+                    interrupted = exc
+            else:
+                self._waiting.remove(access)
+        if interrupted is not None:
+            raise interrupted
+
+    def _clear_committed_occurrence(self, repository: object) -> None:
+        from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+
+        if type(repository) is not SecretUseRepository:
+            raise TypeError("command secret write requires an exact owned repository")
+        try:
+            rows = repository.get_for_occurrence(self.activity.occurrence_id)
+        except BaseException:
+            return
+        if len(rows) == self._written + len(self._waiting):
+            self._mark_written()
+
+    def _mark_written(self) -> None:
+        self.occurrence_id = self.activity.occurrence_id
+        self._written += len(self._waiting)
         self._waiting.clear()
 
     def write(self, db: LandscapeDB, *, no_wait: bool = False) -> None:
-        """Write all retained outcomes in one transaction, or log them on refusal."""
+        """Write retained outcomes once; a refused mid-command write remains pending."""
         if not self._waiting:
             return
-        self._settle_interrupted()
         from elspeth.core.landscape.secret_use_repository import SecretUseRepository
 
+        repository = SecretUseRepository(db, no_wait=no_wait)
         try:
-            SecretUseRepository(db, no_wait=no_wait).record_command(self.activity, self._waiting, existing_run_id=self.run_id)
+            repository.record_command(self.activity, self._waiting, existing_run_id=self.run_id)
         except Exception:
-            self._log_waiting()
             return
-        self.occurrence_id = self.activity.occurrence_id
-        self._waiting.clear()
+        except BaseException:
+            self._clear_committed_occurrence(repository)
+            raise
+        self._mark_written()
 
     def finish(self) -> None:
         """Use an established existing store when possible; otherwise emit outcome logs."""
@@ -146,8 +169,14 @@ class CommandSecretAccesses:
                 return
             with db:
                 self.write(db, no_wait=True)
+            if self._waiting:
+                self._log_waiting()
         except Exception:
             self._log_waiting()
+        except BaseException:
+            with suppress(BaseException):
+                self._log_waiting()
+            raise
 
 
 _current: ContextVar[CommandSecretAccesses] = ContextVar("command_secret_accesses")

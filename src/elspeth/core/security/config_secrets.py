@@ -28,47 +28,12 @@ from __future__ import annotations
 import os
 from typing import TYPE_CHECKING, Literal
 
-from elspeth.contracts.audit import BootstrapSecretAccess, SecretDeclaration
+from elspeth.contracts.audit import SecretDeclaration
 
 if TYPE_CHECKING:
     from elspeth.core.config import SecretsConfig
     from elspeth.core.security.command_accesses import CommandSecretAccesses
     from elspeth.core.security.secret_audit import SecretAccessRecorder
-
-
-def load_bootstrap_secret(config: SecretsConfig, env_var_name: str) -> BootstrapSecretAccess:
-    """Read a secret needed to open Landscape; its audit row is written first after open."""
-    if config.source != "keyvault" or env_var_name not in config.mapping:
-        value = os.environ.get(env_var_name)
-        return BootstrapSecretAccess(
-            declaration=SecretDeclaration(env_var_name=env_var_name, source="env"),
-            value=value if value else None,
-        )
-
-    assert config.vault_url is not None
-    _enforce_vault_url_allowlist(config.vault_url)
-    fingerprint_key = os.environ.get("ELSPETH_FINGERPRINT_KEY")
-    if fingerprint_key is None or not fingerprint_key:
-        raise SecretLoadError("ELSPETH_FINGERPRINT_KEY is required before loading a Key Vault secret")
-    from elspeth.core.security.secret_loader import KeyVaultSecretLoader, SecretNotFoundError
-
-    secret_name = config.mapping[env_var_name]
-    declaration = SecretDeclaration(
-        env_var_name=env_var_name,
-        source="keyvault",
-        vault_url=config.vault_url,
-        secret_name=secret_name,
-    )
-    try:
-        value, _reference = KeyVaultSecretLoader(vault_url=config.vault_url).get_secret(secret_name)
-    except SecretNotFoundError:
-        return BootstrapSecretAccess(declaration=declaration, value=None)
-    rendered = str(value)
-    from elspeth.contracts.security import secret_fingerprint
-
-    fingerprint = secret_fingerprint(rendered, key=fingerprint_key.encode())
-    os.environ[env_var_name] = rendered
-    return BootstrapSecretAccess(declaration=declaration, value=rendered, fingerprint=fingerprint)
 
 
 class SecretLoadError(Exception):
@@ -161,7 +126,6 @@ def load_secrets_from_config(
     config: SecretsConfig,
     *,
     recorder: SecretAccessRecorder | CommandSecretAccesses,
-    skip_env_vars: frozenset[str] = frozenset(),
 ) -> None:
     """Load secrets from configured source and inject into environment.
 
@@ -193,7 +157,7 @@ def load_secrets_from_config(
     # Preflight check for the fingerprint key before any Key Vault calls keeps
     # provider access and its audit outcome under the same admitted key.
     fingerprint_key_value = None
-    if "ELSPETH_FINGERPRINT_KEY" in skip_env_vars or "ELSPETH_FINGERPRINT_KEY" not in config.mapping:
+    if "ELSPETH_FINGERPRINT_KEY" not in config.mapping:
         fingerprint_key_value = _read_environment_secret(recorder, "ELSPETH_FINGERPRINT_KEY")
     fingerprint_key_available = fingerprint_key_value is not None or "ELSPETH_FINGERPRINT_KEY" in config.mapping
     if not fingerprint_key_available:
@@ -242,10 +206,8 @@ def load_secrets_from_config(
     if _FP_KEY in config.mapping:
         ordered_mapping.append((_FP_KEY, config.mapping[_FP_KEY]))
     for env_var_name, keyvault_secret_name in config.mapping.items():
-        if env_var_name != _FP_KEY and env_var_name not in skip_env_vars:
+        if env_var_name != _FP_KEY:
             ordered_mapping.append((env_var_name, keyvault_secret_name))
-    if _FP_KEY in skip_env_vars:
-        ordered_mapping = [item for item in ordered_mapping if item[0] != _FP_KEY]
 
     # Phase 1: Fetch all secrets and compute fingerprints WITHOUT mutating os.environ.
     # This ensures that a failure partway through does not leave partial state.
@@ -323,9 +285,6 @@ def load_secrets_from_config(
                     f"Mapped from: {env_var_name}\n"
                     f"Error: {e}"
                 ) from e
-            attempt.failure("invalid_response", source="keyvault")
-            raise
-        except BaseException:
             attempt.failure("invalid_response", source="keyvault")
             raise
         attempt.success(source="keyvault", fingerprint=fp)

@@ -115,9 +115,8 @@ class SecretUseRepository:
                         select(runs_table.c.run_id).where(runs_table.c.run_id == existing_run_id)
                     ).scalar_one_or_none()
                 for access in accesses:
-                    if access.settled_at is None or access.latency_ms is None:
-                        raise AuditIntegrityError("command secret accesses must be settled before recording")
-                    _finite_nonnegative(access.latency_ms, "resolution_latency_ms")
+                    if access.latency_ms is not None:
+                        _finite_nonnegative(access.latency_ms, "resolution_latency_ms")
                     resolution_id = generate_id()
                     connection.execute(
                         secret_resolutions_table.insert(),
@@ -139,6 +138,10 @@ class SecretUseRepository:
                             "resolution_latency_ms": None,
                         },
                     )
+                    if access.settled_at is None:
+                        continue
+                    if access.latency_ms is None:
+                        raise AuditIntegrityError("settled command secret accesses require resolution_latency_ms")
                     result = connection.execute(
                         update(secret_resolutions_table)
                         .where(secret_resolutions_table.c.resolution_id == resolution_id)
@@ -245,32 +248,6 @@ class SecretUseRepository:
                     action="write",
                     exc=exc,
                     context=f"resolution_id={resolution_id}",
-                )
-            ) from exc
-
-    def link_occurrence_to_run(self, occurrence_id: str, run_id: str) -> None:
-        """Link every still-unlinked access in one occurrence after its run exists."""
-        self._require_writable()
-        if type(occurrence_id) is not str or not occurrence_id or type(run_id) is not str or not run_id:
-            raise AuditIntegrityError("Secret occurrence and run identifiers must be non-empty text")
-        statement = (
-            update(secret_resolutions_table)
-            .where(secret_resolutions_table.c.occurrence_id == occurrence_id)
-            .where(secret_resolutions_table.c.run_id.is_(None))
-            .values(run_id=run_id)
-        )
-        try:
-            with self._db.write_connection(sqlite_busy_timeout_ms=self._sqlite_busy_timeout_ms) as connection:
-                result = connection.execute(statement)
-                if result.rowcount < 1:
-                    raise AuditIntegrityError(f"Expected at least one unlinked secret resolution for occurrence {occurrence_id!r}")
-        except (SQLAlchemyError, SQLiteBeginBusy) as exc:
-            raise LandscapeRecordError(
-                _safe_database_error_message(
-                    operation="link_secret_resolution_occurrence",
-                    action="write",
-                    exc=exc,
-                    context=f"occurrence_id={occurrence_id} run_id={run_id}",
                 )
             ) from exc
 

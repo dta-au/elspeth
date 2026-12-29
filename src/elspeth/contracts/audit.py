@@ -2008,15 +2008,6 @@ class SecretDeclaration:
 
 
 @dataclass(frozen=True, slots=True)
-class BootstrapSecretAccess:
-    """One store-opening access retained only until its Landscape is open."""
-
-    declaration: SecretDeclaration
-    value: str | None = field(repr=False)
-    fingerprint: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
 class SecretResolution:
     """Owned read model for one begun secret access and its optional settlement."""
 

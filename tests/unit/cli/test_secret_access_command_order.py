@@ -16,6 +16,7 @@ from typer.testing import CliRunner
 
 from elspeth import cli as cli_module
 from elspeth.cli import (
+    _flush_command_accesses_to_existing_store,
     _load_settings_with_secrets,
     _open_command_access_store,
     _open_writable_landscape,
@@ -102,6 +103,56 @@ def test_final_audit_open_uses_the_immediate_sqlite_lock_budget(tmp_path: Path, 
 
     assert _open_command_access_store(url, None, no_wait=True) is opened
     from_url.assert_called_once_with(url, passphrase=None, create_tables=False, connect_args={"timeout": 0.001})
+
+
+@pytest.mark.parametrize(
+    ("query", "options"),
+    [
+        ("", "-c lock_timeout=2000"),
+        ("?options=-csearch_path%3Daudit", "-csearch_path=audit -c lock_timeout=2000"),
+    ],
+    ids=["plain", "own-options"],
+)
+def test_final_postgres_audit_open_bounds_both_connections_and_lock_wait(
+    monkeypatch: pytest.MonkeyPatch,
+    query: str,
+    options: str,
+) -> None:
+    opened = Mock()
+    from_url = Mock(return_value=opened)
+    monkeypatch.setattr(LandscapeDB, "from_url", from_url)
+    url = f"postgresql+psycopg://operator@database.invalid/audit{query}"
+
+    assert _open_command_access_store(url, None, no_wait=True) is opened
+
+    writable_kwargs = from_url.call_args.kwargs["connect_args"]
+    assert writable_kwargs["connect_timeout"] == 2
+    assert writable_kwargs["options"] == options
+
+
+def test_flush_with_no_accesses_does_not_open_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
+    config = SimpleNamespace(landscape=SimpleNamespace(url="sqlite:///unused.db"))
+    open_store = Mock(side_effect=AssertionError("empty collector opened the store"))
+    monkeypatch.setattr("elspeth.cli._open_command_access_store", open_store)
+
+    with command_accesses("run"):
+        _flush_command_accesses_to_existing_store(config, None)
+
+    open_store.assert_not_called()
+
+
+def test_flush_with_one_access_opens_the_store_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    url = f"sqlite:///{tmp_path / 'existing.db'}"
+    config = SimpleNamespace(landscape=SimpleNamespace(url=url))
+    db = LandscapeDB.from_url(url)
+    open_store = Mock(return_value=db)
+    monkeypatch.setattr("elspeth.cli._open_command_access_store", open_store)
+
+    with command_accesses("run") as accesses:
+        accesses.environment("DECLARED_VALUE")
+        _flush_command_accesses_to_existing_store(config, None)
+
+    open_store.assert_called_once_with(url, None, no_wait=True)
 
 
 def test_normal_writer_open_uses_the_immediate_audit_write_budget(

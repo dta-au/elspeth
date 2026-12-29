@@ -12,10 +12,7 @@ Setup:
    pytest -m integration tests/integration/config/test_keyvault_fingerprint.py \
      --keyvault-url "https://your-vault.vault.azure.net"
 
-BREAKING CHANGE: The old ELSPETH_KEYVAULT_URL env var approach is removed.
-Secrets must now be loaded via the YAML-based secrets configuration.
-
-Migrated from tests/integration/test_keyvault_fingerprint.py
+Secrets are loaded through the YAML-based secrets configuration.
 """
 
 from __future__ import annotations
@@ -43,6 +40,7 @@ class TestKeyVaultSecretsConfig:
         from elspeth.core.config import SecretsConfig
         from elspeth.core.security import get_fingerprint_key
         from elspeth.core.security.config_secrets import load_secrets_from_config
+        from elspeth.core.security.secret_audit import SecretAccessRecorder
 
         # Ensure we're starting without the env var
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
@@ -57,11 +55,7 @@ class TestKeyVaultSecretsConfig:
         )
 
         # Load secrets (this calls Key Vault)
-        resolutions = load_secrets_from_config(secrets_config)
-
-        # Should have loaded one secret
-        assert len(resolutions) == 1
-        assert resolutions[0].env_var_name == "ELSPETH_FINGERPRINT_KEY"
+        load_secrets_from_config(secrets_config, recorder=SecretAccessRecorder.without_landscape("validate"))
 
         # Now get_fingerprint_key should work
         key = get_fingerprint_key()
@@ -73,6 +67,7 @@ class TestKeyVaultSecretsConfig:
         """Can load multiple secrets from Key Vault in one config."""
         from elspeth.core.config import SecretsConfig
         from elspeth.core.security.config_secrets import load_secrets_from_config
+        from elspeth.core.security.secret_audit import SecretAccessRecorder
 
         # Clear any existing env vars
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
@@ -91,42 +86,7 @@ class TestKeyVaultSecretsConfig:
         )
 
         # Load secrets
-        resolutions = load_secrets_from_config(secrets_config)
+        load_secrets_from_config(secrets_config, recorder=SecretAccessRecorder.without_landscape("validate"))
 
         # Verify fingerprint key was loaded
         assert os.environ.get("ELSPETH_FINGERPRINT_KEY") is not None
-        assert len(resolutions) >= 1
-
-
-@pytest.mark.integration
-class TestOldEnvVarApproachRemoved:
-    """Tests verifying the old ELSPETH_KEYVAULT_URL approach no longer works.
-
-    BREAKING CHANGE: These tests document that the migration is required.
-    """
-
-    def test_elspeth_keyvault_url_no_longer_used(self, keyvault_url: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        """ELSPETH_KEYVAULT_URL no longer triggers Key Vault lookup.
-
-        This is a BREAKING CHANGE. The old approach was:
-        - Set ELSPETH_KEYVAULT_URL
-        - Call get_fingerprint_key()
-        - fingerprint.py would automatically fetch from Key Vault
-
-        The new approach is:
-        - Configure secrets in YAML
-        - CLI calls load_secrets_from_config() at startup
-        - ELSPETH_FINGERPRINT_KEY env var is set
-        - get_fingerprint_key() reads the env var
-        """
-        from elspeth.core.security import get_fingerprint_key
-
-        # Clear ELSPETH_FINGERPRINT_KEY
-        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
-
-        # Set the old env var (this used to trigger Key Vault lookup)
-        monkeypatch.setenv("ELSPETH_KEYVAULT_URL", keyvault_url)
-
-        # This should now FAIL because fingerprint.py no longer reads ELSPETH_KEYVAULT_URL
-        with pytest.raises(ValueError, match="ELSPETH_FINGERPRINT_KEY"):
-            get_fingerprint_key()

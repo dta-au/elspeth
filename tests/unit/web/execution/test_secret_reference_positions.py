@@ -58,6 +58,7 @@ from elspeth.contracts.secrets import (
     SecretScope,
 )
 from elspeth.core.secrets import AdmittedSecretSiteMismatch, collect_option_secret_references, resolve_secret_refs
+from elspeth.core.security.secret_audit import SecretAccessRecorder
 from elspeth.plugins.sources.azure_blob_source import AzureBlobSourceConfig
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.state import (
@@ -523,7 +524,13 @@ def test_baseline_admits_exactly_the_four_sites_and_resolves_each_once() -> None
     assert admission.sites == _expected_sites(source_name)
 
     resolver = _Resolver()
-    resolved, resolutions = resolve_secret_refs(dict(generate_pipeline_dict(lowered)), resolver, "user", sites=admission.sites)
+    resolved, resolutions = resolve_secret_refs(
+        dict(generate_pipeline_dict(lowered)),
+        resolver,
+        "user",
+        sites=admission.sites,
+        recorder=SecretAccessRecorder.without_landscape("web_worker"),
+    )
     assert _resolved_at_sites(resolved, admission.sites, resolver.values)
     assert _leaks(resolved, admission.sites, resolver.values) == []
     assert sorted(resolution.name for resolution in resolutions) == sorted(ADMITTED_SCOPES)
@@ -853,7 +860,13 @@ def test_every_admitted_name_planted_anywhere_in_the_authored_state_is_refused_o
                 verdicts["refused by the generator"] += 1
                 continue
             try:
-                resolved, _ = resolve_secret_refs(dict(document), resolver, "user", sites=admission.sites)
+                resolved, _ = resolve_secret_refs(
+                    dict(document),
+                    resolver,
+                    "user",
+                    sites=admission.sites,
+                    recorder=SecretAccessRecorder.without_landscape("web_worker"),
+                )
             except AdmittedSecretSiteMismatch:
                 verdicts["failed closed at resolution"] += 1
                 continue
@@ -946,7 +959,13 @@ def _resolution_failures(resolve: Any) -> tuple[list[tuple[tuple[str | int, ...]
 def test_the_resolver_resolves_the_frozen_sites_only_whatever_the_document_holds() -> None:
     """Approval binding, settings load and the run all resolve through this one call with the frozen sites."""
     failures, verdicts = _resolution_failures(
-        lambda document, resolver, sites: resolve_secret_refs(document, resolver, "user", sites=sites)[0]
+        lambda document, resolver, sites: resolve_secret_refs(
+            document,
+            resolver,
+            "user",
+            sites=sites,
+            recorder=SecretAccessRecorder.without_landscape("web_worker"),
+        )[0]
     )
     assert failures == []
     assert verdicts["failed closed"] > 0
@@ -994,6 +1013,7 @@ def test_capture_and_restore_resolve_the_frozen_sites_only_whatever_the_document
                 implementation_fingerprint="d" * 64,
                 deployment_generation="image-1",
                 secret_wiring_hash=WIRING.canonical_hash,
+                secret_recorder=SecretAccessRecorder.without_landscape("web_launch"),
             )
         except ExecutionEnvelopeRefused:
             verdicts["capture refused"] += 1
@@ -1012,6 +1032,7 @@ def test_capture_and_restore_resolve_the_frozen_sites_only_whatever_the_document
                 implementation_fingerprint="d" * 64,
                 deployment_generation="image-1",
                 secret_wiring_hash=WIRING.canonical_hash,
+                secret_recorder=SecretAccessRecorder.without_landscape("web_worker"),
             )
         except ExecutionEnvelopeRefused:
             verdicts["restore refused"] += 1
@@ -1029,6 +1050,7 @@ def test_capture_and_restore_resolve_the_frozen_sites_only_whatever_the_document
             restored.secret_resolver,
             "user",
             sites=restored.settings.admitted_secret_sites,
+            recorder=SecretAccessRecorder.without_landscape("web_worker"),
         )
         leaked = _leaks(run_document, sites, resolver.values)
         if leaked:

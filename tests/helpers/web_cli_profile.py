@@ -13,6 +13,7 @@ from sqlalchemy import Engine
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
+from elspeth.core.security.secret_audit import SecretAccessRecorder
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.envelope import (
     RunExecutionInput,
@@ -89,6 +90,7 @@ class ProfileSessionService(SessionServiceImpl):
             implementation_fingerprint=implementation,
             deployment_generation=implementation,
             secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+            secret_recorder=SecretAccessRecorder.without_landscape("web_worker"),
         )
         # This fixture contains no credential references or blob-backed sources.
         # Followers/resume use the verified retained path, never author YAML.

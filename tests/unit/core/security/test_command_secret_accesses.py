@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import fields
 from pathlib import Path
+from typing import Any
 
 import pytest
 from sqlalchemy import event
@@ -15,6 +16,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.secret_use_repository import SecretUseRepository
 from elspeth.core.security.command_accesses import CommandSecretAccess, CommandSecretAccesses, command_accesses
 from elspeth.core.security.config_secrets import load_secrets_from_config
+from elspeth.core.security.secret_audit import record_secret_access_without_landscape
 
 
 def _open_existing(path: Path) -> LandscapeDB:
@@ -98,6 +100,180 @@ def test_context_exit_writes_after_keyboard_interrupt(tmp_path: Path) -> None:
     assert [(row.env_var_name, row.outcome) for row in rows] == [("DECLARED_SETTING", "success")]
 
 
+def _two_finished_accesses() -> CommandSecretAccesses:
+    accesses = CommandSecretAccesses("validate")
+    first = accesses.begin(SecretDeclaration("FIRST", "env"))
+    first.success(source="env")
+    second = accesses.begin(SecretDeclaration("SECOND", "env"))
+    second.success(source="env")
+    return accesses
+
+
+def test_finish_logs_all_waiting_accesses_before_rethrowing_open_interrupt() -> None:
+    accesses = _two_finished_accesses()
+
+    def interrupt_open() -> LandscapeDB:
+        raise KeyboardInterrupt
+
+    accesses.set_store_opener(interrupt_open)
+    with capture_logs() as logs, pytest.raises(KeyboardInterrupt):
+        accesses.finish()
+
+    assert [(entry["secret_name"], entry["outcome"]) for entry in logs] == [
+        ("FIRST", "success"),
+        ("SECOND", "success"),
+    ]
+    assert accesses.waiting_accesses == ()
+
+
+def test_finish_logs_all_waiting_accesses_before_rethrowing_write_interrupt(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "audit.db"
+    with LandscapeDB.from_url(f"sqlite:///{path}"):
+        pass
+    accesses = _two_finished_accesses()
+    accesses.set_store_opener(lambda: _open_existing(path))
+
+    def interrupt_write(*_args: object, **_kwargs: object) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(SecretUseRepository, "record_command", interrupt_write)
+    with capture_logs() as logs, pytest.raises(KeyboardInterrupt):
+        accesses.finish()
+
+    assert [(entry["secret_name"], entry["outcome"]) for entry in logs] == [
+        ("FIRST", "success"),
+        ("SECOND", "success"),
+    ]
+    assert accesses.waiting_accesses == ()
+
+
+def test_refused_midcommand_write_stays_waiting_until_finish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "audit.db"
+    with LandscapeDB.from_url(f"sqlite:///{path}"):
+        pass
+    accesses = _two_finished_accesses()
+    writes = 0
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        nonlocal writes
+        writes += 1
+        raise RuntimeError("controlled refusal")
+
+    monkeypatch.setattr(SecretUseRepository, "record_command", refuse)
+    with _open_existing(path) as db, capture_logs() as early_logs:
+        accesses.write(db, no_wait=True)
+
+    assert early_logs == []
+    assert [item.declaration.env_var_name for item in accesses.waiting_accesses] == ["FIRST", "SECOND"]
+
+    accesses.set_store_opener(lambda: _open_existing(path))
+    with capture_logs() as final_logs:
+        accesses.finish()
+
+    assert writes == 2
+    assert [(entry["secret_name"], entry["outcome"]) for entry in final_logs] == [
+        ("FIRST", "success"),
+        ("SECOND", "success"),
+    ]
+
+
+def test_logging_interrupt_does_not_skip_later_access_or_drop_unwritten_access(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    accesses = _two_finished_accesses()
+    from elspeth.core.security import command_accesses as command_accesses_module
+
+    real_log = record_secret_access_without_landscape
+    calls = 0
+
+    def interrupt_first(*args: object, **kwargs: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise KeyboardInterrupt
+        real_log(*args, **kwargs)
+
+    monkeypatch.setattr(command_accesses_module, "record_secret_access_without_landscape", interrupt_first)
+    with capture_logs() as logs, pytest.raises(KeyboardInterrupt):
+        accesses.finish()
+
+    assert [(entry["secret_name"], entry["outcome"]) for entry in logs] == [("SECOND", "success")]
+    assert [item.declaration.env_var_name for item in accesses.waiting_accesses] == ["FIRST"]
+
+
+def test_interrupt_after_commit_is_not_recorded_twice(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "audit.db"
+    with LandscapeDB.from_url(f"sqlite:///{path}"):
+        pass
+    accesses = _two_finished_accesses()
+    accesses.set_store_opener(lambda: _open_existing(path))
+    real_record = SecretUseRepository.record_command
+    calls = 0
+
+    def interrupt_after_commit(self: SecretUseRepository, *args: Any, **kwargs: Any) -> None:
+        nonlocal calls
+        calls += 1
+        real_record(self, *args, **kwargs)
+        if calls == 1:
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(SecretUseRepository, "record_command", interrupt_after_commit)
+    with capture_logs() as logs, pytest.raises(KeyboardInterrupt):
+        accesses.finish()
+
+    with _open_existing(path) as db:
+        rows = SecretUseRepository(db).get_for_occurrence(accesses.activity.occurrence_id)
+    assert [(row.env_var_name, row.outcome) for row in rows] == [
+        ("FIRST", "success"),
+        ("SECOND", "success"),
+    ]
+    assert logs == []
+    assert accesses.waiting_accesses == ()
+
+
+@pytest.mark.parametrize("committed", [False, True], ids=["before-commit", "after-commit"])
+def test_interrupt_in_a_second_write_is_told_apart_from_the_first(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    committed: bool,
+) -> None:
+    path = tmp_path / "audit.db"
+    with LandscapeDB.from_url(f"sqlite:///{path}"):
+        pass
+    accesses = _two_finished_accesses()
+    accesses.set_store_opener(lambda: _open_existing(path))
+    with _open_existing(path) as db:
+        accesses.write(db)
+    for name in ("THIRD", "FOURTH"):
+        accesses.begin(SecretDeclaration(name, "env")).success(source="env")
+    real_record = SecretUseRepository.record_command
+
+    def interrupt(self: SecretUseRepository, *args: Any, **kwargs: Any) -> None:
+        if committed:
+            real_record(self, *args, **kwargs)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(SecretUseRepository, "record_command", interrupt)
+    with capture_logs() as logs, pytest.raises(KeyboardInterrupt):
+        accesses.finish()
+
+    with _open_existing(path) as db:
+        rows = SecretUseRepository(db).get_for_occurrence(accesses.activity.occurrence_id)
+    second = ["THIRD", "FOURTH"]
+    assert [row.env_var_name for row in rows] == ["FIRST", "SECOND", *(second if committed else [])]
+    assert [entry["secret_name"] for entry in logs] == ([] if committed else second)
+    assert accesses.waiting_accesses == ()
+
+
 def test_finish_does_not_create_a_missing_store_and_logs_each_outcome(tmp_path: Path) -> None:
     path = tmp_path / "missing" / "audit.db"
     accesses = CommandSecretAccesses("explain")
@@ -126,8 +302,14 @@ def test_audit_write_failure_falls_back_to_logs(monkeypatch: pytest.MonkeyPatch)
         raise RuntimeError("controlled write refusal")
 
     monkeypatch.setattr(SecretUseRepository, "record_command", refuse)
-    with LandscapeDB.from_url("sqlite:///:memory:") as db, capture_logs() as logs:
+    with LandscapeDB.from_url("sqlite:///:memory:") as db, capture_logs() as early_logs:
         accesses.write(db)
+
+    assert early_logs == []
+    assert len(accesses.waiting_accesses) == 1
+
+    with capture_logs() as logs:
+        accesses.finish()
 
     assert [(entry["secret_name"], entry["outcome"]) for entry in logs] == [("DECLARED_SETTING", "success")]
 
@@ -152,4 +334,13 @@ def test_keyvault_call_logs_its_begin_before_an_interruption(monkeypatch: pytest
         ("secret_access_begin", "DECLARED_SETTING", "pending"),
     ]
     [access] = [access for access in accesses.waiting_accesses if access.declaration.env_var_name == "DECLARED_SETTING"]
-    assert access.failure_class == "invalid_response"
+    assert access.failure_class is None
+    assert access.settled_at is None
+
+    with LandscapeDB.from_url("sqlite:///:memory:") as db:
+        accesses.write(db)
+        rows = SecretUseRepository(db).get_for_occurrence(accesses.activity.occurrence_id)
+    assert [(row.env_var_name, row.outcome) for row in rows] == [
+        ("ELSPETH_FINGERPRINT_KEY", "success"),
+        ("DECLARED_SETTING", "pending"),
+    ]

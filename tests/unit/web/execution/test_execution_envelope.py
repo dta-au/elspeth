@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from structlog.testing import capture_logs
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
@@ -295,8 +296,14 @@ def test_restore_refuses_changed_admission(change: str, reason: EnvelopeRecovery
     assert caught.value.reason is reason
 
 
-@pytest.mark.parametrize("failure", [FingerprintKeyMissingError(), SecretDecryptionError()])
-def test_restore_classifies_owned_secret_read_failures(failure: Exception) -> None:
+@pytest.mark.parametrize(
+    ("failure", "operator_event"),
+    (
+        (FingerprintKeyMissingError(), "secret_fingerprint_key_missing"),
+        (SecretDecryptionError(), "secret_decryption_failed"),
+    ),
+)
+def test_restore_classifies_owned_secret_read_failures(failure: Exception, operator_event: str) -> None:
     store = SecretStore()
     admitted = FrozenRunSettings(
         snapshot(),
@@ -318,7 +325,7 @@ def test_restore_classifies_owned_secret_read_failures(failure: Exception) -> No
         def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None:
             raise failure
 
-    with recorded_secret_accesses("web_worker") as recorder:
+    with recorded_secret_accesses("web_worker") as recorder, capture_logs() as logs:
         with pytest.raises(ExecutionEnvelopeRefused) as caught:
             _restore_execution_envelope(
                 envelope.to_json(),
@@ -335,6 +342,7 @@ def test_restore_classifies_owned_secret_read_failures(failure: Exception) -> No
         assert recorder.repository is not None
         [row] = recorder.repository.get_for_occurrence(recorder.activity.occurrence_id)
         assert (row.outcome, row.failure_class) == ("failure", "invalid_response")
+    assert [(entry["event"], entry["occurrence_kind"], entry["principal_id"]) for entry in logs] == [(operator_event, "web_worker", "user")]
 
 
 def test_capture_does_not_record_an_undeclared_reference_name() -> None:

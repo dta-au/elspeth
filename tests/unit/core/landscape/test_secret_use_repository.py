@@ -83,13 +83,13 @@ def test_occurrence_can_be_linked_to_a_run_after_run_creation() -> None:
 
     RecorderFactory(db).run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
     assert repo.run_exists("run-1")
-    repo.link_occurrence_to_run("occ-1", "run-1")
+    assert repo.link_occurrence_to_existing_run("occ-1", "run-1")
 
     rows = repo.get_for_run("run-1")
     assert len(rows) == 1
     assert rows[0].occurrence_id == "occ-1"
     with pytest.raises(AuditIntegrityError, match="unlinked secret resolution"):
-        repo.link_occurrence_to_run("occ-1", "run-1")
+        repo.link_occurrence_to_existing_run("occ-1", "run-1")
 
 
 def test_existing_run_id_is_present_on_worker_begin_before_outcome() -> None:
@@ -209,7 +209,7 @@ def test_link_before_settlement_preserves_both_transitions() -> None:
     from elspeth.core.landscape.factory import RecorderFactory
 
     RecorderFactory(db).run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-    repo.link_occurrence_to_run("occ-1", "run-1")
+    assert repo.link_occurrence_to_existing_run("occ-1", "run-1")
     repo.settle_success(resolution_id, source="env", fingerprint=None, resolution_latency_ms=1.0)
 
     row = repo.get_for_run("run-1")[0]

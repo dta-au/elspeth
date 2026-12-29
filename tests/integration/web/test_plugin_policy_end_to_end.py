@@ -1135,7 +1135,11 @@ def test_validate_pipeline_resolves_server_profile_before_plugin_construction(
         plugin_snapshot=snapshot,
         profile_registry=profiles,
         catalog=create_catalog_service(),
-        secret_service=_RecordingResolver(service, "local"),
+        secret_service=_RecordingResolver(
+            service,
+            "local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        ),
         user_id="alice",
         session_id="session-profile-validation",
     )

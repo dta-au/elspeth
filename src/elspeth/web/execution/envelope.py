@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID
 
+import structlog
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities
@@ -547,8 +548,21 @@ def restore_execution_envelope(
                 value = resolver.resolve_scoped(user_id, reference.name, reference.scope)
             else:
                 value = resolver.resolve(user_id, reference.name)
-        except (FingerprintKeyMissingError, SecretDecryptionError):
+        except FingerprintKeyMissingError:
             attempt.failure("invalid_response", source=None)
+            structlog.get_logger(__name__).error(
+                "secret_fingerprint_key_missing",
+                occurrence_kind=secret_recorder.activity.occurrence_kind,
+                principal_id=user_id,
+            )
+            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE) from None
+        except SecretDecryptionError:
+            attempt.failure("invalid_response", source=None)
+            structlog.get_logger(__name__).error(
+                "secret_decryption_failed",
+                occurrence_kind=secret_recorder.activity.occurrence_kind,
+                principal_id=user_id,
+            )
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE) from None
         except Exception:
             attempt.failure("invalid_response", source=None)

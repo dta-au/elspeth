@@ -100,7 +100,6 @@ VALUE_RETURNING_RESOLVER_CALLS = frozenset(
 CONFIG_SECRET_LOADER_CALLERS = (("load_secrets_from_config", "cli.py", "_load_settings_with_secrets"),)
 
 SECRET_STORE_ACCESS_CALLS = (
-    ("get_secret", "core/security/config_secrets.py", "load_bootstrap_secret"),
     ("get_secret", "core/security/config_secrets.py", "load_secrets_from_config"),
     ("get_secret", "core/security/secret_loader.py", "CachedSecretLoader.get_secret"),
     ("get_secret", "core/security/secret_loader.py", "KeyVaultSecretLoader.get_secret"),
@@ -141,7 +140,7 @@ ADMISSION_AND_MARKER_CALLERS = frozenset(
 )
 
 _ADMISSION_AND_MARKER_FUNCTIONS = frozenset({"_resolve_marker", "admit_secret_sites", "admit_frozen_secret_sites"})
-_CONFIG_SECRET_LOADERS = frozenset({"load_bootstrap_secret", "load_secrets_from_config"})
+_CONFIG_SECRET_LOADERS = frozenset({"load_secrets_from_config"})
 _PINNED_FUNCTIONS = (
     frozenset({"resolve_secret_refs", "replace_at_admitted_sites"}) | _ADMISSION_AND_MARKER_FUNCTIONS | _CONFIG_SECRET_LOADERS
 )

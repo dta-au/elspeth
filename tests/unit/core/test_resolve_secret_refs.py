@@ -30,13 +30,26 @@ from elspeth.core.secrets import (
     is_secret_field,
     redact_secret_refs_for_validation,
     replace_at_admitted_sites,
-    resolve_secret_refs,
+)
+from elspeth.core.secrets import (
+    resolve_secret_refs as _resolve_secret_refs,
 )
 
 if TYPE_CHECKING:
     from elspeth.core.security.secret_audit import SecretAccessRecorder
 
 _VALID_FINGERPRINT = "a" * 64
+
+
+def resolve_secret_refs(
+    config: dict[str, Any],
+    resolver: Any,
+    user_id: str,
+    *,
+    sites: AdmittedSecretSites,
+) -> tuple[dict[str, Any], list[ResolvedSecret]]:
+    """Test adapter installed by the audit fixture before every resolver call."""
+    raise AssertionError(f"audit fixture not installed for {user_id}: {len(sites.sites)} sites")
 
 
 class _SecretAttemptDouble:
@@ -70,7 +83,7 @@ class _SecretRecorderDouble:
 def _record_resolver_accesses(monkeypatch: pytest.MonkeyPatch) -> Iterator[_SecretRecorderDouble]:
     """Keep the resolver unit tests on the mandatory audited call contract."""
     recorder = _SecretRecorderDouble()
-    implementation = resolve_secret_refs
+    implementation = _resolve_secret_refs
 
     def audited(
         config: dict[str, Any], resolver: Any, user_id: str, *, sites: AdmittedSecretSites

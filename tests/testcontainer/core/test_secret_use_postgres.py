@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import pytest
+import yaml
 from sqlalchemy import delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 from tests.helpers.postgres_target import postgres_test_target
+from typer.testing import CliRunner
 
 from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration
 from elspeth.core.landscape.database import LandscapeDB
@@ -15,6 +17,56 @@ from elspeth.core.landscape.secret_use_repository import SecretUseRepository
 from elspeth.core.security.command_accesses import CommandSecretAccesses
 
 pytestmark = pytest.mark.testcontainer
+
+
+def test_postgres_validate_records_the_declared_landscape_access(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.cli import app
+
+    with postgres_test_target(driver="psycopg") as url:
+        source = tmp_path / "input.csv"
+        source.write_text("id\n1\n", encoding="utf-8")
+        settings = tmp_path / "settings.yaml"
+        settings.write_text(
+            yaml.safe_dump(
+                {
+                    "landscape": {"url": "${LANDSCAPE_ADDRESS}"},
+                    "sources": {
+                        "input": {
+                            "plugin": "csv",
+                            "on_success": "output",
+                            "options": {
+                                "path": str(source),
+                                "on_validation_failure": "discard",
+                                "schema": {"mode": "observed"},
+                            },
+                        }
+                    },
+                    "sinks": {
+                        "output": {
+                            "plugin": "json",
+                            "on_write_failure": "discard",
+                            "options": {"path": str(tmp_path / "output.jsonl"), "schema": {"mode": "observed"}},
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("LANDSCAPE_ADDRESS", url)
+
+        result = CliRunner().invoke(app, ["validate", "--settings", str(settings)])
+
+        assert result.exit_code == 0, result.output
+        with LandscapeDB.from_url(url, create_tables=False) as db, db.read_only_connection() as connection:
+            rows = connection.execute(
+                select(
+                    secret_resolutions_table.c.occurrence_kind,
+                    secret_resolutions_table.c.run_id,
+                    secret_resolutions_table.c.env_var_name,
+                    secret_resolutions_table.c.outcome,
+                )
+            ).all()
+        assert rows == [("validate", None, "LANDSCAPE_ADDRESS", "success")]
 
 
 def test_postgres_command_accesses_commit_finished_outcomes_together() -> None:
@@ -51,7 +103,7 @@ def test_postgres_secret_access_lifecycle_and_immutable_guards() -> None:
         assert repository.get_for_occurrence("postgres-access")[0].outcome == "pending"
 
         RecorderFactory(db).run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="postgres-run")
-        repository.link_occurrence_to_run("postgres-access", "postgres-run")
+        assert repository.link_occurrence_to_existing_run("postgres-access", "postgres-run")
         repository.settle_success(resolution_id, source="env", fingerprint=None, resolution_latency_ms=1.0)
 
         with pytest.raises(IntegrityError, match="one settlement and one run link"), db.engine.begin() as connection:

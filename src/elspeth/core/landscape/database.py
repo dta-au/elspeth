@@ -2409,12 +2409,12 @@ class LandscapeDB:
         return f"{parsed.drivername}:///file:{uri_path}?mode=ro&uri=true"
 
     @classmethod
-    def _admit_sqlite_target(cls, url: str, *, passphrase: str | None) -> None:
+    def _admit_sqlite_target(cls, url: str, *, passphrase: str | None) -> bool | None:
         parsed = parse_database_url(url)
         if passphrase is None:
             require_sqlite_filename(parsed)
         if parsed.get_backend_name() != "sqlite" or parsed.database in (None, ":memory:"):
-            return
+            return None
         assert parsed.database is not None
         if parsed.database.startswith("file:"):
             raise ValueError("Landscape database admission requires a plain SQLite file URL; preserve existing stores")
@@ -2429,7 +2429,8 @@ class LandscapeDB:
         if Path(parsed.database).is_symlink():
             raise ValueError("Landscape database target must not be a symlink; preserve existing stores")
         if Path(parsed.database).exists():
-            cls.admit_existing_sqlite_store(url, passphrase=passphrase)
+            return cls.admit_existing_sqlite_store(url, passphrase=passphrase)
+        return False
 
     @classmethod
     @contextmanager
@@ -2449,7 +2450,7 @@ class LandscapeDB:
             engine.dispose()
 
     @classmethod
-    def admit_existing_sqlite_store(cls, url: str, *, passphrase: str | None = None) -> None:
+    def admit_existing_sqlite_store(cls, url: str, *, passphrase: str | None = None) -> bool:
         """Admit a current store or pristine allocation without bootstrap writes."""
         from sqlalchemy import inspect
 
@@ -2465,7 +2466,7 @@ class LandscapeDB:
                                 "Landscape creation requires an unstamped, object-free target. "
                                 "Preserve this store unchanged and configure an explicitly new Landscape database."
                             )
-                        return
+                        return False
                     inspector = inspect(connection)
                     if inspector.get_view_names():
                         raise SchemaCompatibilityError(
@@ -2474,6 +2475,7 @@ class LandscapeDB:
                         )
                 instance = cls._from_parts(url, engine, passphrase=passphrase, require_existing_schema=True, read_only=True)
                 instance._validate_schema()
+                return True
         except SchemaCompatibilityError as exc:
             if exc.additive_index_upgrade:
                 raise
@@ -2565,7 +2567,13 @@ class LandscapeDB:
 
         parsed = parse_database_url(cls._sqlite_read_only_url(url) if read_only and passphrase is None else url)
         if not read_only:
-            cls._admit_sqlite_target(url, passphrase=passphrase)
+            sqlite_store_present = cls._admit_sqlite_target(url, passphrase=passphrase)
+            if not create_tables and sqlite_store_present is False:
+                raise SchemaCompatibilityError(
+                    "Database does not contain any Landscape tables.\n\n"
+                    "This does not appear to be an ELSPETH audit database. Verify the database path is correct.\n\n"
+                    f"Database: {_safe_database_descriptor(url)}"
+                )
 
         if passphrase is not None:
             if engine_kwargs:

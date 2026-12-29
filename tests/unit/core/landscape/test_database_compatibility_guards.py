@@ -2081,3 +2081,18 @@ class TestJournalPathGuards:
             assert db._journal._path == tmp_path / "landscape.journal.jsonl"
         finally:
             db.close()
+
+
+@pytest.mark.parametrize("allocation", ["missing", "empty"])
+def test_no_create_open_preserves_an_uninitialized_sqlite_target(tmp_path: Path, allocation: str) -> None:
+    path = tmp_path / "landscape.db"
+    if allocation == "empty":
+        path.touch()
+    before = path.read_bytes() if path.exists() else None
+
+    with pytest.raises(SchemaCompatibilityError, match="does not contain any Landscape tables"):
+        LandscapeDB.from_url(f"sqlite:///{path}", create_tables=False)
+
+    assert (path.read_bytes() if path.exists() else None) == before
+    assert not Path(f"{path}-wal").exists()
+    assert not Path(f"{path}-shm").exists()

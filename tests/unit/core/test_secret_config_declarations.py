@@ -105,3 +105,23 @@ def test_registered_exporter_secret_path_is_routed_to_the_recorded_reader(tmp_pa
 
     assert ("telemetry", "exporters", 0, "options", "headers", "authorization") in declared_cli_secret_env_paths(settings)
     assert "OTLP_AUTH" in declared_cli_secret_env_names(settings)
+
+
+@pytest.mark.parametrize(
+    "document",
+    (
+        {"sources": {"input": {"plugin": "not-installed", "options": {}}}},
+        {"transforms": ["not-an-entry"]},
+        {"sinks": {"output": None}},
+        {"sinks": {2026: {"plugin": "database", "options": {"url": "${DECLARED_VALUE}"}}}},
+    ),
+    ids=("unknown-plugin", "unreadable-entry", "empty-entry", "non-text-key"),
+)
+def test_declaration_discovery_never_refuses_invalid_ordinary_settings(
+    tmp_path: Path,
+    document: object,
+) -> None:
+    settings = tmp_path / "settings.yaml"
+    settings.write_text(yaml.safe_dump(document), encoding="utf-8")
+
+    assert declared_cli_secret_env_paths(settings) == frozenset({("landscape", "url")})

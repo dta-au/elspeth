@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 import yaml
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
+from pydantic import BaseModel
 
 from elspeth.contracts.emitted_option import emitted_option_fields, emitted_option_values, env_placeholders_in
 from elspeth.contracts.enums import RunMode
@@ -50,35 +50,24 @@ class LoadedNonliveSettings:
     power_automate_nonlive: PowerAutomateNonliveConstruction
 
 
-class _DeclaredPluginEntry(BaseModel):
-    """Owned projection of one plugin-bearing settings entry."""
-
-    model_config = ConfigDict(extra="ignore", strict=True)
-
-    plugin: JsonValue = None
-
-
-_DeclaredPluginEntries = dict[str, _DeclaredPluginEntry] | list[_DeclaredPluginEntry]
-
-
-class _DeclaredSecretSettingsDocument(BaseModel):
-    """Owned plugin registry inputs used only to locate declared secret paths."""
-
-    model_config = ConfigDict(extra="ignore", strict=True)
-
-    sources: _DeclaredPluginEntries | None = None
-    transforms: _DeclaredPluginEntries | None = None
-    aggregations: _DeclaredPluginEntries | None = None
-    collectors: _DeclaredPluginEntries | None = None
-    sinks: _DeclaredPluginEntries | None = None
-
-
-def _positioned_plugin_entries(entries: _DeclaredPluginEntries | None) -> tuple[tuple[str | int, _DeclaredPluginEntry], ...]:
+def _positioned_plugin_names(entries: object) -> tuple[tuple[str | int, str], ...]:
+    """Project only readable plugin entries; ordinary settings loading owns refusals."""
+    positioned: list[tuple[str | int, str]] = []
     if type(entries) is dict:
-        return tuple(entries.items())
-    if type(entries) is list:
-        return tuple(enumerate(entries))
-    return ()
+        candidates: tuple[tuple[str | int, object], ...] = tuple(
+            (position, entry) for position, entry in entries.items() if type(position) is str
+        )
+    elif type(entries) is list:
+        candidates = tuple(enumerate(entries))
+    else:
+        return ()
+    for position, entry in candidates:
+        if type(entry) is not dict:
+            continue
+        plugin = entry["plugin"] if "plugin" in entry else None
+        if type(plugin) is str:
+            positioned.append((position, plugin))
+    return tuple(positioned)
 
 
 def _admit_power_automate_effective_settings(settings: ElspethSettings, archive: PowerAutomateArchive) -> None:
@@ -536,27 +525,31 @@ def declared_cli_secret_env_paths(config_path: Path) -> frozenset[tuple[str | in
     """
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 
-    raw_document = _lowercase_schema_keys(_merge_file_and_variables(config_path))
-    try:
-        document = _DeclaredSecretSettingsDocument.model_validate(raw_document)
-    except ValidationError:
-        raise ValueError("Plugin configuration sections must be mappings or lists of plugin entries") from None
-    manager = get_shared_plugin_manager()
     paths: set[tuple[str | int, ...]] = {("landscape", "url")}
+    try:
+        raw_document = _merge_file_and_variables(config_path)
+    except Exception:
+        # Discovery is observational. The ordinary loader repeats the parse and
+        # owns the precise refusal for unreadable operator settings.
+        return frozenset(paths)
+    if type(raw_document) is not dict:
+        return frozenset(paths)
+    manager = get_shared_plugin_manager()
     from elspeth.plugins.infrastructure.secret_declarations import declared_plugin_secret_config_paths
 
     sections = (
-        ("sources", document.sources, manager.get_source_by_name),
-        ("transforms", document.transforms, manager.get_transform_by_name),
-        ("aggregations", document.aggregations, manager.get_transform_by_name),
-        ("collectors", document.collectors, manager.get_transform_by_name),
-        ("sinks", document.sinks, manager.get_sink_by_name),
+        ("sources", {plugin.name: plugin for plugin in manager.get_sources()}),
+        ("transforms", {plugin.name: plugin for plugin in manager.get_transforms()}),
+        ("aggregations", {plugin.name: plugin for plugin in manager.get_transforms()}),
+        ("collectors", {plugin.name: plugin for plugin in manager.get_transforms()}),
+        ("sinks", {plugin.name: plugin for plugin in manager.get_sinks()}),
     )
-    for section, entries, lookup in sections:
-        for entry_position, entry in _positioned_plugin_entries(entries):
-            if type(entry.plugin) is not str:
+    for section, plugins in sections:
+        entries = raw_document[section] if section in raw_document else None
+        for entry_position, plugin_name in _positioned_plugin_names(entries):
+            if plugin_name not in plugins:
                 continue
-            plugin_class = lookup(entry.plugin)
+            plugin_class = plugins[plugin_name]
             for secret_path in declared_plugin_secret_config_paths(plugin_class):
                 paths.add((section, entry_position, "options", *secret_path))
     telemetry = raw_document["telemetry"] if "telemetry" in raw_document else None
@@ -594,7 +587,11 @@ def declared_cli_secret_override_env_names(declared_paths: frozenset[tuple[str |
         for declared_path in declared_paths:
             if [str(part).casefold() for part in declared_path[: len(parts)]] != parts:
                 continue
-            value = parse_conf_data(boolean_fix(os.environ[variable]), tomlfy=True)
+            try:
+                value = parse_conf_data(boolean_fix(os.environ[variable]), tomlfy=True)
+            except Exception:
+                # The ordinary settings loader owns invalid override values.
+                continue
             value = value.value if isinstance(value, Merge) else value
             for part in declared_path[len(parts) :]:
                 if isinstance(value, dict):
@@ -612,9 +609,12 @@ def declared_cli_secret_env_names(config_path: Path) -> frozenset[str]:
     """Return environment names referenced at exact owned secret positions."""
     from elspeth.core.config import _ENV_VAR_PATTERN
 
-    document: object = _lowercase_schema_keys(_merge_file_and_variables(config_path))
     paths = declared_cli_secret_env_paths(config_path)
     names: set[str] = set(declared_cli_secret_override_env_names(paths))
+    try:
+        document: object = _merge_file_and_variables(config_path)
+    except Exception:
+        return frozenset(names)
     for path in paths:
         value = document
         try:
