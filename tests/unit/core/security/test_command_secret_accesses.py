@@ -84,6 +84,24 @@ def test_declared_material_is_absent_from_rows_and_fallback_logs(
     assert material not in repr(logs)
 
 
+@pytest.mark.parametrize("stored", [True, False], ids=["in-the-store", "in-the-log"])
+def test_an_interrupted_access_stays_pending(tmp_path: Path, stored: bool) -> None:
+    path = tmp_path / "audit.db"
+    with LandscapeDB.from_url(f"sqlite:///{path}"):
+        pass
+
+    with capture_logs() as logs, pytest.raises(KeyboardInterrupt), command_accesses("validate") as accesses:
+        accesses.set_store_opener(lambda: _open_existing(path) if stored else None)
+        accesses.begin(SecretDeclaration("DECLARED_SETTING", "env"))
+        raise KeyboardInterrupt
+
+    with _open_existing(path) as db:
+        rows = SecretUseRepository(db).get_for_occurrence(accesses.activity.occurrence_id)
+    expected = [("DECLARED_SETTING", "pending")]
+    assert [(row.env_var_name, row.outcome) for row in rows] == (expected if stored else [])
+    assert [(entry["secret_name"], entry["outcome"]) for entry in logs] == ([] if stored else expected)
+
+
 def test_context_exit_writes_after_keyboard_interrupt(tmp_path: Path) -> None:
     path = tmp_path / "audit.db"
     with LandscapeDB.from_url(f"sqlite:///{path}"):
