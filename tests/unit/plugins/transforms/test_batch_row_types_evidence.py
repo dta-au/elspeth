@@ -57,7 +57,7 @@ def test_group_key_and_rendered_type_contracts() -> None:
 
 
 def test_collision_labels_are_diagnostic_only() -> None:
-    fields = ["rank", "sk-" + "o" * 24, "x" * 201, "\ud800"]
+    fields = ["rank", "sk-" + "o" * 20 + "T3Bl" + "bkFJ" + "O" * 20, "x" * 201, "\ud800"]
     error = BatchRowFieldCollisionError(row_index=4, collisions=fields.copy())
     reason = error.as_reason()
     assert error.collisions == fields
@@ -98,7 +98,11 @@ def test_collision_message_limit_keeps_full_structured_label(length: int) -> Non
 
 
 def test_key_error_checks_field_and_keeps_original_positions() -> None:
-    result = batch_key_error(field="sk-" + "o" * 24, cause="non_finite_group_key", indices=[8])
+    result = batch_key_error(
+        field="sk-" + "o" * 20 + "T3Bl" + "bkFJ" + "O" * 20,
+        cause="non_finite_group_key",
+        indices=[8],
+    )
     assert result is not None and result.reason is not None
     assert result.reason["field"] == REDACTED_SECRET_TEXT
     assert result.reason["row_errors"] == [{"row_index": 8, "reason": "non_finite_group_key"}]

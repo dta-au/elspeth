@@ -7944,7 +7944,7 @@ class TestLiteLLMErrorRedaction:
 
         from elspeth.web.sessions.routes import _litellm_error_detail
 
-        secret = "sk-or-v1-abcdefghijklmnopqrstuvwxyz123456"  # secret-scan: allow-this-line
+        secret = "sk-or-v1-" + "a" * 40
         exc = LiteLLMAPIError(
             status_code=503,
             message=f"Provider echoed Authorization Bearer {secret}",
@@ -7995,7 +7995,7 @@ class TestLiteLLMErrorRedaction:
         from elspeth.web.composer.provider_gateway import _BadRequestLLMError
         from elspeth.web.sessions.routes import _litellm_error_detail
 
-        secret = "sk-or-v1-abcdefghijklmnopqrstuvwxyz123456"  # secret-scan: allow-this-line
+        secret = "sk-or-v1-" + "a" * 40
         exc = _BadRequestLLMError(
             "LLM request rejected (BadRequestError)",
             provider_detail=f"Provider echoed Authorization Bearer {secret}",
@@ -12542,7 +12542,7 @@ class TestSendMessageTranscriptSnapshot:
         composer = _make_composer_mock(response_text="must not run")
         app.state.composer_service = composer
         session = await service.create_session("alice", "Credential refusal", "local")
-        candidate = "sk-" + "a" * 24
+        candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post(

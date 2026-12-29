@@ -345,11 +345,11 @@ class TestInterpretationResolveRequest:
             )
         assert "credential" in str(exc.value).lower()
 
-    def test_amended_value_rejects_bearer_token(self) -> None:
+    def test_amended_value_rejects_authorization_bearer_token(self) -> None:
         with pytest.raises(ValidationError) as exc:
             InterpretationResolveRequest(
                 choice="amended",
-                amended_value="auth Bearer abcdefghijklmnopqrstuv",
+                amended_value="Authorization: Bearer abcdefghijklmnopqrstuv",
             )
         assert "credential" in str(exc.value).lower()
 
@@ -385,14 +385,14 @@ class TestInterpretationResolveRequest:
         with pytest.raises(ValidationError):
             InterpretationResolveRequest(
                 choice="amended",
-                amended_value="key=sk-ant-" + "x" * 50,
+                amended_value="key=sk-ant-api03-" + "x" * 93 + "AA",
             )
 
     def test_amended_value_rejects_openai_api_key(self) -> None:
         with pytest.raises(ValidationError):
             InterpretationResolveRequest(
                 choice="amended",
-                amended_value="key=sk-" + "X" * 48,
+                amended_value="key=sk-" + "X" * 20 + "T3Bl" + "bkFJ" + "Y" * 20,
             )
 
 

@@ -31,8 +31,13 @@ from tests.unit.web.composer._helpers import _make_llm_response
 
 provider_custody = provider_custody_fixtures.provider_custody
 
-REASONING = "The key is sk-" + "r" * 30
-VISIBLE_CREDENTIAL = "sk-" + "v" * 30
+
+def _credential(fill: str) -> str:
+    return "sk-" + fill * 20 + "T3Bl" + "bkFJ" + fill.upper() * 20
+
+
+REASONING = "The key is " + _credential("r")
+VISIBLE_CREDENTIAL = _credential("v")
 
 
 @pytest.mark.parametrize("surface", ["composer_provider_response", "composer_planner_response", "composer_advisor_response"])
@@ -77,7 +82,7 @@ def test_reasoning_withhold_is_value_free_and_durable(surface: str, field: str) 
         {
             "surface": surface,
             "category": "token_shape",
-            "detector_version": "3",
+            "detector_version": "4",
             "field_class": field,
         }
     ]
@@ -145,7 +150,7 @@ def test_malformed_completion_carries_scrubbed_metadata() -> None:
 
 @pytest.mark.parametrize("opaque_field", ["encrypted_data", "signature", "redacted_data"])
 def test_opaque_provider_bytes_are_not_credential_text(opaque_field: str) -> None:
-    blob = "sk-" + "a" * 30
+    blob = _credential("a")
     response = _make_llm_response(content="ordinary")
     message = response.choices[0].message
     if opaque_field == "encrypted_data":
@@ -229,9 +234,9 @@ async def test_current_loop_outgoing_thinking_is_complete_or_request_refused(
     from elspeth.web.composer.provider_thinking import attach_provider_thinking
     from elspeth.web.composer.service import _reply_only_messages
 
-    opaque = "sk-" + "a" * 30
-    redacted = "sk-" + "b" * 30
-    last_signature = "sk-" + "c" * 30
+    opaque = _credential("a")
+    redacted = _credential("b")
+    last_signature = _credential("c")
     blocks = [
         {"type": "thinking", "thinking": "first", "signature": opaque},
         {"type": "redacted_thinking", "data": redacted},

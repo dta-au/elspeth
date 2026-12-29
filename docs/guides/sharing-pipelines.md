@@ -83,6 +83,9 @@ database contract. ELSPETH 0.8.22 expects `SESSION_SCHEMA_EPOCH=86`
 and `SQLITE_SCHEMA_EPOCH=58`. Confirm both against the deployed service's
 live schema constants before a fresh installation.
 
+Sessions epoch 86 records the current pipeline separately from unfinished
+versions and records credential findings with detector version 4.
+
 Sessions epoch 85 records the version of the credential check as 3 and stores
 advisor checkpoint records without `email_redactions`. Epoch 84 records the
 operation that every completed web Composer tool call was admitted as. Epoch 83 records the tools required
@@ -92,8 +95,7 @@ imports, their files and publication attempts. It retains the Composer tool
 effect receipts from epoch 80 and the private replay indexes from epoch 81.
 Finish imports and export pipelines with the original application.
 Preserve its stores together. Provision a fresh epoch-86 Sessions store,
-epoch-58 Landscape database and empty payload directory. Sessions now
-records the current pipeline separately from unfinished versions.
+epoch-58 Landscape database and empty payload directory.
 There is no migration.
 Only version 3 review links work. Discard older links, share again from
 the new deployment and republish any library entries you need.

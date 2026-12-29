@@ -238,10 +238,11 @@ def test_private_field_mapper_projection_retains_credential_refusal_and_unknown_
     assert evidence.arguments.disposition == "filtered"
     assert "low-entropy-secret" not in evidence.arguments.content
     del node["options"]["api_key"]
-    node["options"]["interpretation_requirements"] = [{"draft": "sk-" + "a" * 24}]
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
+    node["options"]["interpretation_requirements"] = [{"draft": candidate}]
     evidence = build(node, tool="upsert_node")
     assert evidence.arguments.disposition == "filtered"
-    assert "sk-" + "a" * 24 not in evidence.arguments.content
+    assert candidate not in evidence.arguments.content
 
 
 @pytest.mark.parametrize("mismatch", ("operation", "request", "fence", "epoch"))
@@ -460,8 +461,8 @@ def test_ordered_pipeline_authority_survives_filtering() -> None:
 
 
 def test_recognized_key_credentials_are_removed_without_key_collision() -> None:
-    secret_a = "sk-or-v1-" + "a" * 30
-    secret_b = "sk-or-v1-" + "b" * 30
+    secret_a = "sk-or-v1-" + "a" * 40
+    secret_b = "sk-or-v1-" + "b" * 40
     evidence = build({secret_a: "one", secret_b: "two", "prompt": "ordinary"}, result={"ordinary": secret_a})
     assert json.loads(evidence.arguments.content) == {"prompt": "ordinary"}
     assert secret_a not in json.dumps(evidence.to_envelope())
@@ -500,10 +501,10 @@ def test_stored_metadata_requires_exact_primitive_types(field: str) -> None:
         ComposerDiagnosticEvidence.from_dict(data)
 
 
-@pytest.mark.parametrize("version", ["1", "2", "4"])
+@pytest.mark.parametrize("version", ["1", "2", "3", "5"])
 def test_evidence_from_another_detector_version_is_refused(version: str) -> None:
     data = build({"prompt": "ordinary"}).to_dict()
-    assert data["detector_version"] == "3"
+    assert data["detector_version"] == "4"
 
     data["detector_version"] = version
     with pytest.raises(AuditIntegrityError):

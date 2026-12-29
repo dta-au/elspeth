@@ -627,7 +627,7 @@ def test_credential_title_refuses_before_library_persistence_or_audit(
 ) -> None:
     client, _actor, events = library_client
     session_id = _seed_session_with_state(client, user_id="alice")
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 
     response = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": candidate})
 
@@ -939,7 +939,7 @@ def test_a_fork_with_a_credential_in_an_option_is_refused_and_creates_no_session
     actor.identity_id = "carol"
     assert client.post(f"/api/library/{published['entry_id']}/accept", json={}).status_code == 200
     actor.identity_id = "bob"
-    credential = "sk-" + "a" * 24
+    credential = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     document = _ordinary_failure_yaml("sinks", "discard").replace("outputs/out.json", f"outputs/{credential}.json")
     assert credential in document
     authorize = client.app.state.library_authority.authorize_fork_source

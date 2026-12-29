@@ -729,7 +729,7 @@ def test_capture_redacts_a_key_under_any_name_and_keeps_an_ordinary_identity():
 
     identity = "12345678-1234-1234-1234-123456789012"
     for key in ("api_key", "blob_id", "ordinary_key"):
-        captured = capture(json.dumps({key: "sk-" + "d" * 30}))
+        captured = capture(json.dumps({key: "sk-" + "d" * 20 + "T3Bl" + "bkFJ" + "D" * 20}))
         payload = json.loads(captured.payload_json)
         # The scan marks the key in place. A text that it misses is withheld whole, with a gap.
         assert payload["availability_gaps"] == []
@@ -738,6 +738,20 @@ def test_capture_redacts_a_key_under_any_name_and_keeps_an_ordinary_identity():
         assert captured.payload_hash == hashlib.sha256(captured.payload_json.encode()).hexdigest()
     for key in ("blob_id", "ordinary_key"):
         assert identity in capture(json.dumps({key: identity})).payload_json
+
+
+def test_retained_tool_text_finds_a_key_after_a_written_line_break() -> None:
+    from elspeth.web.composer.visible_tool_event import _retained_text
+
+    candidate = "gh" + "p_" + "aB3" * 12
+    retained = json.dumps("ordinary line\n" + candidate)
+    gaps: list[str] = []
+
+    result = _retained_text("create_blob", "selected_result", retained, gaps)
+
+    assert result is not None
+    assert candidate not in result
+    assert gaps == []
 
 
 @pytest.mark.parametrize(

@@ -242,7 +242,7 @@ def test_enqueue_ready_mismatch_diagnostics_redact_row_payload_values() -> None:
     repo = TokenSchedulerRepository(engine)
     now = landscape_database_now(engine)
     payload = _insert_scheduler_prerequisites(engine, now=now)
-    secret = "sk-" + ("a" * 32)
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     alternate_payload = TokenSchedulerRepository.serialize_row_payload(
         PipelineRow({"id": 1, "api_key": secret}, SchemaContract(mode="OBSERVED", fields=(), locked=True))
     )

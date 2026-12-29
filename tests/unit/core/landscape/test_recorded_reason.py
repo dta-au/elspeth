@@ -63,7 +63,7 @@ class _HostileRoot(dict[str, Any]):
 _OFFSET = timezone(timedelta(hours=2))
 _SYDNEY = ZoneInfo("Australia/Sydney")
 _CREDENTIAL_URL_KEY = "https://alice:hunter2pass@example.invalid/x"
-_SYNTHETIC_TOKEN_BODY = "SYNTHETIC" * 5 + "/" + "TESTVALUE" * 4 + "ONLY"
+_SYNTHETIC_TOKEN_BODY = "S" * 76 + "+ASt" + "T" * 5 + "A"
 _REDACTED_PATH_SEGMENT = REDACTED_CREDENTIAL_TEXT.replace("~", "~0").replace("/", "~1")
 
 
@@ -85,7 +85,11 @@ _REDACTED_PATH_SEGMENT = REDACTED_CREDENTIAL_TEXT.replace("~", "~0").replace("/"
         pytest.param([1, 2], [1, 2], id="list"),
         pytest.param((1, 2), [1, 2], id="tuple"),
         pytest.param({1, "a"}, ["a", 1], id="set"),
-        pytest.param({"a", "sk-" + "a" * 24}, ["<redacted-secret>", "a"], id="set-redacted-order"),
+        pytest.param(
+            {"a", "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20},
+            ["<redacted-secret>", "a"],
+            id="set-redacted-order",
+        ),
         pytest.param(frozenset({1, "a"}), ["a", 1], id="frozenset"),
         pytest.param(Decimal("1.20"), "1.20", id="decimal"),
         pytest.param(b"abc", "YWJj", id="bytes"),
@@ -391,10 +395,10 @@ def test_copy_cannot_restore_independent_category_or_digest() -> None:
 
 
 def test_structured_reason_is_not_scrubbed_again_as_prose() -> None:
-    # Read as one text, the "n" of the escaped line break completes the 86 characters of a storage key.
-    response = {"password": "synthetic", "note": "\n" + "A" * 85 + "=="}
+    response = {"password": "synthetic", "\\Authorization": "Bearer " + "aB3x" * 10}
     carrier = audit.record_transform_reason({"reason": "invalid_input", "response": response})
     assert "synthetic" not in carrier.text
+    assert "Bearer " + "aB3x" * 10 in carrier.text
     assert scrub_text_for_audit(carrier.text) != carrier.text
     assert FailureInfo.from_recorded(carrier).message == carrier.text
     ordinary = FailureInfo(exception_type="Exception", message=carrier.text, last_error=carrier.text)

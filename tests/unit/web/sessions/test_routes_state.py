@@ -3166,15 +3166,17 @@ sinks:
                 "error_type": "credential_material_rejected",
                 "failure_code": "credential_material_rejected",
                 "detail": (
-                    "This control content appears to contain a credential. Store the value through the secret service and use a secret reference."
+                    'This file seems to contain a secret key: secret value in field "api_key". '
+                    "It was stopped. Please remove the key. "
+                    "If this is not a key, please contact your administrator."
                 ),
                 "category": "credential_field",
                 "surface": "composer_yaml_import",
-                "detector_version": "3",
+                "detector_version": "4",
             },
             "request_id": None,
         }
-        assert "api_key" not in resp.text
+        assert 'field "api_key"' in resp.json()["detail"]["detail"]
         assert secret_value not in resp.text
         # Nothing was persisted -- the session has no composition state at all.
         assert await service.get_current_state(session.id) is None
@@ -3237,15 +3239,12 @@ sinks:
 
     @pytest.mark.asyncio
     async def test_post_state_yaml_rejects_plugin_specific_credential_field(self, tmp_path) -> None:
-        """Hardening (T-1 review follow-up): the fabricated-secret import gate
-        must match plugin-specific credential fields, not just the name/suffix
-        heuristic. The database sink's whole-connection ``url`` field does not
-        end in a secret suffix, so the heuristic predicate alone lets an opaque
-        value through -- the import gate feeds
-        allowed_secret_ref_fields per component (mirroring the set_output tool
-        gate) so pasted connection material is rejected here rather than
-        persisted and echoed back. The response carries only the fixed refusal
-        classification and never the field or value."""
+        """Component metadata marks the database ``url`` option as a secret field.
+
+        The import gate uses that metadata in addition to the closed generic
+        field vocabulary. The response carries the fixed refusal classification
+        and never the field value.
+        """
         app, service = _make_app(tmp_path)
         client = TestClient(app)
 
@@ -3274,15 +3273,17 @@ sinks:
                 "error_type": "credential_material_rejected",
                 "failure_code": "credential_material_rejected",
                 "detail": (
-                    "This control content appears to contain a credential. Store the value through the secret service and use a secret reference."
+                    'This file seems to contain a secret key: secret value in field "url". '
+                    "It was stopped. Please remove the key. "
+                    "If this is not a key, please contact your administrator."
                 ),
                 "category": "credential_field",
                 "surface": "composer_yaml_import",
-                "detector_version": "3",
+                "detector_version": "4",
             },
             "request_id": None,
         }
-        assert "url" not in resp.text
+        assert 'field "url"' in resp.json()["detail"]["detail"]
         assert connection_value not in resp.text
         # Nothing was persisted -- the connection material never reached the DB.
         assert await service.get_current_state(session.id) is None
@@ -5503,7 +5504,7 @@ class TestImportRebasesSinkPaths:
         app, service = _make_app(tmp_path)
         client = TestClient(app)
         session = await service.create_session("alice", "Rebase", "local")
-        candidate = "sk-" + "a" * 24
+        candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 
         resp = client.post(
             f"/api/sessions/{session.id}/state/yaml",

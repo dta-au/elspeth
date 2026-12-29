@@ -1868,7 +1868,7 @@ async def _run_composer_turn(
                         if credential_refusal is None
                         else credential_refusal.progress_headline
                     ),
-                    evidence=(str(exc),),
+                    evidence=() if credential_refusal is not None else (str(exc),),
                     likely_next=(
                         "Ask an administrator to review your access and quota configuration."
                         if credential_refusal is None

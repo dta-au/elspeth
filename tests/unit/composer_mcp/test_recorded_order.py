@@ -104,7 +104,7 @@ async def test_another_tool_has_no_ordered_arguments(tmp_path: Path) -> None:
 
 
 _VALUE = "zzvaluemarker" + "q" * 16
-_CREDENTIAL = "sk-" + "q" * 24
+_CREDENTIAL = "sk-" + "q" * 20 + "T3Bl" + "bkFJ" + "Q" * 20
 
 
 @pytest.mark.asyncio

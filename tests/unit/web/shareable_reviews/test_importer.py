@@ -660,7 +660,10 @@ def test_import_rebases_sink_paths_under_the_recipients_session(client: SyncASGI
         "/etc/passwd",
         "",
         "nested/../../x",
-        pytest.param("sk-" + "a" * 24 + ".jsonl", id="credential-shaped"),
+        pytest.param(
+            "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20 + ".jsonl",
+            id="credential-shaped",
+        ),
         pytest.param("a\nINFO fake log line.jsonl", id="control-character"),
         pytest.param("a" * 1025, id="longer-than-1024"),
     ],

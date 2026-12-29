@@ -370,7 +370,7 @@ async def test_a_send_within_the_estimate_is_recorded_as_such() -> None:
 @pytest.mark.asyncio
 async def test_control_a_credential_in_a_small_graph_is_refused_before_any_provider_call() -> None:
     state_data = large_graph_dict(3)
-    state_data["nodes"][2]["options"]["api_key"] = "sk-" + "a" * 24
+    state_data["nodes"][2]["options"]["api_key"] = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     service, session_id = _service(_GENEROUS_SETTING)
     provider = _RecordingProvider(_make_llm_response(content="Done."))
 
