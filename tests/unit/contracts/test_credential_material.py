@@ -473,10 +473,17 @@ def test_once_decoded_url_values_are_scanned_for_token_shapes() -> None:
     assert finding.category == "sensitive_url_parameter"
 
 
-def test_a_rejected_http_url_without_a_credential_is_no_finding_and_is_scrubbed() -> None:
-    malformed = "http://["
+def test_a_rejected_http_url_without_a_credential_keeps_the_surrounding_text() -> None:
+    malformed = "provider detail before http://[ordinary update after"
 
     assert find_credential_material(malformed) is None
+    assert scrub_credential_material(malformed) == malformed
+
+
+def test_a_rejected_http_url_with_userinfo_still_hides_the_whole_text() -> None:
+    malformed = "provider detail before http://app:synthetic-pass@[db/x after"
+
+    assert find_credential_material(malformed) is not None
     assert scrub_credential_material(malformed) == REDACTED_CREDENTIAL_TEXT
 
 

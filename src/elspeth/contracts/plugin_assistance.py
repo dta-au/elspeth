@@ -23,7 +23,6 @@ Not yet met in 0.8.22
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -49,7 +48,6 @@ class ComposerHint:
             raise ValueError("composer hint text must be nonempty")
         if type(self.requires_tools) is not frozenset or any(type(name) is not str for name in self.requires_tools):
             raise TypeError("composer hint requirements must be a frozenset of tool names")
-        _assert_safe_assistance_text(self.text, "ComposerHint.text")
 
     def to_wire(self) -> ComposerHintWire:
         return {"text": self.text, "requires_tools": sorted(self.requires_tools)}
@@ -86,50 +84,6 @@ def normalize_composer_hints(value: object) -> tuple[ComposerHint, ...]:
     return cast(tuple[ComposerHint, ...], hints)
 
 
-_UNSAFE_TEXT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\bhttps?://[A-Za-z0-9][^\s`'\"]*", re.IGNORECASE), "raw URL"),
-    (re.compile(r"\bwww\.\S+", re.IGNORECASE), "raw URL"),
-    (re.compile(r"(?m)(?:^|\n)Traceback \(most recent call last\):"), "exception string"),
-    (re.compile(r'(?m)File "[^"]+", line \d+'), "exception string"),
-    (re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*(?:Error|Exception):\s+"), "exception string"),
-    (re.compile(r"(?<![`A-Za-z0-9_])(?:/home|/Users|/tmp|/var|/etc)/[^\s`'\"]+"), "file path"),
-    (re.compile(r"\b[A-Za-z]:\\[^\s`'\"]+"), "file path"),
-)
-
-_RAW_HEADER_KEYS = {"headers", "authorization", "proxy-authorization", "cookie", "cookies"}
-_RAW_ROW_DATA_KEYS = {"rows", "row_data", "sample_rows"}
-_RAW_PROMPT_KEYS = {"prompt", "system_prompt", "user_prompt"}
-
-
-def _assert_safe_assistance_text(value: str, path: str) -> None:
-    for pattern, label in _UNSAFE_TEXT_PATTERNS:
-        if pattern.search(value):
-            raise ValueError(f"unsafe assistance content in {path}: {label} is not allowed")
-
-
-def _assert_safe_assistance_value(value: object, path: str) -> None:
-    if isinstance(value, str):
-        _assert_safe_assistance_text(value, path)
-        return
-    if isinstance(value, Mapping):
-        for key, child in value.items():
-            if type(key) is not str:
-                raise TypeError(f"{path} key must be str, got {type(key).__name__}: {key!r}")
-            normalized = key.strip().lower().replace("-", "_")
-            child_path = f"{path}.{key}"
-            if normalized in _RAW_HEADER_KEYS:
-                raise ValueError(f"unsafe assistance content in {child_path}: raw headers are not allowed")
-            if normalized in _RAW_ROW_DATA_KEYS:
-                raise ValueError(f"unsafe assistance content in {child_path}: raw row data is not allowed")
-            if normalized in _RAW_PROMPT_KEYS:
-                raise ValueError(f"unsafe assistance content in {child_path}: raw prompt is not allowed")
-            _assert_safe_assistance_value(child, child_path)
-        return
-    if isinstance(value, Sequence) and not isinstance(value, bytes | bytearray):
-        for idx, item in enumerate(value):
-            _assert_safe_assistance_value(item, f"{path}[{idx}]")
-
-
 @dataclass(frozen=True, slots=True)
 class PluginAssistanceExample:
     """A before/after configuration sketch."""
@@ -139,9 +93,6 @@ class PluginAssistanceExample:
     after: Mapping[str, object] | None = None
 
     def __post_init__(self) -> None:
-        _assert_safe_assistance_value(self.title, "PluginAssistanceExample.title")
-        _assert_safe_assistance_value(self.before, "PluginAssistanceExample.before")
-        _assert_safe_assistance_value(self.after, "PluginAssistanceExample.after")
         if self.before is not None:
             freeze_fields(self, "before")
         if self.after is not None:
@@ -199,10 +150,6 @@ class PluginAssistance:
         examples: tuple[PluginAssistanceExample, ...] = (),
         composer_hints: tuple[ComposerHint, ...] | list[ComposerHint] = (),
     ) -> None:
-        _assert_safe_assistance_value(plugin_name, "PluginAssistance.plugin_name")
-        _assert_safe_assistance_value(issue_code, "PluginAssistance.issue_code")
-        _assert_safe_assistance_value(summary, "PluginAssistance.summary")
-        _assert_safe_assistance_value(suggested_fixes, "PluginAssistance.suggested_fixes")
         object.__setattr__(self, "plugin_name", plugin_name)
         object.__setattr__(self, "issue_code", issue_code)
         object.__setattr__(self, "summary", summary)

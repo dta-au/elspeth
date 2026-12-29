@@ -1,6 +1,8 @@
 """Safe reconstructable logical request context with fake providers only."""
 
+import ast
 import asyncio
+import inspect
 import json
 from copy import deepcopy
 from dataclasses import replace
@@ -8,8 +10,19 @@ from dataclasses import replace
 import litellm
 import pytest
 
-from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, UserMessage
-from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    AssistantTextBlocks,
+    ComposerMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence, PromptGuardContentPart, PromptGuardTrust
 from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope
 from elspeth.web.composer.provider_context import capture_provider_context
 from tests.fixtures.credential_samples import SYNTHETIC_OPENAI_KEY
@@ -78,27 +91,43 @@ def test_tools_absence_and_empty_are_distinct(tools) -> None:
         ('{"pass\\u0077ord":"synthetic-private-value"}', "{}", "credential_field"),
         ('{"note":"https://synthetic-user:synthetic-pass@example.invalid"}', "{}", "recognized_credential"),
         ("{}", '{"api_key":"synthetic-private-value"}', "credential_field"),
+    ],
+)
+def test_recognized_material_filters_only_the_encoded_slot(arguments: str, result: str, reason: str) -> None:
+    context = capture_provider_context(messages=_messages(arguments, result), tools=_tools())
+    assert context.disposition == "filtered"
+    assert context.reasons == (reason,)
+    assert context.canonical is not None
+    payload = json.loads(context.canonical)
+    assert len(payload["messages"]) == len(_messages())
+    assert payload["tools"] == _tools()
+    assert "synthetic-private-value" not in repr(context)
+
+
+@pytest.mark.parametrize(
+    "arguments,result,reason",
+    [
         ('{"a":1,"a":2}', "{}", "duplicate_keys"),
         ('{"a":', "{}", "malformed_json"),
         ("{}", "not JSON", "malformed_json"),
         ('{"x":"data:image/png;base64,c3ludGhldGlj"}', "{}", "unsupported"),
     ],
 )
-def test_encoded_slots_fail_closed_without_raw_fallback(arguments: str, result: str, reason: str) -> None:
+def test_invalid_encoded_slots_remain_unavailable(arguments: str, result: str, reason: str) -> None:
     context = capture_provider_context(messages=_messages(arguments, result), tools=_tools())
+
     assert context.disposition == "unavailable"
     assert context.reasons == (reason,)
     assert context.canonical is None
-    assert "synthetic-private-value" not in repr(context)
 
 
 @pytest.mark.parametrize("slot", ["default", "examples"])
-def test_schema_credential_values_are_withheld_but_the_property_name_is_safe(slot: str) -> None:
+def test_owned_tool_schema_values_are_not_scanned(slot: str) -> None:
     tools = _tools()
     tools[0]["function"]["parameters"]["properties"]["api_key"][slot] = "synthetic-private-value"
     context = capture_provider_context(messages=[{"role": "user", "content": "hi"}], tools=tools)
-    assert context.disposition == "unavailable"
-    assert context.reasons == ("credential_field",)
+    assert context.disposition == "retained"
+    assert json.loads(context.canonical)["tools"] == tools
 
 
 @pytest.mark.parametrize(
@@ -138,10 +167,12 @@ def test_tool_definition_without_type_is_unavailable() -> None:
 
 def test_recognized_credential_text_and_declared_plugin_slots_are_withheld() -> None:
     text = capture_provider_context(messages=[{"role": "user", "content": SYNTHETIC_OPENAI_KEY}], tools=None)
-    assert text.disposition == "unavailable"
+    assert text.disposition == "filtered"
+    assert SYNTHETIC_OPENAI_KEY not in text.canonical
     messages = _messages('{"plugin":"database","options":{"url":"postgresql://opaque-private-location"}}')
     messages[2]["tool_calls"][0]["function"]["name"] = "set_output"
     context = capture_provider_context(messages=messages, tools=None)
+    assert context.disposition == "filtered"
     assert context.reasons == ("credential_field",)
 
 
@@ -399,28 +430,6 @@ async def test_real_rendered_composer_prompt_is_reconstructable_on_covered_surfa
     assert "prepared_litellm_messages_and_tools" not in json.dumps(public.json())
 
 
-# --- Tools pass-verdict memo (composer-performance-remediation fix 11) -------
-
-
-@pytest.fixture
-def tools_scan_counter(monkeypatch):
-    from elspeth.web.composer import provider_context as provider_context_module
-
-    with provider_context_module._TOOLS_PASS_MEMO_LOCK:
-        provider_context_module._TOOLS_PASS_MEMO.clear()
-    scanned: list[object] = []
-    real_check_tools = provider_context_module._check_tools
-
-    def counting_check_tools(tools):
-        scanned.append(tools)
-        real_check_tools(tools)
-
-    monkeypatch.setattr(provider_context_module, "_check_tools", counting_check_tools)
-    yield scanned
-    with provider_context_module._TOOLS_PASS_MEMO_LOCK:
-        provider_context_module._TOOLS_PASS_MEMO.clear()
-
-
 def _real_planner_tools() -> list[dict[str, object]]:
     from elspeth.contracts.composer_llm_audit import ToolContractDialect
     from elspeth.web.composer.pipeline_planner import planner_tool_definitions
@@ -428,63 +437,205 @@ def _real_planner_tools() -> list[dict[str, object]]:
     return planner_tool_definitions(dialect=ToolContractDialect("openai_strict"))
 
 
-def test_identical_tool_list_is_scanned_once_and_capture_is_unchanged(tools_scan_counter) -> None:
+def test_owned_tool_list_is_recorded_without_credential_scanning() -> None:
     tools = _real_planner_tools()
-    first = capture_provider_context(messages=_messages(), tools=tools)
-    second = capture_provider_context(messages=_messages(), tools=deepcopy(tools))
-    assert first.disposition == second.disposition == "retained"
-    assert first.canonical == second.canonical
-    assert json.loads(second.canonical)["tools"] == tools
-    assert len(tools_scan_counter) == 1
+    tools[0]["function"]["description"] = SYNTHETIC_OPENAI_KEY
+
+    context = capture_provider_context(messages=_messages(), tools=tools)
+
+    assert context.disposition == "retained"
+    assert json.loads(context.canonical)["tools"] == tools
 
 
-def test_messages_are_still_scanned_when_the_tools_verdict_is_memoized(tools_scan_counter) -> None:
-    tools = _real_planner_tools()
-    assert capture_provider_context(messages=_messages(), tools=tools).disposition == "retained"
-    leaked = capture_provider_context(messages=[{"role": "user", "content": SYNTHETIC_OPENAI_KEY}], tools=tools)
-    assert leaked.disposition == "unavailable"
-    assert leaked.reasons == ("recognized_credential",)
-    assert len(tools_scan_counter) == 1
+@pytest.mark.parametrize("role", ["system", "developer"])
+def test_owned_instruction_text_is_recorded_without_credential_scanning(role: str) -> None:
+    message = {"role": role, "content": "Package guidance names " + SYNTHETIC_OPENAI_KEY}
+
+    context = capture_provider_context(messages=[message], tools=None)
+
+    assert context.disposition == "retained"
+    assert json.loads(context.canonical)["messages"] == [message]
 
 
-def test_credential_shaped_tool_list_is_refused_on_every_call(tools_scan_counter) -> None:
-    safe = _real_planner_tools()
-    assert capture_provider_context(messages=_messages(), tools=safe).disposition == "retained"
-    poisoned = deepcopy(safe)
-    poisoned[0]["function"]["description"] = SYNTHETIC_OPENAI_KEY
-    for _ in range(3):
-        context = capture_provider_context(messages=_messages(), tools=poisoned)
-        assert context.disposition == "unavailable"
-        assert context.reasons == ("recognized_credential",)
-        assert context.canonical is None
-    # One scan for the safe list, then the refused list is rescanned each call.
-    assert len(tools_scan_counter) == 4
+def test_one_untrusted_hit_does_not_discard_other_request_slots() -> None:
+    messages = [
+        {"role": "system", "content": "Package guidance."},
+        {"role": "user", "content": SYNTHETIC_OPENAI_KEY},
+        {"role": "user", "content": "keep this ordinary request text"},
+    ]
+
+    context = capture_provider_context(messages=messages, tools=_tools())
+    payload = json.loads(context.canonical)
+
+    assert context.disposition == "filtered"
+    assert payload["messages"][0] == messages[0]
+    assert payload["messages"][1]["content"] == "<redacted-secret>"
+    assert payload["messages"][2] == messages[2]
+    assert payload["tools"] == _tools()
 
 
-def test_distinct_tool_lists_get_distinct_memo_entries(tools_scan_counter) -> None:
-    from elspeth.web.composer import provider_context as provider_context_module
+def test_explicitly_owned_reference_is_not_scanned_but_unmarked_message_is() -> None:
+    owned = lower_for_provider((UserMessage(SYNTHETIC_OPENAI_KEY, trust=PromptGuardTrust.REFERENCE),))
+    owned_context = capture_provider_context(messages=owned.messages, tools=None, evidence=owned.evidence)
+    assert owned_context.disposition == "retained"
 
-    base = _tools()
-    variant = deepcopy(base)
-    variant[0]["function"]["description"] = "Read current state, revised."
-    for tools in (base, variant, base, variant):
-        assert capture_provider_context(messages=_messages(), tools=tools).disposition == "retained"
-    assert len(tools_scan_counter) == 2
-    assert len(provider_context_module._TOOLS_PASS_MEMO) == 2
+    unmarked = lower_for_provider((UserMessage(SYNTHETIC_OPENAI_KEY),))
+    unmarked_context = capture_provider_context(messages=unmarked.messages, tools=None, evidence=unmarked.evidence)
+    assert unmarked_context.disposition == "filtered"
+    assert SYNTHETIC_OPENAI_KEY not in unmarked_context.canonical
 
 
-def test_tools_memo_is_bounded(tools_scan_counter) -> None:
-    from elspeth.web.composer import provider_context as provider_context_module
+@pytest.mark.parametrize(
+    ("tool_name", "expected_disposition"),
+    [
+        ("get_pipeline_state", "retained"),
+        ("get_plugin_schema", "retained"),
+        ("get_blob_content", "filtered"),
+        ("read_attachment", "filtered"),
+        ("inspect_source", "filtered"),
+    ],
+)
+def test_only_explicitly_owned_graph_and_catalog_results_skip_scanning(tool_name: str, expected_disposition: str) -> None:
+    arguments = '{"_elspeth_no_arguments":true}'
+    result = '{"api_key":"synthetic-private-value"}'
+    records = (
+        AssistantMessage(None, (ToolCallRecord("call-1", tool_name, arguments),)),
+        ToolResultMessage(
+            "call-1",
+            result,
+            (PromptGuardContentPart(result),),
+            ToolResultOrigin(tool_name, ToolResultVariant.COMPLETED),
+        ),
+    )
+    projection = lower_for_provider(records)
 
-    limit = provider_context_module._TOOLS_PASS_MEMO_MAX
-    for index in range(limit + 3):
-        tools = _tools()
-        tools[0]["function"]["description"] = f"Read current state, variant {index}."
-        assert capture_provider_context(messages=_messages(), tools=tools).disposition == "retained"
-    assert len(provider_context_module._TOOLS_PASS_MEMO) == limit
-    assert len(tools_scan_counter) == limit + 3
-    # The oldest entry was evicted, so its list is scanned again.
-    evicted = _tools()
-    evicted[0]["function"]["description"] = "Read current state, variant 0."
-    capture_provider_context(messages=_messages(), tools=evicted)
-    assert len(tools_scan_counter) == limit + 4
+    context = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
+
+    assert context.disposition == expected_disposition
+
+
+def test_new_tool_result_without_an_ownership_entry_is_scanned_by_default() -> None:
+    result = '{"note":"ordinary"}'
+    projection = lower_for_provider(
+        (
+            ToolResultMessage(
+                "future-call",
+                result,
+                (PromptGuardContentPart(result),),
+                ToolResultOrigin("future_tool", ToolResultVariant.COMPLETED),
+            ),
+        )
+    )
+
+    assert projection.evidence.credential_scan_message_indexes == frozenset({0})
+
+
+def test_real_main_loop_current_user_message_is_scanned_in_the_record() -> None:
+    from tests.unit.web.composer.test_prompts import _empty_state, _stub_catalog, build_messages
+
+    projection = lower_for_provider(build_messages([], _empty_state(), SYNTHETIC_OPENAI_KEY, _stub_catalog()))
+
+    context = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
+
+    assert context.disposition == "filtered"
+    assert SYNTHETIC_OPENAI_KEY not in context.canonical
+
+
+def test_real_planner_request_message_is_scanned_in_the_record() -> None:
+    from elspeth.web.composer.pipeline_planner import _planner_request_message
+
+    projection = lower_for_provider((_planner_request_message({"intent": SYNTHETIC_OPENAI_KEY}),))
+
+    context = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
+
+    assert context.disposition == "filtered"
+    assert SYNTHETIC_OPENAI_KEY not in context.canonical
+
+
+def test_real_hatch_transcript_message_is_scanned_in_the_record() -> None:
+    from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript
+    from elspeth.web.composer.pipeline_planner import _hatch_transcript_message
+
+    payload = {
+        "events": [{"role": "user", "content": SYNTHETIC_OPENAI_KEY}],
+        "availability_gaps": [],
+        "current_request_ref": "initial_planner_request.intent",
+        "scope": "planner",
+    }
+    transcript = AdvisorVisibleTranscript("", "binding", json.dumps(payload), "semantic")
+    projection = lower_for_provider((_hatch_transcript_message(transcript),))
+
+    context = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
+
+    assert context.disposition == "filtered"
+    assert SYNTHETIC_OPENAI_KEY not in context.canonical
+
+
+def test_real_reply_stage_quoted_file_result_is_scanned_in_the_record() -> None:
+    from elspeth.web.composer.service import _reply_only_messages
+
+    arguments = '{"blob_id":"blob"}'
+    result = json.dumps({"success": True, "data": {"content": SYNTHETIC_OPENAI_KEY}})
+    history = [
+        AssistantMessage(None, (ToolCallRecord("file-call", "get_blob_content", arguments),)),
+        ToolResultMessage(
+            "file-call",
+            result,
+            (PromptGuardContentPart(result),),
+            ToolResultOrigin("get_blob_content", ToolResultVariant.COMPLETED),
+        ),
+    ]
+    projection = lower_for_provider(_reply_only_messages(history))
+
+    context = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
+
+    assert context.disposition == "filtered"
+    assert SYNTHETIC_OPENAI_KEY not in context.canonical
+
+
+def test_recognized_credential_replaces_only_its_assistant_content_block() -> None:
+    content = AssistantTextBlocks.from_blocks(
+        [
+            {"type": "text", "text": SYNTHETIC_OPENAI_KEY},
+            {"type": "text", "text": "keep this sibling"},
+        ]
+    )
+    projection = lower_for_provider((AssistantMessage(content),))
+
+    context = capture_provider_context(messages=projection.messages, tools=None, evidence=projection.evidence)
+    captured = json.loads(context.canonical)
+
+    assert context.disposition == "filtered"
+    assert captured["messages"][0]["content"] == [
+        {"type": "text", "text": "<redacted-secret>"},
+        {"type": "text", "text": "keep this sibling"},
+    ]
+
+
+def test_credential_scan_positions_are_inside_the_bound_message_sequence() -> None:
+    projection = lower_for_provider((UserMessage("ordinary"),))
+
+    with pytest.raises(AuditIntegrityError, match="Credential-scan evidence lacks exact message positions"):
+        replace(projection.evidence, credential_scan_message_indexes=frozenset({1}))
+
+
+def test_capture_refuses_non_evidence_objects() -> None:
+    context = capture_provider_context(messages=[{"role": "user", "content": "ordinary"}], tools=None, evidence=object())
+
+    assert context.disposition == "unavailable"
+    assert context.reasons == ("unsupported",)
+
+
+def test_every_production_capture_call_supplies_bound_evidence() -> None:
+    from elspeth.web.composer import advisor_checkpoint, pipeline_planner, provider_gateway
+
+    expected_calls = {advisor_checkpoint: 1, pipeline_planner: 1, provider_gateway: 2}
+    for module, expected_count in expected_calls.items():
+        tree = ast.parse(inspect.getsource(module))
+        calls = [
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "capture_provider_context"
+        ]
+        assert len(calls) == expected_count
+        assert all(any(keyword.arg == "evidence" for keyword in call.keywords) for call in calls)

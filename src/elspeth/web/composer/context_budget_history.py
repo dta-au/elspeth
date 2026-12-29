@@ -27,7 +27,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Literal, final, get_args
+from typing import Literal, cast, final, get_args
 
 from elspeth.contracts.composer_llm_audit import (
     ComposerLLMCall,
@@ -117,9 +117,9 @@ def _call_anchor(
     private = call.private_request
     if private is None:
         return ContextBudgetAnchor(reason="request_unavailable")
-    if private.canonical is None:
+    if private.disposition != "retained":
         return ContextBudgetAnchor(reason=private.reasons[0])
-    captured = canonical_json_loads(private.canonical)
+    captured = canonical_json_loads(cast(str, private.canonical))
     old_messages = captured["messages"]
     old_tools = captured["tools"] or []
     wire = len(canonical_json({"messages": old_messages, "tools": old_tools}).encode("utf-8"))

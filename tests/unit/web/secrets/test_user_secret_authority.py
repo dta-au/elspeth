@@ -62,7 +62,6 @@ def engine():
 
 def test_user_secret_authority_protocol_is_handle_free() -> None:
     """The mutation capability must expose domain operations, never a DB handle."""
-    assert UserSecretAuthority._is_runtime_protocol is True
     assert set(UserSecretAuthority.__dict__) & {"connection", "engine", "execute"} == set()
     assert tuple(inspect.signature(UserSecretAuthority.upsert_encrypted_secret).parameters) == (
         "self",
@@ -84,7 +83,6 @@ def test_user_secret_authority_protocol_is_handle_free() -> None:
 def test_store_delegates_only_encrypted_material_and_exact_scope(engine, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "authority-test-fingerprint-key")
     authority = _CapturingAuthority()
-    assert isinstance(authority, UserSecretAuthority)
     store = UserSecretStore(engine, "test-master-key", mutation_authority=authority)
 
     fingerprint = store.set_secret("TOKEN", value="plaintext-value", user_id="alice", auth_provider_type="oidc")

@@ -878,7 +878,9 @@ class ProviderGateway:
 
         projection = lower_for_provider(messages)
         wire_messages, evidence = projection.messages, projection.evidence
-        private_request: PrivateProviderContext | None = capture_provider_context(messages=wire_messages, tools=wire_tools or None)
+        private_request: PrivateProviderContext | None = capture_provider_context(
+            messages=wire_messages, tools=wire_tools or None, evidence=evidence
+        )
         transport_messages = evidence.for_transport(wire_messages)
 
         started_at = datetime.now(UTC)
@@ -1084,7 +1086,7 @@ class ProviderGateway:
         """Call the diagnostics text model and record one redacted audit row."""
         projection = lower_for_provider(messages)
         wire_messages, evidence = projection.messages, projection.evidence
-        private_request: PrivateProviderContext | None = capture_provider_context(messages=wire_messages, tools=None)
+        private_request: PrivateProviderContext | None = capture_provider_context(messages=wire_messages, tools=None, evidence=evidence)
         started_at = datetime.now(UTC)
         started_ns = time.monotonic_ns()
         status: ComposerLLMCallStatus | None = None

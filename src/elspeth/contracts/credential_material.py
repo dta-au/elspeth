@@ -790,8 +790,7 @@ def redact_credential_urls(value: str) -> str:
 
 
 def _scrubs_text(value: str) -> bool:
-    # An address the URL parser rejects hides the whole text: a password in it can end in an unexpected place.
-    return _classify_string(value) is not None or any(_parse_url(url) == _URL_PARSE_ERROR for url in _http_url_candidates(value))
+    return _classify_string(value) is not None
 
 
 def scrub_credential_material(value: Any, *, parent_key: str | None = None) -> Any:

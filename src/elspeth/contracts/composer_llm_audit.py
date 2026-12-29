@@ -1,11 +1,11 @@
 """Composer LLM-call audit primitives (L0).
 
 Captures metadata for each outbound model call made by the web composer.
-The record deliberately stores request/response metadata, integrity hashes,
-and provider-supplied reasoning artifacts only when the provider returns them.
-It never stores raw prompts, system prompt text, tool specs, or full provider
-responses. Construction sites in L3 compute canonical hashes for the actual
-messages/tools payloads sent to LiteLLM.
+The private provider-request record deliberately stores the bounded, filtered
+logical messages and tool specifications prepared for LiteLLM. The public call
+record keeps request/response metadata and integrity hashes; provider-supplied
+reasoning artifacts are retained only when the provider returns them. Full
+provider responses are not stored.
 
 Layer: L0 (contracts). Imports nothing above contracts.
 """

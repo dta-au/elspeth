@@ -32,7 +32,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
@@ -108,83 +107,6 @@ _LLM_ERROR_MESSAGE_MAX_CHARS = 512
 _LLM_ERROR_HASH_CHARS = 16
 _LLM_ERROR_REDACTED_DETAIL = "provider error detail redacted"
 _LLM_ERROR_HASH_LABEL = "raw_error_hash"
-_LLM_ERROR_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
-_LLM_ERROR_DOTTED_RE = re.compile(r"\b[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\.[A-Za-z0-9_\-]{4,}\b")
-
-# Request and field words from the Composer provider payloads and the reviewed
-# diagnostic examples. Membership alone exempts a dotted segment; additions
-# require review because an admitted word can also occur in a credential.
-_LLM_ERROR_DOTTED_WORDS: frozenset[str] = frozenset(
-    {
-        "address",
-        "api",
-        "arguments",
-        "assistant",
-        "budget",
-        "cache",
-        "choice",
-        "code",
-        "completion",
-        "content",
-        "control",
-        "customer",
-        "delta",
-        "description",
-        "error",
-        "example",
-        "format",
-        "function",
-        "image",
-        "index",
-        "input",
-        "items",
-        "json",
-        "max",
-        "message",
-        "messages",
-        "metadata",
-        "model",
-        "module",
-        "name",
-        "output",
-        "package",
-        "param",
-        "parameters",
-        "preview",
-        "prompt",
-        "properties",
-        "required",
-        "response",
-        "role",
-        "schema",
-        "sequences",
-        "status",
-        "stop",
-        "stream",
-        "street",
-        "system",
-        "temperature",
-        "test",
-        "text",
-        "thinking",
-        "token",
-        "tokens",
-        "tool",
-        "tools",
-        "type",
-        "url",
-        "usage",
-        "user",
-    }
-)
-
-_LLM_ERROR_HIGH_RISK_FIELD_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(
-        r"\b(?:headers?|authorization|api[_-]?key|access[_-]?token|prompt(?:_template)?|messages|sample_rows?|rows?)"
-        r"['\"]?\s*[:=]",
-        re.IGNORECASE,
-    ),
-)
 
 
 type _NativeThinkingArtifact = list[dict[str, str]] | str | None
@@ -721,31 +643,6 @@ def _append_llm_error_hash(message: str, *, raw_message: str) -> str:
     return f"{message[:budget].rstrip()}{ellipsis}{suffix}"
 
 
-def _is_ordinary_dotted_name(candidate: str) -> bool:
-    """Keep request-structure paths readable only through reviewed word membership.
-
-    The fixed vocabulary is the sole word exemption; adding a word is a
-    reviewed change. Decimal path indices of at most four digits are allowed
-    beside known words, but an all-numeric dotted value is never exempt.
-    """
-    found_word = False
-    for segment in candidate.split("."):
-        if segment.startswith("eyJ"):
-            return False
-        if segment.isdecimal() and len(segment) <= 4:
-            continue
-        words = re.split(r"[_-]", re.sub(r"([a-z])([A-Z])", r"\1_\2", segment).lower())
-        if not words or any(word not in _LLM_ERROR_DOTTED_WORDS for word in words):
-            return False
-        found_word = True
-    return found_word
-
-
-def _redact_dotted_match(match: re.Match[str]) -> str:
-    candidate = match.group(0)
-    return candidate if _is_ordinary_dotted_name(candidate) else "<redacted-sensitive:jwt>"
-
-
 def _safe_llm_error_message(error_message: str | None) -> str | None:
     """Return the audit-safe provider error detail for ``ComposerLLMCall``.
 
@@ -763,20 +660,12 @@ def _safe_llm_error_message(error_message: str | None) -> str | None:
         return error_message
 
     raw_finding = find_credential_material(raw_message)
-    redacted_message = _LLM_ERROR_DOTTED_RE.sub(_redact_dotted_match, _redact_sensitive_content(raw_message))
-
-    if any(pattern.search(raw_message) for pattern in _LLM_ERROR_HIGH_RISK_FIELD_PATTERNS):
-        return _append_llm_error_hash(_LLM_ERROR_REDACTED_DETAIL, raw_message=raw_message)
+    redacted_message = _redact_sensitive_content(raw_message)
 
     # Non-token findings need whole-detail redaction before substitution can
     # erase the syntax that identified them (notably a database URL's @).
     # Token shapes retain surrounding diagnostic text after substitution.
-    # The HTTP fallback also preserves the old policy of redacting any URL.
-    if (
-        (raw_finding is not None and raw_finding.category != "token_shape")
-        or find_credential_material(redacted_message) is not None
-        or _LLM_ERROR_URL_RE.search(raw_message) is not None
-    ):
+    if (raw_finding is not None and raw_finding.category != "token_shape") or find_credential_material(redacted_message) is not None:
         return _append_llm_error_hash(_LLM_ERROR_REDACTED_DETAIL, raw_message=raw_message)
 
     if redacted_message != raw_message or len(redacted_message) > _LLM_ERROR_MESSAGE_MAX_CHARS:
