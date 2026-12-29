@@ -337,6 +337,12 @@ def test_splice_requires_new_choice_but_preserves_omitted_idempotent_replay(rout
     )
     refused = execute_tool("splice_transform", omitted, padded, _mock_catalog(), validate_arguments=True)
     assert not refused.success and refused.updated_state is padded
+    assert refused.validation.errors[0].error_code == "failure_route_required"
+    assert "on_error has leading or trailing whitespace. Remove it and retry" in refused.validation.errors[0].message
+    # A different, valid choice reaches the replay comparison.
+    divergent = {**arguments, "node": {**arguments["node"], "on_error": "result" if route == "discard" else "discard"}}
+    refused = execute_tool("splice_transform", divergent, inserted.updated_state, _mock_catalog(), validate_arguments=True)
+    assert not refused.success and refused.updated_state is inserted.updated_state
     assert refused.validation.errors[0].error_code == "splice_replay_conflict"
     changed = replace(
         inserted.updated_state,

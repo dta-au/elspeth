@@ -5035,7 +5035,7 @@ async def test_end_gate_masked_graph_failure_blocks_handoff_and_names_outstandin
     whose masked re-validation would have named an edge-contract violation.
     With the repair budget exhausted the gate cannot repair, so the terminal
     envelope must name the outstanding validator objection, preserve the
-    advisor block, and withhold review-card publication.
+    advisor block, and surface review cards for the same saved draft.
     """
     from elspeth.web.composer.no_tool_policy import (
         _ADVISOR_SIGNOFF_UNRENDERED_RED_PUBLISHED_FOOTER,
@@ -5048,6 +5048,7 @@ async def test_end_gate_masked_graph_failure_blocks_handoff_and_names_outstandin
             ok=False, blocking=False, findings_text=ADVISOR_UNAVAILABLE_USER_DETAIL, failure_class="unavailable"
         )
     )
+    context = _compose_context(str(uuid.uuid4()))
     outcome = await drive_try_terminate(
         service,
         clean_runnable_state,
@@ -5055,6 +5056,8 @@ async def test_end_gate_masked_graph_failure_blocks_handoff_and_names_outstandin
         repair_turns_used=2,  # repair budget exhausted -> the preflight gate cannot intercept
         runtime_preflight_result=_pending_handoff_preflight(),
         tolerant_preflight_result=_masked_failure_preflight(),
+        session_operation_context=context,
+        use_real_orphan_gate=True,
     )
 
     assert outcome.action == "return"
@@ -5066,7 +5069,14 @@ async def test_end_gate_masked_graph_failure_blocks_handoff_and_names_outstandin
     assert preflight.errors[0].error_code == "advisor_signoff_blocked"
     assert ADVISOR_UNAVAILABLE_USER_DETAIL in preflight.errors[0].message
     assert service._advisor_checkpoint._run_advisor_checkpoint.await_count == 2
-    service._completion._surface_pt_and_gate_orphans_or_none.assert_not_awaited()
+    surfaced = service._interpretation_surfacing.surface_pending_interpretation_reviews
+    assert surfaced.await_count == 1
+    assert surfaced.await_args.args == (clean_runnable_state,)
+    assert surfaced.await_args.kwargs == {
+        "session_id": context.fence.session_id,
+        "current_state_id": "cs1",
+        "session_operation_context": context,
+    }
     assert _ADVISOR_SIGNOFF_PENDING_HANDOFF_PUBLISHED_NOTICE not in outcome.result.message
     assert "Edge contract violation" in outcome.result.message
     assert outcome.result.advisor_terminal_publication.preflight_shape == "red"

@@ -817,24 +817,29 @@ def test_a_second_worker_meets_a_member_pass_after_an_uncertain_row(
     visited = []
 
     def overlap(url, **kwargs):
-        page = lookup(url, **kwargs)
-        if client._key(url) == "c" and not visited:
-            (effect,) = effects.get_open_pipeline_effects(setup.run_id)
-            visited.append(effect.generation)
-            assert effect.lease_owner == "owner"
-            assert client.patch_count_by_key == {"a": 1}
-            if take_over:
-                expire_sink_effect_lease(setup.db.engine, effect.effect_id)
-                lease = effects.takeover_expired(
-                    effect.effect_id, owner="rival", ttl=timedelta(minutes=5), coordination_token=setup.coordination_token
-                )
-                assert lease.generation == effect.generation + 1
-            else:
-                before = list(client.calls)
-                with ThreadPoolExecutor(max_workers=1) as workers, pytest.raises(SinkEffectLeaseHeld, match="live lease"):
-                    workers.submit(rival.execute, request, sink).result()
-                assert client.calls == before
-        return page
+        try:
+            return lookup(url, **kwargs)
+        finally:
+            # The record of c does not exist yet, so its lookup ends with the "missing" answer.
+            if client._key(url) == "c" and not visited:
+                meet_the_owner()
+
+    def meet_the_owner() -> None:
+        (effect,) = effects.get_open_pipeline_effects(setup.run_id)
+        visited.append(effect.generation)
+        assert effect.lease_owner == "owner"
+        assert client.patch_count_by_key == {"a": 1}
+        if take_over:
+            expire_sink_effect_lease(setup.db.engine, effect.effect_id)
+            lease = effects.takeover_expired(
+                effect.effect_id, owner="rival", ttl=timedelta(minutes=5), coordination_token=setup.coordination_token
+            )
+            assert lease.generation == effect.generation + 1
+        else:
+            before = list(client.calls)
+            with ThreadPoolExecutor(max_workers=1) as workers, pytest.raises(SinkEffectLeaseHeld, match="live lease"):
+                workers.submit(rival.execute, request, sink).result()
+            assert client.calls == before
 
     monkeypatch.setattr(client, "get_page", overlap)
     if take_over:
