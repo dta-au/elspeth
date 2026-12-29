@@ -1013,6 +1013,8 @@ requested output to stdout. Read stderr by line. JSON log records have
 - Local outputs stage and check files over 1 GiB in chunks. Writers wait
   for busy file locks, warning after five seconds and every minute after
   that. They can retry unanswered lease renewals while the lease is valid.
+- The `composer_operation.settled` log line of a failed Composer turn also names
+  the HTTP status, and the error type if it is one of the public types.
 - If a directory cannot be listed, the log names it and explains why the
   storage total is incomplete or temporary upload cleanup was skipped.
   Audit export and Web blob checks close files and directories on an
