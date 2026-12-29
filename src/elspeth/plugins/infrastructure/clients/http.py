@@ -904,6 +904,7 @@ class AuditedHTTPClient(AuditedClientBase):
             run_id=run_id,
             telemetry_emit=telemetry_emit,
             base_url="https://api.example.com",
+            post_effect=CallEffect.CHANGES,
             headers={"Authorization": "Bearer ..."},
             limiter=registry.get_limiter("api.example.com"),
         )

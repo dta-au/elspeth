@@ -232,7 +232,9 @@ Standard output then carries only the result document or event stream. Error
 events go to stderr, one JSON object per line, and share that stream with
 diagnostics. Read stderr line by line:
 
-- An **error event** is a line with a JSON object that has `event` and no
+- The first stderr event from `resume` is `resume_notice`, an informational
+  record with the retransmission warning in its `resume_notice` field.
+- An **error event** is any other JSON object that has `event` and no
   `level`. One failure can write more than one, such as `phase_error` and then
   `error` from `run`.
 - A **log record** is a JSON object with `event`, `level` and `timestamp`. It
@@ -502,6 +504,7 @@ for the retention requirements and refusal cases.
 elspeth resume run-abc123 --settings settings.yaml --database ./runs/audit.db
 
 Output:
+  Outstanding external queries that had not settled at time of shutdown will need to be retransmitted.
   Run run-abc123 can be resumed.
 
   Resume point:

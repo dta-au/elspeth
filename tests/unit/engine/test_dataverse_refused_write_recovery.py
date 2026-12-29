@@ -167,6 +167,7 @@ def test_an_update_that_may_have_been_applied_is_not_sent_again(
     history = load_sink_effect_recovery_history(setup.db, effect.effect_id)
     assert history is not None
     assert "person must check" in history.operator_guidance
+    assert history.operator_guidance.endswith("For a separate repair run, include only the rows you verified are missing.")
     assert "start a new run" not in history.operator_guidance
 
 

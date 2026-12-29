@@ -2138,7 +2138,7 @@ class UncertainWrite:
     output: str
     target: str
     rows: str
-    attempt_id: str | None = None
+    attempt_reference: str | None = None
 
     def describe(self, *, web: bool) -> str:
         target = self.target
@@ -2148,7 +2148,7 @@ class UncertainWrite:
             path = unquote(urlsplit(target).path)
             target = path.rsplit("/", 1)[-1] if web else path
         # repr keeps control characters on one line, including after URI decoding.
-        reference = self.effect_id if self.attempt_id is None else f"{self.effect_id}, attempt {self.attempt_id}"
+        reference = self.effect_id if self.attempt_reference is None else f"{self.effect_id}, {self.attempt_reference}"
         detail = f"Output {self.output!r}, {label} {target!r}, {self.rows} (reference {reference})."
         if self.rows.startswith("starting at row "):
             detail += (

@@ -3285,7 +3285,7 @@ class TestRunStatusEndpoint:
         self,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Running status must not inspect an audit DB that may still be initializing."""
+        """Running status reads worker history only, without accounting or discard summaries."""
         run_id = uuid4()
         run_record = _run_record(
             run_id=run_id,
@@ -3309,8 +3309,9 @@ class TestRunStatusEndpoint:
         def fail_if_called(*args: object, **kwargs: object) -> dict[str, DiscardSummary]:
             raise AssertionError("discard summary lookup should not run for non-terminal status")
 
-        def fail_accounting_if_called(*args: object, **kwargs: object) -> dict[str, RunAccounting]:
-            raise AssertionError("accounting lookup should not run for non-terminal status")
+        def notices_only(settings: object, accounting_ids: tuple[str, ...], *active_ids: str) -> RunAccountingBatch:
+            assert accounting_ids == () and active_ids == (str(run_id),)
+            return RunAccountingBatch(resumed=frozenset(active_ids))
 
         monkeypatch.setattr(
             "elspeth.web.execution.discard_summary.load_discard_summaries_for_settings",
@@ -3318,7 +3319,7 @@ class TestRunStatusEndpoint:
         )
         monkeypatch.setattr(
             "elspeth.web.execution.routes.load_run_accounting_for_settings",
-            fail_accounting_if_called,
+            notices_only,
         )
 
         app = _create_test_app(execution_service=svc)
@@ -3331,6 +3332,7 @@ class TestRunStatusEndpoint:
         body = resp.json()
         assert body["status"] == "running"
         assert body["landscape_run_id"] == str(run_id)
+        assert body["accounting"] is None and body["resume_notice"]
         assert body["discard_summary"] is None
 
     @pytest.mark.asyncio

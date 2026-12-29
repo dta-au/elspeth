@@ -125,7 +125,7 @@ describe("RunsHistoryDrawer", () => {
   it("keeps the notice with the resumed run after reload", () => {
     useExecutionStore.setState({
       runs: [
-        { id: "r1", status: "completed", accounting: { resume_notice: "Resume notice from Landscape" } } as never,
+        { id: "r1", status: "completed", resume_notice: "Resume notice from Landscape" } as never,
         { id: "r2", status: "failed" } as never,
       ],
     });

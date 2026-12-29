@@ -1263,7 +1263,7 @@ describe("InlineRunResults", () => {
           id: "run-whole",
           session_id: "sess-1",
           status: "completed",
-          accounting: { ...COMPLETE_ACCOUNTING, sources_cut_short: [], resume_notice: "Resume notice from Landscape" },
+          accounting: { ...COMPLETE_ACCOUNTING, sources_cut_short: [] },
         } as never,
       ],
     } as never);
@@ -1271,6 +1271,16 @@ describe("InlineRunResults", () => {
     render(<InlineRunResults />);
 
     expect(screen.queryByTestId("run-sources-cut-short")).not.toBeInTheDocument();
+    expect(screen.queryByText("Resume notice from Landscape")).not.toBeInTheDocument();
+  });
+
+  it("shows the notice while a resumed run is working", () => {
+    useExecutionStore.setState({
+      activeRunId: "r1",
+      activeRunSessionId: "sess-1",
+      runs: [{ id: "r1", session_id: "sess-1", status: "running", resume_notice: "Resume notice from Landscape" } as never],
+    });
+    render(<InlineRunResults />);
     expect(screen.getByText("Resume notice from Landscape")).toBeVisible();
   });
 

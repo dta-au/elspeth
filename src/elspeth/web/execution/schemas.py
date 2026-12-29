@@ -482,7 +482,6 @@ class RunAccounting(_StrictResponse):
     collector_groups_failed: int = Field(default=0, ge=0)
     # One sentence for each source that was not read to its end: which, why and where.
     sources_cut_short: list[str] = Field(default_factory=list)
-    resume_notice: str | None = None
     integrity: RunAccountingIntegrity
 
     @model_validator(mode="after")
@@ -1263,6 +1262,7 @@ class RunStatusResponse(_StrictResponse):
     started_at: datetime | None
     finished_at: datetime | None
     accounting: RunAccounting | None = None
+    resume_notice: str | None = None
     error: str | None
     # One gate value: recovery settled the run and ``error`` says why.
     settlement: Literal["stopped_by_system"] | None = None
@@ -1294,6 +1294,7 @@ class RunResultsResponse(_StrictResponse):
     run_id: str
     status: TerminalSessionRunStatus
     accounting: RunAccounting | None = None
+    resume_notice: str | None = None
     landscape_run_id: str | None
     error: str | None
     discard_summary: DiscardSummary | None = None

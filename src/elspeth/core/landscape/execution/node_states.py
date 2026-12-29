@@ -21,7 +21,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.contracts import (
     CallEffect,
     CallStatus,
-    CallType,
     CoalesceFailureReason,
     NodeState,
     NodeStateCompleted,
@@ -227,9 +226,8 @@ class NodeStateRepository:
             return None
         nodes, calls = node_states_table.c, calls_table.c
         dispatched = calls.effect_class.in_((CallEffect.READS.value, CallEffect.PAID.value)) & or_(
-            calls.status == CallStatus.SENT.value,
-            calls.call_type.in_((CallType.HTTP.value, CallType.HTTP_REDIRECT.value))
-            & or_(calls.status == CallStatus.SUCCESS.value, calls.latency_ms.is_not(None)),
+            calls.status.in_((CallStatus.SENT.value, CallStatus.SUCCESS.value)),
+            calls.latency_ms.is_not(None),
         )
         previous = (
             select(nodes.state_id)

@@ -1,5 +1,6 @@
 """Read the operation's effect back from Landscape."""
 
+import json
 from contextlib import closing
 from unittest.mock import patch
 
@@ -7,9 +8,13 @@ import pytest
 import respx
 from botocore.stub import Stubber
 
+from elspeth.contracts.audit import NodeAttempt
+from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient
 from elspeth.plugins.infrastructure.clients.retrieval.azure_search import AzureSearchProvider, AzureSearchProviderConfig
 from tests.fixtures.landscape import leader_coordination_token
 from tests.unit.core.landscape.test_call_recording import _claim_state, _setup
+from tests.unit.plugins.clients.test_audited_llm_client import FakeOpenAIClient, provider_response
 from tests.unit.plugins.transforms.aws import test_guardrails_client as guard
 from tests.unit.plugins.transforms.aws import test_textract_client as doc
 from tests.unit.plugins.transforms.aws import test_textract_inline_client as inline
@@ -21,6 +26,20 @@ def row():
     with closing(db):
         member = leader_coordination_token(factory, "run-1").membership
         yield factory, state, member, _claim_state(factory, state, member_token=member)
+
+
+def test_repeat_names_both_questions_when_the_second_is_interrupted(row):
+    factory, state, member, item = row
+    sdk = FakeOpenAIClient()
+    client = AuditedLLMClient(factory.execution, state, "run-1", lambda _: None, sdk, member_token=member, work_item=item, provider="azure")
+    with patch.object(sdk.chat.completions, "create", side_effect=[provider_response(), KeyboardInterrupt()]):
+        client.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="First?")])
+        with pytest.raises(KeyboardInterrupt):
+            client.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="Second?")])
+    calls = factory.query.get_calls(state)
+    assert [c.status.value for c in calls] == ["success", "sent"]
+    repeat = factory.execution.begin_node_state("tok-1", "transform-1", 0, {}, member_token=member, attempt=NodeAttempt.begins_claim(1))
+    assert json.loads(repeat.context_before_json)["repeat_call_ids"] == [c.call_id for c in calls]
 
 
 @pytest.mark.parametrize("operation,expected", [("start", "paid"), ("get", "reads"), ("inline", "paid"), ("guard", "paid")])

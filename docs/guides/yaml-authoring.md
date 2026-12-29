@@ -828,8 +828,8 @@ must finish sealing before it can support recovery.
 Resume also checks topology, retained bytes, source lifecycle, and sink-effect
 safety. It does not replay rows already terminally routed to an error sink.
 Do not modify a failed run's settings to bypass a refusal. See
-[Resume Failed Run](../runbooks/resume-failed-run.md) for the supported boundaries,
-including non-GET web requests and uncertain external writes.
+[Resume Failed Run](../runbooks/resume-failed-run.md) for how resume repeats
+unfinished web queries and handles uncertain external writes.
 
 ## Fix common authoring errors
 

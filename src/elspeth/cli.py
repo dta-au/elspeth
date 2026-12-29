@@ -2300,6 +2300,7 @@ def _write_interrupted(
             json.dumps(
                 {
                     "event": "interrupted",
+                    **({"resume_notice": RESUME_NOTICE} if command == "Resume" else {}),
                     "run_id": exc.run_id,
                     "rows_processed": exc.rows_processed,
                     "rows_failed": exc.rows_failed if isinstance(failures, Exception) else failures.total,
@@ -3595,11 +3596,12 @@ def _emit_uncertain_writes(error: SinkEffectUnknownError, run_id: str, output_fo
         typer.echo(f"Run {run_id} ({type(error).__name__}): {error}", err=True)
 
 
-def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: str, output_format: str) -> None:
+def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: str, output_format: str, *, resuming: bool = False) -> None:
     """Say that an output gave no answer; the run stays resumable."""
     if output_format == "json":
         event = {
             "event": "output_unavailable",
+            **({"resume_notice": RESUME_NOTICE} if resuming else {}),
             "run_id": run_id,
             "plugin": error.plugin_name,
             "cause": error.cause_type,
@@ -3717,6 +3719,7 @@ def _emit_not_resumable_event(
     if output_format == "json":
         payload: dict[str, str] = {
             "event": "not_resumable",
+            "resume_notice": RESUME_NOTICE,
             "run_id": error.run_id,
             "reason": reason,
             "message": message,
@@ -3775,7 +3778,7 @@ def resume(
     """
     if output_format == "json":
         route_elspeth_logs_to_stderr()
-        typer.echo(json.dumps({"resume_notice": RESUME_NOTICE}), err=True)
+        typer.echo(json.dumps({"event": "resume_notice", "resume_notice": RESUME_NOTICE}), err=True)
     else:
         typer.echo(RESUME_NOTICE)
 
@@ -4110,7 +4113,7 @@ def resume(
             _emit_write_lock_held(e, output_format)
             raise typer.Exit(1) from e
         except SinkEffectTargetUnavailableError as e:
-            _emit_output_unavailable(e, run_id, output_format)
+            _emit_output_unavailable(e, run_id, output_format, resuming=True)
             raise typer.Exit(1) from e
         except SinkEffectUnknownError as e:
             _emit_uncertain_writes(e, run_id, output_format, resuming=True)

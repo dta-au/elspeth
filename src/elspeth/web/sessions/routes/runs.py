@@ -56,12 +56,19 @@ def register_run_routes(router: APIRouter) -> None:
         )
         accounting_by_run_id: Mapping[str, RunAccounting] = {}
         corruption_by_run_id: Mapping[str, RunAccountingCorruption] = {}
-        if terminal_landscape_run_ids:
+        active_ids = tuple(
+            run.landscape_run_id
+            for run in runs
+            if not isinstance(run, DamagedRunRow) and run.status not in SESSION_TERMINAL_RUN_STATUS_VALUES and run.landscape_run_id
+        )
+        accounting_batch = None
+        if terminal_landscape_run_ids or active_ids:
             try:
                 accounting_batch = await run_sync_in_worker(
                     load_run_accounting_for_settings,
                     request.app.state.settings,
                     terminal_landscape_run_ids,
+                    *active_ids,
                 )
             except ValueError as exc:
                 raise _run_accounting_integrity_http(
@@ -147,6 +154,7 @@ def register_run_routes(router: APIRouter) -> None:
                     session_id=str(run.session_id),
                     status=run.status,
                     accounting=accounting,
+                    resume_notice=accounting_batch.notice_for(run.landscape_run_id) if accounting_batch else None,
                     accounting_corruption=accounting_corruption,
                     error=run.error,
                     settlement=stored_recovery_settlement(status=run.status, cancellation_source=run.cancellation_source),

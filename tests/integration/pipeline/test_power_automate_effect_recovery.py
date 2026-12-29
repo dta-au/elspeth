@@ -407,7 +407,8 @@ def exercise_power_automate_process_death(tmp_path: Path, seam_value: str, *, un
             held = _resume(tmp_path, run_id)
             assert held.exit_code == 4, held.output
             assert "publish" in held.output and "row 1" in held.output and "person must check" in held.output
-            assert "run it again" not in held.output and "repair run" not in held.output
+            assert "run it again" not in held.output
+            assert "For a separate repair run, include only the rows you verified are missing." in held.output
             assert len(flow.requests("write")) == 1
             with LandscapeDB.from_url(database_url, create_tables=False) as db, db.read_only_connection() as conn:
                 from elspeth.core.landscape.schema import sink_effect_attempts_table

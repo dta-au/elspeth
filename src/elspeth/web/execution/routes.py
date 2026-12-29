@@ -717,13 +717,18 @@ async def _load_run_status_snapshot_with_accounting(
         raise _RunStatusNotFoundError from exc
 
     accounting = None
-    if run_record.landscape_run_id and run_record.status in RUN_STATUS_TERMINAL_VALUES:
+    notice = None
+    if run_record.landscape_run_id:
+        ids = (run_record.landscape_run_id,)
+        terminal, active = (ids, ()) if run_record.status in RUN_STATUS_TERMINAL_VALUES else ((), ids)
         try:
             accounting_batch = await run_sync_in_worker(
                 load_run_accounting_for_settings,
                 app.state.settings,
-                (run_record.landscape_run_id,),
+                terminal,
+                *active,
             )
+            notice = accounting_batch.notice_for(run_record.landscape_run_id)
         except ValueError as exc:
             raise _RunStatusIntegrityError(str(exc)) from exc
         if run_record.landscape_run_id in accounting_batch.corrupt:
@@ -741,6 +746,8 @@ async def _load_run_status_snapshot_with_accounting(
             accounting = accounting_batch.accounting[run_record.landscape_run_id]
 
     status = await service.get_status(run_id, accounting=accounting, run_record=run_record)
+    if notice:
+        status = RunStatusResponse(**(dict(status) | {"resume_notice": notice}))
     return _LoadedRunStatus(response=status, record=run_record)
 
 
@@ -1708,6 +1715,7 @@ def create_execution_router() -> APIRouter:
             run_id=status.run_id,
             status=terminal_status,
             accounting=status.accounting,
+            resume_notice=status.resume_notice,
             landscape_run_id=status.landscape_run_id,
             error=status.error,
             discard_summary=status.discard_summary,

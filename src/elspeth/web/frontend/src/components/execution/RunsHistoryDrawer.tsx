@@ -403,8 +403,8 @@ export function RunsHistoryDrawer({ onClose, runsOverride }: RunsHistoryDrawerPr
                   {run.status === "cancelled" && run.settlement != null && run.error && (
                     <span className="runs-history-settlement">{run.error}</span>
                   )}
-                  {run.accounting?.resume_notice && (
-                    <span className="runs-history-settlement">{run.accounting.resume_notice}</span>
+                  {run.resume_notice && (
+                    <span className="runs-history-settlement">{run.resume_notice}</span>
                   )}
                   {/* Explicit per-run audit-integrity failure
                       (elspeth-d5578ccd98): the backend ships this marker

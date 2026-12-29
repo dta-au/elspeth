@@ -62,6 +62,10 @@ class RunAccountingBatch:
 
     accounting: Mapping[str, RunAccounting] = field(default_factory=dict)
     corrupt: Mapping[str, RunAccountingCorruption] = field(default_factory=dict)
+    resumed: frozenset[str] = frozenset()
+
+    def notice_for(self, run_id: str | None) -> str | None:
+        return RESUME_NOTICE if run_id in self.resumed else None
 
     def __post_init__(self) -> None:
         # Both mappings are built fresh per batch read and consumed read-only
@@ -74,10 +78,11 @@ class RunAccountingBatch:
 def load_run_accounting_for_settings(
     settings: WebSettings,
     landscape_run_ids: Iterable[str | None],
+    *active_run_ids: str,
 ) -> RunAccountingBatch:
     """Load run accounting from the configured Landscape database."""
     run_ids = _unique_run_ids(landscape_run_ids)
-    if not run_ids:
+    if not run_ids and not active_run_ids:
         return RunAccountingBatch()
 
     landscape_url = settings.get_landscape_url()
@@ -90,7 +95,7 @@ def load_run_accounting_for_settings(
         create_tables=False,
         read_only=True,
     ) as db:
-        return load_run_accounting_map_from_db(db, run_ids)
+        return load_run_accounting_map_from_db(db, run_ids, *active_run_ids)
 
 
 # The shape census below reads actual VALUES only for ``sink_name`` — the one
@@ -217,6 +222,7 @@ def _bounded_violations(violations: list[str]) -> list[str]:
 def load_run_accounting_map_from_db(
     db: LandscapeDB,
     landscape_run_ids: Iterable[str],
+    *active_run_ids: str,
 ) -> RunAccountingBatch:
     """Derive accounting for multiple Landscape runs from an open database.
 
@@ -225,7 +231,7 @@ def load_run_accounting_map_from_db(
     accounting for healthy runs requested in the same batch.
     """
     run_ids = _unique_run_ids(landscape_run_ids)
-    if not run_ids:
+    if not run_ids and not active_run_ids:
         return RunAccountingBatch()
 
     present_run_ids: tuple[str, ...] = ()
@@ -237,13 +243,14 @@ def load_run_accounting_map_from_db(
         )
         present_stmt = (
             select(runs_table.c.run_id, resumed.label("resumed"))
-            .where(runs_table.c.run_id.in_(run_ids))
+            .where(runs_table.c.run_id.in_(run_ids + active_run_ids))
             .order_by(runs_table.c.run_id.asc())
         )
         resumed_by_id = {str(row.run_id): row.resumed for row in conn.execute(present_stmt)}
-        present_run_ids = tuple(resumed_by_id)
+        resumed_ids = frozenset(key for key, value in resumed_by_id.items() if value)
+        present_run_ids = tuple(key for key in run_ids if key in resumed_by_id)
         if not present_run_ids:
-            return RunAccountingBatch()
+            return RunAccountingBatch(resumed=resumed_ids)
 
         # Canonical-contract census (elspeth-d5578ccd98): revalidate the
         # stored outcome shapes BEFORE any count is trusted. Grouped at shape
@@ -599,7 +606,6 @@ def load_run_accounting_map_from_db(
                 ),
                 collector_groups_failed=collector_groups_failed[run_id],
                 sources_cut_short=sources_cut_short[run_id],
-                resume_notice=RESUME_NOTICE if resumed_by_id[run_id] else None,
                 integrity=RunAccountingIntegrity(
                     closure=closure,
                     missing_terminal_outcomes=missing_terminal_outcomes[run_id],
@@ -617,7 +623,7 @@ def load_run_accounting_map_from_db(
                 landscape_run_id=run_id,
                 violations=_bounded_violations([f"accounting failed response validation: {message}" for message in messages]),
             )
-    return RunAccountingBatch(accounting=accounting, corrupt=corrupt)
+    return RunAccountingBatch(accounting=accounting, corrupt=corrupt, resumed=resumed_ids)
 
 
 def load_run_accounting_from_db(db: LandscapeDB, *, landscape_run_id: str) -> RunAccounting:

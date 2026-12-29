@@ -833,7 +833,6 @@ export interface RunAccounting {
   collector_groups_failed: number;
   /** One sentence for each source that was not read to its end. */
   sources_cut_short?: string[];
-  resume_notice?: string | null;
   integrity: RunAccountingIntegrity;
 }
 
@@ -858,6 +857,7 @@ export interface RunAccountingCorruption {
  * Landscape accounting projection yet.
  */
 export interface Run {
+  resume_notice?: string | null;
   id: string;
   session_id: string;
   status: RunStatus;

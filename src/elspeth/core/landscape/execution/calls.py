@@ -350,12 +350,12 @@ class CallAuditRepository:
 
         Example:
             # Two different client types, same state_id
-            http_client = AuditedHTTPClient(recorder, state_id="state-001")
-            llm_client = AuditedLLMClient(recorder, state_id="state-001")
+            http_client = AuditedHTTPClient(recorder, "state-001", run_id, emit, post_effect=CallEffect.READS, **claim)
+            llm_client = AuditedLLMClient(recorder, "state-001", run_id, emit, sdk, **claim)
 
             # Both delegate to same recorder - indices coordinate correctly
             http_client.post(..., response_classifier=classify_response)  # allocates index 0
-            llm_client.query(...)   # allocates index 1 (not 0!)
+            llm_client.chat_completion(...)   # allocates index 1
         """
         # Reservations are keyed by exact copies (see _exact_parent_key).
         state_id = _exact_parent_key(state_id)
