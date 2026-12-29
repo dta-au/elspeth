@@ -344,7 +344,7 @@ export function decodeCompositionState(value: unknown, path = "composition_state
 function unavailableVersion(wire: Record<string, unknown>, path: string): UnavailableCompositionVersion {
   exactRecord(wire, path, ["id", "session_id", "version", "created_at", "error_type"]);
   const { id, session_id, version, created_at, error_type } = wire;
-  if (error_type !== "composition_state_unavailable" && error_type !== "session_conversation_earlier_release") {
+  if (error_type !== "composition_state_unavailable") {
     invalid(path, "unknown history refusal");
   }
   if (typeof id !== "string" || !CANONICAL_SESSION_UUID.test(id)) invalid(path, "invalid id");
@@ -355,16 +355,17 @@ function unavailableVersion(wire: Record<string, unknown>, path: string): Unavai
   return { id, session_id, version, created_at, error_type };
 }
 
-export function decodeCompositionStateVersions(value: unknown): ((CompositionState & { is_milestone: boolean }) | UnavailableCompositionVersion)[] {
+export function decodeCompositionStateVersions(value: unknown): ((CompositionState & { is_milestone: boolean; is_unfinished: boolean }) | UnavailableCompositionVersion)[] {
   return arrayValue(value, "composition_states").map((value, index) => {
     const path = `composition_states[${index}]`;
     const wire = record(value, path);
     if (Object.prototype.hasOwnProperty.call(wire, "error_type")) return unavailableVersion(wire, path);
     if (!Object.prototype.hasOwnProperty.call(wire, "is_milestone")) invalid(path, "missing is_milestone");
-    const { is_milestone, ...state } = wire;
+    const { is_milestone, is_unfinished, ...state } = wire;
     return {
       ...decodeCompositionState(state, path),
       is_milestone: booleanValue(is_milestone, `${path}.is_milestone`),
+      is_unfinished: booleanValue(is_unfinished, `${path}.is_unfinished`),
     };
   });
 }

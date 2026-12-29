@@ -223,7 +223,7 @@ describe("ToolCallCard", () => {
         />,
       );
       expect(screen.getByText("Applied: Adds or replaces a step, or changes an existing transform’s routing.")).toBeInTheDocument();
-      expect(screen.getByText("v3")).toBeInTheDocument();
+      expect(screen.getByText("v3")).toHaveAttribute("title", "Saved as version 3");
       expect(screen.queryByText(/Looked up/)).not.toBeInTheDocument();
     });
 

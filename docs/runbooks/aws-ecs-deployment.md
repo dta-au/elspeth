@@ -1629,6 +1629,10 @@ cookie, header, page HTML, or artifact path.
 
 ### Bound release/schema compatibility record
 
+For 0.8.22, provision fresh stores and an empty payload directory. Use
+session epoch 86 and Landscape epoch 58 in the candidate record. The
+worked example below is for 0.8.21.
+
 Before either storage provisioner or schema initializer runs for a fresh
 Scenario A, the database operator supplies a protected mode-0600 JSON record
 and the release operator countersigns it. Set
@@ -1683,7 +1687,7 @@ v2 records/receipts do not satisfy the current v3 contract.
 
 The controller binds the record to the manifest, image digest, exact task
 and doctor definitions, candidate and previous package/image identities,
-session epoch 85, Landscape epoch 58 and `run_web_plugin_policy` presence,
+the candidate's session epoch, Landscape epoch 58 and `run_web_plugin_policy` presence,
 change/reset facts, decision, two distinct approvals, and expiry. It
 stores only a sanitized receipt and document hash. Reopen and revalidate the
 raw record before init-capable doctor, ordinary doctor, candidate deploy, and

@@ -139,9 +139,8 @@ class GroupLossEntry(TypedDict):
 class TokenChildRecord(TypedDict):
     """Forward lineage record: what child tokens were created from a parent.
 
-    Used by ``get_token_children`` to trace what a COALESCED parent merged into.
-    The child_token_id is the merged token; ordinal is this parent's position
-    in the merge (0-indexed).
+    Used by ``get_token_children`` to trace a split or identify the result
+    that a COALESCED parent merged into.
     """
 
     child_token_id: str
@@ -151,7 +150,7 @@ class TokenChildRecord(TypedDict):
     """The parent token being queried."""
 
     ordinal: int
-    """This parent's position in the child's parent list (0-indexed)."""
+    """Zero-based child position for a split or parent position for a merge."""
 
 
 class OperationRecord(TypedDict):

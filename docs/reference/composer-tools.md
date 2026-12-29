@@ -728,6 +728,10 @@ options with the character you want to use.
 
 ### `wire_blob_inline_ref`
 
+Each prompt file may contain up to 262,144 UTF-8 bytes. Prompt templates and
+individual query templates have a lower limit of 65,536 UTF-8 bytes. The same
+limits apply to imports, pipeline proposals and node edits.
+
 Wire a ready blob into a plugin option as audited inline content.
 
 | Parameter | Type | Required | Description |
@@ -807,7 +811,11 @@ Create a file in this session from inline text.
 
 ### `update_blob`
 
-Replace the content of a file. The filename and MIME type stay. Edit text files only and use `create_blob` to make a new text file for a PDF or an image.
+Replace the content of an unbound text file created by the assistant. The filename and MIME type stay.
+Edit text files only and use `create_blob` to make a new text file for a PDF or an image.
+Disconnect a bound assistant file first or use `create_blob` and connect the new file.
+For user files, including prompts saved in the editor, create and connect a new file.
+For `file_inject`, ask the user to upload the changed file and connect that upload with `wire_blob_inline_ref`.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
@@ -822,7 +830,8 @@ Replace the content of a file. The filename and MIME type stay. Edit text files 
 
 ### `delete_blob`
 
-Delete a file and its stored content.
+Delete a file created by the assistant and its stored content. Disconnect it from the pipeline first.
+Only the user can delete a user file, on the page.
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|

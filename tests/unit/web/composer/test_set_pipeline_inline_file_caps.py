@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLINE_PER_REF_BYTE_CAP
+from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES
 from elspeth.web.composer.tools import build_set_pipeline_candidate
 from tests.unit.web.composer.test_set_pipeline_candidate import (
     _empty_state,
@@ -20,19 +21,19 @@ from tests.unit.web.composer.test_set_pipeline_candidate import (
     _trained_context,
 )
 
-OLD_AGGREGATE_CAP = 1024 * 1024
+ONE_MIB = 1024 * 1024
 
 
 def _sizes_totalling(total: int) -> list[int]:
-    full, remainder = divmod(total, BLOB_INLINE_PER_REF_BYTE_CAP)
-    return [BLOB_INLINE_PER_REF_BYTE_CAP] * full + ([remainder] if remainder else [])
+    full, remainder = divmod(total, MAX_JINJA_TEMPLATE_BYTES)
+    return [MAX_JINJA_TEMPLATE_BYTES] * full + ([remainder] if remainder else [])
 
 
 def _ascii(sizes: list[int]) -> list[str]:
     return [chr(97 + index % 26) * size for index, size in enumerate(sizes)]
 
 
-def _candidate(tmp_path: Path, contents: list[str]) -> Any:
+def _candidate(tmp_path: Path, contents: list[str], *, system: bool = False) -> Any:
     """One LLM node whose query templates are new inline files holding ``contents``."""
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
@@ -46,6 +47,9 @@ def _candidate(tmp_path: Path, contents: list[str]) -> Any:
         }
         for index, content in enumerate(contents)
     ]
+    if system:
+        (query,) = args["nodes"][0]["options"].pop("queries")
+        args["nodes"][0]["options"]["system_prompt"] = query["template"]
     context = _trained_context(
         data_dir=tmp_path,
         session_engine=engine,
@@ -72,7 +76,7 @@ def _size_refusals(candidate: Any) -> list[tuple[str | None, str]]:
 @pytest.mark.parametrize(
     "total",
     [
-        pytest.param(OLD_AGGREGATE_CAP + 1, id="old-cap-plus-one"),
+        pytest.param(ONE_MIB + 1, id="one-mib-plus-one"),
         pytest.param(BLOB_INLINE_AGGREGATE_BYTE_CAP, id="exactly-cap"),
     ],
 )
@@ -116,7 +120,7 @@ _TWO_BYTE = "\u00e9"
 def test_per_file_cap_is_unchanged_and_named(tmp_path: Path, content: str, refused: bool) -> None:
     size = len(content.encode("utf-8"))
 
-    candidate = _candidate(tmp_path, [content])
+    candidate = _candidate(tmp_path, [content], system=True)
 
     if not refused:
         assert size == BLOB_INLINE_PER_REF_BYTE_CAP
@@ -127,7 +131,8 @@ def test_per_file_cap_is_unchanged_and_named(tmp_path: Path, content: str, refus
     assert _size_refusals(candidate) == [
         (
             None,
-            f"Inline file over the per-file limit of {BLOB_INLINE_PER_REF_BYTE_CAP} bytes: "
-            f"node:classify.options.queries.q0.template is {size} bytes. Shorten each named file.",
+            f"Prompt file for node:classify.options.system_prompt is {size} bytes. The limit for one prompt template is "
+            f"{MAX_JINJA_TEMPLATE_BYTES} bytes and the per-file limit is {BLOB_INLINE_PER_REF_BYTE_CAP} bytes "
+            f"(256 KiB). Shorten this file to {BLOB_INLINE_PER_REF_BYTE_CAP} bytes or less.",
         )
     ]

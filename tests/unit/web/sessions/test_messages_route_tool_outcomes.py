@@ -501,9 +501,9 @@ async def test_tool_row_listing_refuses_an_incomplete_stored_planner_schema(test
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("shape", "status"),
-    [("earlier-release", 409), ("earlier-release-hash-mismatched", 409), ("corrupt", 500), ("hash-mismatched", 500), ("current", 200)],
+    [("missing", 500), ("missing-hash-mismatched", 500), ("corrupt", 500), ("hash-mismatched", 500), ("current", 200)],
 )
-async def test_get_messages_refuses_earlier_tool_history(test_client: TestClient, tmp_path: Path, shape: str, status: int) -> None:
+async def test_get_messages_refuses_damaged_tool_history(test_client: TestClient, tmp_path: Path, shape: str, status: int) -> None:
     _install_stored_review_handlers(test_client.app, tmp_path)
     result = {"success": True, "data": {"transforms": []}}
     dispatch = begin_dispatch("call_read", "list_transforms", {}, version_before=2, actor="compose_loop")
@@ -517,9 +517,9 @@ async def test_get_messages_refuses_earlier_tool_history(test_client: TestClient
         error_message=None,
     ).to_envelope()
     payload = envelope["invocation"]
-    if shape in ("earlier-release", "earlier-release-hash-mismatched"):
+    if shape in ("missing", "missing-hash-mismatched"):
         del payload["result_variant"], payload["display_result_variant"]
-    if shape == "earlier-release-hash-mismatched":
+    if shape == "missing-hash-mismatched":
         payload["result_canonical"] = '{"success":false}'
     elif shape == "corrupt":
         payload["display_result_variant"] = "substitution"
@@ -529,12 +529,9 @@ async def test_get_messages_refuses_earlier_tool_history(test_client: TestClient
     seeded = _seed_compose_turn_with_outcomes(test_client, read_envelope=envelope)
     response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages")
     assert response.status_code == status
-    if status == 409:
-        detail = response.json()["detail"]
-        assert detail["code"] == "session_conversation_earlier_release"
-        assert detail["message"] == ("This session was recorded by an earlier release. Start a new session to continue in this release.")
-    elif status == 500:
+    if status == 500:
         assert response.json()["error_type"] == "audit_integrity_error"
+        assert response.json()["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
     else:
         assistant = next(row for row in response.json() if row["role"] == "assistant")
         assert assistant["tool_calls"][1]["outcome"] == "completed"
@@ -595,7 +592,7 @@ def stored_tool_history_client(tmp_path: Path, request: pytest.FixtureRequest):
                     .with_parent(assistant_id)
                     .to_envelope()
                 )
-                # Seed the earlier writer's payload at insert time with its own body binding.
+                # Bind the damaged payload so a hash mismatch cannot mask the missing variant.
                 payload = json.loads(companion["payload_json"])
                 del payload["result_variant"], payload["display_result_variant"]
                 companion["payload_json"] = json.dumps(payload)
@@ -642,16 +639,14 @@ def stored_tool_history_client(tmp_path: Path, request: pytest.FixtureRequest):
         yield client, engine, composer, *asyncio.run(seed())
 
 
-def _assert_earlier_tool_history_refusal(post: Response, listing: Response) -> None:
-    assert listing.status_code == 409
-    assert post.status_code == 409
-    detail = listing.json()["detail"]
-    assert detail["code"] == "session_conversation_earlier_release"
-    assert post.json()["detail"]["code"] == detail["code"]
-    assert post.json()["detail"]["message"] == detail["message"]
+def _assert_damaged_tool_history_refusal(post: Response, listing: Response) -> None:
+    for response in (post, listing):
+        assert response.status_code == 500
+        assert response.json()["error_type"] == "audit_integrity_error"
+        assert response.json()["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
 
 
-def test_fork_refuses_earlier_tool_history_before_creating_child(stored_tool_history_client) -> None:
+def test_fork_refuses_damaged_tool_history_before_creating_child(stored_tool_history_client) -> None:
     client, engine, _, session_id, _, _, last_user_id = stored_tool_history_client
     url = f"/api/sessions/{session_id}"
     listing = client.get(f"{url}/messages")
@@ -667,13 +662,13 @@ def test_fork_refuses_earlier_tool_history_before_creating_child(stored_tool_his
         },
     )
 
-    _assert_earlier_tool_history_refusal(response, listing)
+    _assert_damaged_tool_history_refusal(response, listing)
     with engine.connect() as conn:
         assert conn.scalar(select(func.count()).select_from(sessions_table)) == count_before
 
 
 @pytest.mark.parametrize("stored_tool_history_client", ["audit-only"], indirect=True)
-def test_fork_excludes_earlier_tool_history_after_the_target(stored_tool_history_client) -> None:
+def test_fork_excludes_damaged_tool_history_after_the_target(stored_tool_history_client) -> None:
     client, _, _, session_id, _, first_user_id, _ = stored_tool_history_client
     response = client.post(
         f"/api/sessions/{session_id}/fork",
@@ -714,19 +709,17 @@ def test_fork_answers_typed_integrity_error_without_child_for_corrupt_tool_histo
 
 
 @pytest.mark.parametrize(
-    ("stored_tool_history_client", "expected_status"),
-    [("visible-companion", 409), ("audit-only", 409), ("corrupt-audit", 500)],
+    "stored_tool_history_client",
+    ["visible-companion", "audit-only", "corrupt-audit"],
     indirect=["stored_tool_history_client"],
     ids=["visible-companion", "audit-only", "corrupt-audit"],
 )
 @pytest.mark.parametrize("endpoint", ["messages", "recompose"])
-def test_compose_accepts_then_fails_for_unreadable_tool_history(
-    stored_tool_history_client, expected_status: int, endpoint: str, monkeypatch
-) -> None:
+def test_compose_accepts_then_fails_for_unreadable_tool_history(stored_tool_history_client, endpoint: str, monkeypatch) -> None:
     """No admission path answers an untranslated 500 on unreadable stored tool history.
 
     Send and recompose are queued: admission answers 202 and the turn's own decode
-    fails the operation with the typed answer (earlier-release 409 or audit integrity).
+    fails the operation with the audit integrity error.
     Nothing is written beyond the operation's bound user row (send appends it,
     recompose reuses the existing one), and no provider call is made.
     """
@@ -757,15 +750,9 @@ def test_compose_accepts_then_fails_for_unreadable_tool_history(
     settled = SettledComposerOperation(accepted, terminal)
     assert settled.final.json()["status"] == "failed"
     status, body = settled.error()
-    assert status == listing.status_code == expected_status
-    if expected_status == 409:
-        assert body["detail"]["code"] == "session_conversation_earlier_release"
-        assert body["detail"]["message"] == (
-            "This session was recorded by an earlier release. Start a new session to continue in this release."
-        )
-    else:
-        assert body["error_type"] == "audit_integrity_error"
-        assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
+    assert status == listing.status_code == 500
+    assert body["error_type"] == "audit_integrity_error"
+    assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
     with engine.connect() as conn:
         users_after = conn.execute(user_rows).all()
         operation_user_id = conn.execute(

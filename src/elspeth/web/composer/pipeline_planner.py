@@ -32,6 +32,7 @@ from pydantic import BaseModel, ConfigDict, JsonValue
 from pydantic import ValidationError as PydanticValidationError
 from sqlalchemy import Engine
 
+from elspeth.contracts.blobs import BlobQuotaExceededError
 from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.composer_audit import ComposerArgErrorPayload, PrivateReceivedDiagnostic, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import (
@@ -87,7 +88,7 @@ from elspeth.contracts.prompt_guard import (
 )
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
-from elspeth.contracts.tool_calls import is_valid_provider_replay_tool_call_id
+from elspeth.contracts.tool_calls import is_utf8_encodable, is_valid_provider_replay_tool_call_id
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.async_workers import run_sync_in_worker
@@ -159,6 +160,7 @@ from elspeth.web.composer.llm_response_parsing import (
 )
 from elspeth.web.composer.pipeline_custody import (
     finalize_pipeline_custody,
+    pipeline_quota_message,
     prepare_pipeline_custody,
 )
 from elspeth.web.composer.pipeline_proposal import PipelineProposal, ProposalBase
@@ -208,7 +210,7 @@ from elspeth.web.composer.provider_errors import (
     provider_size_reason,
     request_size_rejection,
 )
-from elspeth.web.composer.provider_gateway import _litellm_acompletion
+from elspeth.web.composer.provider_gateway import INCOMPLETE_ANSWER_NOTICE, _litellm_acompletion
 from elspeth.web.composer.provider_quota import (
     ProviderCallCustody,
     ProviderInvocationFamily,
@@ -249,6 +251,7 @@ from elspeth.web.composer.tools._common import (
     RuntimePreflight,
     ToolContext,
     ToolResult,
+    _candidate_rejection_result,
     _failure_result,
 )
 from elspeth.web.composer.tools._dispatch import _schema_errors, _schema_violation_loc, execute_discovery_tool_with_context
@@ -1874,7 +1877,11 @@ def planner_terminal_tool_definition(
         "type": "function",
         "function": {
             "name": _TERMINAL_TOOL_NAME,
-            "description": "Return one complete canonical pipeline proposal for server validation, alone in its tool-call turn. Finish discovery in earlier turns; after rejection, repair and resubmit the complete proposal.",
+            "description": (
+                "Return one complete canonical pipeline proposal for server validation, alone in its tool-call turn. "
+                "Finish discovery in earlier turns; after rejection, repair and resubmit the complete proposal. "
+                "Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -2054,7 +2061,8 @@ def _visible_reply_evidence(response: Any) -> tuple[ProviderAssistantMessage, tu
         return {"role": "assistant", "content": None}, ("visible_choice_shape_unavailable",)
     message = _provider_field(choices[0], "message")
     content = _provider_field(message, "content")
-    if content is not None and type(content) is not str:
+    # Cost and truncation refusals can record evidence before semantic parsing.
+    if content is not None and (type(content) is not str or not is_utf8_encodable(content)):
         content = None
         gaps.append("visible_content_shape_unavailable")
     result: ProviderAssistantMessage = {"role": "assistant", "content": content}
@@ -2069,7 +2077,13 @@ def _visible_reply_evidence(response: Any) -> tuple[ProviderAssistantMessage, tu
                 identity = _provider_field(raw, "id")
                 function = _provider_field(raw, "function")
                 name, arguments = _provider_field(function, "name"), _provider_field(function, "arguments")
-                if type(identity) is not str or identity in identities or type(name) is not str or type(arguments) is not str:
+                if (
+                    type(identity) is not str
+                    or identity in identities
+                    or type(name) is not str
+                    or type(arguments) is not str
+                    or not all(is_utf8_encodable(value) for value in (identity, name, arguments))
+                ):
                     gaps.append("visible_tool_call_shape_unavailable")
                     break
                 identities.add(identity)
@@ -2108,6 +2122,8 @@ def _parse_response_tool_calls(
     if message is None:
         raise _planner_error("planner response choice is missing its message", code=ComposerPlannerCode.MALFORMED_RESPONSE)
     content = _provider_field(message, "content")
+    if type(content) is str and not is_utf8_encodable(content):
+        raise _unusable_response_error("The model returned an incomplete Unicode character.", INCOMPLETE_ANSWER_NOTICE)
     if content is not None:
         require_no_credential_material(content, surface="composer_planner_response")
     raw_calls = _provider_field(message, "tool_calls")
@@ -2140,7 +2156,13 @@ def _parse_response_tool_calls(
         function = _provider_field(raw_call, "function")
         name = _provider_field(function, "name")
         raw_arguments = _provider_field(function, "arguments")
-        if not is_valid_provider_replay_tool_call_id(call_id) or type(name) is not str or not name.strip():
+        if (
+            not is_valid_provider_replay_tool_call_id(call_id)
+            or type(name) is not str
+            or not name.strip()
+            or not is_utf8_encodable(call_id)
+            or not is_utf8_encodable(name)
+        ):
             raise _planner_error("planner tool call metadata is malformed", code=ComposerPlannerCode.MALFORMED_RESPONSE)
         require_no_credential_material(
             {"tool_call_id": call_id, "tool_name": name},
@@ -2592,6 +2614,9 @@ def _compile_candidate_feedback(feedback: _CandidateFeedback) -> _PlannerFeedbac
     constant, never per-request data, so it does not re-open the message
     boundary this allowlist protects. Codes with no catalogue entry stay bare.
 
+    Pre-application quota, prompt size and source demand refusals carry the
+    measured limits and repair guidance in ``detail``.
+
     ``plugin_options_invalid`` additionally carries the validator's own
     message as ``detail``. That message quotes only the OPTIONS OF THE
     REJECTED CANDIDATE — content the planner itself authored in the very
@@ -2659,9 +2684,12 @@ def _compile_candidate_feedback(feedback: _CandidateFeedback) -> _PlannerFeedbac
                 "unknown_requirement_id": entry.review_reference.unknown_requirement_id,
                 "valid_requirement_ids": list(entry.review_reference.valid_requirement_ids),
             }
-        if code == "plugin_options_invalid":
-            # The message quotes only options from the candidate the planner
-            # itself just authored under the same custody judgment.
+        if code == "plugin_options_invalid" or (
+            entry.component == "rejected_mutation"
+            and code in ("blob_quota_exceeded", "prompt_file_too_large", "source_data_contract_analysis_limit_exceeded")
+        ):
+            # These refusals name candidate options or the limits and usage figures
+            # needed to correct this candidate.
             projected["detail"] = entry.message
         if code == "plugin_options_invalid" and plugin_contract_resolver is not None:
             # The detail above names only the VIOLATED keys; the contract names
@@ -3267,18 +3295,24 @@ async def _build_valid_pipeline_plan(
         custody_effect_arguments = EffectArgumentsDigest.emit_pipeline_proposal(
             envelope_hash=stable_hash({"pipeline": project_composer_authority_payload(preparation.arguments.value)})
         )
-        await _await_custody_settlement(
-            finalize_pipeline_custody(
-                preparation,
-                engine=custody_config.session_engine,
-                data_dir=custody_config.data_dir,
-                max_storage_per_session=custody_config.max_storage_per_session,
-                origin=terminal_origin,
-                effect_arguments=custody_effect_arguments,
-                session_operation_context=custody_config.session_operation_context,
-                session_operation_authority=custody_config.session_operation_authority,
+        try:
+            await _await_custody_settlement(
+                finalize_pipeline_custody(
+                    preparation,
+                    engine=custody_config.session_engine,
+                    data_dir=custody_config.data_dir,
+                    max_storage_per_session=custody_config.max_storage_per_session,
+                    origin=terminal_origin,
+                    effect_arguments=custody_effect_arguments,
+                    session_operation_context=custody_config.session_operation_context,
+                    session_operation_authority=custody_config.session_operation_authority,
+                )
             )
-        )
+        except BlobQuotaExceededError as exc:
+            reason = await run_sync(pipeline_quota_message, exc, preparation, custody_config.session_engine)
+            raise _PipelineCandidateRejected(
+                _candidate_rejection_result(current_state, reason, error_code="blob_quota_exceeded", rejected_component=None)
+            ) from exc
         safe_pipeline = preparation.arguments
         safe_context = replace(
             terminal_context,
@@ -4154,9 +4188,6 @@ async def _plan_pipeline_inner(
             received: tuple[PrivateReceivedDiagnostic, ...] = (),
         ) -> ComposerLLMCall:
             nonlocal continuation_cost_known
-            # Preserve the historical validated-success accumulator. Unknown
-            # earlier transport cost cannot become free END allowance.
-            continuation_cost_known = False
             # A size rejection is a rejected request: named only on a call recorded as one.
             size_rejection = request_size_rejection(exc) if status is ComposerLLMCallStatus.BAD_REQUEST_ERROR else None
             header_refused = isinstance(exc, InvalidHTTPHeaderValue)
@@ -4187,6 +4218,10 @@ async def _plan_pipeline_inner(
                 provider_custody=provider_custody,
                 context_budget=context_budget,
             )
+            # A proven refusal costs zero. A later refusal cannot restore
+            # headroom lost to an earlier attempt whose cost is unknown.
+            if failed_call.provider_cost is None:
+                continuation_cost_known = False
             if received:
                 failed_call = replace(
                     failed_call,
@@ -4424,20 +4459,8 @@ async def _plan_pipeline_inner(
                     )
                     if (unshed_history or unshed_hatch) and not shed_all_history:
                         # The provider judged the request too large while an
-                        # earlier turn was still in it: fit the request again
-                        # with every earlier turn left out and send once more,
-                        # as a new call with its own record and manifest. Its
-                        # own ordinary retries are counted afresh; the provider
-                        # call cap and the deadline still bound it.
-                        return await call_model_body(
-                            model_override=model_override,
-                            tools_override=tools_override,
-                            allow_text_reply=allow_text_reply,
-                            reasoning_effort=reasoning_effort,
-                            attempt_phase_hint=attempt_phase_hint,
-                            provider_custody=provider_custody,
-                            shed_all_history=True,
-                        )
+                        # earlier turn was still in it: send a smaller one.
+                        break
                     # The gateway or the model refused the request as over its
                     # context limit. That is the size refusal it is, naming the
                     # provider as the ceiling, never a provider outage; sized on
@@ -4690,7 +4713,7 @@ async def _plan_pipeline_inner(
                 # at the requested cap retains the existing capacity repair.
                 truncated = call.completion_tokens >= budget_policy.max_completion_tokens
                 refusal_code = ComposerPlannerCode.RESPONSE_TRUNCATED.value if truncated else exc.code
-                if not truncated and exc.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE:
+                if not truncated and exc.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE and exc._response_rerequest_notice is None:
                     exc._response_rerequest_notice = _malformed_response_notice()
                 # Exclude malformed replies from the visible transcript so a
                 # subsequent valid call can reuse an ID from the discarded reply.
@@ -4749,7 +4772,22 @@ async def _plan_pipeline_inner(
                 preflight_error=preflight_error,
                 terminal_canonicalization_error=terminal_canonicalization_error,
             )
-        raise AssertionError("provider attempt loop exited without return or exception")
+        else:
+            raise AssertionError("provider attempt loop exited without return or exception")
+        # Fit the request again with every earlier turn left out and send once
+        # more, as a new call with its own record and manifest. Its own ordinary
+        # retries are counted afresh; the provider call cap and the deadline
+        # still bound it. Outside the handler, so that a failure of this call
+        # is not chained to the refusal of the one before.
+        return await call_model_body(
+            model_override=model_override,
+            tools_override=tools_override,
+            allow_text_reply=allow_text_reply,
+            reasoning_effort=reasoning_effort,
+            attempt_phase_hint=attempt_phase_hint,
+            provider_custody=provider_custody,
+            shed_all_history=True,
+        )
 
     @quota_provider_calls
     async def call_model_legacy(

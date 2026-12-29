@@ -617,6 +617,7 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("run_sources", "cut_short_error_id"),
     ("rows", "source_row_index"),
     ("rows", "ingest_sequence"),
+    ("token_work_items", "creation_seq"),
     ("token_work_items", "work_item_id"),
     ("token_work_items", "run_id"),
     ("token_work_items", "token_id"),

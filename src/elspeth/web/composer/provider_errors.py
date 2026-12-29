@@ -10,10 +10,11 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import httpx
+from openai import APIStatusError
 from openai import RateLimitError as OpenAIRateLimitError
 
 from elspeth.contracts.composer_audit import PrivateFailureFacts
-from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus, ComposerRefusalCostSource
 from elspeth.contracts.composer_progress import ProviderSizeReason
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
@@ -28,7 +29,6 @@ if TYPE_CHECKING:
     from litellm.llms.anthropic.common_utils import AnthropicError
     from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError
     from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
-    from openai import APIStatusError
     from openai import BadRequestError as OpenAIBadRequestError
 
 
@@ -50,6 +50,43 @@ PROVIDER_REQUEST_FAILURES = (
     ProviderCredentialConflict,
     ProviderRouteMismatch,
 )
+
+
+def refusal_cost_source(status: ComposerLLMCallStatus, failure: BaseException, *, size_rejected: bool) -> ComposerRefusalCostSource | None:
+    """Use the first HTTP answer, unless it followed an unaccounted attempt.
+
+    Relies on callers that set the SDK's own retries to 0: those would drop
+    the lost attempt from the exception chain.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = failure
+    response: httpx.Response | None = None
+    while current is not None:
+        # LiteLLM can resend inside a single call even with retries disabled.
+        if id(current) in seen or isinstance(current, httpx.TransportError):
+            return None
+        seen.add(id(current))
+        # LiteLLM subclasses SDK status errors and can manufacture a 429 response.
+        if response is None and (
+            isinstance(current, httpx.HTTPStatusError)
+            or (isinstance(current, APIStatusError) and type(current).__module__ == APIStatusError.__module__)
+        ):
+            candidate: object = current.response
+            if not isinstance(candidate, httpx.Response):
+                return None
+            response = candidate
+        current = current.__cause__ or current.__context__
+    if response is None or type(response.status_code) is not int:
+        return None
+    if status is ComposerLLMCallStatus.API_ERROR and response.status_code == 429:
+        return "rate_limited"
+    if status is ComposerLLMCallStatus.BAD_REQUEST_ERROR:
+        if response.status_code == 413:
+            return "request_refused"
+        # OpenRouter can leave the structured size code only on the HTTP error.
+        if response.status_code == 400 and (size_rejected or _response_reason(response).code == "context_length_exceeded"):
+            return "request_refused"
+    return None
 
 
 def public_provider_error_class(exc: BaseException) -> str:
@@ -280,20 +317,11 @@ def _merge_reason_observations(first: _ReasonObservation, second: _ReasonObserva
     return first
 
 
-def _admit_request_rejection(exc: OpenAIBadRequestError) -> tuple[SafeRequestRejection, bool]:
-    """Admit only closed codes from nominal SDK fields or buffered HTTP JSON.
-
-    No message parsing, headers, parameter names, stream reads or network I/O.
-    This projector discards foreign values after checking their exact safe code.
-    An unread, malformed or oversized response cannot supply a reason.
-    """
-    sdk_body_reason = _body_reason(exc.body, nested=False)
-    sdk_code_reason = _reason_code(exc.code)
-    sdk_reason = _merge_reason_observations(sdk_body_reason, sdk_code_reason)
+def _response_reason(response: object) -> _ReasonObservation:
     response_reason = _ReasonObservation(None, "unavailable")
-    if isinstance(exc.response, httpx.Response):
+    if isinstance(response, httpx.Response):
         try:
-            content = exc.response.content
+            content = response.content
         except httpx.ResponseNotRead:
             content = None
         if content is not None and len(content) <= 65_536:
@@ -305,6 +333,20 @@ def _admit_request_rejection(exc: OpenAIBadRequestError) -> tuple[SafeRequestRej
                 parsed, error = parse_json_strict(text)
                 if error is None:
                     response_reason = _body_reason(parsed, nested=True)
+    return response_reason
+
+
+def _admit_request_rejection(exc: OpenAIBadRequestError) -> tuple[SafeRequestRejection, bool]:
+    """Admit only closed codes from nominal SDK fields or buffered HTTP JSON.
+
+    No message parsing, headers, parameter names, stream reads or network I/O.
+    This projector discards foreign values after checking their exact safe code.
+    An unread, malformed or oversized response cannot supply a reason.
+    """
+    sdk_body_reason = _body_reason(exc.body, nested=False)
+    sdk_code_reason = _reason_code(exc.code)
+    sdk_reason = _merge_reason_observations(sdk_body_reason, sdk_code_reason)
+    response_reason = _response_reason(exc.response)
     combined = _merge_reason_observations(sdk_reason, response_reason)
     observations = (sdk_body_reason, sdk_code_reason, response_reason)
     specific_code_seen = any(
@@ -395,7 +437,6 @@ def _chained_status_types() -> _ChainedStatusTypes:
     from litellm.llms.anthropic.common_utils import AnthropicError
     from litellm.llms.custom_httpx.http_handler import MaskedHTTPStatusError
     from litellm.llms.openai.common_utils import OpenAIError as LiteLLMOpenAIError
-    from openai import APIStatusError
 
     return _ChainedStatusTypes(
         litellm_bad_request=LiteLLMBadRequestError,
@@ -426,7 +467,8 @@ def chained_provider_status(exc: BaseException) -> int | None:
         if type(wrapper_status) is not int or wrapper_status != 413:
             return None
         lower = wrapper.__context__
-        if not isinstance(lower, chain_types.sdk_status):
+        # Groq uses the same wrapper with an HTTPX status underneath.
+        if not isinstance(lower, (chain_types.sdk_status, chain_types.masked_http_status)):
             return None
         lower_status: int = lower.status_code
         return 413 if type(lower_status) is int and lower_status == 413 else None

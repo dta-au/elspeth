@@ -55,7 +55,13 @@ def _setup(fenced, tmp_path):
     service = BlobServiceImpl(fenced.engine, tmp_path, session_operation_authority=repository)
     record = asyncio.run(
         service.create_blob(
-            UUID(fenced.session_id), "admit.csv", b"old", "text/csv", session_operation_context=operation, origin=UserRequest()
+            UUID(fenced.session_id),
+            "admit.csv",
+            b"old",
+            "text/csv",
+            created_by="assistant",
+            session_operation_context=operation,
+            origin=UserRequest(),
         )
     )
     message_id = str(uuid4())

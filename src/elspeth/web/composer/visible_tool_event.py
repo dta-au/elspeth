@@ -24,11 +24,7 @@ from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.composer.bounded_json import bounded_json_loads
 from elspeth.web.composer.inline_content import INLINE_CONTENT_MARKER
-from elspeth.web.composer.stored_tool_invocation import (
-    EarlierReleaseStoredToolInvocationError,
-    StoredToolInvocation,
-    read_recorded_variant,
-)
+from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, read_recorded_variant
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.validation import _redact_sensitive_content
 
@@ -326,7 +322,7 @@ class VisibleToolEvent:
         if type(payload) is not dict:
             raise AuditIntegrityError("Visible tool event has invalid stored content fields")
         if "display_result_variant" not in payload:
-            raise EarlierReleaseStoredToolInvocationError
+            raise AuditIntegrityError("Visible tool event is missing display_result_variant")
         fields = {
             "received_arguments",
             "effective_arguments",

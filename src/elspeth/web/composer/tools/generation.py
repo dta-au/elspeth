@@ -3159,11 +3159,11 @@ def _csv_source_schema_config_error_diagnostic(
 
 @observation_boundary(
     tier=3,
-    source="The `schema` block inside a persisted SourceSpec options mapping — composer/operator-authored values re-read from session state",
+    source="The schema or schema_config block inside persisted source options",
     source_param="source",
     suppresses=("R5",),
     invariant=(
-        "Observes the declared schema mode: returns options['schema']['mode'] lowercased only when "
+        "Observes the declared schema mode: returns the selected schema's mode lowercased only when "
         "that block is a mapping carrying a str mode, and None for every other shape. Never raises on "
         "any options content."
     ),
@@ -3174,7 +3174,8 @@ def _source_schema_mode(source: SourceSpec) -> str | None:
     # values), so absence is recorded as ``None`` and shape is validated, never
     # coerced. Membership form (not ``.get``) makes the honest absence→None
     # explicit at the boundary.
-    schema = source.options["schema"] if "schema" in source.options else None
+    key = "schema" if "schema" in source.options else "schema_config"
+    schema = source.options[key] if key in source.options else None
     if not isinstance(schema, Mapping):
         return None
     mode = schema["mode"] if "mode" in schema else None
@@ -5125,7 +5126,7 @@ _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
     response_contract=PREVIEW_PIPELINE_RESPONSE_CONTRACT,
     binding=bind_arguments(EmptyToolArgumentsModel, _execute_preview_pipeline, label="preview_pipeline arguments"),
     kind=ToolKind.DISCOVERY,
-    description="Preview the current pipeline without executing it. The "
+    description="Preview the current pipeline without executing it, checking observed CSV gates with schema or schema_config. The "
     "envelope's `validation` is the authoring check and `runtime_preflight` "
     "(top-level, when a runtime check ran) is the dry-run. `data` carries "
     "`preview_is_valid` (true only when the authoring check, the runtime "

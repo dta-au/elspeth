@@ -59,8 +59,8 @@ def seed_waiting_items(
     the intake. Their first ``adopted`` are adopted by the present leader.
     ``start``, a multiple of 8, numbers them after items seeded before.
 
-    Four items share a row, two of them a step, and those two their creation
-    time as well, so every part of the order decides somewhere.
+    Eight items share a row and four a step. The insertion below is
+    last to first, so stable sorting keeps that order within each tie.
     """
     if start == 0:
         register_test_node(setup.data_flow, setup.run_id, _NODE)
@@ -111,18 +111,19 @@ def seed_waiting_items(
                 held = {"status": status.value, "barrier_key": f"barrier-{number % 2}", "barrier_blocked_at": now}
                 values |= held | {"barrier_adopted_epoch": None}
         items.append(values)
+    insert_order = items[::-1]
     if status is TokenWorkStatus.BLOCKED:
-        order = sorted(items, key=lambda item: (item["barrier_key"], item["ingest_sequence"], item["work_item_id"]))
+        order = sorted(insert_order, key=lambda item: (item["barrier_key"], item["ingest_sequence"], item["step_index"]))
         for item in order[:adopted]:
             item["barrier_adopted_epoch"] = setup.coordination_token.leader_epoch
     else:
-        order = sorted(items, key=lambda item: (item["ingest_sequence"], item["step_index"], item["created_at"], item["work_item_id"]))
+        order = sorted(insert_order, key=lambda item: (item["ingest_sequence"], item["step_index"]))
     if first_available_later:
         order[0]["available_at"] = now + timedelta(hours=1)
     with setup.db.engine.begin() as conn:
         conn.execute(insert(rows_table), rows)
         conn.execute(insert(tokens_table), tokens)
-        conn.execute(insert(token_work_items_table), items[::-1])
+        conn.execute(insert(token_work_items_table), insert_order)
         if status is TokenWorkStatus.PENDING_SINK:
             SchedulerEventStore().record_many(conn, records=[_park_event(item, now) for item in items])
     return [str(item["work_item_id"]) for item in order]

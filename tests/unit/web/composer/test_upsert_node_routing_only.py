@@ -74,7 +74,6 @@ from tests.unit.web.composer.test_service import _make_llm_response, _make_setti
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 from tests.unit.web.composer.test_transform_tools_review_and_guard_parity import _node, _reviewed_shield_state
 from tests.unit.web.coordination.test_composer_operation_authority import operation_store as _operation_store_fixture
-from tests.unit.web.coordination.test_graph_recovery_persistence import begin
 from tests.unit.web.sessions import test_approved_file_prompt_keeps_guarantees as file_prompt
 from tests.unit.web.sessions.test_blob_proposal_accept import _save_composition_state
 from tests.unit.web.sessions.test_composer_recovery_security import _checkpoint
@@ -637,11 +636,10 @@ async def _approve_through_service(
     The sessions service opens the pending event and resolves it (the route the card posts to calls the same
     two methods); no review row is written by the test.
     """
-    engine, repository, _authority, service, session_id = operation_store
-    state_id = _checkpoint(engine, session_id, state=state)
-    running, _admission = await begin(operation_store, state_id)
-    try:
-        for node_id, kind_value, user_term in cards:
+    engine, _repository, _authority, service, session_id = operation_store
+    _checkpoint(engine, session_id, state=state)
+    for node_id, kind_value, user_term in cards:
+        async with acquire_compose_context(service, session_id) as operation:
             current = await service.get_current_state(session_id)
             assert current is not None
             options = deep_thaw(_node(state_from_record(current), node_id).options)
@@ -664,22 +662,22 @@ async def _approve_through_service(
                     model_version="test",
                     provider="test",
                     composer_skill_hash="a" * 64,
-                    session_operation_context=running.session_operation_context,
+                    session_operation_context=operation,
                 )
             ).event
+        # The card posts under its own lease, outside any unfinished Composer turn.
+        async with acquire_compose_context(service, session_id) as approval:
             resolved, _record = await service.resolve_interpretation_event(
                 session_id=session_id,
                 event_id=event.id,
                 choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
                 amended_value=None,
                 actor="user:reviewer",
-                session_operation_context=running.session_operation_context,
+                session_operation_context=approval,
                 **await reviewed_anchor_kwargs(service, session_id, event.id, kind),
             )
             assert resolved.choice is InterpretationChoice.ACCEPTED_AS_DRAFTED
-        final_record = await service.get_current_state(session_id)
-    finally:
-        repository.release(running.session_operation_context)
+    final_record = await service.get_current_state(session_id)
     assert final_record is not None
     return state_from_record(final_record)
 

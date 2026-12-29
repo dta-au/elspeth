@@ -3211,14 +3211,14 @@ class _ClockScanner(ast.NodeVisitor):
             # row as well as the query. Only READY consults database time.
             candidates = [fn for fn in ast.walk(self._tree) if isinstance(fn, ast.FunctionDef) and fn.name == "_candidate_on"]
             if len(candidates) != 1 or hashlib.sha256(stable_ast_dump(candidates[0]).encode()).hexdigest() != (
-                "4ba36411815bb255f3415f9a46990ccb238b5a7d3259f8d6a26264509abb5c91"
+                "a89254c5d5a4063ac72106bca38c1b67ebdb5fd64b6cba14cf8ecf00d15cc960"
             ):
                 return False
             shape = (
                 "select(token_work_items_table, source.label('source_sequence')).where(items.run_id == run_id, waiting_work_clause(status))",
                 "query.where(items.available_at <= read_landscape_decision_time(conn))",
                 "query.add_columns(pending_sink_bundle_clause().label('_pending_sink_bundle_complete'))",
-                "query.order_by(items.ingest_sequence, items.step_index, items.created_at, items.work_item_id).limit(1)",
+                "query.order_by(items.ingest_sequence, items.step_index, items.creation_seq).limit(1)",
                 "conn.execute(query)",
             )
             clauses = {

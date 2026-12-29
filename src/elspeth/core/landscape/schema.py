@@ -529,7 +529,8 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #        the validation error that says why. The state ``loaded``, which no
 #        path wrote, is gone. An earlier store says ``exhausted`` for both.
 #   57 → Immutable payload uses, row refusals and missing or damaged file events. Requires newly paired stores.
-#   58 → Secret accesses have a committed begin and exactly one terminal settlement.
+#   58 → The work journal records insertion order across claims and lease recovery.
+#        Secret accesses have a committed begin and exactly one terminal settlement.
 SQLITE_SCHEMA_EPOCH = 58
 
 schema_identity_table = create_schema_identity_table(metadata)
@@ -1356,7 +1357,11 @@ Index(
 token_work_items_table = Table(
     "token_work_items",
     metadata,
-    Column("work_item_id", String(64), primary_key=True),
+    # Children are inserted in emission order. This key belongs to the row
+    # for its lifetime, even when a new attempt changes work_item_id.
+    # SQLite needs the exact INTEGER spelling for its 64-bit rowid.
+    Column("creation_seq", BigInteger().with_variant(Integer, "sqlite"), primary_key=True, autoincrement=True),
+    Column("work_item_id", String(64), nullable=False, unique=True),
     Column("run_id", String(64), nullable=False, index=True),
     Column("token_id", String(64), nullable=False),
     Column("row_id", String(64), nullable=False),
@@ -1456,8 +1461,7 @@ for _status, _name in _CLAIM_INDEXES.items():
         token_work_items_table.c.run_id,
         token_work_items_table.c.ingest_sequence,
         token_work_items_table.c.step_index,
-        token_work_items_table.c.created_at,
-        token_work_items_table.c.work_item_id,
+        token_work_items_table.c.creation_seq,
         sqlite_where=waiting_work_clause(_status),
         postgresql_where=waiting_work_clause(_status),
     )
@@ -1725,7 +1729,8 @@ Index(
     token_work_items_table.c.run_id,
     token_work_items_table.c.barrier_key,
     token_work_items_table.c.ingest_sequence,
-    token_work_items_table.c.work_item_id,
+    token_work_items_table.c.step_index,
+    token_work_items_table.c.creation_seq,
     sqlite_where=_awaiting_intake,
     postgresql_where=_awaiting_intake,
 )

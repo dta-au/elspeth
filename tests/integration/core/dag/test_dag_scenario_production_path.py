@@ -174,18 +174,12 @@ def _install_repeat_run_identity_order(monkeypatch: pytest.MonkeyPatch, *, rever
     monkeypatch.setattr(orchestrator_run_lifecycle, "generate_id", lambda: "1" * 32)
     monkeypatch.setattr(engine_processor, "generate_id", _deterministic_source_id_factory())
     monkeypatch.setattr(data_flow_tokens, "generate_id", _deterministic_token_id_factory())
-    arrival_order = count(step=-1 if reverse else 1)
 
-    def ordered_ready_values(**kwargs: Any) -> dict[str, object]:
-        values = scheduler_work_items.ready_work_item_values(**kwargs)
-        # Claims order siblings by created_at before work_item_id. Vary only
-        # that ordering key so each payload keeps its production work identity
-        # and availability and leases still use database time.
-        values["created_at"] = datetime(2020, 1, 1, tzinfo=UTC) + timedelta(microseconds=next(arrival_order))
-        return values
+    def insert_siblings(conn: Connection, *, values: list[dict[str, object]], operation: str) -> frozenset[str]:
+        # Vary sibling arrival without changing identity, clocks or lease eligibility.
+        return scheduler_work_items.insert_work_items_idempotent(conn, values=values[::-1] if reverse else values, operation=operation)
 
-    monkeypatch.setattr(scheduler_queue, "ready_work_item_values", ordered_ready_values)
-    monkeypatch.setattr(scheduler_dispositions, "ready_work_item_values", ordered_ready_values)
+    monkeypatch.setattr(scheduler_dispositions, "insert_work_items_idempotent", insert_siblings)
 
 
 def _archive_repeat_run_files(case: HarnessCaseSpec, runtime_root: Path) -> Path:

@@ -331,7 +331,7 @@ describe("ChatPanel", () => {
     render(<ChatPanel />);
     expect(screen.getByRole("note", { name: "Composer operation outcome" })).toHaveTextContent("Composition failed");
     expect(screen.getByText(/2 draft revisions/)).toBeInTheDocument();
-    expect(screen.getByText(/last saved version 7/)).toBeInTheDocument();
+    expect(screen.getByText(/Unfinished version 7/)).toBeInTheDocument();
     expect(useSessionStore.getState().messages).toEqual([]);
     fireEvent.click(screen.getByRole("button", { name: "Load earlier outcomes" }));
     expect(loadEarlier).toHaveBeenCalledWith(true);

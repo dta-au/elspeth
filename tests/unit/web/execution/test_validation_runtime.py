@@ -66,7 +66,7 @@ from elspeth.web.execution._validation_runtime import (
     validate_schema_compatibility,
     validate_value_source_compliance,
 )
-from elspeth.web.execution.preflight import build_runtime_graph, instantiate_runtime_plugins
+from elspeth.web.execution.preflight import build_runtime_graph, build_validated_runtime_graph, instantiate_runtime_plugins
 from elspeth.web.execution.schemas import (
     SemanticEdgeContractResponse,
     ValidationError,
@@ -574,6 +574,57 @@ def test_plugin_phase_reports_database_url_category(caplog: pytest.LogCaptureFix
     for fragment in ("postgresql", "RoleZ9", "PhaseNeedleZ9", "HostZ9", "StoreZ9"):
         assert fragment not in repr(result)
         assert fragment not in caplog.text
+
+
+def test_csv_output_config_error_points_to_the_setting_to_change() -> None:
+    def settings(header: str) -> ElspethSettings:
+        return load_settings_from_config_dict(
+            {
+                "sources": {
+                    "rows": {
+                        "plugin": "csv",
+                        "on_success": "report",
+                        "options": {
+                            "path": "in.csv",
+                            "schema": {"mode": "observed"},
+                            "on_validation_failure": "discard",
+                        },
+                    }
+                },
+                "sinks": {
+                    "report": {
+                        "plugin": "csv",
+                        "on_write_failure": "discard",
+                        "options": {
+                            "path": "report.csv",
+                            "schema": {"mode": "observed"},
+                            "headers": {"id": header},
+                        },
+                    }
+                },
+            }
+        )
+
+    snapshot = _snapshot(PluginId("source", "csv"), PluginId("sink", "csv"))
+
+    def preview(header: str) -> PhaseFailure | PhaseReport[InstantiatedRuntime]:
+        return validate_runtime_plugins(
+            LoadedRuntime(materialized=_materialized(), settings=settings(header)),
+            plugin_snapshot=snapshot,
+            instantiate_plugins=instantiate_runtime_plugins,
+        )
+
+    result = preview("x__fallback")
+    assert isinstance(result, PhaseFailure)
+    (error,) = result.errors
+    assert error.error_code is None
+    assert (error.component_type, error.component_id) == ("sink", "report")
+    assert result.readiness.blockers[0].component_id == "report"
+    assert "report" in error.message and "Change headers['id']" in error.message and "x__fallback" in error.message
+    with pytest.raises(PluginConfigError, match="Output 'report'"):
+        build_validated_runtime_graph(settings("x__fallback"), plugin_snapshot=snapshot)
+    assert isinstance(preview("ID"), PhaseReport)
+    build_validated_runtime_graph(settings("ID"), plugin_snapshot=snapshot)
 
 
 def test_plugin_phase_placement_refusal_preserves_authored_fix_and_node_attribution() -> None:

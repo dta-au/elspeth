@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import Connection, desc, select
+from sqlalchemy import Connection, select
 
 from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.enums import CreationModality
@@ -35,6 +35,7 @@ from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import require_no_credential_material
 from elspeth.web.interpretation_state import parse_interpretation_requirements, prompt_review_draft_from_options
 from elspeth.web.sessions.converters import require_copyable_state
+from elspeth.web.sessions.current_state import current_state_id as selected_state_id
 from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.models import composition_states_table, interpretation_events_table
 from elspeth.web.sessions.pending_interpretation import (
@@ -289,7 +290,7 @@ def create_prompt_text_router() -> APIRouter:
                 current_head = conn.execute(
                     select(composition_states_table.c.id)
                     .where(composition_states_table.c.session_id == str(session_id))
-                    .order_by(desc(composition_states_table.c.version))
+                    .where(composition_states_table.c.id == selected_state_id(str(session_id)))
                     .limit(1)
                 ).scalar_one_or_none()
                 if current_head != str(state.id):
@@ -394,7 +395,7 @@ def create_prompt_text_router() -> APIRouter:
                         latest_row = conn.execute(
                             select(composition_states_table)
                             .where(composition_states_table.c.session_id == str(session_id))
-                            .order_by(desc(composition_states_table.c.version))
+                            .where(composition_states_table.c.id == selected_state_id(str(session_id)))
                             .limit(1)
                         ).one()
                         latest_state = session_service._row_to_state_record(latest_row)
@@ -430,7 +431,7 @@ def create_prompt_text_router() -> APIRouter:
                         latest_row = conn.execute(
                             select(composition_states_table)
                             .where(composition_states_table.c.session_id == str(session_id))
-                            .order_by(desc(composition_states_table.c.version))
+                            .where(composition_states_table.c.id == selected_state_id(str(session_id)))
                             .limit(1)
                         ).one()
                         latest_state = session_service._row_to_state_record(latest_row)

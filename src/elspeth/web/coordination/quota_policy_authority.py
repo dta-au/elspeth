@@ -140,7 +140,7 @@ def _active_policies_on_connection(conn: Connection, *, identity_id: str) -> Act
 
 
 def _daily_tokens_on_connection(conn: Connection, *, identity_id: str | None, now: datetime) -> int | None:
-    """Mirror R14's UTC-day measure, including unsettled and unknown usage."""
+    """Sum the UTC day for display. ``None`` while a call is open or lacks a figure; admission counts the reported figures."""
     day_start = utc_day_start(now)
     pending = quota_provider_attempts_table.c
     if (

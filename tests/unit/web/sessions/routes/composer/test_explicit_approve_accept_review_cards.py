@@ -34,7 +34,7 @@ from uuid import UUID
 import pytest
 import structlog
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import select
+from sqlalchemy import Engine, select
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.composer_graphs import state_of
 from tests.helpers.composer_lease import install_fenced_compose_adapter
@@ -61,6 +61,7 @@ from elspeth.web.composer.interpretation_surfacing import (
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, NodeSpec
+from elspeth.web.composer.tools import blobs as blob_tools
 from elspeth.web.coordination.repository import _RepositoryInterpretationMutations
 from elspeth.web.interpretation_state import (
     PROMPT_SHIELD_USER_TERM,
@@ -326,6 +327,19 @@ def _rewire_through_mid(_state: CompositionState, _state_id: UUID) -> tuple[Any,
         _call("upsert_node", {"id": NODE, "node_type": "transform", "input": "inbound", "routing_only": True}),
         _make_llm_response(content="Rewired."),
     )
+
+
+def _understate_tool_file_size(monkeypatch: pytest.MonkeyPatch, file_id: UUID) -> None:
+    """Exercise the downstream card writer with a bad size report at the independent tool boundary."""
+    lookup = blob_tools._sync_get_blob
+
+    def reported(engine: Engine, blob_id: str, session_id: str | None = None) -> blob_tools.BlobToolRecord | None:
+        record = lookup(engine, blob_id, session_id)
+        if record is not None and blob_id == str(file_id):
+            record["size_bytes"] = 1
+        return record
+
+    monkeypatch.setattr(blob_tools, "_sync_get_blob", reported)
 
 
 def _patch_prompt_and_model(prompt_template: Any) -> Script:
@@ -1021,8 +1035,19 @@ async def test_skipping_prepare_leaves_out_exactly_the_unsurfaceable_sites(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_oversize_prompt_file_refused_before_patch_proposal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness = await _harness(tmp_path, monkeypatch, "explicit_approve")
+    content = b"x" * (BLOB_INLINE_PER_REF_BYTE_CAP + 1)
+    oversize = await _upload_prompt_file(harness, content)
+    marker = {"blob_ref": str(oversize), "mode": "inline_content", "sha256": sha256(content).hexdigest()}
+    await _compose_turn(harness, _patch_prompt_and_model(marker))
+    assert not await harness.service.list_composition_proposals(harness.session_id)
+    assert (await harness.service.get_current_state(harness.session_id)).id == harness.seed_state_id
+
+
+@pytest.mark.asyncio
 async def test_oversize_prompt_file_commits_the_head_without_its_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A prompt file over the inline cap can never run, so no card is owed for it.
+    """Exercise the card writer when the tool reports an incorrect size.
 
     The accept still commits, and the other owed site gets its card. The
     oversize site is the one head this change still leaves owing a review with
@@ -1035,6 +1060,7 @@ async def test_oversize_prompt_file_commits_the_head_without_its_card(tmp_path: 
     content = b"x" * (BLOB_INLINE_PER_REF_BYTE_CAP + 1)
     oversize = await _upload_prompt_file(harness, content)
     marker = {"blob_ref": str(oversize), "mode": "inline_content", "sha256": sha256(content).hexdigest()}
+    _understate_tool_file_size(monkeypatch, oversize)
     await _compose_turn(harness, _patch_prompt_and_model(marker))
     proposal = await _only_pending_proposal(harness, "patch_node_options")
 

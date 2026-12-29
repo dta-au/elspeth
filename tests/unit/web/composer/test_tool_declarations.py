@@ -90,9 +90,11 @@ _EXPECTED_CREATE_BLOB_DEFINITION: dict[str, object] = {
 _EXPECTED_UPDATE_BLOB_DEFINITION: dict[str, object] = {
     "name": "update_blob",
     "description": (
-        "Replace a text file's content; for a PDF or image, create a new text file. Keeps name and MIME type; content you write "
-        "makes the file yours, not the user's, so binding it as a source needs the user's review. "
-        "Returns `blob_id`, `filename`, `mime_type`, `content_hash`, `size_bytes`."
+        "Replace an unbound text file's content only if it belongs to the assistant. For file_inject, ask the user to upload the "
+        "changed file and connect that upload with wire_blob_inline_ref. For other user files, bound files, PDFs or images, use "
+        "create_blob and connect the new file. Keeps name and MIME type; content you write makes the file yours, not the user's, "
+        "so binding it as a source needs the user's review. Returns `blob_id`, `filename`, `mime_type`, `content_hash`, "
+        "`size_bytes`."
     ),
     "parameters": {
         "type": "object",
@@ -114,7 +116,10 @@ _EXPECTED_UPDATE_BLOB_DEFINITION: dict[str, object] = {
 
 _EXPECTED_DELETE_BLOB_DEFINITION: dict[str, object] = {
     "name": "delete_blob",
-    "description": "Delete a blob (file) and its storage. Returns the deleted `blob_id` and `deleted`: true.",
+    "description": (
+        "Delete an unbound blob belonging to the assistant and its storage. Disconnect it first, then delete it. Only the user can "
+        "delete a user file, on the page. Returns the deleted `blob_id` and `deleted`: true."
+    ),
     "parameters": {
         "type": "object",
         "properties": {
@@ -203,7 +208,9 @@ class TestSetSourceFromBlobMigration:
                 "Wire a blob as the pipeline source. Resolves the blob's storage path internally and infers the source plugin from its "
                 "MIME type. Use 'options' for plugin-specific config (e.g., 'column' and 'schema' for text sources). Rebinding with the "
                 "same plugin: omit 'options' to reuse settings except file-specific ones. Check what was kept. The binding and reviews "
-                "follow the new file. Supplied options replace all settings. Inspect first. If refused, check the named setting and "
+                "follow the new file. Supplied options replace all settings. Set on_validation_failure outside options. "
+                "A drawn output edge follows on_success or disappears for a processing connection. "
+                "Inspect first. If refused, check the named setting and "
                 "send options for the new file. Report any change the answer names with both values. Column guarantees can drop. "
                 "Check unverified settings yourself."
             ),
@@ -567,7 +574,8 @@ class TestStep3DiscoveryTierMigration:
     def test_preview_pipeline(self) -> None:
         assert self._get("preview_pipeline") == {
             "name": "preview_pipeline",
-            "description": "Preview the current pipeline without executing it. The envelope's `validation` is the authoring check and "
+            "description": "Preview the current pipeline without executing it, checking observed CSV gates with schema or schema_config. "
+            "The envelope's `validation` is the authoring check and "
             "`runtime_preflight` (top-level, when a runtime check ran) is the dry-run. `data` carries `preview_is_valid` "
             "(true only when the authoring check, the runtime check and the source proof all pass), `preview_errors` "
             "(entries only the preview stage produces, such as `runtime_preflight_not_run`), `edge_contracts` (one entry "
@@ -1080,7 +1088,8 @@ class TestStep3BlobDiscoveryTierMigration:
             "description": (
                 "Author a widened blob_ref inline_content marker at a canonical field_path. Composer pins sha256 from blob "
                 "metadata; callers must not pass content bytes. Only inline-text MIME is accepted; upload or create a "
-                "plain-text .txt or .md file for a prompt. User and agent UTF-8 prompt files need full-content "
+                "plain-text .txt or .md file for a prompt. Each prompt file must fit 262144 bytes. Templates must also fit 65536 bytes. "
+                "User and agent UTF-8 prompt files need full-content "
                 "llm_prompt_template approval after binding or changes. Cards can be delayed or unavailable. Only "
                 "prompt_template, system_prompt, and individual query templates accept prompt files, never model or whole "
                 "queries. Wiring a file onto prompt_template REPLACES the whole prompt, whatever was there: "

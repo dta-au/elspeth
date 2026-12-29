@@ -316,7 +316,7 @@ def _lifespan_test_client(app: FastAPI) -> Iterator[TestClient]:
             # startup guard; it must stay strictly below the outer ``ready.get``
             # backstop below so its specific asgi_lifespan TimeoutError is the
             # one that surfaces, not the generic "thread wedged" backstop.
-            async with LifespanManager(app, startup_timeout=60) as manager:
+            async with LifespanManager(app, startup_timeout=60, shutdown_timeout=60) as manager:
                 ready.put(manager)
                 ready_sent = True
                 while not stop.is_set():
@@ -337,14 +337,14 @@ def _lifespan_test_client(app: FastAPI) -> Iterator[TestClient]:
     try:
         # Backstop for a wholly-wedged lifespan thread that never puts a result
         # (manager or exception) onto the queue. Kept strictly above the inner
-        # ``startup_timeout`` (15s) so the inner asgi_lifespan TimeoutError wins
+        # ``startup_timeout`` (60s) so the inner asgi_lifespan TimeoutError wins
         # the race on a slow-but-not-wedged startup; this only fires if the
         # thread produces nothing at all.
-        started = ready.get(timeout=20)
+        started = ready.get(timeout=70)
     except Empty as exc:
         stop.set()
         thread.join(timeout=5)
-        raise TimeoutError("FastAPI lifespan did not start within 20 seconds") from exc
+        raise TimeoutError("FastAPI lifespan did not start within 70 seconds") from exc
 
     if isinstance(started, BaseException):
         thread.join(timeout=5)
@@ -355,9 +355,10 @@ def _lifespan_test_client(app: FastAPI) -> Iterator[TestClient]:
             yield client
     finally:
         stop.set()
-        thread.join(timeout=10)
+        # Above ``shutdown_timeout`` for the same reason.
+        thread.join(timeout=70)
         if thread.is_alive():
-            raise TimeoutError("FastAPI lifespan did not shut down within 10 seconds")
+            raise TimeoutError("FastAPI lifespan did not shut down within 70 seconds")
         try:
             error = finished.get_nowait()
         except Empty:

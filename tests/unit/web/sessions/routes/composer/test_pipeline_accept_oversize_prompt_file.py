@@ -15,7 +15,8 @@ test_oversize_prompt_file_commits_the_head_without_its_card`` pins the
 
 Real: the compose loop, ``set_pipeline``, the user upload, the HTTP accept and
 reject routes, runtime preflight, settlement and the card writer. Scripted: the
-provider seam and the advisor checkpoint.
+provider seam and the advisor checkpoint. After verifying the binding refusal, the
+accept test injects a bad size report into the tool alone to exercise the independent card limit.
 """
 
 from __future__ import annotations
@@ -39,6 +40,7 @@ from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review
     _compose_turn,
     _Harness,
     _harness,
+    _understate_tool_file_size,
     _upload_prompt_file,
 )
 
@@ -158,6 +160,11 @@ async def test_accept_of_an_oversize_prompt_file_is_a_typed_413_and_a_smaller_fi
 ) -> None:
     harness = await _accept_harness(tmp_path, monkeypatch)
     oversize = await _upload_prompt_file(harness, _OVERSIZE)
+    await _compose_turn(harness, _set_pipeline_binding(field, oversize, _OVERSIZE, "over-limit"), "Use the uploaded prompt file")
+    assert not await harness.service.list_composition_proposals(harness.session_id)
+    assert (await harness.service.get_current_state(harness.session_id)).id == harness.seed_state_id
+
+    _understate_tool_file_size(monkeypatch, oversize)
     await _compose_turn(harness, _set_pipeline_binding(field, oversize, _OVERSIZE, "pipe-1"), "Use the uploaded prompt file")
     proposal = await _only_pending_pipeline_proposal(harness)
 

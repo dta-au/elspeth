@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +24,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock, Mock
 from uuid import UUID, uuid4
 
+import httpx
 import litellm
 import pytest
 import structlog
@@ -1165,8 +1166,8 @@ def test_hatch_session_fence_loss_reaches_worker_as_lease_lapsed(
     )
 
 
-@pytest.mark.parametrize("stored_shape", ["earlier-release", "current", "invalid-variant"])
-def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
+@pytest.mark.parametrize("stored_shape", ["missing-variant", "current", "invalid-variant"])
+def test_compose_turn_refuses_damaged_tool_history_and_projects_current_history(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     stored_shape: str,
@@ -1176,7 +1177,7 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
     requests: list[dict[str, Any]] = []
 
     async def completion(**kwargs: Any) -> _Response:
-        assert stored_shape != "earlier-release", "Earlier-release history must fail before provider dispatch"
+        assert stored_shape != "missing-variant", "Incomplete history must fail before provider dispatch"
         if "response_format" in kwargs:
             return _Response(
                 choices=[
@@ -1237,7 +1238,7 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
                 writer_principal="compose_loop",
                 session_operation_context=context,
             )
-        if stored_shape == "earlier-release":
+        if stored_shape == "missing-variant":
             del envelope["invocation"]["result_variant"], envelope["invocation"]["display_result_variant"]
             with engine.begin() as conn:
                 conn.execute(chat_messages_table.update().where(chat_messages_table.c.id == str(row.id)).values(tool_calls=envelopes))
@@ -1255,14 +1256,11 @@ def test_compose_turn_refuses_earlier_tool_history_and_projects_current_history(
 
     event_id, selected, display, envelopes = asyncio.run(seed())
     settled = settle_sync(client, client.app, path=path, body={"content": _EMPTY_INTENT, "operation_id": str(uuid4())})
-    if stored_shape == "earlier-release":
+    if stored_shape == "missing-variant":
         assert settled.final.json()["status"] == "failed", settled.final.text
         status, body = settled.error()
-        assert status == 409
-        assert body["detail"]["code"] == "session_conversation_earlier_release"
-        assert body["detail"]["message"] == (
-            "This session was recorded by an earlier release. Start a new session to continue in this release."
-        )
+        assert status == 500 and body["error_type"] == "audit_integrity_error"
+        assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
         assert requests == []
         return
     if stored_shape == "invalid-variant":
@@ -2206,6 +2204,200 @@ def _natural_decline_completion() -> Any:
         )
 
     return completion
+
+
+@pytest.mark.parametrize(
+    ("failure", "source"),
+    [
+        ("size", "request_refused"),
+        ("rate", "rate_limited"),
+        ("read-timeout", "not_available"),
+        ("read-error", "not_available"),
+        ("503", "not_available"),
+        ("policy", "not_available"),
+    ],
+)
+@pytest.mark.parametrize("hatch", [False, True], ids=["planner", "hatch"])
+def test_planner_reply_after_retry_requires_known_cost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hatch: bool, failure: str, source: str
+) -> None:
+    from litellm import exceptions as le
+
+    from elspeth.web.sessions.schemas import ComposerOperationStatusResponse
+
+    answer: Callable[..., Awaitable[_Response]] = _decline_after_exhaustion_completion() if hatch else _natural_decline_completion()
+    attempts = 0
+    reviewed: list[str] = []
+
+    async def completion(**kwargs: Any) -> _Response:
+        nonlocal attempts
+        model = kwargs["model"]
+        if "response_format" in kwargs:
+            reviewed.append(kwargs["messages"][1]["content"])
+            verdict = json.dumps(
+                {"verdict": "CLEAN", "category": "other", "steps": [], "findings": "", "note": None, "publication_verdict": "ADMIT"}
+            )
+            return _Response(
+                choices=[_Choice(message=_Message(content=verdict))],
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
+                model=model,
+            )
+        if hatch and model == "test/planner":
+            return await answer(**kwargs)
+        attempts += 1
+        if attempts == 1:
+            if failure in ("read-timeout", "read-error"):
+                cause = httpx.ReadTimeout("timed out") if failure == "read-timeout" else httpx.ReadError("lost response")
+                raise le.MidStreamFallbackError("interrupted", model=model, llm_provider="test", original_exception=cause) from cause
+            status = {"size": 400, "rate": 429, "policy": 400, "503": 503}[failure]
+            request = httpx.Request("POST", "https://example.invalid")
+            body = {"error": {"code": "context_length_exceeded"}} if failure == "size" else {}
+            http_error = httpx.HTTPStatusError("rejected", request=request, response=httpx.Response(status, json=body, request=request))
+            if failure == "size":
+                raise le.ContextWindowExceededError("too large", model=model, llm_provider="test") from http_error
+            if failure == "rate":
+                raise le.RateLimitError("busy", model=model, llm_provider="test") from http_error
+            if failure == "policy":
+                # The size fitter can act on provider wording. Billing needs independent evidence.
+                raise le.ContentPolicyViolationError("context length exceeded", model=model, llm_provider="test") from http_error
+            raise LiteLLMAPIError(status_code=503, message="unavailable", model=model, llm_provider="test") from http_error
+        return await answer(**kwargs)
+
+    client, engine, sessions = _build_app(tmp_path, monkeypatch, completion)
+    session_id = client.post("/api/sessions", json={"title": "planner retry"}).json()["id"]
+    # A size rejection can only retry after shedding earlier context.
+    with fenced_operation_context(engine, session_id) as context:
+        asyncio.run(
+            sessions.add_message(
+                UUID(session_id), "user", "Use the uploaded file.", writer_principal="route_user_message", session_operation_context=context
+            )
+        )
+    settled = settle_sync(
+        client,
+        client.app,
+        path=f"/api/sessions/{session_id}/messages",
+        body={"content": _EMPTY_INTENT, "operation_id": str(uuid4()), "state_id": None},
+    )
+    assert settled.final.status_code == 200, settled.final.text
+    result = ComposerOperationStatusResponse.model_validate_json(settled.final.content, strict=True).result
+    assert result is not None
+    content = result.message.content
+    assert attempts == 2
+    [failed] = [call for call in _llm_call_records(engine) if call["status"] != "success"]
+    assert failed["prompt_tokens"] is failed["completion_tokens"] is failed["total_tokens"] is None
+    if source == "not_available":
+        assert reviewed == []
+        assert _DECLINE_TEXT not in content
+        assert content == (
+            "[ELSPETH-SYSTEM] The reply was withheld because the completion review could not run: the cost of an earlier model call "
+            "in this request could not be confirmed. Continue in a new message."
+            "\n\n---\n\n[ELSPETH-SYSTEM] The completion review could not finish, so the reply was withheld."
+        )
+        assert failed["provider_cost"] is None
+    else:
+        [review] = reviewed
+        assert _DECLINE_TEXT in review
+        assert content == _DECLINE_TEXT
+        assert failed["provider_cost"] == 0.0
+    assert failed["provider_cost_source"] == source
+
+
+@pytest.mark.parametrize(
+    ("model", "answers", "costs"),
+    [
+        # The answer was generated, and the text in it reads like a size refusal.
+        (
+            "groq/llama-3.3-70b-versatile",
+            [(400, {"code": "tool_use_failed", "message": "Failed.", "failed_generation": "this model's maximum context length is 8192"})],
+            [None],
+        ),
+        # The second call has its own answer and never the first one's.
+        (
+            "openrouter/openai/gpt-4o",
+            [(413, {"message": "Request too large"}), (200, {"code": 400, "message": "This model's maximum context length is 8192"})],
+            [0.0, None],
+        ),
+        ("openrouter/openai/gpt-4o", [(413, {"message": "Request too large"})], [0.0]),
+    ],
+    ids=["generated-text", "second-call", "refused"],
+)
+def test_planner_cost_follows_each_calls_own_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, answers: list[tuple[int, dict[str, object]]], costs: list[float | None]
+) -> None:
+    left = list(answers)
+    reviews = 0
+
+    def serve(request: httpx.Request) -> httpx.Response:
+        status, error = left.pop(0)
+        return httpx.Response(status, json={"error": error})
+
+    # Transports of its own: no request leaves the process.
+    transport = httpx.MockTransport(serve)
+    routed = httpx.AsyncClient._transport_for_url
+    monkeypatch.setattr(
+        httpx.AsyncClient, "_transport_for_url", lambda self, url: transport if url.host == "example.invalid" else routed(self, url)
+    )
+    send = litellm.acompletion
+
+    async def completion(**kwargs: Any) -> Any:
+        nonlocal reviews
+        if "response_format" in kwargs:
+            reviews += 1
+            verdict = {"verdict": "CLEAN", "category": "other", "steps": [], "findings": "", "note": None, "publication_verdict": "ADMIT"}
+            return _Response(
+                choices=[_Choice(message=_Message(content=json.dumps(verdict)))],
+                usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": 0.01},
+                model=kwargs["model"],
+            )
+        if left:
+            message = {"role": "user", "content": "hello"}
+            return await send(
+                model=model, messages=[message], api_key="test-key", api_base="https://example.invalid", num_retries=0, max_retries=0
+            )
+        return await _natural_decline_completion()(**kwargs)
+
+    client, engine, sessions = _build_app(tmp_path, monkeypatch, completion)
+    session_id = client.post("/api/sessions", json={"title": "planner retry"}).json()["id"]
+    with fenced_operation_context(engine, session_id) as context:
+        asyncio.run(
+            sessions.add_message(
+                UUID(session_id), "user", "Use the uploaded file.", writer_principal="route_user_message", session_operation_context=context
+            )
+        )
+    settled = settle_sync(
+        client,
+        client.app,
+        path=f"/api/sessions/{session_id}/messages",
+        body={"content": _EMPTY_INTENT, "operation_id": str(uuid4()), "state_id": None},
+    )
+    failed = [call for call in _llm_call_records(engine) if call["status"] != "success"]
+    assert left == []
+    assert [call["provider_cost"] for call in failed] == costs
+    published = costs == [0.0]
+    assert reviews == int(published)
+    assert (_DECLINE_TEXT in settled.final.text) is published
+
+
+@pytest.mark.parametrize(
+    ("failure", "http_status"),
+    [("timeout", 504), ("lost", 503), ("connect", 503)],
+)
+def test_planner_transport_failure_ends_turn_without_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, http_status: int
+) -> None:
+    from litellm.exceptions import APIConnectionError, Timeout
+
+    async def completion(**kwargs: Any) -> _Response:
+        if failure == "timeout":
+            raise Timeout("timed out", model=kwargs["model"], llm_provider="test") from httpx.ReadTimeout("timeout")
+        cause = httpx.ConnectError("refused") if failure == "connect" else httpx.ReadError("lost")
+        raise APIConnectionError("connection refused", model=kwargs["model"], llm_provider="test") from cause
+
+    client, engine, sessions = _build_app(tmp_path, monkeypatch, completion)
+    _, status, _ = _run_provider_failure_turn(client, sessions, tmp_path, "planner")
+    assert status == http_status
+    [call] = _llm_call_records(engine)
+    assert (call["provider_cost"], call["provider_cost_source"]) == (None, "not_available")
 
 
 def _observe_publication_reviews(monkeypatch: pytest.MonkeyPatch):

@@ -338,9 +338,8 @@ def get_token_children(
         parent_token_id: Token ID to find children for
 
     Returns:
-        List of TokenChildRecord entries. Each record shows a child token
-        that was created from this parent (via coalesce), along with the
-        parent's ordinal position in that child's parent list.
+        Children of a fork or expansion in emission order. For a coalesce
+        the ordinal gives this parent's position among the merged inputs.
     """
     children = factory.query.get_token_children(parent_token_id)
     return [

@@ -74,6 +74,7 @@ from elspeth.managed import (
     admit_pipeline_stores,
     managed_pipeline_launch,
 )
+from elspeth.plugins.infrastructure.runtime_factory import OutputConfigError
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
@@ -1488,7 +1489,7 @@ def run(
     except PayloadLedgerError as e:
         _emit_payload_error(e, output_format)
         raise typer.Exit(1) from None
-    except (ValueError, TemplateFileError, contract_errors.OrchestrationInvariantError) as e:
+    except (ValueError, OutputConfigError, TemplateFileError, contract_errors.OrchestrationInvariantError) as e:
         typer.echo(f"Configuration error: {e}", err=True)
         raise typer.Exit(1) from None
     except SecretLoadError as e:
@@ -2797,7 +2798,7 @@ def validate(
             plugins = instantiate_plugins_from_config(config)
         else:
             plugins = instantiate_plugins_from_config(config, power_automate_nonlive=loaded_settings.power_automate_nonlive)
-    except ValueError as e:
+    except (ValueError, OutputConfigError) as e:
         # Plugin configuration errors (e.g., invalid schema for sink type)
         error_msg = str(e)
         _format_validation_error(
@@ -3941,7 +3942,7 @@ def resume(
     except SinkEffectCapabilityError as e:
         typer.echo(f"Sink effect preflight failed: {e}", err=True)
         raise typer.Exit(1) from None
-    except (ValueError, contract_errors.OrchestrationInvariantError) as e:
+    except (ValueError, OutputConfigError, contract_errors.OrchestrationInvariantError) as e:
         typer.echo(f"Configuration error: {e}", err=True)
         raise typer.Exit(1) from None
     except SecretLoadError as e:
@@ -4959,7 +4960,7 @@ def join(
     except SinkEffectCapabilityError as e:
         typer.echo(f"Sink effect preflight failed: {e}", err=True)
         raise typer.Exit(1) from None
-    except ValueError as e:
+    except (ValueError, OutputConfigError) as e:
         typer.echo(f"Configuration error: {e}", err=True)
         raise typer.Exit(1) from None
     except SecretLoadError as e:

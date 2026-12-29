@@ -32,6 +32,7 @@ from elspeth.contracts.payload_identity import (
 from elspeth.core.payload_ledger.grants import ImportPending, ShareGrants
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.resource_identity import canonical_resource_uuid
+from elspeth.web.sessions.current_state import current_state_id as selected_state_id
 from elspeth.web.sessions.models import (
     blobs_table,
     composition_states_table,
@@ -378,7 +379,7 @@ def _verify_seed_on(conn: Connection, manifest: CopyManifest, *, session_id: str
     seed = conn.execute(
         select(c.composer_meta).where(c.id == seed_id, c.session_id == session_id, c.provenance == "session_seed")
     ).scalar_one()
-    if conn.scalar(select(c.id).where(c.session_id == session_id).order_by(c.version.desc()).limit(1)) != result_id:
+    if conn.scalar(select(selected_state_id(session_id))) != result_id:
         raise AuditIntegrityError("Expected the exact shared import result state")
     copied = conn.execute(
         select(b.content_hash, b.id, b.filename, b.mime_type, b.size_bytes, b.status)

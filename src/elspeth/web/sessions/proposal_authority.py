@@ -5,12 +5,13 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Mapping, Sequence
+from datetime import datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypedDict, cast
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import JsonValue, ValidationError
-from sqlalchemy import Connection, func, select
+from sqlalchemy import Connection, func, insert, select, update
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, PipelineDispatchAuditPayload
 from elspeth.contracts.errors import AuditIntegrityError
@@ -32,7 +33,9 @@ from elspeth.web.sessions._persist_payload import RedactedToolRow
 from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import (
     chat_messages_table,
+    composition_proposals_table,
     composition_states_table,
+    proposal_blob_effect_receipts_table,
     proposal_events_table,
 )
 from elspeth.web.sessions.pipeline_settlement_payloads import PipelineAcceptedEvidence
@@ -85,6 +88,7 @@ from elspeth.web.sessions.protocol import (
     PipelineProposalRejectionReason,
     SessionForkCreationTransaction,
     ToolCallIDMismatchError,
+    ordinary_proposal_rejected_payload,
 )
 
 if TYPE_CHECKING:
@@ -329,6 +333,56 @@ def _pipeline_rejected_payload(
         "draft_hash": authority.proposal.draft_hash,
         "dispatch": dispatch.to_dict() if dispatch is not None else None,
     }
+
+
+def reject_unpublished_proposals(conn: Connection, *, session_id: str, failed_fence: str, now: datetime) -> None:
+    """Close only proposals based on private versions, under the terminal transaction's session lock."""
+    states = composition_states_table.c
+    proposals = composition_proposals_table.c
+    private = select(states.id).where(states.session_id == session_id, states.creator_operation_id == failed_fence)
+    pending = select(composition_proposals_table).where(
+        proposals.session_id == session_id, proposals.status == "pending", proposals.base_state_id.in_(private)
+    )
+    for row in conn.execute(pending).all():
+        events = conn.execute(
+            select(proposal_events_table).where(
+                proposal_events_table.c.session_id == session_id,
+                proposal_events_table.c.proposal_id == row.id,
+            )
+        ).all()
+        if len(events) != 1 or events[0].event_type != "proposal.created" or events[0].id != row.audit_event_id:
+            raise AuditIntegrityError("Unpublished pending proposal lacks its unique creation event")
+        authority = _classify_authoritative_composition_proposal(
+            row=_proposal_record_from_row(row), creation_event=_proposal_event_record_from_row(events[0])
+        )
+        if (
+            conn.scalar(
+                select(proposal_blob_effect_receipts_table.c.proposal_id).where(proposal_blob_effect_receipts_table.c.proposal_id == row.id)
+            )
+            is not None
+        ):
+            raise AuditIntegrityError("Unpublished proposal already has an applied blob effect")
+        event_id = str(uuid4())
+        conn.execute(
+            insert(proposal_events_table).values(
+                id=event_id,
+                session_id=session_id,
+                proposal_id=row.id,
+                actor="composer_turn",
+                event_type="proposal.rejected",
+                created_at=now,
+                payload=ordinary_proposal_rejected_payload()
+                if authority.pipeline is None
+                else _pipeline_rejected_payload(authority=authority.pipeline, reason="superseded", dispatch=None),
+            )
+        )
+        changed = conn.execute(
+            update(composition_proposals_table)
+            .where(proposals.session_id == session_id, proposals.id == row.id, proposals.status == "pending")
+            .values(status="rejected", audit_event_id=event_id, updated_at=now)
+        )
+        if changed.rowcount != 1:
+            raise AuditIntegrityError("Unpublished proposal disposition lost its pending authority")
 
 
 def _load_pipeline_dispatch_envelope_groups(conn: Connection, *, session_id: str) -> Mapping[str, tuple[JsonValue, ...]]:

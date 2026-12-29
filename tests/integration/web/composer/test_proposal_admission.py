@@ -195,6 +195,7 @@ async def _blob_deletions(ws: SimpleNamespace, count: int) -> Sequence[dict[str,
                 f"retained-{index}.txt",
                 b"original",
                 "text/plain",
+                created_by="assistant",
                 session_operation_context=operation,
                 origin=UserRequest(),
             )

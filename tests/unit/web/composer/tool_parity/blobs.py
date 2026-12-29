@@ -56,7 +56,7 @@ def blob_context(request: pytest.FixtureRequest) -> tuple[CompositionState, Tool
                 content_hash=sha256(contents).hexdigest(),
                 storage_path=str(storage),
                 created_at=datetime.now(UTC),
-                created_by="user",
+                created_by="assistant",
                 status="ready",
             )
         )

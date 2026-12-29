@@ -13,8 +13,8 @@ ELSPETH treats its audit trail as a product characteristic
 ([ADR-046](../architecture/adr/046-audit-grade-is-a-product-characteristic.md)),
 which is a strong position for the ISM's event-logging controls.
 
-Facts in this document were checked against the tree at the commit above,
-by reading the code and by introspecting the live schema models. Sections
+The Landscape inventory in § 1.2 was measured again for 0.8.22.
+Other baseline measurements refer to the commit above. Sections
 that depend on a particular deployment are marked **Deployment record**;
 fill those in the controlled copy, not in this public file.
 
@@ -64,9 +64,9 @@ and the audit-write flow in
 
 ### 1.2 Landscape inventory
 
-Measured at `bf594c407f7bdb56cd67239b82f4af16639062e8` from the live SQLAlchemy metadata
-(`elspeth.core.landscape.schema.metadata`): **57 tables**, schema epoch
-**57**, 227 CHECK constraints and 115 foreign keys (66 of them composite,
+For 0.8.22 at `0d23f7819f9e3597a0e8340d8d687b8b79849a6d`, the live SQLAlchemy
+metadata (`elspeth.core.landscape.schema.metadata`) reports **57 tables**,
+schema epoch **58**, 227 CHECK constraints and 115 foreign keys (66 of them composite,
 so a record cannot bind to evidence from another run) [EV-301].
 
 | Purpose | Tables |
@@ -140,10 +140,10 @@ print(
 PY
 ```
 
-Expected output at the baseline commit:
+Measured output for 0.8.22
 
 ```text
-schema_epoch 57
+schema_epoch 58
 tables 57
 check_constraints 227
 foreign_keys 115
@@ -237,7 +237,8 @@ Detail on roles and account lifecycle is in
 
 ### 1.4 Session, composer and workflow audit
 
-The sessions database (57 tables at schema epoch 85)
+In 0.8.22, Sessions epoch 86 records the current pipeline version on the session.
+The 0.8.21 sessions database (57 tables at schema epoch 85)
 holds the authoring record ([guarantees § 13.3](../release/guarantees.md#133-session-mutation-is-audited),
 [§ 14.2](../release/guarantees.md#142-composer-transcript-is-preserved))
 [EV-306].
