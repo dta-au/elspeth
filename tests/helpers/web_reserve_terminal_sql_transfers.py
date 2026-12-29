@@ -33,7 +33,9 @@ GRAMMARS = {
 # list_user_blob_content_hashes: one read on its own connection; it writes nothing.
 # Graph recovery returns the proposal notice with the state ID and passes it to the receipt writer.
 # fork_term_answers reads the owner's fork point and its user resolutions.
-NAMESPACE_GRAMMAR = "ed518b9bbbf87d2b217bff02e2c853e3a7075f70ed4fc8f1356bcd462f13f3d0"
+# _prepare_inline_blob_snapshot takes a flag for a pending review of a stored draft; it reads files and writes nothing.
+# Stored drafts are read as typed records; no statement, lease or lock changed.
+NAMESPACE_GRAMMAR = "2105fb658dd2c5619f181722d2a245a6bfae7a09743c204b0a9356b1db40a0c8"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

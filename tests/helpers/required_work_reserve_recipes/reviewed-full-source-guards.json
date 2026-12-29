@@ -45,7 +45,7 @@
   },
   "src/elspeth/web/sessions/proposal_authority.py": {
     "protected_exports": [],
-    "sha256": "bc5fbfd51a6badde7a865777c66850b06fc79ba429360bb08989b4dc7f6ee2b1"
+    "sha256": "0eaa21a17a6a23c555da30157c4ae589f748b17b0410193ec9c5a44853274259"
   },
   "src/elspeth/web/sessions/proposal_decoder.py": {
     "protected_exports": [
@@ -58,10 +58,10 @@
   },
   "src/elspeth/web/sessions/protocol.py": {
     "protected_exports": [],
-    "sha256": "2ec4fb9c56bb697a7e336c0566af9d6f214fa72ee6aa61209c276984bf5cf6b4"
+    "sha256": "38c9cd8aa61d5a2c57685b866c2bec8026069e9ad56c5fe9b208ee8173df3e7f"
   },
   "src/elspeth/web/sessions/service.py": {
     "protected_exports": [],
-    "sha256": "4825511bd20d8222ab18542f81af4ba1a0d1c1c9c9ae3acce86589e8bfd0ef4b"
+    "sha256": "1c9d802d4ab0f790ff7b64a851c91de1d789a2ef4075efe2bdebc654d10dcb71"
   }
 }

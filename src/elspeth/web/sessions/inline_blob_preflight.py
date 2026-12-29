@@ -94,7 +94,7 @@ def _inline_discovery_config(state: InlinePreflightState) -> _DiscoveryConfig:
 def malformed_inline_blob_marker_paths(config: InlinePreflightState) -> tuple[str, ...]:
     """Field paths of ``blob_ref`` mappings in ``config`` that are not well-formed markers.
 
-    :func:`prepare_session_inline_blob_snapshot` answers ``None`` both for a
+    For an atomic import, :func:`prepare_session_inline_blob_snapshot` answers ``None`` both for a
     state with no inline files and for one whose markers cannot be read at
     all. A caller that was then refused for lack of a snapshot uses this to
     tell the two apart and to name the fields. Paths only: a reason can quote
@@ -202,11 +202,14 @@ def prepare_session_inline_blob_snapshot(
     session_id: UUID,
     read_blob: Callable[[UUID], tuple[BlobRecord, bytes]],
     metadata_hint: Callable[[UUID], tuple[str, str | None, int] | None] | None = None,
+    pending_prompt_review: bool = False,
 ) -> SessionInlineBlobSnapshot | None:
+    # A card on an existing draft needs its own verified files even when
+    # another step has a malformed marker. Count all readable bindings
+    # against the same caps. Atomic writes still require the entire walk.
     try:
-        refs = _discover_blob_content_refs(_inline_discovery_config(config))
+        refs = _discover_blob_content_refs(_inline_discovery_config(config), pending_prompt_review=pending_prompt_review)
     except BlobContentResolutionError:
-        # Runtime validation reports the malformed field in blob_inline_refs.
         return None
     if not refs:
         return None

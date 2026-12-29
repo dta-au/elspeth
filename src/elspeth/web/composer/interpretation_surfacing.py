@@ -42,6 +42,7 @@ from elspeth.web.interpretation_state import (
     validate_pipeline_decision_node_semantics,
     with_unfit_reviews_open,
 )
+from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale, malformed_prompt_file_binding
 
 if TYPE_CHECKING:
     from elspeth.web.sessions.protocol import InterpretationResolveError, PreparedInterpretationEventDraft, SessionServiceProtocol
@@ -133,7 +134,7 @@ def _log_surface_skipped(
     affected_node_id: str,
     kind: InterpretationKind,
     repair_mode: bool,
-    exc: InterpretationResolveError,
+    exc: InterpretationResolveError | PromptFileReviewStale,
 ) -> None:
     """One warning line for a review card the writer refused and the surfacer skipped.
 
@@ -221,20 +222,27 @@ async def _auto_surface_prompt_template_reviews_for_state(
     from elspeth.web.sessions.protocol import InterpretationResolveError, PromptFileTooLargeError
 
     held = HeldDraft(state, current_state_id)
+    nodes = {node.id: node for node in state.nodes}
     for site in interpretation_sites(state):
         if site.kind is not InterpretationKind.LLM_PROMPT_TEMPLATE:
             continue
-        surfaced = _backend_surface_args_for_site(held.state, site)
-        if surfaced is None:
-            continue
-        affected_node_id, user_term, review_draft = surfaced
-        if (affected_node_id, user_term, InterpretationKind.LLM_PROMPT_TEMPLATE) in already_surfaced:
+        affected_node_id = site.component_id
+        if (affected_node_id, site.user_term, site.kind) in already_surfaced:
             continue
         # The transactional writer owns kind-specific reviewed-content
         # identity. Calling it for every candidate preserves idempotence across
         # unrelated state versions while allowing same-text skeleton changes to
         # supersede stale cards.
         try:
+            # An incomplete file marker cannot supply even the card draft.
+            # Keep the field-specific validation finding and skip this site.
+            node = nodes.get(affected_node_id)
+            if node is not None and malformed_prompt_file_binding(node):
+                raise PromptFileReviewStale(node_id=affected_node_id)
+            surfaced = _backend_surface_args_for_site(held.state, site)
+            if surfaced is None:
+                continue
+            affected_node_id, user_term, review_draft = surfaced
             written = await sessions_service.create_pending_interpretation_event(
                 session_id=UUID(session_id),
                 composition_state_id=UUID(held.state_id),
@@ -250,14 +258,10 @@ async def _auto_surface_prompt_template_reviews_for_state(
                 provider=provider,  # (D2)
                 composer_skill_hash=composer_skill_hash,  # (D2)
             )
-        except InterpretationResolveError as exc:
-            # Settlement keeps the unguarded raise: a fresh state that cannot
-            # accept its own surfacing IS a Tier-1 anomaly. A prompt file over
-            # an inline cap is not one: it can never run, so no card is owed
-            # for it in settlement or repair. That site stays fail-closed, and
-            # runtime validation reports the file as blob_inline_refs
-            # "oversized" with the cap, the refusal the planner and user see.
-            if not repair_mode and type(exc) is not PromptFileTooLargeError:
+        except (InterpretationResolveError, PromptFileReviewStale) as exc:
+            # A file that cannot supply a review snapshot stays blocked by
+            # runtime validation. Other steps still need their own cards.
+            if not repair_mode and type(exc) not in (PromptFileTooLargeError, PromptFileReviewStale):
                 raise
             # Repair cannot: the evidence read above is NOT atomic with this
             # write, and the site can be superseded in between — the node

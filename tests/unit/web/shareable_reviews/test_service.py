@@ -65,6 +65,7 @@ from elspeth.web.execution.schemas import (
     ValidationResult,
 )
 from elspeth.web.interpretation_state import SOURCE_AUTHORING_KEY
+from elspeth.web.sessions.current_state import publish_state
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     composer_completion_events_table,
@@ -372,9 +373,7 @@ def session_engine_with_row(
     state_record: CompositionStateRecord,
     monkeypatch: pytest.MonkeyPatch,
 ):
-    """Insert parent sessions + composition_states rows so FK constraints on
-    composer_completion_events resolve.
-    """
+    """Publish the state the review service will read and the grant writer will verify."""
     with engine.begin() as conn:
         ensure_test_identity(conn, identity_id=session_record.user_id)
     authority = SQLiteLocalSessionOperationAuthority(engine)
@@ -408,6 +407,7 @@ def session_engine_with_row(
                 provenance="tool_call",
             )
         )
+        publish_state(conn, str(session_record.id), str(state_record.id))
     return engine
 
 
@@ -1629,9 +1629,10 @@ async def test_mark_ready_for_review_rejects_state_superseded_after_readiness_wi
 
     async def supersede_after_readiness(self, **_kwargs):  # type: ignore[no-untyped-def]
         with session_engine_with_row.begin() as conn:
+            superseding_id = str(uuid4())
             conn.execute(
                 composition_states_table.insert().values(
-                    id=str(uuid4()),
+                    id=superseding_id,
                     session_id=str(session_record.id),
                     version=state_record.version + 1,
                     source=None,
@@ -1648,6 +1649,7 @@ async def test_mark_ready_for_review_rejects_state_superseded_after_readiness_wi
                     provenance="tool_call",
                 )
             )
+            publish_state(conn, str(session_record.id), superseding_id)
         return self.snapshot
 
     monkeypatch.setattr(_FakeReadinessService, "compute_snapshot", supersede_after_readiness)

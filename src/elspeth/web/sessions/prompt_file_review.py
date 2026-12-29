@@ -36,6 +36,8 @@ from elspeth.web.interpretation_state import (
 )
 
 if TYPE_CHECKING:
+    from elspeth.web.composer.state import NodeSpec
+
     # protocol imports this module at runtime; the annotation alone needs it.
     from elspeth.web.sessions.protocol import CompositionStateRecord
 
@@ -400,6 +402,16 @@ def _replace_surface_slot(options: MutableMapping[str, Any], path: str, text: st
     queries[int(selector) if isinstance(queries, list) else selector]["template"] = text
 
 
+def malformed_prompt_file_binding(node: NodeSpec) -> bool:
+    """A mapping in a prompt text slot must identify an inline file."""
+    for _, value in _surface_slots(node.options):
+        if isinstance(value, Mapping):
+            marker = is_widened_blob_ref(deep_thaw(value))
+            if marker is None or marker.mode != "inline_content":
+                return True
+    return False
+
+
 def prompt_file_binding_paths(options: Mapping[str, Any]) -> tuple[str, ...]:
     """Canonical scalar paths whose values are valid inline-content markers."""
     paths: list[str] = []
@@ -418,7 +430,9 @@ def node_binds_prompt_file(state: CompositionStateRecord, node_id: str) -> bool:
     showed, but no one has read the file's bytes until a card is approved.
     """
     node = next((item for item in state.nodes or () if item["id"] == node_id), None)
-    return node is not None and bool(prompt_file_binding_paths(node["options"]))
+    # Only literal text may follow opt-out. A damaged file marker must
+    # still require a person and a verified snapshot.
+    return node is not None and any(isinstance(value, Mapping) for _, value in _surface_slots(node["options"]))
 
 
 def review_follows_opt_out(state: CompositionStateRecord, *, node_id: str, kind: InterpretationKind, user_term: str) -> bool:
@@ -466,6 +480,8 @@ def resolve_prompt_review_snapshot(
     for path, value in _surface_slots(options):
         marker = is_widened_blob_ref(deep_thaw(value))
         if marker is None or marker.mode != "inline_content":
+            if isinstance(value, Mapping):
+                raise PromptFileReviewStale(node_id=node_id)
             continue
         if marker.encoding != "utf-8":
             raise PromptFileReviewStale()

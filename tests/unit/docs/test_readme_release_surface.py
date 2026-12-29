@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from elspeth.contracts.credential_material import CREDENTIAL_DETECTOR_VERSION
 from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH
 from elspeth.web.sessions.models import SESSION_SCHEMA_EPOCH
 
@@ -54,9 +55,20 @@ def test_readme_upgrading_section_states_the_standing_policy() -> None:
 
 def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     text = _upgrade_notes(_readme_text(), "0.8.22")
-    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} records which pipeline version is current" in text
     assert (
-        f"Provision a fresh Sessions store (epoch {SESSION_SCHEMA_EPOCH}), a fresh Landscape database (epoch {SQLITE_SCHEMA_EPOCH})" in text
+        f"Sessions epoch {SESSION_SCHEMA_EPOCH} records the published pipeline version separately from turn checkpoints "
+        f"and uses credential detector version {CREDENTIAL_DETECTOR_VERSION}." in text
+    )
+    assert (
+        "It preserves declaration order in Composer results and prompt inputs and distinguishes automatic source decisions from user answers."
+        in text
+    )
+    assert f"Landscape epoch {SQLITE_SCHEMA_EPOCH} records the order in which a step emits siblings." in text
+    assert "Finish interrupted runs and export pipelines with the old application before upgrading." in text
+    assert "Preserve that installation with its databases and files." in text
+    assert (
+        f"Provision a fresh Sessions store (epoch {SESSION_SCHEMA_EPOCH}), a fresh Landscape database (epoch {SQLITE_SCHEMA_EPOCH}) "
+        "and an empty payload folder together." in text
     )
     assert "The new application refuses earlier Sessions stores. There is no migration." in text
 

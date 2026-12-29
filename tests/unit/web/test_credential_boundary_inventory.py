@@ -685,6 +685,10 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/sessions/service.py:SessionServiceImpl._read_pipeline_settlement_replay.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/mutation_capabilities.py:_SessionComposerMutations.create_pipeline_composition_proposal.state_from_committed_record": "proposal_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationPlanner.plan.state_from_committed_record": "interpretation_internal",
+    # Automatic source settlement rebuilds this session's decision metadata. The repository
+    # independently checks that projection. Neither resolves secret references or sends the draft.
+    "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationPlanner.plan.state_from_record": "interpretation_internal",
+    "src/elspeth/web/coordination/repository.py:_RepositoryInterpretationMutations._create_pending.state_from_record": "interpretation_internal",
     "src/elspeth/web/sessions/pending_interpretation.py:_SessionPendingInterpretationValidator.__call__.state_from_record": "interpretation_internal",
     # The draft a review is judged against; it is compared and dropped, never returned, sent or written.
     "src/elspeth/web/sessions/pending_interpretation.py:StoredDraft.restored_draft.state_from_committed_record": "interpretation_internal",
