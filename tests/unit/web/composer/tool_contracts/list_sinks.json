@@ -129,7 +129,7 @@
               "affected_nodes": [],
               "version": 1,
               "data": {
-                "$block": "5e52ae2547313555"
+                "$block": "b7e965b66891ddec"
               }
             }
           }
@@ -176,7 +176,7 @@
               "affected_nodes": [],
               "version": 1,
               "data": {
-                "$block": "5e52ae2547313555"
+                "$block": "b7e965b66891ddec"
               }
             }
           }
@@ -210,7 +210,7 @@
               "affected_nodes": [],
               "version": 1,
               "data": {
-                "$block": "5e52ae2547313555"
+                "$block": "b7e965b66891ddec"
               }
             }
           }
@@ -245,7 +245,7 @@
         "description": "Required when mode='write': 'fail_if_exists' refuses an existing write target; 'auto_increment' picks a free sibling path; 'append_or_create' only with mode='append'.",
         "default": null
       },
-      "5e52ae2547313555": {
+      "b7e965b66891ddec": {
         "available": [
           {
             "name": "csv",
@@ -290,7 +290,7 @@
                 "name": "mode",
                 "type": "string",
                 "required": false,
-                "description": "Whether to create/replace the CSV file or append rows. When appending to a file already present, direct rows may use existing fallback columns if the schema permits.",
+                "description": "Whether to create/replace the CSV file or append rows. When appending to an existing file, direct rows may use its fallback columns if the schema permits.",
                 "default": "write"
               },
               {
