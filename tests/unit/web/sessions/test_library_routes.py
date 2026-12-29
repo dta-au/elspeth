@@ -50,7 +50,7 @@ from elspeth.web.sessions.models import (
     sessions_table,
 )
 from elspeth.web.sessions.protocol import CompositionStateData, SessionNotFoundError, SessionRecord
-from elspeth.web.sessions.routes.composer.state import seed_state_from_runtime_yaml
+from elspeth.web.sessions.routes.composer.state import ImportStateYamlRequest, seed_state_from_runtime_yaml
 from elspeth.web.sessions.routes.workflow import library as library_routes
 from elspeth.web.sessions.routes.workflow.library import create_library_router
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
@@ -627,7 +627,7 @@ def test_credential_title_refuses_before_library_persistence_or_audit(
 ) -> None:
     client, _actor, events = library_client
     session_id = _seed_session_with_state(client, user_id="alice")
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
 
     response = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": candidate})
 
@@ -939,7 +939,7 @@ def test_a_fork_with_a_credential_in_an_option_is_refused_and_creates_no_session
     actor.identity_id = "carol"
     assert client.post(f"/api/library/{published['entry_id']}/accept", json={}).status_code == 200
     actor.identity_id = "bob"
-    credential = "sk-" + "a" * 24
+    credential = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     document = _ordinary_failure_yaml("sinks", "discard").replace("outputs/out.json", f"outputs/{credential}.json")
     assert credential in document
     authorize = client.app.state.library_authority.authorize_fork_source
@@ -998,8 +998,9 @@ def test_fork_keeps_one_character_written_as_two_escapes(
     assert opened.json()["outputs"][0]["options"]["note"] == "😀"
 
 
+@pytest.mark.parametrize("bad_header", [False, True])
 def test_a_fork_that_could_not_be_opened_is_refused_and_creates_no_session(
-    library_client: tuple[SyncASGITestClient, _Actor, list[str]], monkeypatch: pytest.MonkeyPatch
+    library_client: tuple[SyncASGITestClient, _Actor, list[str]], monkeypatch: pytest.MonkeyPatch, bad_header: bool
 ) -> None:
     client, actor, _events = library_client
     _session_id, published = _publish(client)
@@ -1007,18 +1008,31 @@ def test_a_fork_that_could_not_be_opened_is_refused_and_creates_no_session(
     assert client.post(f"/api/library/{published['entry_id']}/accept", json={}).status_code == 200
     actor.identity_id = "bob"
     authorize = client.app.state.library_authority.authorize_fork_source
+    reason = "Check — pages"
 
     def stored_source(self: RepositoryLibraryAuthority, **kwargs: Any) -> Any:
         source = authorize(**kwargs)
         document = yaml.safe_load(source.payload_yaml)
-        document["sources"] = {name.upper(): written for name, written in document["sources"].items()}
+        if bad_header:
+            step = document["transforms"][0]
+            step["name"] = "fetch"
+            step["plugin"] = "web_scrape"
+            step["options"] = {
+                "schema": {"mode": "observed"},
+                "url_field": "url",
+                "content_field": "page_content",
+                "fingerprint_field": "page_fingerprint",
+                "http": {"scraping_reason": reason, "abuse_contact": "ops@dta.gov.au"},
+            }
+        else:
+            document["sources"] = {name.upper(): written for name, written in document["sources"].items()}
         return replace(source, payload_yaml=yaml.safe_dump(document, sort_keys=False))
 
     monkeypatch.setattr(RepositoryLibraryAuthority, "authorize_fork_source", stored_source)
-    seeded: list[object] = []
+    seeded: list[str] = []
 
-    async def seed(**kwargs: object) -> SimpleNamespace:
-        seeded.append(kwargs)
+    async def seed(*, body: ImportStateYamlRequest, **kwargs: object) -> SimpleNamespace:
+        seeded.append(body.yaml)
         return SimpleNamespace(id="seeded-state-id")
 
     client.app.state.library_state_seeder = seed
@@ -1029,11 +1043,21 @@ def test_a_fork_that_could_not_be_opened_is_refused_and_creates_no_session(
     refused = client.post(f"/api/library/{published['entry_id']}/fork")
 
     assert refused.status_code == 400, refused.text
-    assert "must be lowercase" in refused.json()["detail"]
+    if bad_header:
+        assert "Step fetch" in refused.json()["detail"]
+        assert "http.scraping_reason: replace U+2014 with '-'" in refused.json()["detail"]
+    else:
+        assert "must be lowercase" in refused.json()["detail"]
     assert refused.json()["detail"].endswith("Ask its publisher to correct the pipeline and publish it again.")
     assert seeded == []
     with engine.connect() as conn:
         assert conn.execute(select(func.count()).select_from(sessions_table)).scalar_one() == before
+    if bad_header:
+        reason = reason.replace("—", "-")
+        retried = client.post(f"/api/library/{published['entry_id']}/fork")
+        assert retried.status_code == 201, retried.text
+        (written,) = seeded
+        assert yaml.safe_load(written)["transforms"][0]["options"]["http"]["scraping_reason"] == "Check - pages"
 
 
 def test_fork_archives_new_session_if_seed_raises_internal_error(

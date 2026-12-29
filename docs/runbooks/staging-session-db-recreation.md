@@ -11,7 +11,9 @@ apply to the current candidate. They do not authorize a deployment or a reset.
 
 ## Current Cutover: 0.8.22 candidate (session epoch 87, Landscape epoch 58)
 
-Sessions epoch 87 records the current pipeline version in the session.
+Sessions epoch 87 preserves declaration order in Composer results and prompt
+inputs and distinguishes automatic source decisions from user answers.
+It retains the published pipeline version and uses credential detector version 4.
 Earlier Sessions stores are refused at startup.
 
 Sessions epoch 85 records the version of the credential check as 3 and stores

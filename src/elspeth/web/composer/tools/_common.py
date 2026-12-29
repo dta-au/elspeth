@@ -53,6 +53,8 @@ from elspeth.contracts.emitted_option import emitted_option_values, env_placehol
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.http_header_values import is_admissible_http_header_value
+from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire
 from elspeth.contracts.plugin_protocols import PluginConfigProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
@@ -538,13 +540,8 @@ def _options_with_default_model_choice_review(
 
 
 # Typographic punctuation an LLM routinely emits, mapped to its ASCII equivalent.
-# web_scrape's ``http.scraping_reason`` / ``http.abuse_contact`` are sent verbatim
-# as the X-Scraping-Reason / X-Abuse-Contact request headers, which must be
-# ASCII-encodable (WebScrapeHTTPConfig). Folding the common typographic cases here
-# lets composer-built pipelines (the first-run tutorial) round-trip; characters
-# with no ASCII mapping are left untouched so the WebScrapeHTTPConfig validator
-# still rejects them as a configuration error on hand-authored / YAML configs.
-_TYPOGRAPHIC_TO_ASCII = {
+# Suggestions for the author. Only an explicit retry supplies new values.
+_PLAIN_HEADER_SUGGESTIONS = {
     "\u2010": "-",  # hyphen
     "\u2011": "-",  # non-breaking hyphen
     "\u2012": "-",  # figure dash
@@ -566,54 +563,38 @@ _TYPOGRAPHIC_TO_ASCII = {
     "\u2009": " ",  # thin space
     "\u202f": " ",  # narrow no-break space
 }
-_TYPOGRAPHIC_TRANSLATION = str.maketrans(_TYPOGRAPHIC_TO_ASCII)
-
-_WIRE_VISIBLE_SCRAPE_HEADER_FIELDS = ("scraping_reason", "abuse_contact")
 
 
-@observation_boundary(
-    tier=3,
-    source="composer/LLM-authored node options mapping (Tier-3) whose nested http block and header "
-    "field values are untyped: an untrusted upsert_node / patch_node_options payload, a YAML import, "
-    "or a sessions.db round-trip",
-    source_param="options",
-    suppresses=("R1", "R5"),
-    invariant="returns the input mapping unchanged or a shallow copy with folded header strings; every "
-    "malformed-shape branch abstains and returns the input, never raises",
-)
-def _options_with_ascii_safe_scrape_headers(
-    *,
-    plugin: str | None,
-    options: Mapping[str, Any],
-) -> Mapping[str, Any]:
-    """Fold common typographic punctuation to ASCII in web_scrape header fields.
-
-    No-op unless ``plugin == "web_scrape"`` and a header value actually changes,
-    so it is safe to compose for every node. Only the wire-visible header fields
-    are touched (a scrape node's prompt-like fields, and every other plugin's
-    body text, are left alone). Characters with no ASCII mapping are preserved —
-    the ``WebScrapeHTTPConfig`` validator rejects those as a configuration error.
-    """
-    if plugin != "web_scrape":
-        return options
-    http = options.get("http")
+def scrape_header_refusal(node_id: str, plugin: str | None, options: PluginOptions) -> str | None:
+    """Explain invalid header text without quoting the submitted value."""
+    if plugin != "web_scrape" or "http" not in options:
+        return None
+    http = options["http"]
     if not isinstance(http, Mapping):
-        return options
-    folded_http: dict[str, Any] | None = None
-    for header_field in _WIRE_VISIBLE_SCRAPE_HEADER_FIELDS:
-        value = http.get(header_field)
-        if not isinstance(value, str):
+        return None
+    problems: list[str] = []
+    for header in ("scraping_reason", "abuse_contact"):
+        if header not in http:
             continue
-        folded = value.translate(_TYPOGRAPHIC_TRANSLATION)
-        if folded != value:
-            if folded_http is None:
-                folded_http = dict(http)
-            folded_http[header_field] = folded
-    if folded_http is None:
-        return options
-    new_options = dict(options)
-    new_options["http"] = folded_http
-    return new_options
+        value = http[header]
+        if type(value) is not str or is_admissible_http_header_value(value):
+            continue
+        changes: dict[str, str] = {}
+        for char in value:
+            if " " <= char <= "~" or char in changes:
+                continue
+            if len(changes) == 12:
+                break
+            changes[char] = _PLAIN_HEADER_SUGGESTIONS[char] if char in _PLAIN_HEADER_SUGGESTIONS else "-"
+        advice = ", ".join(f"U+{ord(char):04X} with {plain!r}" for char, plain in changes.items())
+        problems.append(f"http.{header}: replace {advice}." if advice else f"http.{header}: remove surrounding spaces.")
+    if not problems:
+        return None
+    return (
+        f"Step {node_id} (web_scrape) needs visible ASCII in HTTP headers. "
+        + " ".join(problems)
+        + " Use '-' for any other non-ASCII or control character. Remove leading and trailing spaces and retry."
+    )
 
 
 def _options_with_default_llm_reviews(
@@ -625,11 +606,7 @@ def _options_with_default_llm_reviews(
 ) -> Mapping[str, Any]:
     """Apply every default review auto-stager for an LLM node, in order.
 
-    Composes the per-field auto-stagers (prompt template, model choice) plus the
-    web_scrape wire-visible-header ASCII fold, so call sites do not have to
-    remember the full set. Each individual helper is a no-op when its trigger
-    condition doesn't hold (non-llm plugin, missing field, non-scrape plugin), so
-    the composition is safe for non-llm nodes and for partial node options.
+    Prompt and model review staging leave other plugins' options unchanged.
 
     Adding a new default auto-stager here is the canonical extension point —
     callers stay on the composite and acquire the new gate automatically.
@@ -646,7 +623,6 @@ def _options_with_default_llm_reviews(
         options=staged,
         existing_options=existing_options,
     )
-    staged = _options_with_ascii_safe_scrape_headers(plugin=plugin, options=staged)
     return staged
 
 

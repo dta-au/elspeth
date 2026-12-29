@@ -429,7 +429,7 @@ async def test_accepted_baseline_is_not_rescanned_for_the_diff(
     sid = (await sessions.create_session("test-user", "Refused baseline", "local")).id
     session_id = str(sid)
     clean = _stage1_valid_preview_state() if valid else _empty_state()
-    marker = "sk-" + "a" * 24
+    marker = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     poisoned = replace(
         _stage1_valid_preview_state(),
         outputs=(replace(_stage1_valid_preview_state().outputs[0], name=marker),),
@@ -606,7 +606,13 @@ async def test_baseline_lookup_follows_response_scan_and_audit(
     )
     if credential_in_response:
         # Exercise the batch guard for an internal already-admitted completion.
-        completion = replace(completion, message=replace(completion.message, content="sk-" + "a" * 24))
+        completion = replace(
+            completion,
+            message=replace(
+                completion.message,
+                content="sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20,
+            ),
+        )
     with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as provider:
         provider.return_value = completion
         if credential_in_response:

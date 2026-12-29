@@ -61,7 +61,7 @@ SENSITIVE_QUERY_PARAM_WORDS = SENSITIVE_HEADER_WORDS | frozenset({"sig", "signat
 
 # The public cloud, Azure Government and Azure operated by 21Vianet.
 _AZURE_FUNCTIONS_HOSTS = frozenset({"azurewebsites.net", "azurewebsites.us", "chinacloudsites.cn"})
-_FUNCTION_KEY_VALUE = re.compile(r"[A-Za-z0-9+/_-]{54}==")
+_FUNCTION_KEY_VALUE = re.compile(r"[A-Za-z0-9_-]{44}AzFu[A-Za-z0-9_-]{5}[AQgw]==")
 
 # Query redaction is an audit-safety boundary, not an unbounded parser. These
 # budgets prevent attacker-controlled URLs and redirect Location values from

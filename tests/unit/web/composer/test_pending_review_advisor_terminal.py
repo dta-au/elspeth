@@ -193,7 +193,7 @@ async def _advisor_terminal_with_findings(findings: ValidationResult | None):
 @pytest.mark.asyncio
 async def test_advisor_terminal_keeps_findings_and_surfaces_cards() -> None:
     """The advisor sees the same state and graph problems remain visible."""
-    credential = "sk-" + "a" * 24  # built at run time; no literal for the secret scanner
+    credential = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     structural_message = f"tidy_columns requires str while attach_sla emits Any ({credential})"
     findings = ValidationResult(
         is_valid=False,

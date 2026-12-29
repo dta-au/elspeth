@@ -144,7 +144,7 @@ class TestPhaseErrorPublicPayload:
     def test_phase_error_redacts_secret_exception_text_before_event_and_json_output(self, capsys: pytest.CaptureFixture[str]) -> None:
         event_bus = CapturingEventBus()
         ceremony = RunCeremony(events=event_bus, telemetry=None)
-        api_key = "sk-" + ("a" * 24)
+        api_key = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
         secret_url = "https://user:" + "passw0rd" + "@example.test/resource"
         sql_fragment = "password=" + "hunter2"
         error = RuntimeError(f"provider failed for {secret_url}; SQL {sql_fragment}; tool output {api_key}")

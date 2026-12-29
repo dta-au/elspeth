@@ -20,7 +20,8 @@ requires Landscape epoch 58 and Sessions epoch 87. Startup accepts an empty
 unstamped target or the exact current schema. Epoch 57 records each run's
 payload mode. Runs with a payload store also record the namespace and
 input roles. Provision both databases and the payload folder together.
-Sessions records the current version separately from unfinished Composer edits.
+Sessions records the current version separately from unfinished Composer edits
+and records credential findings with detector version 4.
 
 Epoch 56 added `cut_short` to `run_sources.lifecycle_state` for a source
 that stopped before the end of its input. `cut_short_error_id` names the

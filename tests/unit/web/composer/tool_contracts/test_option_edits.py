@@ -329,6 +329,8 @@ async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id:
     assert reply.status_code == 200, reply.text
     after = await edit.picture(s)
     writes = {"session_operation_fences": 0, "composition_states": 1, "composition_proposals": 0, "proposal_events": 1, "approvals": 0}
+    writes["sessions.current_state_id"] = 0
+    edit.assert_published_edit(s, before, after)
     if start in REVIEWS:
         writes.update(interpretation_events=1, prompt_review_snapshots=1)
     assert edit.changes(before, after) == writes and before[2] == after[2]
@@ -336,6 +338,7 @@ async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id:
         final = c.execute(select(models.composition_proposals_table)).one()
         event = c.execute(select(events).where(events.c.event_type == "proposal.accepted")).one()
     assert reply.json()["committed_state_id"] == str((await s.sessions.get_current_state(s.sid)).id) == final.committed_state_id
+    assert after[1].sessions[str(s.sid)]["current_state_id"] == final.committed_state_id
     assert (event.proposal_id, event.id, event.actor) == (row.id, reply.json()["audit_event_id"], "user:alice")
     assert json.loads(event.payload["admission"]["canonical"])["arguments_hash"] == bound
     changes = {
@@ -472,7 +475,9 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
         if waiting:
             writes.update(composition_proposals=1, proposal_events=1)
         elif key == "edit":
+            edit.assert_published_edit(s, before, after)
             writes["composition_states"] = 1
+            writes["sessions.current_state_id"] = 0
             if start != "incomplete":
                 writes["approvals"] = 0
         assert edit.changes(before, after) == writes
@@ -857,6 +862,7 @@ async def test_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request:
             audit = c.execute(select(table).where(table.c.id == str(uuid5(UUID(notice["id"]), "audit")))).one()
             assert audit.role == "audit" and audit.composition_state_id == str(head.id)
             assert c.execute(select(models.composition_graph_parks_table.c.id)).scalar_one() == args["park_id"]
+        await session_store.assert_published(h.service, h.session_id, saved[-1].id if applied else str(current.id))
         receipt = {
             "event": "graph_recovery",
             "action": RESTORE,

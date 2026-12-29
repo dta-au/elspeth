@@ -6,6 +6,7 @@ personal data are no part of it, and must not become part of it again.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import secrets
 import string
@@ -15,6 +16,7 @@ import pytest
 from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT, find_credential_material, scrub_credential_material
 from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
 from elspeth.contracts.sink_effects import _freeze_bounded_evidence
+from elspeth.core.landscape.execution.sink_effect_identity import compute_sink_effect_target_hash
 from elspeth.web.composer.private_diagnostic_facts import safe_failure_text
 from elspeth.web.validation import _redact_sensitive_content, reject_credential_material
 
@@ -92,8 +94,23 @@ def test_ordinary_text_passes_unchanged(text: str) -> None:
     reject_credential_material(text)
 
 
+def test_base64_sha512_and_npm_integrity_pass_every_consumer_unchanged() -> None:
+    checksum = base64.b64encode(hashlib.sha512(b"ordinary row value").digest()).decode()
+    values = (checksum, f"sha512-{checksum}")
+
+    for value in values:
+        assert find_credential_material(value) is None
+        assert scrub_credential_material(value) == value
+        assert scrub_text_for_audit(value) == value
+        assert scrub_payload_for_audit({"note": value}) == {"note": value}
+        assert _redact_sensitive_content(value) == value
+        assert _freeze_bounded_evidence({"target": value}, "evidence")["target"] == value
+        assert len(compute_sink_effect_target_hash({"target": value})) == 64
+        reject_credential_material(value)
+
+
 def test_a_known_key_format_is_still_found_beside_the_same_words() -> None:
-    key = "AKIA" + "".join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(16))
+    key = "AK" + "IA" + "".join(secrets.choice(string.ascii_uppercase + "234567") for _ in range(16))
     text = f"The password: {key} is what the field held"
 
     finding = find_credential_material(text)
@@ -101,7 +118,7 @@ def test_a_known_key_format_is_still_found_beside_the_same_words() -> None:
     assert finding is not None and finding.category == "token_shape"
     assert key not in str(scrub_credential_material(text))
     assert key not in scrub_text_for_audit(text)
-    assert _redact_sensitive_content(text) == "The password: <redacted-sensitive:aws_access_key> is what the field held"
+    assert _redact_sensitive_content(text) == "The password: <redacted-sensitive:aws_akia_access_key> is what the field held"
     with pytest.raises(ValueError, match="credential-free"):
         _freeze_bounded_evidence({"target": text}, "evidence")
 

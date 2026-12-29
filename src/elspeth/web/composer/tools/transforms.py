@@ -95,6 +95,7 @@ from elspeth.web.composer.tools._common import (
     _validate_transform_provider_config_path,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
+    scrape_header_refusal,
     supplied_failure_route,
 )
 from elspeth.web.composer.tools._naming_disclosure import _disclose_node_name_constraints
@@ -918,6 +919,9 @@ def _execute_upsert_node(
             return _saved_graph_rejection_result(
                 state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref
             )
+    header_error = scrape_header_refusal(node_id, plugin, node_options)
+    if header_error is not None:
+        return _saved_graph_rejection_result(state, header_error, error_code="plugin_options_invalid", rejected_component=node_ref)
     review_options = _options_with_default_llm_reviews(
         node_id=node_id,
         plugin=plugin,
@@ -2425,6 +2429,9 @@ def _apply_guarded_node_option_patch(
                 state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref
             )
     new_options: Mapping[str, Any] = _apply_merge_patch(base_options, dict(patch))
+    header_error = scrape_header_refusal(node_id, current.plugin, new_options)
+    if header_error is not None:
+        return _saved_graph_rejection_result(state, header_error, error_code="plugin_options_invalid", rejected_component=node_ref)
     new_options = _options_with_default_llm_reviews(
         node_id=node_id,
         plugin=current.plugin,
@@ -2693,8 +2700,8 @@ def _execute_change_substring(validated: ChangeSubstringArgumentsModel, state: C
             surface="composer_tool_arguments",
             credential_state=state,
         )
-    except CredentialMaterialRefused:
-        return _substring_refusal(state, "Edited prompt contains disallowed credential material.", "credential_material_rejected")
+    except CredentialMaterialRefused as exc:
+        return _substring_refusal(state, exc.detail, "credential_material_rejected")
     result = _apply_guarded_node_option_patch(target.node_id, patch, state, context)
     if not result.success:
         code = result.validation.errors[0].error_code if result.validation.errors else "node_options_invalid"
@@ -3001,6 +3008,9 @@ def _prepare_transform_candidate(
         component_id=node_id,
         existing_options=existing_options,
     )
+    header_error = scrape_header_refusal(node_id, plugin, options)
+    if header_error is not None:
+        return _saved_graph_rejection_result(state, header_error, error_code="plugin_options_invalid", rejected_component=node_ref)
     review_options = _options_with_default_llm_reviews(
         node_id=node_id,
         plugin=plugin,

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 from collections import OrderedDict, UserDict
 from collections.abc import Iterator, Mapping
 from types import MappingProxyType
@@ -14,6 +13,10 @@ from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
 
 REDACTED = "<redacted-secret>"
+
+
+def _openai_key(fill: str = "a") -> str:
+    return "sk-" + fill * 20 + "T3Bl" + "bkFJ" + fill.upper() * 20
 
 
 class _ExplodingIterationMapping(Mapping[str, Any]):
@@ -35,7 +38,7 @@ class _ExplodingAccessMapping(Mapping[str, Any]):
         return 1
 
     def __getitem__(self, key: str) -> Any:
-        raise RuntimeError("sk-" + "a" * 24)
+        raise RuntimeError(_openai_key())
 
 
 class _ExplodingLengthMapping(Mapping[str, Any]):
@@ -60,7 +63,7 @@ class _LateExplodingMapping(Mapping[str, Any]):
     def __getitem__(self, key: str) -> Any:
         if key == "safe":
             return "stable"
-        raise RuntimeError("sk-" + "a" * 24)
+        raise RuntimeError(_openai_key())
 
 
 class _LengthLyingMapping(Mapping[str, Any]):
@@ -280,17 +283,17 @@ def test_plain_text_passes_through() -> None:
 
 
 def test_api_key_like_value_is_redacted() -> None:
-    p = {"api_key": "sk-1234567890abcdef1234567890abcdef"}  # secret-scan: allow-this-line
+    p = {"api_key": _openai_key()}
     out = scrub_payload_for_audit(p)
     assert out["api_key"] == REDACTED
 
 
 def test_secret_like_text_is_redacted() -> None:
-    assert scrub_text_for_audit("secret sk-1234567890abcdef1234567890abcdef leaked") == REDACTED
+    assert scrub_text_for_audit(f"secret {_openai_key()} leaked") == REDACTED
 
 
 def test_openrouter_key_like_text_is_redacted() -> None:
-    assert scrub_text_for_audit("secret sk-or-v1-abcdefghijklmnopqrstuvwxyz123456 leaked") == REDACTED
+    assert scrub_text_for_audit("secret sk-or-v1-" + "a" * 40 + " leaked") == REDACTED
 
 
 @pytest.mark.parametrize(
@@ -301,9 +304,9 @@ def test_openrouter_key_like_text_is_redacted() -> None:
         ("github_server_token", "ghs_" + ("A" * 36)),
         ("github_refresh_token", "ghr_" + ("A" * 36)),
         ("google_api_key", "AIza" + ("A" * 35)),
-        ("slack_app_token", "xapp-" + ("1-" * 8) + "abcde"),
-        ("slack_xoxe_token", "xoxe-" + ("1-" * 8) + "abcde"),
-        ("azure_storage_account_key", base64.b64encode(b"a" * 64).decode("ascii")),
+        ("slack_app_token", "xapp-" + "1-AbCd-2345-aabbcc"),
+        ("slack_xoxe_token", "xoxe-1-" + ("aB3x" * 24)),
+        ("azure_storage_account_key", "a" * 76 + "+ASt" + "b" * 5 + "A" + "=="),
     ),
 )
 def test_common_credential_shapes_in_freeform_text_are_redacted(credential_shape: str, secret_text: str) -> None:
@@ -319,25 +322,25 @@ def test_aws_access_key_redacted() -> None:
 
 
 def test_nested_mapping_scrubbed() -> None:
-    p = {"outer": {"inner_key": "sk-abcdef1234567890abcdef1234567890"}}
+    p = {"outer": {"inner_key": _openai_key()}}
     out = scrub_payload_for_audit(p)
     assert out["outer"]["inner_key"] == REDACTED
 
 
 def test_sequence_values_scrubbed() -> None:
-    p = {"secrets": ["sk-abcdef1234567890abcdef1234567890", "normal"]}
+    p = {"secrets": [_openai_key(), "normal"]}
     out = scrub_payload_for_audit(p)
     assert out["secrets"] == [REDACTED, "normal"]
 
 
 def test_set_values_scrubbed_after_freeze() -> None:
-    p = deep_freeze({"secrets": {"sk-abcdef1234567890abcdef1234567890", "normal"}})
+    p = deep_freeze({"secrets": {_openai_key(), "normal"}})
     out = scrub_payload_for_audit(p)
     assert out["secrets"] == [REDACTED, "normal"]
 
 
 def test_frozenset_values_scrubbed() -> None:
-    p = {"secrets": frozenset({"sk-abcdef1234567890abcdef1234567890", "normal"})}
+    p = {"secrets": frozenset({_openai_key(), "normal"})}
     out = scrub_payload_for_audit(p)
     assert out["secrets"] == [REDACTED, "normal"]
 
@@ -355,11 +358,11 @@ def test_secret_named_mapping_value_redacted_after_freeze() -> None:
 
 
 # -----------------------------------------------------------------------------
-# H5 Layer 2 — pattern list expansion (issue elspeth-3956044fb7)
+# H5 Layer 2 — typed fields and parsed credential URLs
 # -----------------------------------------------------------------------------
 #
-# The closed-set _PATTERNS and _SECRET_KEY_NAMES tables missed four live
-# secret formats that can appear in DeclarationContractViolation payloads:
+# Typed credential fields and parsed credential URLs remain independently
+# recognised when the same text is not a maker-marked free-text format:
 #
 # 1. Azure SAS tokens  — the `sig=` parameter in a SAS query string.
 # 2. Database URLs —

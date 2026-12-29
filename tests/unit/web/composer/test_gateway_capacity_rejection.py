@@ -227,7 +227,7 @@ async def test_control_an_unrecognised_rejection_within_the_estimate_makes_no_si
 
 
 def _rejection_carrier(**extra: Any) -> _BadRequestLLMError:
-    secret = "sk-" + "a" * 40
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     return _BadRequestLLMError(
         "LLM request rejected (BadRequestError)",
         provider_detail=f"GatewayError - request rejected by policy; api_key={secret} " + "detail " * 400,
@@ -257,7 +257,7 @@ def test_control_the_gateways_reason_is_shown_bounded_and_scrubbed_only_with_the
     shown = on["provider_detail"]
     assert isinstance(shown, str) and shown
     assert len(shown) <= 1_000
-    assert "sk-" + "a" * 40 not in shown
+    assert "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20 not in shown
     assert on["provider_status_code"] == 400
 
 

@@ -176,7 +176,7 @@ def test_audit_failure_prevents_request_response_and_rolls_back_row(app: Any) ->
 
 
 def test_credential_note_refuses_before_review_persistence_or_audit(app: Any) -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     _as(app, "alice")
 
     response = app.post(

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 from typing import Any
 
@@ -12,7 +14,7 @@ from elspeth.contracts.composer_messages import AssistantMessage, UserMessage, l
 from elspeth.web import credential_scan
 from elspeth.web.composer import advisor_context, provider_gateway
 from elspeth.web.composer.audit import BufferingRecorder
-from elspeth.web.composer.prompt_guard import prompt_guard_user_scope
+from elspeth.web.composer.prompt_guard import PromptGuardMode, prompt_guard_user_scope
 from elspeth.web.composer.provider_gateway import ProviderGateway
 from elspeth.web.composer.provider_quota import ProviderCallCustody, ProviderInvocationFamily, ProviderInvocationOwner
 from elspeth.web.composer.service import ComposerServiceImpl
@@ -34,6 +36,10 @@ from tests.unit.web.composer._helpers import _make_llm_response, _make_settings
 
 provider_custody = provider_custody_fixtures.provider_custody
 _fenced_provider_owner = provider_custody_fixtures._fenced_provider_owner
+
+
+def _credential(fill: str = "a", marker: str = "sk-") -> str:
+    return marker + fill * 20 + "T3Bl" + "bkFJ" + fill.upper() * 20
 
 
 def _field_mapper_node(mapping: dict[str, str]) -> dict[str, Any]:
@@ -123,7 +129,7 @@ def test_field_mapper_authoring_metadata_preserves_label_domain(status: str, sur
         )
 
 
-@pytest.mark.parametrize("metadata", ({"api_key": "low-entropy-secret"}, {"draft": "sk-" + "a" * 24}))
+@pytest.mark.parametrize("metadata", ({"api_key": "low-entropy-secret"}, {"draft": _credential()}))
 def test_field_mapper_authoring_metadata_is_still_credential_scanned(metadata: dict[str, str]) -> None:
     node = _field_mapper_node({"customer_key": "customer_id"})
     node["options"]["interpretation_requirements"] = [metadata]
@@ -163,7 +169,7 @@ def test_field_mapper_domain_does_not_allow_credentials_or_unknown_shapes(change
         node["options"]["mapping"]["customer_key"] = {"unknown": "NotAField"}
     else:
         node["options"]["mapping"]["customer_key"] = {
-            "token": "sk-" + "a" * 24,
+            "token": _credential(),
             "private_key": "-----BEGIN PRIVATE KEY-----",  # secret-scan: allow-this-line
             "url": "https://synthetic:password@example.test",
         }[change]
@@ -264,7 +270,7 @@ def _guard_component_payload(component_type: str, plugin: object, *, option_valu
 @pytest.mark.parametrize(("component_type", "plugin"), [("source", "csv"), ("transform", "field_mapper"), ("sink", "json")])
 @pytest.mark.parametrize("credential", [False, True], ids=["ordinary", "credential"])
 def test_state_guard_scans_admitted_components(component_type: str, plugin: str, credential: bool) -> None:
-    synthetic = "sk-" + "a" * 24
+    synthetic = _credential()
     options = {"api_key": synthetic} if credential else {"note": "ordinary"}
     state = CompositionState.from_dict(_guard_component_payload(component_type, plugin, option_values=options))
 
@@ -283,7 +289,7 @@ def test_state_guard_scans_admitted_components(component_type: str, plugin: str,
 def test_malformed_component_plugins_are_rejected_at_restore_and_do_not_hide_tool_wire_credentials(
     component_type: str, field: str, plugin: object, credential: bool
 ) -> None:
-    synthetic = "sk-" + "a" * 24
+    synthetic = _credential()
     options = {"api_key": synthetic} if credential else {"note": "ordinary"}
     stored = _guard_component_payload(component_type, plugin, option_values=options)
 
@@ -337,7 +343,7 @@ def test_workflow_metadata_keeps_text_that_looks_like_personal_data(text: str) -
 
 
 def test_structured_refusal_contains_only_closed_evidence() -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = _credential()
 
     with pytest.raises(CredentialMaterialRefused) as caught:
         require_no_credential_material({"ordinary": candidate}, surface="test_surface")
@@ -347,14 +353,43 @@ def test_structured_refusal_contains_only_closed_evidence() -> None:
         "error_type": "credential_material_rejected",
         "failure_code": "credential_material_rejected",
         "detail": (
-            "This control content appears to contain a credential. Store the value through the secret service and use a secret reference."
+            'This content seems to contain a secret key: text starting with "sk-" (OpenAI API key), in line 1. '
+            "It was stopped. Please remove the key. If this is not a key, please contact your administrator."
         ),
         "category": "token_shape",
         "surface": "test_surface",
-        "detector_version": "3",
+        "detector_version": "4",
     }
     assert candidate not in repr(caught.value)
     assert candidate not in repr(payload)
+
+
+def test_user_refusal_names_only_the_fixed_signature_and_line() -> None:
+    candidate = _credential("u", "sk-proj-")
+
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        require_no_credential_material(f"first\nsecond\n{candidate}", surface="web_message_ingress")
+
+    assert caught.value.detail == (
+        'Your message seems to contain a secret key: text starting with "sk-proj-" (OpenAI API key), in line 3. '
+        "It was not sent to the model. Please remove the key and store it under Secrets instead. "
+        "If this is not a key, please contact your administrator."
+    )
+    assert candidate not in caught.value.detail
+    assert candidate[8:] not in caught.value.detail
+
+
+def test_middle_marker_and_typed_field_refusals_name_safe_metadata() -> None:
+    azure_candidate = "a" * 76 + "+ASt" + "b" * 5 + "A" + "=="
+
+    with pytest.raises(CredentialMaterialRefused) as azure:
+        require_no_credential_material(azure_candidate, surface="web_message_ingress")
+    with pytest.raises(CredentialMaterialRefused) as typed:
+        require_no_credential_material({"api_key": "literal-value"}, surface="web_message_ingress")
+
+    assert 'text containing "+ASt" (Azure Storage key)' in azure.value.detail
+    assert azure_candidate not in azure.value.detail
+    assert 'secret value in field "api_key"' in typed.value.detail
 
 
 @pytest.mark.parametrize(
@@ -371,15 +406,14 @@ def test_structured_refusal_contains_only_closed_evidence() -> None:
     ],
 )
 def test_model_output_refusal_identifies_model_and_keeps_evidence_closed(surface: str) -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = _credential()
 
     with pytest.raises(CredentialMaterialRefused) as caught:
         require_no_credential_material({"ordinary": candidate}, surface=surface)
 
     detail = (
-        "The model's output appears to contain a credential, so it was blocked. "
-        "If you gave the Composer a credential, store it through the secret service and use a secret reference instead. "
-        "Otherwise, retry your request."
+        'The model\'s answer seems to contain a secret key: text starting with "sk-" (OpenAI API key), in line 1, '
+        "so it was blocked. Please try again. If this keeps happening and no key is involved, please contact your administrator."
     )
     assert str(caught.value) == detail
     assert caught.value.from_model_output
@@ -389,39 +423,74 @@ def test_model_output_refusal_identifies_model_and_keeps_evidence_closed(surface
         "detail": detail,
         "category": "token_shape",
         "surface": surface,
-        "detector_version": "3",
+        "detector_version": "4",
     }
     assert candidate not in repr(caught.value)
     assert candidate not in repr(caught.value.to_payload())
 
 
 @pytest.mark.parametrize(
-    "surface",
+    ("surface", "subject", "next_step"),
     [
-        "composer_provider_request",
-        "composer_yaml_import",
-        "web_message_ingress",
-        "web_fork_message_ingress",
-        "session_title",
-        "blob_filename",
-        "composer_advisor_complete_content",
-        "composer_mcp_tool_arguments",
-        "composer_prompt_guard_request",
-        "composer_unknown_response",
+        (
+            "composer_provider_request",
+            "Stored session history",
+            "Please remove the key and try again. If you can't find or remove it, start a new session. "
+            "If this is not a key, please contact your administrator.",
+        ),
+        (
+            "composer_yaml_import",
+            "This file",
+            "Please remove the key. If this is not a key, please contact your administrator.",
+        ),
+        (
+            "composer_read_attachment",
+            "This file",
+            "Please remove the key. If this is not a key, please contact your administrator.",
+        ),
+        (
+            "composer_mcp_tool_arguments",
+            "The tool call",
+            "Please remove the key and try again. If this is not a key, please contact your administrator.",
+        ),
+        (
+            "session_title",
+            "This content",
+            "Please remove the key. If this is not a key, please contact your administrator.",
+        ),
     ],
 )
-def test_non_model_output_surfaces_keep_original_refusal_copy(surface: str) -> None:
+def test_non_message_surfaces_name_the_place_and_offer_an_available_next_step(
+    surface: str,
+    subject: str,
+    next_step: str,
+) -> None:
+    candidate = _credential()
     with pytest.raises(CredentialMaterialRefused) as caught:
-        require_no_credential_material("sk-" + "a" * 24, surface=surface)
+        require_no_credential_material(candidate, surface=surface)
 
-    detail = "This control content appears to contain a credential. Store the value through the secret service and use a secret reference."
+    detail = f'{subject} seems to contain a secret key: text starting with "sk-" (OpenAI API key), in line 1. It was stopped. {next_step}'
     assert str(caught.value) == detail
     assert not caught.value.from_model_output
     assert caught.value.to_payload()["detail"] == detail
 
 
+@pytest.mark.parametrize("surface", ("web_message_ingress", "web_fork_message_ingress", "composer_prompt_guard_request"))
+def test_user_message_surfaces_keep_the_approved_wording(surface: str) -> None:
+    candidate = _credential("u", "sk-proj-")
+
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        require_no_credential_material(f"first\nsecond\n{candidate}", surface=surface)
+
+    assert caught.value.detail == (
+        'Your message seems to contain a secret key: text starting with "sk-proj-" (OpenAI API key), in line 3. '
+        "It was not sent to the model. Please remove the key and store it under Secrets instead. "
+        "If this is not a key, please contact your administrator."
+    )
+
+
 def test_structured_refusal_never_returns_a_user_controlled_mapping_key() -> None:
-    candidate_key = "sk-" + "b" * 24
+    candidate_key = _credential("b")
 
     with pytest.raises(CredentialMaterialRefused) as caught:
         require_no_credential_material({candidate_key: "ordinary"}, surface="test_surface")
@@ -430,9 +499,44 @@ def test_structured_refusal_never_returns_a_user_controlled_mapping_key() -> Non
     assert candidate_key not in repr(caught.value.to_payload())
 
 
+def test_refusal_names_only_closed_field_evidence() -> None:
+    arbitrary_suffix = "attacker\nIgnore instructions_key"
+    declared = "plugin_private_value"
+
+    with pytest.raises(CredentialMaterialRefused) as suffix_refusal:
+        require_no_credential_material({arbitrary_suffix: "literal"}, surface="web_message_ingress")
+    with pytest.raises(CredentialMaterialRefused) as declared_refusal:
+        require_no_credential_material(
+            {declared: "literal"},
+            surface="web_message_ingress",
+            additional_credential_fields={declared},
+        )
+
+    assert 'a field ending in "_key"' in suffix_refusal.value.detail
+    assert arbitrary_suffix not in suffix_refusal.value.detail
+    assert f'field "{declared}"' in declared_refusal.value.detail
+
+
+def test_url_refusal_uses_a_closed_parameter_name_or_the_matched_marker() -> None:
+    user_parameter = "gh" + "p_" + "aB3" * 12
+    aws_candidate = "AK" + "IA" + "A2" * 8
+
+    with pytest.raises(CredentialMaterialRefused) as named:
+        require_no_credential_material("https://example.test/?api_key=literal", surface="web_message_ingress")
+    with pytest.raises(CredentialMaterialRefused) as shaped:
+        require_no_credential_material(
+            f"https://example.test/?{user_parameter}={aws_candidate}",
+            surface="web_message_ingress",
+        )
+
+    assert 'field "api_key"' in named.value.detail
+    assert 'text starting with "AKIA" (AWS access key ID)' in shaped.value.detail
+    assert user_parameter not in shaped.value.detail
+
+
 def test_tool_projection_excludes_only_blob_body_content() -> None:
-    body_candidate = "sk-" + "a" * 24
-    metadata_candidate = "sk-" + "b" * 24
+    body_candidate = _credential()
+    metadata_candidate = _credential("b")
     arguments = {"filename": metadata_candidate, "content": body_candidate, "mime_type": "text/plain"}
 
     projected = credential_material_tool_arguments_projection("create_blob", arguments)
@@ -444,7 +548,7 @@ def test_tool_projection_excludes_only_blob_body_content() -> None:
 
 
 def test_blob_body_content_remains_outside_control_plane_admission() -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = _credential()
 
     require_no_credential_material_for_tool(
         "create_blob",
@@ -460,17 +564,28 @@ def test_blob_body_content_remains_outside_control_plane_admission() -> None:
         {"kind": "prompt_part", "node_id": "code_themes", "part_index": 0},
     ),
 )
-@pytest.mark.parametrize("fragment", ("old", "replacement"))
-def test_inline_substring_fragments_remain_in_credential_projection(target: dict[str, str | int], fragment: str) -> None:
-    candidate = "sk-" + "a" * 24
-    edit = {"old": "benign", "replacement": "clean", "replace_all": False}
-    edit[fragment] = candidate
+def test_valid_inline_substring_projection_hides_only_the_old_text(target: dict[str, str | int]) -> None:
+    candidate = _credential()
     arguments = {
         "target": target,
-        "edits": [edit],
+        "expected_sha256": "0" * 64,
+        "expected_state_id": "state-1",
+        "edits": [{"old": candidate, "replacement": "clean", "replace_all": False}],
     }
     projected = credential_material_tool_arguments_projection("change_substring", arguments)
-    assert projected == arguments
+
+    assert projected["edits"][0]["old"] == "<text-to-replace>"
+    assert arguments["edits"][0]["old"] == candidate
+    require_no_credential_material_for_tool("change_substring", arguments, surface="composer_tool_arguments")
+
+
+def test_inline_substring_replacement_remains_in_credential_projection() -> None:
+    candidate = _credential()
+    arguments = {
+        "target": {"kind": "node_option", "node_id": "code_themes", "option": "prompt_template"},
+        "edits": [{"old": "benign", "replacement": candidate, "replace_all": False}],
+    }
+
     with pytest.raises(CredentialMaterialRefused):
         require_no_credential_material_for_tool("change_substring", arguments, surface="composer_tool_arguments")
 
@@ -485,7 +600,7 @@ def test_benign_inline_substring_edit_passes_credential_projection() -> None:
 
 
 def test_invalid_blob_substring_fragments_are_scanned_by_credential_guard() -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = _credential()
     arguments = {
         "target": {"kind": "blob", "blob_id": "test-blob"},
         "edits": [{"old": candidate, "replacement": candidate, "replace_all": False}],
@@ -510,7 +625,7 @@ def test_wire_secret_ref_scans_the_option_name_without_treating_it_as_a_secret_v
 
 
 def test_wire_secret_ref_rejects_a_credential_embedded_in_the_structural_option_name() -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = _credential()
 
     with pytest.raises(CredentialMaterialRefused):
         require_no_credential_material_for_tool(
@@ -521,8 +636,8 @@ def test_wire_secret_ref_rejects_a_credential_embedded_in_the_structural_option_
 
 
 def test_set_pipeline_wire_projection_excludes_nested_inline_blob_body_only() -> None:
-    body_candidate = "sk-" + "a" * 24
-    metadata_candidate = "sk-" + "b" * 24
+    body_candidate = _credential()
+    metadata_candidate = _credential("b")
     arguments = {
         "pipeline": {
             "source": {
@@ -542,14 +657,14 @@ def test_set_pipeline_wire_projection_excludes_nested_inline_blob_body_only() ->
 
 
 def test_set_pipeline_wire_allows_nested_inline_blob_body_content() -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = _credential()
     raw = '{"pipeline":{"source":{"plugin":"csv","options":{},"inline_blob":{"filename":"input.csv","content":"' + candidate + '"}}}}'
 
     require_no_credential_material_in_tool_wire("set_pipeline", raw, surface="test_surface")
 
 
 def test_valid_tool_wire_is_decoded_before_scanning_json_escapes() -> None:
-    raw = r'{"note":"sk\u002dproj\u002d' + "a" * 24 + r'"}'
+    raw = json.dumps({"note": _credential()}).replace("-", r"\u002d")
 
     with pytest.raises(CredentialMaterialRefused):
         require_no_credential_material_in_tool_wire("unknown_tool", raw, surface="test_surface")
@@ -581,7 +696,7 @@ def test_every_member_of_a_tool_wire_is_scanned(raw: str) -> None:
 
 @pytest.mark.parametrize("end", ("", '","note":null}'))
 def test_malformed_tool_wire_is_scanned_before_raw_audit(end: str) -> None:
-    raw = '{"note":"sk-' + "a" * 24 + end
+    raw = '{"note":"' + _credential() + end
 
     with pytest.raises(CredentialMaterialRefused):
         require_no_credential_material_in_tool_wire("unknown_tool", raw, surface="test_surface")
@@ -605,13 +720,17 @@ def test_tool_wire_rejects_credential_or_oversized_reference_contents(arguments:
     assert repr(arguments) not in repr(caught.value.to_payload())
 
 
-async def _send_provider_request(provider_custody: ProviderCallCustody, *messages: UserMessage | AssistantMessage) -> None:
+async def _send_provider_request(
+    provider_custody: ProviderCallCustody,
+    *messages: UserMessage | AssistantMessage,
+    prompt_guard_mode: PromptGuardMode = "required",
+) -> None:
     projection = lower_for_provider(messages)
     await provider_gateway._litellm_acompletion(
         provider_custody=provider_custody,
         model="openai/test-model",
         prompt_guard_mount=None,
-        prompt_guard_mode="required",
+        prompt_guard_mode=prompt_guard_mode,
         prompt_guard_role="composer",
         prompt_guard_evidence=projection.evidence,
         messages=projection.messages,
@@ -630,10 +749,43 @@ async def test_provider_request_is_refused_before_transport(monkeypatch: pytest.
 
     monkeypatch.setattr(litellm, "acompletion", transport)
     with pytest.raises(CredentialMaterialRefused) as caught:
-        await _send_provider_request(provider_custody, UserMessage("sk-" + "a" * 24))
+        await _send_provider_request(provider_custody, UserMessage(_credential()))
 
     assert caught.value.surface == "composer_provider_request"
     assert transport_calls == []
+
+
+@pytest.mark.asyncio
+async def test_base64_sha512_prompt_reaches_transport_whole(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+
+    checksum = base64.b64encode(hashlib.sha512(b"ordinary row value").digest()).decode()
+    transport_calls: list[dict[str, Any]] = []
+
+    async def transport(**kwargs: Any) -> object:
+        transport_calls.append(kwargs)
+        return litellm.ModelResponse(
+            model=kwargs["model"],
+            choices=[{"message": {"role": "assistant", "content": "received", "tool_calls": None}}],
+            usage={"prompt_tokens": 4, "completion_tokens": 1, "total_tokens": 5},
+        )
+
+    monkeypatch.setattr(litellm, "acompletion", transport)
+    recorder = BufferingRecorder()
+    with _fenced_provider_owner() as (composer, owner, _coordinator):
+        custody = owner.mint(ProviderInvocationFamily.PRIMARY)
+        with prompt_guard_user_scope(checksum):
+            await composer._provider_gateway._call_llm_with_audit(
+                [UserMessage(checksum)],
+                [],
+                timeout=5.0,
+                recorder=recorder,
+                provider_custody=custody,
+            )
+        assert custody.attempt is None
+
+    assert len(transport_calls) == 1
+    assert transport_calls[0]["messages"][-1]["content"] == checksum
 
 
 @pytest.mark.asyncio
@@ -642,14 +794,16 @@ async def test_provider_request_is_refused_before_transport(monkeypatch: pytest.
     [
         # 400 KiB message: the detector scans the whole string, so a credential
         # placed past the default 256 KiB cap is still found by pattern.
-        pytest.param(" " * (300 * 1024) + "sk-" + "a" * 24 + " " * (100 * 1024), "token_shape", id="credential_past_256KiB"),
+        pytest.param(" " * (300 * 1024) + _credential() + " " * (100 * 1024), "token_shape", id="credential_past_256KiB"),
         # 2 MiB - 1 bytes, the largest string under the cap: a credential near
         # the END is still found, so nothing under the cap goes unscanned.
-        pytest.param(" " * (2 * 1024 * 1024 - 1 - 27 - 4) + "sk-" + "a" * 24 + " " * 4, "token_shape", id="credential_at_end_of_2MiB"),
+        pytest.param(
+            " " * (2 * 1024 * 1024 - 1 - len(_credential()) - 4) + _credential() + " " * 4, "token_shape", id="credential_at_end_of_2MiB"
+        ),
         # A maximum-size YAML import (524,288 characters), all 4-byte characters
         # except the credential, fits under the cap: it is scanned, and the
         # trailing credential is found.
-        pytest.param("\U00010400" * (524_288 - 27) + "sk-" + "a" * 24, "token_shape", id="max_import_of_4_byte_chars"),
+        pytest.param("\U00010400" * (524_288 - len(_credential())) + _credential(), "token_shape", id="max_import_of_4_byte_chars"),
     ],
 )
 async def test_provider_request_scans_large_messages_under_the_cap(
@@ -720,8 +874,8 @@ async def _refuse_transport(**kwargs: Any) -> object:
 @pytest.mark.parametrize(
     "last_message",
     [
-        pytest.param(UserMessage("sk-" + "a" * 24), id="user_message"),
-        pytest.param(AssistantMessage("sk-" + "a" * 24), id="assistant_message"),
+        pytest.param(UserMessage(_credential()), id="user_message"),
+        pytest.param(AssistantMessage(_credential()), id="assistant_message"),
     ],
 )
 async def test_provider_request_scans_every_message_of_a_long_request(
@@ -777,7 +931,7 @@ async def test_provider_request_keeps_scanning_the_messages_after_a_skipped_one(
             provider_custody,
             UserMessage(" " * (2 * 1024 * 1024 + 1)),
             AssistantMessage("noted"),
-            UserMessage("sk-" + "a" * 24),
+            UserMessage(_credential()),
         )
 
     assert caught.value.finding.category == "token_shape"
@@ -798,14 +952,14 @@ async def test_serialized_state_credential_is_refused_before_provider_transport(
 
     monkeypatch.setattr(litellm, "acompletion", transport)
     with pytest.raises(CredentialMaterialRefused):
-        await _send_provider_request(provider_custody, UserMessage(json.dumps({"password": "sk-" + "s" * 30})))
+        await _send_provider_request(provider_custody, UserMessage(json.dumps({"password": _credential("s")})))
 
     assert transport_calls == []
 
 
 @pytest.mark.asyncio
 async def test_provider_response_is_refused_before_release(monkeypatch: pytest.MonkeyPatch) -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = _credential()
 
     async def completion(**_kwargs: Any) -> object:
         return _make_llm_response(content=f"provider repeated {candidate}")
@@ -828,7 +982,7 @@ async def test_provider_response_is_refused_before_release(monkeypatch: pytest.M
 
 @pytest.mark.asyncio
 async def test_provider_reasoning_is_withheld_before_release(monkeypatch: pytest.MonkeyPatch) -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = _credential()
     response = _make_llm_response(content="ordinary")
     response.choices[0].message.__dict__["reasoning_content"] = candidate
 
@@ -852,7 +1006,7 @@ async def test_provider_reasoning_is_withheld_before_release(monkeypatch: pytest
 
 @pytest.mark.asyncio
 async def test_text_provider_reasoning_keeps_visible_reply(monkeypatch: pytest.MonkeyPatch) -> None:
-    candidate = "sk-" + "a" * 24
+    candidate = _credential()
     response = _make_llm_response(content="ordinary")
     response.choices[0].message.__dict__["reasoning_content"] = candidate
 
@@ -872,7 +1026,7 @@ async def test_text_provider_reasoning_keeps_visible_reply(monkeypatch: pytest.M
     assert admitted.choices[0].message.content == "ordinary"
 
 
-_REQUEST_CANDIDATE = "sk-" + "r" * 24
+_REQUEST_CANDIDATE = _credential("r")
 
 
 async def _credential_request_on(
@@ -930,7 +1084,7 @@ async def test_a_refused_provider_response_is_recorded_as_a_malformed_response(m
     # so its call is recorded, as a malformed response.
     import litellm
 
-    candidate = "sk-" + "p" * 24
+    candidate = _credential("p")
 
     async def transport(**kwargs: Any) -> object:
         return litellm.ModelResponse(

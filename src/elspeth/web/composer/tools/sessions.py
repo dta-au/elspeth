@@ -142,6 +142,7 @@ from elspeth.web.composer.tools._common import (
     rejected_component_prefix,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
+    scrape_header_refusal,
     supplied_failure_route,
     validate_composer_file_sink_collision_policy,
 )
@@ -1795,6 +1796,12 @@ def _build_set_pipeline_candidate(
                 )
                 continue
             superseded_review_ids.extend(replacement.superseded_review_ids)
+        header_error = scrape_header_refusal(node_id, node_plugin, node_options)
+        if header_error is not None:
+            _record_component_rejection(
+                _failure_result(state, header_error, error_code="plugin_options_invalid", rejected_component=node_ref)
+            )
+            continue
         review_options = _options_with_default_llm_reviews(
             node_id=node_id,
             plugin=node_plugin,

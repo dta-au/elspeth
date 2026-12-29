@@ -83,6 +83,8 @@ from elspeth.web.sessions.composer_operations import COMPOSER_OPERATION_REQUEST_
 # Epoch 84 binds admitted Composer operations to tool calls and private evidence.
 # Epoch 85 records credential findings with detector version 3 and advisor
 # checkpoint passes without a count of removed e-mail addresses.
+# Epoch 86 separates published state from turn checkpoints in history and
+# records credential findings with detector version 4.
 # Epoch 87 records declaration order, ordered prompt inputs and automatic source decisions.
 SESSION_SCHEMA_EPOCH = 87
 

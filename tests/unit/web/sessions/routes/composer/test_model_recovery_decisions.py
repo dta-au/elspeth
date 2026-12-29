@@ -426,10 +426,13 @@ async def test_turn_reset_restores_the_older_draft_with_any_note_from_the_unread
     prepare = harness.service.prepare_graph_recovery
 
     async def damage_after_write(*args: Any, **kwargs: Any) -> GraphRecoverySettlement:
-        head = await _head(harness)
+        # Damage the unfinished turn's checkpoint. The published draft is
+        # still the reset target until the turn settles.
+        assert (await _head(harness)).id == before.id
+        head = (await harness.service.get_state_versions(harness.session_id))[-1]
         assert head.version > before.version
         if damage == "unreadable_nodes":
-            assert await _noted(harness) == {GATE_CONDITION_AUTHORED_USER_TERM: []}
+            assert deep_thaw(head.metadata_)["owed_decisions"] == {GATE_CONDITION_AUTHORED_USER_TERM: []}
             nodes: list[dict[str, Any]] = [{}]
         else:
             nodes = deep_thaw(head.nodes)

@@ -71,7 +71,7 @@
       },
       {
         "default": "write",
-        "description": "Whether to create/replace the CSV file or append rows. When appending to a file already present, direct rows may use existing fallback columns if the schema permits.",
+        "description": "Whether to create/replace the CSV file or append rows. When appending to an existing file, direct rows may use its fallback columns if the schema permits.",
         "enum": [
           "write",
           "append"

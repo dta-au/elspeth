@@ -454,6 +454,7 @@ def test_violation_payload_secrets_scrubbed() -> None:
 
 
 def test_violation_message_secrets_scrubbed() -> None:
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     v = _TestViolation(
         plugin="P",
         node_id="n",
@@ -461,7 +462,7 @@ def test_violation_message_secrets_scrubbed() -> None:
         row_id="rw",
         token_id="tk",
         payload={"note": "safe"},
-        message="secret sk-abcdef1234567890abcdef1234567890 leaked",
+        message=f"secret {secret} leaked",
     )
     _attach_contract_name_from_dispatcher(v, "t")
     dump = v.to_audit_dict()
@@ -470,6 +471,7 @@ def test_violation_message_secrets_scrubbed() -> None:
 
 
 def test_aggregate_violation_messages_secrets_scrubbed() -> None:
+    secret = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     child_a = _TestViolation(
         plugin="P",
         node_id="n",
@@ -477,7 +479,7 @@ def test_aggregate_violation_messages_secrets_scrubbed() -> None:
         row_id="rw",
         token_id="tk",
         payload={"note": "safe-a"},
-        message="secret sk-abcdef1234567890abcdef1234567890 leaked",
+        message=f"secret {secret} leaked",
     )
     child_b = _TestViolation(
         plugin="P",
@@ -494,7 +496,7 @@ def test_aggregate_violation_messages_secrets_scrubbed() -> None:
     aggregate = AggregateDeclarationContractViolation(
         plugin="P",
         violations=(child_a, child_b),
-        message="aggregate saw sk-abcdef1234567890abcdef1234567890",
+        message=f"aggregate saw {secret}",
     )
     _mark_aggregate_dispatched(aggregate)
 

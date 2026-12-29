@@ -40,6 +40,7 @@ from elspeth.web.composer.tools._common import (
     ResolvedFailureRoute,
     SuppliedFailureRoute,
     resolve_failure_route_choice,
+    scrape_header_refusal,
 )
 from elspeth.web.composer.tools.blobs import _structured_prompt_template_refusal
 
@@ -243,6 +244,10 @@ class RuntimeYamlImportError(ValueError):
         # The start says where and the end says why; names and keys between them have no length limit.
         super().__init__(message if len(message) <= 2_000 else f"{message[:1_000]} ... {message[-900:]}")
         self.error_code = error_code
+
+
+class ScrapeHeaderImportError(RuntimeYamlImportError):
+    """Header correction advice that can also be shown to a library reader."""
 
 
 class _DuplicateYamlKeyError(yaml.YAMLError):
@@ -1201,6 +1206,9 @@ def composition_state_from_runtime_yaml(pipeline_yaml: str, *, version: int = 1)
         *_queues_from_runtime_mapping(doc.get("queues")),
     ]
     for node in nodes:
+        header_error = scrape_header_refusal(node.id, node.plugin, node.options)
+        if header_error is not None:
+            raise ScrapeHeaderImportError(header_error, error_code="plugin_options_invalid")
         if node.plugin == "llm" and "prompt_template" in node.options:
             structured_error = _structured_prompt_template_refusal(
                 node.id, node.options, {"prompt_template": node.options["prompt_template"]}

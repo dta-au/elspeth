@@ -6784,7 +6784,10 @@ _reserve_CANCEL_CONSUMERS = {
     # step 5: this digest holds it.
     # If a damaged lease record prevents recovery after failed adoption, the
     # worker completes the projection, clears pending recovery and re-raises.
-    "src/elspeth/web/sessions/composer_turn.py": "fa6f3788c0ed3255d13c4d3e77f9110c84c80996b50143b1e27eb3af6f964a88",
+    # The retained history says whether the previous turn ended unfinished, and
+    # a refused key leaves no exception text in the progress evidence. No
+    # cancellation or history step changed.
+    "src/elspeth/web/sessions/composer_turn.py": "392cf6e0a8e709c98d0f3bc3e9334a69071f550e95840ac8c11c079ddd6623ac",
     "src/elspeth/web/sessions/composer_async_worker.py": "7bd9c6e16f130f0d7e3f03316a02816248d24350b4af68ee14c337421f10113a",
 }
 
@@ -11203,7 +11206,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     "ExecutionRepository": "0fdf153ea26ba11ae7649496e5f98973722638de17f3debea1cfa8a9b1899c73",
     # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
     # Reviewed: heartbeat_lease passes the retry flag to the same lifecycle owner. The reservation receiver is unchanged.
-    "SinkEffectRepository": "bc30c281486e42197713bd09ca77ca28a536f92649aa7e832ff295c5d4b31052",
+    # Reviewed: first_publication reads the first finalized publication of a stream and writes nothing.
+    "SinkEffectRepository": "19aa5755cfc56f46a76cb183c0c0e249da8e5cb42dbb28bdaba581fa163113de",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
     # The read of the open states finds them by token ID and only checks the run.
     "SinkEffectReservation": "d71007d23a46fb5d92e8428f98e95cd94abe3f625bb792d9213f6313d916c94b",
@@ -11220,7 +11224,9 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Reviewed: the shared shutdown reader starts the file lock grace period. Authority and fenced renewal calls are unchanged.
     # Reviewed: the wait for a local file lock checks the caller's ownership at most once a second. The checks around the
     # lease refresh after the lock is taken are unchanged, and no reserve or publication use changed.
-    "SinkEffectCoordinator": "6a627a2e642d9bf1a1cdcfbc81e4326d3c1a268b2abd7ac0f7921e7df90e92b4",
+    # Reviewed: a sink that asks for it gets the first finalized publication of its stream, which the coordinator reads.
+    # Reservation, authority and renewal calls are unchanged.
+    "SinkEffectCoordinator": "2f76e6136c2d498dbe2042d604589287d793bd191764a3604851eef5ec9c9fcc",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11323,15 +11329,18 @@ _reserve_SINK_COORDINATOR_USES = {
     "_persist_pipeline_member_payloads": ("self._factory.payload_store",),
     "_hydrate_member": ("self._factory.payload_store",),
     "_prepare": (
+        "isinstance(sink)",
         "self._effects",
         "self._effects.begin_attempt()",
         "self._effects.claim_preparation()",
         "self._effects.complete_plan()",
+        "self._effects.first_publication()",
         "self._effects.get_attempts()",
         "self._effects.mark_response_lost()",
         "self._effects.record_attempt_result()",
         "sink.effect_call_type",
         "sink.inspect_effect()",
+        "sink.needs_first_publication",
         "sink.prepare_effect()",
     ),
     "_lease": (
@@ -22617,7 +22626,7 @@ _NULL_DEADLINE_IMPORT_RECIPES = {
         "ImportFrom(module='__future__', names=[alias(name='annotations')], level=0)",
         "ImportFrom(module='collections.abc', names=[alias(name='Mapping'), alias(name='Sequence')], level=0)",
         "ImportFrom(module='dataclasses', names=[alias(name='dataclass')], level=0)",
-        "ImportFrom(module='datetime', names=[alias(name='UTC'), alias(name='datetime'), alias(name='timedelta')], level=0)",
+        "ImportFrom(module='datetime', names=[alias(name='UTC'), alias(name='datetime')], level=0)",
         "ImportFrom(module='sqlalchemy', names=[alias(name='bindparam'), alias(name='func'), alias(name='select'), alias(name='update')], level=0)",
         "ImportFrom(module='sqlalchemy.engine', names=[alias(name='Connection'), alias(name='RowMapping')], level=0)",
         "ImportFrom(module='sqlalchemy.exc', names=[alias(name='SQLAlchemyError')], level=0)",

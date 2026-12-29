@@ -138,7 +138,7 @@ async def test_next_edit_after_unfinished_turn_uses_original_pipeline(
     assert seed.id == before.id
     assert unfinished.metadata_["name"] == "Rated rows"
 
-    provider = AsyncMock(side_effect=harness.provider.__call__)
+    provider = AsyncMock(spec=harness.provider, side_effect=harness.provider.__call__)
     monkeypatch.setattr("litellm.acompletion", provider)
     good = await _message(harness, DESCRIBE)
     assert good.status_code == 200, good.text
@@ -333,7 +333,7 @@ async def test_explicit_restore_of_unfinished_first_edit(tmp_path: Path, monkeyp
         fault = ComposerConvergenceError(
             max_turns=1, budget_exhausted="composition", partial_state=_make_authoring_valid_partial("Rated rows")
         )
-        monkeypatch.setattr(harness.composer, "compose", AsyncMock(side_effect=fault))
+        monkeypatch.setattr(harness.composer, "compose", AsyncMock(spec=harness.composer.compose, side_effect=fault))
         turn = await submit_and_settle(client, harness.app, path=f"{url}/messages", body=message_body("Name the pipeline"))
         status, error = turn.error()
         assert status == 422
