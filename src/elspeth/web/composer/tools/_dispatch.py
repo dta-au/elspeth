@@ -83,6 +83,7 @@ from elspeth.web.composer.tools.sessions import (
 from elspeth.web.credential_guard import require_no_credential_material_for_tool
 from elspeth.web.interpretation_state import server_staged_review_preservation_error, source_demand_refusal
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.plugin_policy.protection_routes import authored_protection_route_message, content_protection_shared_outputs
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 
@@ -800,11 +801,27 @@ def _enforce_composition_interpretation_gate(
     tool_name: str,
     effects: ToolEffects,
     prior_state: CompositionState,
+    catalog: PolicyCatalogView,
 ) -> ToolResult:
     """Reject a successful public state mutation before its result is published."""
     if not result.success:
         return result
     if EffectDomain.GRAPH in effects.domains:
+        # An edit answers for the shared routes it adds. A draft that already
+        # holds one stays editable step by step. Validation and run start
+        # refuse every shared route.
+        shared_routes = content_protection_shared_outputs(result.updated_state, snapshot=catalog.snapshot, catalog=catalog)
+        if shared_routes:
+            kept = frozenset(content_protection_shared_outputs(prior_state, snapshot=catalog.snapshot, catalog=catalog))
+            shared_routes = tuple(finding for finding in shared_routes if finding not in kept)
+        if shared_routes:
+            protection_finding = shared_routes[0]
+            return _saved_graph_rejection_result(
+                prior_state,
+                authored_protection_route_message(protection_finding, catalog.snapshot),
+                error_code="content_protection_error_route_shares_output",
+                rejected_component=f"node:{protection_finding.node_name}",
+            )
         if tool_name != "set_pipeline":
             refusal = source_demand_refusal(result.updated_state, result.validation)
             if refusal is not None:
@@ -1091,6 +1108,7 @@ def execute_tool(
             tool_name=tool_name,
             effects=bound.effects,
             prior_state=state,
+            catalog=catalog,
         )
 
         if session_id is not None and context.executing_proposal_id is None and result.success:

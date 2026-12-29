@@ -2563,6 +2563,11 @@ is the `coalesce` or `row_union` that closes the branch a step stands on: the
 step's `on_error` may also name it, and the failed row ends there as with
 `discard`.
 
+A step whose class declares a blocking content-protection capability is
+refused when its `on_error` names an output that its own success route can
+also reach. This holds in every control mode. Send rejected rows to a separate
+output or discard them.
+
 **With `content_safety: required`, an `llm` node's `on_error` may not name a
 sink.** Two independent rules combine:
 

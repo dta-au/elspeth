@@ -32,6 +32,7 @@ from elspeth.web.plugin_policy.coverage import (
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import LoweredPluginConfig
+from elspeth.web.plugin_policy.protection_routes import authored_protection_route_message, content_protection_shared_outputs
 from elspeth.web.provider_config_policy import web_aws_s3_endpoint_url_policy_error
 
 
@@ -844,12 +845,28 @@ def validate_authored_composition_state(
     catalog: ProfileValidationCatalog,
 ) -> ProfileAwareValidationResult:
     """Validate authored state once through the principal's policy boundary."""
+    protection_entries = tuple(
+        ValidationEntry(
+            component=f"node:{finding.node_name}",
+            message=authored_protection_route_message(finding, snapshot),
+            severity="high",
+            error_code="content_protection_error_route_shares_output",
+        )
+        for finding in content_protection_shared_outputs(state, snapshot=snapshot, catalog=catalog)
+    )
     if snapshot.is_trained_operator:
+        validation = state.validate()
+        if protection_entries:
+            validation = replace(
+                validation,
+                is_valid=False,
+                errors=(*protection_entries, *validation.errors),
+            )
         return ProfileAwareValidationResult(
             authored_state=state,
             executable_state=state,
             policy_findings=(),
-            validation=state.validate(),
+            validation=validation,
         )
 
     policy = validate_plugin_policy(
@@ -866,13 +883,15 @@ def validate_authored_composition_state(
     if blocking_entries:
         summary = ValidationSummary(
             is_valid=False,
-            errors=blocking_entries,
+            errors=(*protection_entries, *blocking_entries),
             warnings=evidence_entries,
         )
     else:
         executable_summary = policy.executable_state.validate()
         summary = replace(
             executable_summary,
+            is_valid=not protection_entries and executable_summary.is_valid,
+            errors=(*protection_entries, *executable_summary.errors),
             warnings=(*evidence_entries, *executable_summary.warnings),
         )
 

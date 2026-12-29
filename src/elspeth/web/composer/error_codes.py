@@ -322,6 +322,7 @@ _EMITTED_POLICY_AND_EXECUTION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         # (web/execution/_rendered_pipeline_yaml.py).
         "resolved_pipeline_config_oversized",
         # Graph build refusals (core/dag/models.py GraphErrorCode).
+        "content_protection_error_route_shares_output",
         "outputs_share_write_target",
         # Plugin construction refusals (web/execution/_validation_runtime.py).
         "runtime_plugin_instantiation_failed",

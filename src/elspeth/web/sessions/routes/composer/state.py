@@ -335,6 +335,29 @@ def _reject_imported_plugin_policy(
     )
 
 
+def _reject_imported_protection_route(state: CompositionState, catalog: PolicyCatalogView) -> None:
+    """Refuse a protection route before imported state can be stored."""
+
+    error = next(
+        (
+            entry
+            for entry in catalog.validate_composition_state(state).validation.errors
+            if entry.error_code == "content_protection_error_route_shares_output"
+        ),
+        None,
+    )
+    if error is None:
+        return
+    raise HTTPException(
+        status_code=422,
+        detail={
+            "error_code": "content_protection_error_route_shares_output",
+            "component_id": error.component,
+            "message": error.message,
+        },
+    )
+
+
 class StateYamlRedaction(TypedDict):
     """Structured account of the public export's custody redaction.
 
@@ -1853,6 +1876,7 @@ async def list_files_missing_from_import(
     except RuntimeYamlImportError as exc:
         raise _runtime_yaml_import_error(exc) from exc
     _reject_imported_plugin_policy(state, catalog, plugin_snapshot)
+    _reject_imported_protection_route(state, catalog)
     state = await run_sync_in_worker(require_draft_that_can_be_opened, state, dialect=request.app.state.session_engine.dialect)
     return await run_sync_in_worker(
         _files_missing_from_import,
@@ -1956,6 +1980,7 @@ async def seed_state_from_runtime_yaml(
                 env_ref_names=env_ref_names,
             )
             _reject_imported_plugin_policy(imported_state, catalog, plugin_snapshot)
+            _reject_imported_protection_route(imported_state, catalog)
             marked, damaged = await run_sync_in_worker(_checked_marker_options, imported_state, body.yaml)
             await _check_pasted_inline_prompt_files(
                 imported_state,
@@ -2457,6 +2482,7 @@ async def seed_state_for_e2e(
             except CompositionRestoreError as exc:
                 raise HTTPException(status_code=400, detail="Invalid composition state JSON") from exc
             _reject_imported_plugin_policy(seeded_state, catalog, plugin_snapshot)
+            _reject_imported_protection_route(seeded_state, catalog)
 
             _reject_unbound_blob_storage_sources(
                 seeded_state,

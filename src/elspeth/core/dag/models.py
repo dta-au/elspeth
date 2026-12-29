@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 class GraphErrorCode(StrEnum):
     """Closed codes of the graph refusals that have repair advice of their own."""
 
+    CONTENT_PROTECTION_ERROR_ROUTE_SHARES_OUTPUT = "content_protection_error_route_shares_output"
     OUTPUTS_SHARE_WRITE_TARGET = "outputs_share_write_target"
 
 
