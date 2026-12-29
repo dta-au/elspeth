@@ -87,7 +87,7 @@ async def test_reused_tool_call_id_rejection_carries_llm_calls(
         rationale="Owns the provider tool-call ID the next batch reuses.",
         affects=("metadata",),
         arguments_json={"patch": {"name": "prior"}},
-        arguments_redacted_json={"patch": {"name": "prior"}},
+        arguments_redacted_json={"patch": "<metadata-patch:name>"},
         base_state_id=None,
         actor="test",
     )

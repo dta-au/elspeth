@@ -476,6 +476,64 @@ async def test_create_composition_proposal_writes_created_event(service) -> None
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["display", "created", "rejected", "pending"])
+async def test_proposal_list_keeps_the_healthy_neighbour(service, damage: str) -> None:
+    session = await service.create_session("alice", "One proposal", "local")
+    proposals = []
+    for node in ("first", "second"):
+        arguments = {"id": node}
+        async with _session_operation_context(service, session.id, SessionOperationKind.COMPOSE) as context:
+            proposal = await service.create_composition_proposal(
+                session_id=session.id,
+                tool_call_id=f"call_{node}",
+                tool_name="remove_node",
+                summary="Remove a node",
+                rationale="Requested",
+                affects=(node,),
+                arguments_json=arguments,
+                arguments_redacted_json=redact_tool_call_arguments("remove_node", arguments, telemetry=NoopRedactionTelemetry()),
+                base_state_id=None,
+                actor="composer-web:user-alice",
+                session_operation_context=context,
+            )
+            proposals.append(proposal)
+        async with _session_operation_context(service, session.id, SessionOperationKind.PROPOSAL) as context:
+            await service.reject_composition_proposal(
+                session_id=session.id, proposal_id=proposal.id, actor="alice", session_operation_context=context
+            )
+    first, second = proposals
+    assert len(await service.list_composition_proposals(session.id)) == 2
+    assert len(await service.list_proposal_events(session.id)) == 4
+    with service._engine.begin() as conn:
+        if damage == "pending":
+            change = update(composition_proposals_table).where(composition_proposals_table.c.id == str(first.id)).values(status="pending")
+        elif damage == "display":
+            change = (
+                update(composition_proposals_table)
+                .where(composition_proposals_table.c.id == str(first.id))
+                .values(arguments_redacted_json={"id": []})
+            )
+        else:
+            change = (
+                update(proposal_events_table)
+                .where(proposal_events_table.c.proposal_id == str(first.id), proposal_events_table.c.event_type == f"proposal.{damage}")
+                .values(payload={})
+            )
+        assert conn.execute(change).rowcount == 1
+    if damage != "rejected":
+        with pytest.raises(AuditIntegrityError):
+            await service.list_composition_proposals(session.id)
+        (visible,) = await service.list_composition_proposals(session.id, for_display=True)
+        assert visible.id == second.id
+    if damage in {"created", "rejected"}:
+        with pytest.raises(AuditIntegrityError):
+            await service.list_proposal_events(session.id)
+        events = await service.list_proposal_events(session.id, for_display=True)
+        assert len(events) == 3
+        assert sum(event.proposal_id == second.id for event in events) == 2
+
+
+@pytest.mark.asyncio
 async def test_three_field_proposal_created_event_is_rejected_not_compatibly_read(service) -> None:
     session_id = uuid4()
     with service._engine.begin() as conn:
@@ -1275,8 +1333,8 @@ async def test_create_composition_proposal_accepts_owned_ready_blob(engine, serv
             summary="Use the blob as source.",
             rationale="Requested by the user.",
             affects=("source",),
-            arguments_json={"blob_id": str(record.id)},
-            arguments_redacted_json={"blob_id": str(record.id)},
+            arguments_json={"blob_id": str(record.id), "on_success": "rows"},
+            arguments_redacted_json={"blob_id": str(record.id), "on_success": "rows"},
             base_state_id=None,
             actor="composer-web:user-alice",
             session_operation_context=context,
@@ -1329,10 +1387,10 @@ async def test_proposal_blob_validation_and_delete_share_one_serial_order(tmp_pa
                 summary="Use the blob as source.",
                 rationale="Requested by the user.",
                 affects=("source",),
-                arguments_json={"blob_id": str(blob.id)},
-                arguments_redacted_json={"blob_id": str(blob.id)},
+                arguments_json={"blob_id": str(blob.id), "on_success": "rows"},
+                arguments_redacted_json={"blob_id": str(blob.id), "on_success": "rows"},
                 base_state_id=None,
-                admission=staged_admission("set_source_from_blob", {"blob_id": str(blob.id)}, session_id=session_id),
+                admission=staged_admission("set_source_from_blob", {"blob_id": str(blob.id), "on_success": "rows"}, session_id=session_id),
                 actor="composer-web:user-alice",
             )
 

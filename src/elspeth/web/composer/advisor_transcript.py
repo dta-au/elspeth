@@ -27,7 +27,7 @@ from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PromptGuardContentPart
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_FALLBACK_BYTES_PER_TOKEN, escaped_bytes
-from elspeth.web.composer.context_budget_history import require_public_call_fields
+from elspeth.web.composer.context_budget_history import is_public_call
 from elspeth.web.composer.control_messages import replay_composer_control_message
 from elspeth.web.composer.prompt_guard_rendering import JsonPath, json_content_parts
 from elspeth.web.composer.stored_result import require_invocation_display
@@ -555,14 +555,16 @@ class AdvisorTranscriptHistory:
             if row.role == "audit" and row.tool_calls is not None and len(row.tool_calls) == 1:
                 envelope = row.tool_calls[0]
                 if envelope.get("_kind") == COMPOSER_WITHHELD_REPLY_KIND:
+                    origin = envelope.get("origin")
                     if (
                         row.writer_principal != "compose_loop"
                         or envelope.get("schema") != COMPOSER_WITHHELD_REPLY_SCHEMA
-                        or envelope.get("origin") not in get_args(WithheldReplyOrigin)
+                        or not isinstance(origin, str)
+                        or origin not in get_args(WithheldReplyOrigin)
                         or envelope.get("content_hash") != hashlib.sha256(row.content.encode()).hexdigest()
                     ):
                         raise AuditIntegrityError("Withheld visible reply lacks its stored content binding")
-                    withheld = envelope
+                    withheld = origin
             public_call_evidence = bool(public_calls) and row.role == "audit" and row.writer_principal == "compose_loop"
             if row.role == "audit" and control is None and withheld is None and not public_invocations and not public_call_evidence:
                 # Private provider snapshots, native metadata and public call
@@ -599,12 +601,9 @@ class AdvisorTranscriptHistory:
             else:
                 event["content"] = control.content if control is not None else row.content
             if public_call_evidence:
-                if len(public_calls) != 1 or "call" not in public_calls[0]:
+                if len(public_calls) != 1 or not is_public_call(public_calls[0]):
                     raise AuditIntegrityError("Visible public call metadata lacks its physical identity")
                 public_metadata = public_calls[0]["call"]
-                if type(public_metadata) not in (dict, MappingProxyType):
-                    raise AuditIntegrityError("Visible public call metadata lacks its physical identity")
-                require_public_call_fields(public_metadata)
                 if gap is None:
                     physical_id = public_metadata["call_id"]
                     if physical_id is not None and (type(physical_id) is not str or not physical_id):
@@ -655,7 +654,7 @@ class AdvisorTranscriptHistory:
                     assistants[row.id] = (event, {call["tool_call_id"]: call for call in event["tool_calls"]})
             if withheld is not None:
                 event["publication_status"] = "withheld_visible_provider_reply"
-                event["withheld_origin"] = withheld["origin"]
+                event["withheld_origin"] = withheld
             if row.role == "tool" or (row.role == "audit" and public_invocations):
                 event["tool_call_id"] = row.tool_call_id
                 event["parent_assistant_id"] = str(row.parent_assistant_id) if row.parent_assistant_id is not None else None

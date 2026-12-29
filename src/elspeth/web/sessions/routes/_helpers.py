@@ -160,6 +160,7 @@ from elspeth.web.sessions.composer_operations import CONTEXT_BUDGET_FAILURE_CODE
 from elspeth.web.sessions.converters import composition_save_columns
 from elspeth.web.sessions.converters import state_from_committed_record as _state_from_record
 from elspeth.web.sessions.models import composer_completion_events_table
+from elspeth.web.sessions.pipeline_settlement_payloads import ComposerRevocationEvidence, PipelineAcceptedEvidence
 from elspeth.web.sessions.proposal_projection import project_composition_proposal
 from elspeth.web.sessions.protocol import (
     AUDIT_GRADE_VIEW_QUERY_ARG_ALLOWLIST,
@@ -217,6 +218,7 @@ from elspeth.web.sessions.schemas import (
     InterpretationOptOutResponse,
     InterpretationResolveRequest,
     InterpretationResolveResponse,
+    ListedAssistantCall,
     ListInterpretationEventsResponse,
     MessageWithStateResponse,
     OptOutSummaryResponse,
@@ -405,11 +407,11 @@ def _composition_proposal_response(record: CompositionProposalRecord) -> Composi
 
 def _proposal_event_response(record: ProposalEventRecord) -> ProposalEventResponse:
     # The admission is private evidence for the audit record, not for the browser.
-    payload = {
-        name: value
-        for name, value in deep_thaw(record.payload).items()
-        if name not in {"admission", "admission_reference", "candidate_evidence_id"}
-    }
+    payload = deep_thaw(record.payload)
+    if not isinstance(payload, (PipelineAcceptedEvidence, ComposerRevocationEvidence)):
+        for key in ("admission", "admission_reference", "candidate_evidence_id"):
+            if key in payload:
+                del payload[key]
     return ProposalEventResponse(
         id=str(record.id),
         session_id=str(record.session_id),
@@ -634,21 +636,15 @@ def _message_response(
         for envelope in tool_calls or ():
             if "_kind" in envelope and envelope["_kind"] == VISIBLE_TOOL_EVENT_KIND:
                 VisibleToolEvent.from_envelope(envelope)
-    if tool_calls is not None and (tool_outcomes or unavailable_calls):
-        stamped: list[Any] = []
+    if msg.role == "assistant" and tool_calls is not None and (tool_outcomes or unavailable_calls):
+        stamped: list[ListedAssistantCall] = []
         for entry in tool_calls:
-            # The ``deep_thaw`` above is WHAT MAKES the exact-type form correct:
-            # ``ChatMessageRecord.__post_init__`` runs ``freeze_fields(self,
-            # "tool_calls")``, so reading ``msg.tool_calls`` directly would hand
-            # this loop ``mappingproxy`` entries for which ``type(...) is dict``
-            # is permanently False — silently disabling every stamp with no test
-            # failure. Do not move, inline, or drop that thaw without converting
-            # this guard back to ``isinstance(entry, Mapping)``.
-            call_id = entry["id"] if type(entry) is dict and "id" in entry else None
-            if unavailable_calls and type(call_id) is str and call_id in unavailable_calls:
-                stamped.append({**entry, "result_unavailable": True})
+            call_id = entry["id"]
+            if unavailable_calls and call_id in unavailable_calls:
+                entry["result_unavailable"] = True
+                stamped.append(entry)
                 continue
-            projected = tool_outcomes[call_id] if tool_outcomes and type(call_id) is str and call_id in tool_outcomes else None
+            projected = tool_outcomes[call_id] if tool_outcomes and call_id in tool_outcomes else None
             if projected is not None:
                 entry = {
                     **entry,
@@ -1865,9 +1861,7 @@ def _is_composer_llm_audit_tool_message(message: ChatMessageRecord) -> bool:
     """
     if message.role != "audit" or message.tool_calls is None:
         return False
-    return any(
-        "_kind" in tool_call and tool_call["_kind"] in {"llm_call_audit", "planner_attempt_audit"} for tool_call in message.tool_calls
-    )
+    return any(tool_call.get("_kind") in {"llm_call_audit", "planner_attempt_audit"} for tool_call in message.tool_calls)
 
 
 def _composer_conversation_messages(messages: Sequence[ChatMessageRecord]) -> list[ChatMessageRecord]:

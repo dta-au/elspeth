@@ -67,11 +67,20 @@ def visible_writer(tmp_path, monkeypatch):
     engine.dispose()
 
 
+def _completed_display():
+    from elspeth.web.composer.redaction import GetBlobContentValidationModel
+
+    validation = GetBlobContentValidationModel(
+        is_valid=True, errors=[], warnings=[], suggestions=[], semantic_contracts=[], graph_repair_suggestions=[]
+    )
+    return {"success": True, "validation": validation.model_dump(), "affected_nodes": [], "version": 1}
+
+
 def _kwargs(session, context, *, retain_selected=True):
     original = ' { "content": "ordinary authored text" } '
     effective = '{"content":"ordinary authored text"}'
     selected = json.dumps({"success": True, "data": {"rule": "A generic rule. " * 2000 + "DURABLE_TAIL_CANARY"}})
-    display_arguments, display_result = '{"content":"[redacted]"}', "{}"
+    display_arguments, display_result = '{"content":"[redacted]"}', json.dumps(_completed_display())
     companion = VisibleToolEvent.capture(
         context=context,
         request_id="actual-request",
@@ -101,7 +110,13 @@ def _kwargs(session, context, *, retain_selected=True):
             "assistant_content": "A visible tool action",
             "raw_content": None,
             "redacted_assistant_tool_calls": (
-                {"id": "visible-call", "type": "function", "function": {"name": "create_blob", "arguments": display_arguments}},
+                {
+                    "id": "visible-call",
+                    "type": "function",
+                    "function": {"name": "create_blob", "arguments": display_arguments},
+                    "strict_sent": None,
+                    "wire_conformant": None,
+                },
             ),
             "redacted_tool_rows": (RedactedToolRow("visible-call", display_result, None, companion),),
             "private_tool_evidence": (private,),
@@ -198,7 +213,9 @@ async def _stored_guidance(visible_writer, name, *, invalid_copy=None):
         session_id=str(session.id),
         assistant_content="Inspect the tool result",
         raw_content=None,
-        redacted_assistant_tool_calls=({"id": call_id, "type": "function", "function": function},),
+        redacted_assistant_tool_calls=(
+            {"id": call_id, "type": "function", "function": function, "strict_sent": None, "wire_conformant": None},
+        ),
         redacted_tool_rows=(RedactedToolRow(call_id, display, None, companion),),
         private_tool_evidence=(private,),
         parent_composition_state_id=None,
@@ -217,7 +234,9 @@ async def _stored_guidance(visible_writer, name, *, invalid_copy=None):
         "assistant",
         "Inspect the public result",
         writer_principal="compose_loop",
-        tool_calls=[{"id": invocation.tool_call_id, "type": "function", "function": function}],
+        tool_calls=[
+            {"id": invocation.tool_call_id, "type": "function", "function": function, "strict_sent": None, "wire_conformant": None}
+        ],
         session_operation_context=context,
     )
     await service.add_message(
@@ -252,8 +271,14 @@ async def _stored_guidance(visible_writer, name, *, invalid_copy=None):
 async def test_completed_guidance_refuses_invalid_stored_shapes(visible_writer, name, invalid_copy, reason):
     row, audit_row, transcript = await _stored_guidance(visible_writer, name, invalid_copy=invalid_copy)
     _message_response(row if invalid_copy == "public" else audit_row)
-    with pytest.raises(CorruptDiscoveryResultError, match=reason):
-        _message_response(audit_row if invalid_copy == "public" else row)
+    if invalid_copy == "public":
+        with pytest.raises(CorruptDiscoveryResultError, match="stored tool display is unreadable") as unreadable:
+            _message_response(audit_row)
+        assert isinstance(unreadable.value.__cause__, CorruptDiscoveryResultError)
+        assert reason in str(unreadable.value.__cause__)
+    else:
+        with pytest.raises(CorruptDiscoveryResultError, match=reason):
+            _message_response(row)
     with pytest.raises(CorruptDiscoveryResultError, match=reason):
         project_advisor_transcript(transcript)
     with pytest.raises(CorruptDiscoveryResultError, match=reason):
@@ -554,6 +579,8 @@ async def test_planner_only_tool_outside_palette_lists_and_projects_stored_refus
                 "id": invocation.tool_call_id,
                 "type": "function",
                 "function": {"name": name, "arguments": envelope["invocation"]["arguments_canonical"]},
+                "strict_sent": None,
+                "wire_conformant": None,
             }
         ],
         session_operation_context=context,
@@ -839,7 +866,7 @@ async def test_historical_hash_valid_inline_evidence_is_private_readable_but_ref
     context = holder["context"]
     kwargs, *_ = _kwargs(session, context)
     authored = json.dumps({"source": {"inline_blob": {"content": "HISTORICAL_INLINE_PRIVATE_CANARY"}}})
-    completed = {"success": True, "validation": {}, "affected_nodes": [], "version": 1}
+    completed = _completed_display()
     display = json.dumps(completed)
     safe = VisibleToolEvent.capture(
         context=context,
@@ -854,7 +881,13 @@ async def test_historical_hash_valid_inline_evidence_is_private_readable_but_ref
         display_result=display,
     )
     kwargs["redacted_assistant_tool_calls"] = (
-        {"id": "visible-call", "type": "function", "function": {"name": "set_pipeline", "arguments": "{}"}},
+        {
+            "id": "visible-call",
+            "type": "function",
+            "function": {"name": "set_pipeline", "arguments": "{}"},
+            "strict_sent": None,
+            "wire_conformant": None,
+        },
     )
     kwargs["redacted_tool_rows"] = (RedactedToolRow("visible-call", display, None, safe),)
     kwargs["private_tool_evidence"] = (
@@ -876,7 +909,7 @@ async def test_historical_hash_valid_inline_evidence_is_private_readable_but_ref
     safe_envelope = safe_row.tool_calls[0]
     assert VisibleToolEvent.from_envelope(safe_envelope).payload_hash == safe.payload_hash
 
-    # Recreate an older, correctly hash-bound unsafe companion in storage. The
+    # Corrupt a companion in storage while retaining a matching hash. The
     # public reader must refuse it without rewriting the original audit bytes.
     payload = json.loads(safe.payload_json)
     payload[slot] = authored
@@ -904,6 +937,34 @@ async def test_historical_hash_valid_inline_evidence_is_private_readable_but_ref
     assert stored == [legacy_envelope]
 
 
+@pytest.mark.parametrize("name", ["set_pipeline", "emit_pipeline_proposal", "upsert_node", "patch_node_options"])
+@pytest.mark.parametrize("tail", ['" first', '\\\\" first', "\\", ""])
+def test_capture_preserves_json_quoting_in_all_three_retained_strings(name, tail):
+    from tests.unit.web.composer.test_turn_effects import CONTEXT
+
+    note = 'Read "https://user:SYNTHETIC_LOGIN_CANARY@db.test/' + tail
+    authored = json.dumps({"options": {"note": note}, "ordinary": "KEEP"})
+    event = VisibleToolEvent.capture(
+        context=CONTEXT,
+        request_id="request",
+        tool_call_id="call",
+        tool_name=name,
+        received_arguments=authored,
+        effective_arguments=authored,
+        selected_result=authored,
+        result_variant=ToolResultVariant.COMPLETED,
+        display_arguments="{}",
+        display_result="{}",
+    )
+    payload = json.loads(event.payload_json)
+    assert payload["availability_gaps"] == []
+    expected = 'Read "<redacted-sensitive:credential_url>' + ('" first' if tail.endswith("first") else "")
+    for slot in ("received_arguments", "effective_arguments", "selected_result"):
+        assert json.loads(payload[slot]) == {"options": {"note": expected}, "ordinary": "KEEP"}
+    assert "SYNTHETIC_LOGIN_CANARY" not in event.payload_json
+    assert VisibleToolEvent.from_envelope(event.to_envelope()) == event
+
+
 def test_pipeline_capture_whose_redaction_breaks_the_json_records_explicit_gaps_and_roundtrips():
     from tests.unit.web.composer.test_turn_effects import CONTEXT
 
@@ -911,8 +972,8 @@ def test_pipeline_capture_whose_redaction_breaks_the_json_records_explicit_gaps_
         {
             "source": {"inline_blob": {"content": "PRIVATE_INLINE_CANARY"}},
             "ordinary": "KEEP",
-            # The marker replaces the address up to its closing quote, and the escape of that quote goes with it.
-            "options": {"note": 'Read "https://user:SYNTHETIC_LOGIN_CANARY@db.test/" first'},
+            # Redaction produces duplicate JSON keys. No value can be chosen.
+            "options": {"https://user:SYNTHETIC_LOGIN_CANARY@db.test/": 1, "https://user:second@db.test/": 2},
         },
         separators=(",", ":"),
     )
@@ -1049,7 +1110,7 @@ async def test_actual_fork_retains_source_binding_as_explicit_gap_not_child_auth
         assert event["visible_event_availability"] == "unavailable_original_session_or_operation_binding"
         assert event["display_variant"] == ToolResultVariant.COMPLETED.value
         assert event["tool_name"] == "create_blob"
-        assert event["content"] == "{}"
+        assert event["content"] == json.dumps(_completed_display())
         assert "DURABLE_TAIL_CANARY" not in projected.provider_json
 
 
@@ -1071,16 +1132,15 @@ async def test_same_session_companion_supplies_projection_fields(visible_writer,
         rows = [replace(row, writer_principal="session_fork") if row.role in {"assistant", "tool"} else row for row in rows]
     elif evidence == "absent":
         rows = [replace(row, tool_calls=None) if row.role == "tool" else row for row in rows]
+        with pytest.raises(AuditIntegrityError, match="unsupported provenance"):
+            AdvisorTranscriptHistory.from_records(
+                session_id=str(session.id), actor_user_id="alice", current_request_id=str(current.id), request=current.content, records=rows
+            )
+        return
     history = AdvisorTranscriptHistory.from_records(
         session_id=str(session.id), actor_user_id="alice", current_request_id=str(current.id), request=current.content, records=rows
     )
     snapshot = AdvisorTranscriptOwner(request=current.content, history=history).snapshot()
-    if evidence == "absent":
-        with pytest.raises(AuditIntegrityError, match=r"missing .*variant"):
-            project_advisor_transcript(snapshot)
-        with pytest.raises(AuditIntegrityError, match=r"missing .*variant"):
-            project_hatch_transcript(snapshot, frozenset())
-        return
     for projected in (project_advisor_transcript(snapshot), project_hatch_transcript(snapshot, frozenset())):
         (event,) = (event for event in json.loads(projected.provider_json)["events"] if event["role"] == "tool")
         assert event["tool_name"] == "create_blob"
@@ -1090,7 +1150,7 @@ async def test_same_session_companion_supplies_projection_fields(visible_writer,
             assert event["content"] == selected
         else:
             assert "selected_variant" not in event
-            assert event["content"] == "{}"
+            assert event["content"] == json.dumps(_completed_display())
             if evidence == "writer-gap":
                 assert event["visible_event_availability"] == "unavailable_writer_custody"
 

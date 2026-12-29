@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.web.sessions.proposal_payloads import ProposalDisplay
 from elspeth.web.sessions.protocol import CompositionProposalRecord
-from elspeth.web.sessions.schemas import CompositionObject, CompositionProposalResponse, DeclaredOrder, PipelineProposalMetadataResponse
+from elspeth.web.sessions.schemas import CompositionProposalResponse, DeclaredOrder, PipelineProposalMetadataResponse
 
 
 def project_composition_proposal(record: CompositionProposalRecord) -> CompositionProposalResponse:
     """Project one immutable proposal record to its ordinary wire body."""
     metadata = record.pipeline_metadata
-    arguments: CompositionObject = deep_thaw(record.arguments_redacted_json)
+    arguments: ProposalDisplay = deep_thaw(record.arguments_redacted_json)
     if record.tool_name == "set_pipeline":
         sources = arguments["sources"] if "sources" in arguments else None
         if "source" in arguments:

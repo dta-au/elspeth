@@ -42,8 +42,7 @@ def test_missing_stored_review_field_refuses_that_component(missing: str) -> Non
         reviews.stored_decision_review_refs(SourceSpec("csv", "in", bad, "discard"), component_id="n")
     with pytest.raises((KeyError, ValueError, TypeError)):
         reviews._validated_review_index(bad)
-    with pytest.raises((KeyError, ValueError, TypeError)):
-        _project_component_options(bad)
+    assert _project_component_options(bad)["interpretation_requirements"] == bad["interpretation_requirements"]
     with pytest.raises(InvariantError):
         _has_pending_prompt_template_requirement(bad, user_term="total")
     with pytest.raises((KeyError, ValueError, TypeError)):
@@ -83,6 +82,18 @@ def test_unfinished_sink_options_are_plugin_data(value, expected) -> None:
     projected = project_server_owned_option_metadata(draft.to_dict())
     assert projected["outputs"][0]["options"]["interpretation_requirements"] == expected
     assert draft.to_dict()["outputs"][0]["options"] == options
+
+
+@pytest.mark.parametrize("bad", [None, 42, "invalid", {"kind": "invalid"}, {"id": "incomplete"}])
+def test_direct_projection_keeps_malformed_items_and_reduces_valid_neighbours(bad) -> None:
+    good = _options()["interpretation_requirements"][0]
+    state = {"nodes": [{"options": {"interpretation_requirements": [bad, good]}}, {"options": {"interpretation_requirements": bad}}]}
+    nodes = project_server_owned_option_metadata(state)["nodes"]
+    left, right = nodes[0]["options"]["interpretation_requirements"]
+    assert left == bad
+    assert right == {"id": "r", "kind": "vague_term", "user_term": "total", "draft": "sum", "status": "pending"}
+    assert nodes[1]["options"]["interpretation_requirements"] == bad
+    assert "accepted_value" in good
 
 
 def test_no_reviews() -> None:

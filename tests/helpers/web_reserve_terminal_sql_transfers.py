@@ -35,7 +35,8 @@ GRAMMARS = {
 # fork_term_answers reads the owner's fork point and its user resolutions.
 # _prepare_inline_blob_snapshot takes a flag for a pending review of a stored draft; it reads files and writes nothing.
 # Stored drafts are read as typed records; no statement, lease or lock changed.
-NAMESPACE_GRAMMAR = "2105fb658dd2c5619f181722d2a245a6bfae7a09743c204b0a9356b1db40a0c8"
+# Stored calls, proposals and events have typed readers; no statement, lease or lock changed.
+NAMESPACE_GRAMMAR = "1b4e80aba7a11aa18246221880560042b19215704c7e271d804a21c98060df82"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

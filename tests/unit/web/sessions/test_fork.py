@@ -61,7 +61,7 @@ from elspeth.web.sessions.protocol import (
     SessionForkSettlementCommand,
 )
 from elspeth.web.sessions.routes import create_session_router
-from elspeth.web.sessions.routes.sessions import _copied_blob_for_inline_marker
+from elspeth.web.sessions.routes.sessions import _rewrite_inline_content_blob_refs
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.schemas import ForkSessionResponse
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -85,7 +85,7 @@ from tests.unit.web.sessions.test_service import _admit_durable_ingress
 )
 def test_inline_marker_reports_a_wrong_blob_ref_before_a_missing_sha256(blob_ref: object, refusal: str) -> None:
     with pytest.raises(AuditIntegrityError, match=refusal):
-        _copied_blob_for_inline_marker(
+        _rewrite_inline_content_blob_refs(
             {"mode": "inline_content", "blob_ref": blob_ref},
             {},
             composition_state_id=uuid.uuid4(),
@@ -184,6 +184,65 @@ async def _fork_session(
 
 class TestForkSession:
     """Tests for SessionServiceImpl.fork_session."""
+
+    @pytest.mark.asyncio
+    async def test_bad_blob_size_refuses_only_its_fork(self, tmp_path: Path) -> None:
+        _, service, blobs = _make_fork_app(tmp_path)
+        bad = await service.create_session("alice", "Bad", "local")
+        healthy = await service.create_session("alice", "Healthy", "local")
+        source = await create_blob_under_fence(service, blobs, bad.id, "data.csv", b"x\n1", "text/csv")
+        damaged = await service.add_message(bad.id, "user", "Read", writer_principal="route_user_message")
+        neighbour = await service.add_message(healthy.id, "user", "Read", writer_principal="route_user_message")
+        with service._engine.begin() as conn:
+            conn.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
+            try:
+                conn.execute(update(blobs_table).where(blobs_table.c.id == str(source.id)).values(size_bytes=-1))
+            finally:
+                conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+
+        with pytest.raises(AuditIntegrityError, match="Invalid ready blob"):
+            await _fork_session(
+                service,
+                source_session_id=bad.id,
+                fork_message_id=damaged.id,
+                new_message_content="Again",
+                user_id="alice",
+                auth_provider_type="local",
+            )
+        with service._engine.connect() as conn:
+            assert set(conn.execute(select(sessions_table.c.id)).scalars()) == {str(bad.id), str(healthy.id)}
+        child, _, _ = await _fork_session(
+            service,
+            source_session_id=healthy.id,
+            fork_message_id=neighbour.id,
+            new_message_content="Again",
+            user_id="alice",
+            auth_provider_type="local",
+        )
+        assert child.id != healthy.id
+
+    @pytest.mark.asyncio
+    async def test_copied_inline_blob_requires_the_entire_marker(self, tmp_path: Path) -> None:
+        _, service, blobs = _make_fork_app(tmp_path)
+        session = await service.create_session("alice", "Files", "local")
+        blob = await create_blob_under_fence(service, blobs, session.id, "body.txt", b"note", "text/plain")
+        original = uuid.uuid4()
+        marker = {"mode": "inline_content", "blob_ref": str(original), "sha256": blob.content_hash}
+
+        def rewrite(value):
+            return _rewrite_inline_content_blob_refs(
+                value, {original: blob}, composition_state_id=uuid.uuid4(), new_session_id=session.id, field_path="node:n.options.prompt"
+            )
+
+        for missing in ("blob_ref", "sha256"):
+            with pytest.raises(AuditIntegrityError):
+                rewrite({k: v for k, v in marker.items() if k != missing})
+        for invalid in ({"encoding": False}, {"sha256": None}, {"extra": 0}, {"sha256": "b" * 64}):
+            with pytest.raises(AuditIntegrityError):
+                rewrite(marker | invalid)
+        assert not rewrite({"ordinary": True})
+        assert rewrite(marker)
+        assert marker["blob_ref"] == str(blob.id)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(

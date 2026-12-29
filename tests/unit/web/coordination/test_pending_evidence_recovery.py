@@ -99,7 +99,7 @@ async def test_pending_ordinary_proposal_refuses_existing_rejection(operation_st
             rationale="Distinguish this draft",
             affects=("metadata",),
             arguments_json={"patch": {"name": "Draft"}},
-            arguments_redacted_json={"patch": {"name": "Draft"}},
+            arguments_redacted_json={"patch": "<metadata-patch:name>"},
             base_state_id=None,
             actor="alice",
             admission=staged_admission("set_metadata", {"patch": {"name": "Draft"}}, session_id=sid),

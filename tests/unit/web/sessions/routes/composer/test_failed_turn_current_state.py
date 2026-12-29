@@ -12,7 +12,7 @@ from sqlalchemy import insert, select
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers import execution_custody
 from tests.helpers.composer_operations import message_body, submit_and_settle
-from tests.helpers.proposal_admission import staged_admission
+from tests.helpers.proposal_admission import staged_admission, staged_display
 from tests.unit.web.coordination.test_approval_authority import BINDING, NOW
 from tests.unit.web.sessions.routes.composer.test_automatic_decisions_in_a_turn import (
     RENAME,
@@ -228,7 +228,7 @@ async def test_running_edit_and_worker_restart_leave_the_other_tab_on_its_pipeli
             rationale="Requested",
             affects=("metadata",),
             arguments_json=RENAME[1],
-            arguments_redacted_json=RENAME[1],
+            arguments_redacted_json=staged_display(*RENAME),
             base_state_id=unfinished.id,
             actor="composer-web:user-alice",
             session_operation_context=context,

@@ -778,11 +778,20 @@ def _base_param_name(key: str) -> str:
     return key.split("[", 1)[0].split(".", 1)[0]
 
 
-def redact_credential_urls(value: str) -> str:
+def redact_credential_urls(value: str, *, serialized_json: bool = False) -> str:
     """Substitute each address in which the detector finds a credential, and keep the text around it."""
 
     def substitute(match: re.Match[str]) -> str:
-        return "<redacted-sensitive:credential_url>" if _classify_http_url(match.group(0)) is not None else match.group(0)
+        address = match.group(0)
+        if _classify_http_url(address) is None:
+            return address
+        marker = "<redacted-sensitive:credential_url>"
+        # The URL match stops before a double quote. In serialized JSON
+        # the last slash of an odd trailing run escapes that quote and
+        # belongs to the surrounding string. Keep just that syntax.
+        if serialized_json and match.string.startswith('"', match.end()) and (len(address) - len(address.rstrip("\\"))) % 2:
+            return marker + "\\"
+        return marker
 
     for pattern in _CREDENTIAL_URL_PATTERNS:
         value = pattern.sub("<redacted-sensitive:credential_url>", value)

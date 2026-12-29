@@ -24,6 +24,7 @@ from typing import Final, final
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.literal_values import literal_values
+from elspeth.contracts.tool_calls import is_chat_sidecar
 from elspeth.web.composer.advisor_audit import ADVISOR_CHECKPOINT_PASS_AUDIT_KIND
 from elspeth.web.composer.advisor_checkpoint_telemetry import (
     ADVISOR_PASS_MAX_PROVIDER_ATTEMPTS,
@@ -57,7 +58,7 @@ class LlmAuditView:
 def _is_advisor_checkpoint_pass_row(message: ChatMessageRecord) -> bool:
     if message.role != "audit" or message.tool_calls is None:
         return False
-    return any("_kind" in envelope and envelope["_kind"] == ADVISOR_CHECKPOINT_PASS_AUDIT_KIND for envelope in message.tool_calls)
+    return any(envelope.get("_kind") == ADVISOR_CHECKPOINT_PASS_AUDIT_KIND for envelope in message.tool_calls)
 
 
 # Verdicts, sources, and publication verdicts come from the advisor checkpoint
@@ -114,6 +115,7 @@ def parse_end_review_pass(message: ChatMessageRecord) -> AdvisorEndReviewPassRes
 
 def _projected_row(message: ChatMessageRecord, review: AdvisorEndReviewPassResponse) -> ChatMessageRecord:
     envelope = {"_kind": ADVISOR_CHECKPOINT_PASS_AUDIT_KIND, "pass": review.model_dump(mode="json")}
+    assert is_chat_sidecar(envelope)
     return replace(message, content=json.dumps(envelope, sort_keys=True), raw_content=None, tool_calls=(envelope,))
 
 

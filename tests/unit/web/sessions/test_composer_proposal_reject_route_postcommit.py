@@ -56,7 +56,7 @@ def _create_ordinary_proposal(
                 rationale="Requested by the user.",
                 affects=("graph",),
                 arguments_json=arguments,
-                arguments_redacted_json=arguments,
+                arguments_redacted_json={"patch": "<metadata-patch:name>"} if tool_name == "set_metadata" else arguments,
                 base_state_id=None,
                 actor="composer-web:user-alice",
                 session_operation_context=context,

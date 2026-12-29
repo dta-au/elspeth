@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.blobs import BLOB_REF_PATH_PREFIX, StorageAccountingUnavailableError
+from elspeth.contracts.blobs_inline import WidenedBlobRefShape, is_headless_blob_ref_fragment, is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.web.blobs.protocol import (
     BlobContentMissingError,
@@ -157,44 +158,21 @@ def _bounded_fork_diagnostics(notes: list[str]) -> tuple[str, ...]:
 
 
 def _copied_blob_for_inline_marker(
-    marker: Mapping[str, Any],
+    marker: WidenedBlobRefShape,
     blob_map: dict[UUID, BlobRecord],
     *,
     composition_state_id: UUID,
     new_session_id: UUID,
     field_path: str,
 ) -> BlobRecord:
-    old_ref = marker["blob_ref"]
-    if type(old_ref) is not str:
+    if marker.blob_id not in blob_map:
         raise AuditIntegrityError(
             f"Tier 1 audit anomaly: composition_state {composition_state_id} "
-            f"has inline_content blob_ref type {type(old_ref).__name__} at "
-            f"{field_path} (expected UUID string). Fork aborted to prevent "
-            f"cross-session blob reference in forked session {new_session_id}."
-        )
-    try:
-        old_uuid = UUID(old_ref)
-    except ValueError as exc:
-        raise AuditIntegrityError(
-            f"Tier 1 audit anomaly: composition_state {composition_state_id} "
-            f"has non-UUID inline_content blob_ref {old_ref!r} at {field_path}. "
-            f"Fork aborted to prevent cross-session blob reference in forked "
-            f"session {new_session_id}."
-        ) from exc
-    if old_uuid not in blob_map:
-        raise AuditIntegrityError(
-            f"Tier 1 audit anomaly: composition_state {composition_state_id} "
-            f"has inline_content blob_ref {old_ref!r} at {field_path}, but "
+            f"has inline_content blob_ref {marker.blob_id} at {field_path}, but "
             f"the source blob was not copied into forked session {new_session_id}."
         )
-    copied_blob = blob_map[old_uuid]
-    marker_hash = marker["sha256"]
-    if type(marker_hash) is not str:
-        raise AuditIntegrityError(
-            f"Tier 1 audit anomaly: composition_state {composition_state_id} "
-            f"has inline_content marker at {field_path} without string sha256."
-        )
-    if copied_blob.content_hash != marker_hash:
+    copied_blob = blob_map[marker.blob_id]
+    if copied_blob.content_hash != marker.sha256:
         raise AuditIntegrityError(
             f"Tier 1 audit anomaly: copied blob {copied_blob.id} hash does "
             f"not match inline_content marker at {field_path} in forked "
@@ -213,9 +191,24 @@ def _rewrite_inline_content_blob_refs(
 ) -> bool:
     if type(value) is dict:
         mode = value["mode"] if "mode" in value else None
-        if mode == "inline_content" and "blob_ref" in value:
+        if mode == "inline_content" and ("blob_ref" in value or is_headless_blob_ref_fragment(value)):
+            marker = is_widened_blob_ref(value)
+            if marker is None:
+                # Preserve the primary reference diagnosis even if the digest is also absent.
+                if "blob_ref" not in value:
+                    raise AuditIntegrityError(f"Missing inline_content blob_ref at {field_path}")
+                old_ref = value["blob_ref"]
+                if type(old_ref) is not str:
+                    raise AuditIntegrityError(f"Unexpected inline_content blob_ref type {type(old_ref).__name__} at {field_path}")
+                try:
+                    old_uuid = UUID(old_ref)
+                except ValueError as exc:
+                    raise AuditIntegrityError(f"Found non-UUID inline_content blob_ref at {field_path}") from exc
+                if old_uuid not in blob_map:
+                    raise AuditIntegrityError(f"Invalid inline_content marker at {field_path}, the source blob was not copied")
+                raise AuditIntegrityError(f"Invalid inline_content marker or sha256 at {field_path}")
             copied_blob = _copied_blob_for_inline_marker(
-                value,
+                marker,
                 blob_map,
                 composition_state_id=composition_state_id,
                 new_session_id=new_session_id,

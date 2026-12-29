@@ -5,10 +5,10 @@ from types import MappingProxyType
 from typing import Annotated
 
 from fastapi import Response
+from pydantic import ValidationError
 
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError
-from elspeth.web.composer.stored_tool_invocation import UnexpectedInvocationFields
+from elspeth.web.composer.stored_tool_invocation import require_readable_stored_tool_invocations
 from elspeth.web.composer.visible_tool_event import VISIBLE_RESPONSE_GAP_KIND, recorded_call_status, validate_visible_response_gap
 from elspeth.web.sessions.protocol import ChatMessageRecord, CompositionRejectionEventRecord
 from elspeth.web.sessions.schemas import ChatMessageSegmentResponse, ComposerOperationAcceptedResponse
@@ -31,7 +31,6 @@ from ._helpers import (
     _message_response,
     _rejections_by_tool_call_id,
     _tool_call_outcome,
-    _tool_call_outcomes_by_call_id,
     _ToolCallOutcome,
     _verify_session_ownership,
     get_rate_limiter,
@@ -89,22 +88,24 @@ def _project_listing(
 
     A tool row and its assistant can be on different pages. Render the requested
     tool rows first, using the same display admission for outcome-only reads.
-    Failures of the underlying audit binding still propagate.
+    A failed binding withholds that row and its outcome together.
     """
     from elspeth.web.composer.hint_projection import read_tool_evidence, require_bound_tool_display
 
     assistant_ids = {row.id for row in page if row.role == "assistant"}
     tool_ids = {row.id for row in page if row.role == "tool"}
+    audit_ids = {row.id for row in page if row.role == "audit"}
     tools: dict[UUID, ChatMessageResponse] = {}
     outcomes: dict[UUID, dict[str, _ToolCallOutcome]] = {}
     unreadable: dict[UUID, set[str]] = {}
+    unreadable_audits: set[UUID] = set()
     unavailable = 0
     for row in messages:
         if row.role not in ("tool", "audit"):
             continue
         try:
             if row.role == "audit":
-                _tool_call_outcomes_by_call_id((row,), state_versions_by_id=state_versions_by_id)
+                require_readable_stored_tool_invocations((row,))
                 continue
             parent = row.parent_assistant_id
             if row.id not in tool_ids and parent not in assistant_ids:
@@ -118,8 +119,12 @@ def _project_listing(
                 require_bound_tool_display(row.content, evidence)
             if parent is not None and parent in assistant_ids and row.tool_call_id is not None:
                 outcomes.setdefault(parent, {})[row.tool_call_id] = _tool_call_outcome(row, evidence, state_versions_by_id)
-        except (CorruptDiscoveryResultError, UnexpectedInvocationFields):
+        except AuditIntegrityError:
             unavailable += 1
+            if row.role == "audit":
+                if row.id in audit_ids:
+                    unreadable_audits.add(row.id)
+                continue
             if row.parent_assistant_id is not None and row.tool_call_id is not None:
                 unreadable.setdefault(row.parent_assistant_id, set()).add(row.tool_call_id)
             if row.id in tool_ids:
@@ -130,12 +135,16 @@ def _project_listing(
             listing.append(tools[row.id])
             continue
         if row.role == "audit":
-            try:
-                _require_listed_call_status(row)
-            except AuditIntegrityError:
-                unavailable += 1
+            if row.id in unreadable_audits:
                 listing.append(_unavailable_result(row))
                 continue
+            try:
+                _require_listed_call_status(row)
+                listing.append(_message_response(row, include_raw_content=include_raw_content, rejections=rejections))
+            except (AuditIntegrityError, ValidationError):
+                unavailable += 1
+                listing.append(_unavailable_result(row))
+            continue
         listing.append(
             _message_response(
                 row,
@@ -245,7 +254,7 @@ def register_message_routes(router: APIRouter) -> None:
         # model/usage/cost metadata and closed decision classifications, but
         # not raw prompts, provider reasoning artifacts, tool arguments,
         # candidate values, or tool results.
-        messages = await service.get_messages(session.id, limit=None, include_private_evidence=False)
+        messages = await service.get_messages(session.id, limit=None, include_private_evidence=False, for_listing=True)
         if include_tool_rows and include_llm_audit:
             conversation_messages = _composer_conversation_tool_or_llm_audit_messages(messages)
         elif include_tool_rows:

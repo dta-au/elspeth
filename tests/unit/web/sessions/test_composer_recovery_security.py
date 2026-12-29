@@ -345,14 +345,14 @@ async def test_completed_restore_refusal_preserves_head_and_pending_proposal(ope
         proposal = await service.create_composition_proposal(
             session_id=session_id,
             tool_call_id="pending-edit",
-            tool_name="update_node",
+            tool_name="set_metadata",
             summary="Change draft options",
             rationale="User requested edit",
             affects=("graph",),
-            arguments_json={"node_id": "draft", "options": {}},
-            arguments_redacted_json={"node_id": "draft", "options": {}},
+            arguments_json={"patch": {"name": "new"}},
+            arguments_redacted_json={"patch": "<metadata-patch:name>"},
             base_state_id=own_state,
-            admission=await current_staged_admission(service, "update_node", {"node_id": "draft", "options": {}}, session_id=session_id),
+            admission=await current_staged_admission(service, "set_metadata", {"patch": {"name": "new"}}, session_id=session_id),
             actor="composer-web:alice",
             session_operation_context=context,
         )

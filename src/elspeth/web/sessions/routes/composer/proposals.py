@@ -307,7 +307,7 @@ async def list_composition_proposals(
 ) -> list[CompositionProposalResponse]:
     session = await _verify_session_ownership(session_id, user, request)
     service: SessionServiceProtocol = request.app.state.session_service
-    proposals = await service.list_composition_proposals(session.id, status=status)
+    proposals = await service.list_composition_proposals(session.id, status=status, for_display=True)
     return [_composition_proposal_response(proposal) for proposal in proposals]
 
 
@@ -322,7 +322,7 @@ async def list_proposal_events(
 ) -> list[ProposalEventResponse]:
     session = await _verify_session_ownership(session_id, user, request)
     service: SessionServiceProtocol = request.app.state.session_service
-    events = await service.list_proposal_events(session.id)
+    events = await service.list_proposal_events(session.id, for_display=True)
     return [_proposal_event_response(event) for event in events]
 
 

@@ -15,6 +15,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import func, select
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.composer_effect_origins import effect_binder
+from tests.helpers.proposal_admission import staged_display
 from tests.helpers.tool_calls import execute_tool
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer.test_planner_authoring_aids import _empty_state, _guardrail_profile_view
@@ -74,7 +75,7 @@ def _proposal(
             rationale="Operator requested change",
             affects=("graph",),
             arguments_json=arguments,
-            arguments_redacted_json={},
+            arguments_redacted_json=staged_display(tool_name, arguments),
             base_state_id=base_state_id,
             actor="composer-web:user:alice",
             user_message_id=user_message_id,
@@ -624,7 +625,7 @@ async def _refusal_route(tmp_path: Path, refusal: str) -> tuple[Any, Any, UUID, 
         rationale="Requested by the operator",
         affects=("graph",),
         arguments_json=arguments,
-        arguments_redacted_json={},
+        arguments_redacted_json=staged_display(tool_name, arguments),
         base_state_id=base_state_id,
         actor="composer-web:user:alice",
         user_message_id=message.id,
@@ -858,7 +859,7 @@ async def test_per_tool_proposal_accept_maps_only_the_conflicts_it_owns(tmp_path
         rationale="Operator requested change",
         affects=("graph",),
         arguments_json=arguments,
-        arguments_redacted_json={},
+        arguments_redacted_json=staged_display("set_metadata", arguments),
         base_state_id=saved.id,
         actor="composer-web:user:alice",
         composer_model_identifier="test-model",
@@ -924,7 +925,7 @@ async def test_per_tool_proposal_reject_maps_only_the_conflicts_it_owns(tmp_path
         rationale="Operator requested change",
         affects=("graph",),
         arguments_json=arguments,
-        arguments_redacted_json={},
+        arguments_redacted_json=staged_display("set_metadata", arguments),
         base_state_id=None,
         actor="composer-web:user:alice",
         composer_model_identifier="test-model",

@@ -34,6 +34,7 @@ from elspeth.contracts.blobs import (
     BlobAtomicDeletionObligation,
     BlobCreationObligation,
     BlobDeletionPlan,
+    BlobForkPlanEntry,
     BlobInProgressForkError,
     BlobMutationObservation,
     BlobPendingProposalError,
@@ -43,6 +44,7 @@ from elspeth.contracts.blobs import (
     BlobRunLinkRecord,
     BlobStateError,
     blob_record_snapshot_hash,
+    fork_blob_id,
     names_same_blob,
 )
 from elspeth.contracts.blobs_inline import ResolvedBlobContent
@@ -170,6 +172,7 @@ from elspeth.web.sessions.protocol import (
     SESSION_RUN_EVENT_TYPE_VALUES,
     SESSION_RUN_STATUS_VALUES,
     SESSION_TERMINAL_RUN_STATUS_VALUES,
+    ChatMessageRecord,
     CompositionStateRecord,
     IllegalRunTransitionError,
     OperationReceiptFence,
@@ -2403,21 +2406,13 @@ class _RepositoryRunMutations:
 
     @staticmethod
     def _event_record(row: Row[Any]) -> RunEventRecord:
-        if type(row.sequence) is not int or row.sequence < 1:
-            raise AuditIntegrityError("Tier 1: run_events.sequence must be a positive exact integer")
-        if row.event_type not in SESSION_RUN_EVENT_TYPE_VALUES:
-            raise AuditIntegrityError(
-                f"Tier 1: run_events.event_type is {row.event_type!r}, expected one of {sorted(SESSION_RUN_EVENT_TYPE_VALUES)}"
-            )
-        if not isinstance(row.data, Mapping):
-            raise AuditIntegrityError("Tier 1: run_events.data is not a JSON object")
         return RunEventRecord(
             id=UUID(row.id),
             run_id=UUID(row.run_id),
             sequence=row.sequence,
             timestamp=_ensure_utc(row.timestamp),
-            event_type=cast(SessionRunEventType, row.event_type),
-            data=cast(Mapping[str, Any], row.data),
+            event_type=row.event_type,
+            data=row.data,
         )
 
     def append_terminal_run_event_once(
@@ -2470,8 +2465,6 @@ class _RepositoryRunMutations:
         timestamp = timestamp.astimezone(UTC)
         event_type = self._validate_event_type(event_type)
         payload = deep_thaw(data)
-        if type(payload) is not dict:
-            raise TypeError("data must thaw to an exact dictionary")
         run_id_text = str(run_id)
         sequence = (
             int(
@@ -2482,6 +2475,14 @@ class _RepositoryRunMutations:
             + 1
         )
         event_id = uuid4()
+        record = RunEventRecord(
+            id=event_id,
+            run_id=run_id,
+            sequence=sequence,
+            timestamp=timestamp,
+            event_type=event_type,
+            data=payload,
+        )
         _resolve_mutation_connection(state._connection_token).execute(
             insert(run_events_table).values(
                 id=str(event_id),
@@ -2492,14 +2493,7 @@ class _RepositoryRunMutations:
                 data=payload,
             )
         )
-        return RunEventRecord(
-            id=event_id,
-            run_id=run_id,
-            sequence=sequence,
-            timestamp=timestamp,
-            event_type=event_type,
-            data=cast(Mapping[str, Any], payload),
-        )
+        return record
 
     def list_run_events_after(
         self,
@@ -4915,7 +4909,7 @@ class _ForkChildSessionMutations:
                 "role": message.role,
                 "content": message.content,
                 "raw_content": message.raw_content,
-                "tool_calls": normalize_untyped_chat_tool_calls(message.tool_calls),
+                "tool_calls": normalize_untyped_chat_tool_calls(message.tool_calls, role=message.role),
                 "tool_call_id": message.tool_call_id,
                 "parent_assistant_id": (str(message.parent_assistant_id) if message.parent_assistant_id is not None else None),
                 "writer_principal": message.writer_principal,
@@ -5212,14 +5206,13 @@ class _ForkCreationTransaction:
             .one_or_none()
         )
 
-    def read_parent_ready_blobs(self) -> tuple[Any, ...]:
+    def read_parent_ready_blobs(self) -> tuple[BlobForkPlanEntry, ...]:
         self._require_active()
-        return tuple(
+        rows = (
             _resolve_mutation_connection(self.__connection_token)
             .execute(
                 select(
                     blobs_table.c.id,
-                    blobs_table.c.storage_path,
                     blobs_table.c.content_hash,
                     blobs_table.c.size_bytes,
                 )
@@ -5231,6 +5224,24 @@ class _ForkCreationTransaction:
             )
             .all()
         )
+        child_id = UUID(self.__child_session_id)
+        entries: list[BlobForkPlanEntry] = []
+        for row in rows:
+            try:
+                if type(row.id) is not str:
+                    raise TypeError("Expected a stored blob id")
+                source_id = UUID(row.id)
+                entries.append(
+                    BlobForkPlanEntry(
+                        source_blob_id=source_id,
+                        target_blob_id=fork_blob_id(target_session_id=child_id, source_blob_id=source_id),
+                        content_hash=row.content_hash,
+                        size_bytes=row.size_bytes,
+                    )
+                )
+            except (TypeError, ValueError) as exc:
+                raise AuditIntegrityError("Invalid ready blob in source session fork plan") from exc
+        return tuple(entries)
 
     def read_parent_blob_custody(self) -> tuple[Any, ...]:
         """Read every parent blob's id and storage path, at ANY status.
@@ -5333,16 +5344,19 @@ class _ForkCreationTransaction:
 
     def read_child_snapshot(
         self,
-    ) -> tuple[Any | None, tuple[Any, ...], Any | None]:
+    ) -> tuple[Any | None, tuple[ChatMessageRecord, ...], Any | None]:
+        from elspeth.web.sessions.transcript_reads import chat_message_from_row
+
         self._require_active()
         connection = _resolve_mutation_connection(self.__connection_token)
         child = connection.execute(select(sessions_table).where(sessions_table.c.id == self.__child_session_id)).one_or_none()
         messages = tuple(
-            connection.execute(
+            chat_message_from_row(row)
+            for row in connection.execute(
                 select(chat_messages_table)
                 .where(chat_messages_table.c.session_id == self.__child_session_id)
                 .order_by(chat_messages_table.c.sequence_no)
-            ).all()
+            ).mappings()
         )
         state = connection.execute(
             select(composition_states_table)

@@ -2094,7 +2094,7 @@ async def test_tool_batch_rejects_id_reserved_by_prior_proposal_without_tool_row
         rationale="Tripwire for proposal-only ID ownership.",
         affects=("metadata",),
         arguments_json={"patch": {"name": "prior"}},
-        arguments_redacted_json={"patch": {"name": "prior"}},
+        arguments_redacted_json={"patch": "<metadata-patch:name>"},
         base_state_id=None,
         actor="test",
     )

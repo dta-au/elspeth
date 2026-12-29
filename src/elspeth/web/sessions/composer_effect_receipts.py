@@ -30,6 +30,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
+from elspeth.contracts.tool_calls import StoredChatCalls
 from elspeth.web.composer.audit import PrivateCandidateStatus
 from elspeth.web.composer.diagnostic_evidence import (
     DIAGNOSTIC_EVIDENCE_KIND,
@@ -57,7 +58,7 @@ from elspeth.web.sessions.proposal_decoder import (
     _proposal_record_from_row,
 )
 from elspeth.web.sessions.time_normalization import restore_utc
-from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
+from elspeth.web.sessions.transcript_reads import read_assistant_calls, validate_transcript_private_custody
 
 _EFFECT_ORIGIN_TYPES_BY_KIND: Mapping[SessionOperationKind, frozenset[type[EffectOrigin]]] = {
     SessionOperationKind.CREATE: frozenset({UserRequest, SnapshotImport}),
@@ -71,13 +72,29 @@ _EFFECT_ORIGIN_TYPES_BY_KIND: Mapping[SessionOperationKind, frozenset[type[Effec
 }
 
 
-def normalize_untyped_chat_tool_calls(tool_calls: object) -> object:
+def normalize_untyped_chat_tool_calls(tool_calls: StoredChatCalls | None, *, role: str) -> StoredChatCalls | None:
     """Normalize chat JSON and refuse private envelopes at an untyped writer."""
-    normalized = deep_thaw(tool_calls)
+    normalized: StoredChatCalls | None = deep_thaw(tool_calls)
     if is_diagnostic_evidence_envelope(normalized) or (
-        type(normalized) in (list, tuple) and any(is_diagnostic_evidence_envelope(value) for value in normalized)
+        type(normalized) is list and any(is_diagnostic_evidence_envelope(value) for value in normalized)
     ):
         raise AuditIntegrityError("Private diagnostic evidence requires the typed chat writer")
+    if role == "assistant":
+        return read_assistant_calls(normalized)
+    if role == "tool":
+        from elspeth.web.composer.stored_tool_invocation import is_stored_tool_invocation_envelope
+        from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND
+
+        if (
+            type(normalized) is not list
+            or len(normalized) != 1
+            or type(normalized[0]) is not dict
+            or not (
+                is_stored_tool_invocation_envelope(normalized[0])
+                or ("_kind" in normalized[0] and normalized[0]["_kind"] == VISIBLE_TOOL_EVENT_KIND)
+            )
+        ):
+            raise AuditIntegrityError("Tool row requires one stored companion")
     return normalized
 
 

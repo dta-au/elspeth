@@ -26,7 +26,8 @@ from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory, Ad
 from elspeth.web.composer.audit import llm_call_audit_envelope
 from elspeth.web.composer.hint_projection import project_hatch_transcript
 from elspeth.web.composer.provider_thinking import attach_provider_thinking
-from elspeth.web.composer.redaction import redact_arg_error_response, redact_failure_response
+from elspeth.web.composer.redaction import redact_arg_error_response, redact_failure_response, redact_tool_call_response
+from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.tool_batch import _BatchAssistant
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent, validate_visible_response_gap, visible_response_gap
@@ -256,6 +257,8 @@ def _read_history(*, offset=0, end=None, session_id=None, omit_companion=False, 
             {
                 "id": "read-call",
                 "type": "function",
+                "strict_sent": None,
+                "wire_conformant": None,
                 "function": {
                     "name": "get_blob_content",
                     "arguments": arguments,
@@ -265,20 +268,25 @@ def _read_history(*, offset=0, end=None, session_id=None, omit_companion=False, 
     )
     result = {
         "success": True,
+        "version": 1,
+        "affected_nodes": [],
         "data": {
-            "blob_id": "<redacted>",
-            "content": {"_type": "str", "length": end - offset},
+            "blob_id": blob,
+            "filename": "example.txt",
+            "mime_type": "text/plain",
+            "content": text[offset:end],
             "content_hash": digest,
             "size_bytes": len(raw),
             "total_chars": len(text),
             "start_char": offset,
             "end_char": end,
+            "next_offset_chars": end if end < len(text) else None,
             "truncated": end < len(text),
             "created_by": "user",
-            "creation_modality": "user_upload",
+            "creation_modality": "verbatim",
         },
     }
-    content = json.dumps(result)
+    content = json.dumps(redact_tool_call_response("get_blob_content", result, telemetry=NoopRedactionTelemetry()))
     visible = VisibleToolEvent.capture(
         context=context,
         request_id=None,
@@ -317,7 +325,7 @@ def _read_history(*, offset=0, end=None, session_id=None, omit_companion=False, 
         "size_bytes": len(raw),
         "content_hash": digest,
         "created_by": "user",
-        "creation_modality": "user_upload",
+        "creation_modality": "verbatim",
     }
     return history, metadata, raw, text
 

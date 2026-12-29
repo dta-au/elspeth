@@ -35,7 +35,6 @@ from sqlalchemy.exc import SQLAlchemyError
 from starlette.types import Receive, Scope, Send
 
 from elspeth.contracts import errors as contract_errors
-from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.generation import ModelWaitNotice
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.service_waits import model_wait_of_run
@@ -839,14 +838,7 @@ def _build_terminal_run_event(current: RunStatusResponse, *, cancelled_run_recor
 
 
 def _run_event_from_record(record: RunEventRecord) -> RunEvent:
-    return RunEvent.model_validate(
-        {
-            "run_id": str(record.run_id),
-            "timestamp": record.timestamp,
-            "event_type": record.event_type,
-            "data": deep_thaw(record.data),
-        }
-    ).with_event_sequence(record.sequence)
+    return record.replay()
 
 
 def _counted(label: str, count: int) -> str:

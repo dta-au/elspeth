@@ -85,6 +85,7 @@ from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
+from tests.fixtures.stored_run_events import progress
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -478,7 +479,7 @@ class TestRunEvents:
             run_id=run_id,
             timestamp=created_at,
             event_type="progress",
-            data={"source_rows_processed": 1},
+            data=progress(1).model_dump(mode="json"),
         )
         await service.append_run_event(
             run_id=run_id,
@@ -497,11 +498,18 @@ class TestRunEvents:
 
         assert [record.event_type for record in records] == ["progress", "error", "failed"]
         assert [record.sequence for record in records] == [1, 2, 3]
-        assert records[0].data == {"source_rows_processed": 1}
+        assert records[0].data == progress(1).model_dump(mode="json")
         assert records[1].data["message"] == "bad row"
         assert records[2].data["detail"] == "boom"
         with engine.connect() as conn:
             assert conn.execute(select(run_events_table.c.id)).fetchall()
+        with engine.begin() as conn:
+            conn.execute(
+                update(run_events_table).where(run_events_table.c.id == str(records[2].id)).values(data={"detail": "boom", "node_id": None})
+            )
+        with pytest.raises(AuditIntegrityError, match=r"run_events\.data"):
+            await service.list_run_events(run_id)
+        assert await service.list_run_events(uuid.uuid4()) == []
 
 
 class TestMessagePersistence:
@@ -1698,6 +1706,7 @@ class TestRunDiagnosticsAuditMessage:
     @pytest.mark.asyncio
     async def test_run_diagnostics_insert_has_no_private_call_custody(self, service, engine, monkeypatch) -> None:
         from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
+        from elspeth.web.sessions.routes.messages import _project_listing
 
         session, state, run = await self._session_state_run(service)
         authority = RunDiagnosticsAuditAuthority(run_id=run.id, session_id=session.id, state_id=state.id)
@@ -1727,6 +1736,13 @@ class TestRunDiagnosticsAuditMessage:
             for attempt, (prompt, completion) in zip(attempts, usage, strict=True)
         )
         await _persist_run_diagnostics_llm_calls(service, authority, calls, plugin_crash_pending=False)
+        messages = await service.get_messages(session.id, include_private_evidence=False, for_listing=True)
+        audits = [row for row in messages if row.role == "audit"]
+        listed, unavailable = _project_listing(audits, audits, state_versions_by_id={}, include_raw_content=False, rejections=None)
+        assert unavailable == 0
+        assert [row.model_dump(mode="json")["tool_calls"] for row in listed] == [
+            [{**llm_call_audit_envelope(call), "run_id": str(run.id)}] for call in calls
+        ]
         with engine.connect() as conn:
             validate_transcript_private_custody(conn, str(session.id))
         # Once the attempts are checkpointed, replay keeps the same audit and ledger rows.

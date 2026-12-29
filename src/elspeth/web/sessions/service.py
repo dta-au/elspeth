@@ -32,7 +32,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.auth import AuthProviderType
-from elspeth.contracts.blobs import BlobForkPlanEntry, BlobRecord, InlineBlobNotAdmittedError, fork_blob_id
+from elspeth.contracts.blobs import BlobForkPlanEntry, BlobRecord, InlineBlobNotAdmittedError
 from elspeth.contracts.blobs_inline import ResolvedBlobContent
 from elspeth.contracts.chargeable_admission import (
     AdmissionRefusalReason,
@@ -55,6 +55,7 @@ from elspeth.contracts.composer_state import CompositionNodePayload, Composition
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, declared_json, stable_hash
+from elspeth.contracts.tool_calls import StoredChatCalls
 from elspeth.web.async_workers import (
     run_required_sql_finish_once,
     run_required_sql_in_worker,
@@ -361,9 +362,9 @@ from elspeth.web.sessions.proposal_authority import (
     _assert_state_in_session,
     _classify_authoritative_composition_proposal,
     _composition_state_data_content_hash,
+    _final_composer_metadata_hash,
     _normalize_proposal_composer_provenance,
     _persisted_pipeline_dispatch_content_hashes,
-    _pipeline_accepted_payload,
     _pipeline_created_payload,
     _pipeline_dispatch_recovery_from_envelope,
     _pipeline_public_metadata,
@@ -484,7 +485,7 @@ from elspeth.web.sessions.skill_markdown_history import (
 from elspeth.web.sessions.state_envelope import envelope_state_column, unwrap_state_column
 from elspeth.web.sessions.telemetry import _SessionsTelemetry
 from elspeth.web.sessions.time_normalization import restore_utc
-from elspeth.web.sessions.transcript_reads import non_private_message_predicate, validate_transcript_private_custody
+from elspeth.web.sessions.transcript_reads import chat_message_from_row, non_private_message_predicate, validate_transcript_private_custody
 from elspeth.web.validation import _validate_accepted_value_content
 
 if TYPE_CHECKING:
@@ -1750,8 +1751,7 @@ class SessionServiceImpl:
         ``raw_content`` is the audit-attribution column for assistant
         messages whose visible ``content`` was rewritten by runtime
         preflight redaction. It MUST be persisted as supplied —
-        silently discarding it would regress the pre-rev-4
-        ``add_message`` behaviour and create audit-data loss (silent wrong
+        silently discarding it would create audit-data loss (silent wrong
         results are worse than a crash — see
         docs/guides/data-trust-and-error-handling.md §The Three-Tier Trust
         Model).
@@ -1777,7 +1777,6 @@ class SessionServiceImpl:
             settle_composer_effect_receipts_for_evidence,
         )
 
-        tool_calls = normalize_untyped_chat_tool_calls(tool_calls)
         if private_evidence is not None:
             fence = session_operation_context.fence
             if (
@@ -1790,7 +1789,6 @@ class SessionServiceImpl:
                 or private_evidence.operation_epoch != fence.operation_epoch
             ):
                 raise AuditIntegrityError("Private diagnostic evidence does not have dedicated chat custody")
-            tool_calls = [private_evidence.to_envelope()]
         self._assert_session_write_lock_held(
             conn,
             session_id,
@@ -1808,7 +1806,10 @@ class SessionServiceImpl:
                 session_id=session_id,
                 caller="_insert_chat_message",
             )
-        elif role == "assistant":
+        tool_calls = (
+            [private_evidence.to_envelope()] if private_evidence is not None else normalize_untyped_chat_tool_calls(tool_calls, role=role)
+        )
+        if role == "assistant":
             _assert_assistant_row_has_audit_content(
                 content=content,
                 raw_content=raw_content,
@@ -2195,21 +2196,22 @@ class SessionServiceImpl:
         from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 
         assistant_calls_by_id = {call["id"]: call for call in redacted_assistant_tool_calls}
-        for tool_row in redacted_tool_rows:
-            if tool_row.visible_event is not None:
-                if type(tool_row.visible_event) is not VisibleToolEvent or writer_principal != "compose_loop":
-                    raise AuditIntegrityError("Visible tool evidence lacks its exact producer")
-                call = assistant_calls_by_id[tool_row.tool_call_id]
-                tool_row.visible_event.validate(
-                    context=session_operation_context,
-                    session_id=session_id,
-                    tool_call_id=tool_row.tool_call_id,
-                    tool_name=call["function"]["name"],
-                    display_arguments=call["function"]["arguments"],
-                    display_result=tool_row.content,
-                )
         if (tool_row_ids or private_tool_evidence) and writer_principal != "compose_loop":
             raise AuditIntegrityError("private tool evidence requires compose_loop writer custody")
+        bound_rows: list[tuple[RedactedToolRow, VisibleToolEvent]] = []
+        for tool_row in redacted_tool_rows:
+            if type(tool_row.visible_event) is not VisibleToolEvent:
+                raise AuditIntegrityError("Visible tool evidence lacks its exact producer")
+            call = assistant_calls_by_id[tool_row.tool_call_id]
+            tool_row.visible_event.validate(
+                context=session_operation_context,
+                session_id=session_id,
+                tool_call_id=tool_row.tool_call_id,
+                tool_name=call["function"]["name"],
+                display_arguments=call["function"]["arguments"],
+                display_result=tool_row.content,
+            )
+            bound_rows.append((tool_row, tool_row.visible_event))
         from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence, diagnostic_evidence_identity
 
         evidence_by_id: dict[str, ComposerDiagnosticEvidence] = {}
@@ -2335,7 +2337,7 @@ class SessionServiceImpl:
                         if current_state_id is not None and any(row.composition_state_payload is not None for row in redacted_tool_rows)
                         else {}
                     )
-                    for offset, tool_row in enumerate(redacted_tool_rows, start=1):
+                    for offset, (tool_row, event) in enumerate(bound_rows, start=1):
                         state_id: str | None = None
                         if tool_row.composition_state_payload is not None:
                             payload = tool_row.composition_state_payload
@@ -2371,9 +2373,7 @@ class SessionServiceImpl:
                             role="tool",
                             content=tool_row.content,
                             raw_content=None,
-                            tool_calls=[tool_row.visible_event.with_parent(assistant_id).to_envelope()]
-                            if tool_row.visible_event is not None
-                            else None,
+                            tool_calls=[event.with_parent(assistant_id).to_envelope()],
                             sequence_no=base_seq + 2 * offset - 1,
                             writer_principal=writer_principal,
                             composition_state_id=state_id,
@@ -4263,13 +4263,6 @@ class SessionServiceImpl:
                         else None,
                     )
                 event_id = str(uuid.uuid4())
-                legacy_payload = _pipeline_accepted_payload(
-                    authority=authority,
-                    state_id=state_id,
-                    state_content_hash=state_content_hash,
-                    final_composer_metadata=final_composer_metadata,
-                    dispatch=dispatch,
-                )
                 terminal_payload = PipelineAcceptedEvidence(
                     schema="pipeline_proposal_accepted.v2",
                     tool_call_id=authority.row.tool_call_id,
@@ -4279,7 +4272,7 @@ class SessionServiceImpl:
                     draft_hash=authority.proposal.draft_hash,
                     committed_state_id=state_id,
                     committed_state_content_hash=state_content_hash,
-                    final_composer_metadata_hash=legacy_payload["final_composer_metadata_hash"],
+                    final_composer_metadata_hash=_final_composer_metadata_hash(final_composer_metadata),
                     dispatch=PipelineDispatchEvidence.model_validate(dispatch.to_dict()),
                     creation_composer_operation=authority.composer_operation,
                     settlement_composer_operation=settlement_binding,
@@ -4547,7 +4540,11 @@ class SessionServiceImpl:
             raise AuditIntegrityError("sealed revocation authority is duplicated")
         if existing:
             record = _proposal_event_record_from_row(existing[0])
-            if record.actor != actor or deep_thaw(record.payload) != payload:
+            if (
+                record.actor != actor
+                or not isinstance(record.payload, ComposerRevocationEvidence)
+                or record.payload.model_dump(mode="json", by_alias=True) != payload
+            ):
                 raise AuditIntegrityError("sealed revocation immutable replay mismatch")
             return record
         event_id = str(uuid.uuid4())
@@ -5056,6 +5053,7 @@ class SessionServiceImpl:
         *,
         session_id: UUID,
         status: ProposalLifecycleStatus | None = None,
+        for_display: bool = False,
     ) -> tuple[CompositionProposalRecord, ...]:
         sid = str(session_id)
         stmt = select(composition_proposals_table).where(composition_proposals_table.c.session_id == sid)
@@ -5063,7 +5061,13 @@ class SessionServiceImpl:
             stmt = stmt.where(composition_proposals_table.c.status == status)
         stmt = stmt.order_by(composition_proposals_table.c.created_at)
         rows = conn.execute(stmt).fetchall()
-        records = [_proposal_record_from_row(row) for row in rows]
+        records: list[CompositionProposalRecord] = []
+        for row in rows:
+            try:
+                records.append(_proposal_record_from_row(row))
+            except AuditIntegrityError:
+                if not for_display:
+                    raise
         if not records:
             return tuple(records)
         creation_rows = conn.execute(
@@ -5085,28 +5089,37 @@ class SessionServiceImpl:
         dispatch_index = PipelineDispatchEnvelopeIndex(conn, session_id=sid)
         for record in records:
             events = by_proposal[str(record.id)]
-            if len(events) != 1:
-                raise AuditIntegrityError("composition proposal must have exactly one creation event")
-            authority = _classify_authoritative_composition_proposal(
-                row=record,
-                creation_event=_proposal_event_record_from_row(events[0]),
-            )
-            if authority.pipeline is not None:
-                _verify_pipeline_lifecycle_authority(conn, service=self, authority=authority.pipeline, dispatch_index=dispatch_index)
-            elif record.status == "pending":
-                pending_ordinary_ids.append(str(record.id))
+            try:
+                if len(events) != 1:
+                    raise AuditIntegrityError("composition proposal must have exactly one creation event")
+                authority = _classify_authoritative_composition_proposal(
+                    row=record,
+                    creation_event=_proposal_event_record_from_row(events[0]),
+                )
+                if authority.pipeline is not None:
+                    _verify_pipeline_lifecycle_authority(conn, service=self, authority=authority.pipeline, dispatch_index=dispatch_index)
+                elif record.status == "pending":
+                    pending_ordinary_ids.append(str(record.id))
+            except AuditIntegrityError:
+                if not for_display:
+                    raise
+                continue
             metadata = authority.pipeline.row.pipeline_metadata if authority.pipeline is not None else None
             enriched.append(replace(record, pipeline_metadata=metadata))
         if pending_ordinary_ids:
-            terminal = conn.execute(
-                select(proposal_events_table.c.id)
-                .where(proposal_events_table.c.session_id == sid)
-                .where(proposal_events_table.c.proposal_id.in_(pending_ordinary_ids))
-                .where(proposal_events_table.c.event_type.in_(("proposal.accepted", "proposal.rejected")))
-                .limit(1)
-            ).first()
-            if terminal is not None:
+            terminal_ids = set(
+                conn.scalars(
+                    select(proposal_events_table.c.proposal_id)
+                    .where(proposal_events_table.c.session_id == sid)
+                    .where(proposal_events_table.c.proposal_id.in_(pending_ordinary_ids))
+                    .where(proposal_events_table.c.event_type.in_(("proposal.accepted", "proposal.rejected")))
+                    .distinct()
+                )
+            )
+            if terminal_ids and not for_display:
                 raise AuditIntegrityError("pending ordinary proposal already has a terminal event")
+            if terminal_ids:
+                return tuple(record for record in enriched if str(record.id) not in terminal_ids)
         return tuple(enriched)
 
     async def list_composition_proposals(
@@ -5114,12 +5127,15 @@ class SessionServiceImpl:
         session_id: UUID,
         *,
         status: ProposalLifecycleStatus | None = None,
+        for_display: bool = False,
     ) -> list[CompositionProposalRecord]:
-        """List strict authoritative proposals in creation order."""
+        """Only the browser list can omit unavailable proposals. Authority readers require a complete list."""
 
         def _sync() -> list[CompositionProposalRecord]:
             with self._engine.connect() as conn:
-                return list(self._list_composition_proposals_on_connection(conn, session_id=session_id, status=status))
+                return list(
+                    self._list_composition_proposals_on_connection(conn, session_id=session_id, status=status, for_display=for_display)
+                )
 
         return cast(list[CompositionProposalRecord], await self._run_sync(_sync))
 
@@ -5353,6 +5369,8 @@ class SessionServiceImpl:
     async def list_proposal_events(
         self,
         session_id: UUID,
+        *,
+        for_display: bool = False,
     ) -> list[ProposalEventRecord]:
         """List immutable composer proposal lifecycle events for a session."""
         sid = str(session_id)
@@ -5374,7 +5392,14 @@ class SessionServiceImpl:
                         proposal_events_table.c.id,
                     )
                 ).fetchall()
-                return [_proposal_event_record_from_row(row) for row in rows]
+                events: list[ProposalEventRecord] = []
+                for row in rows:
+                    try:
+                        events.append(_proposal_event_record_from_row(row))
+                    except AuditIntegrityError:
+                        if not for_display:
+                            raise
+                return events
 
         return cast(list[ProposalEventRecord], await self._run_sync(_sync))
 
@@ -6552,7 +6577,7 @@ class SessionServiceImpl:
         content: str,
         *,
         writer_principal: ChatMessageWriterPrincipal,
-        tool_calls: Sequence[Mapping[str, Any]] | None = None,
+        tool_calls: StoredChatCalls | None = None,
         composition_state_id: UUID | None = None,
         raw_content: str | None = None,
         tool_call_id: str | None = None,
@@ -6562,23 +6587,16 @@ class SessionServiceImpl:
     ) -> ChatMessageRecord:
         """Add a chat message and update the session's ``updated_at``.
 
-        BREAKING CHANGE in rev 4: ``writer_principal`` is now a required
-        keyword-only argument (must be one of the values listed in the
-        ``ck_chat_messages_writer_principal`` CHECK constraint). All
-        callers were updated atomically with this signature change per
-        the no-legacy single-cut policy.
+        ``writer_principal`` must be one of the values listed in the
+        ``ck_chat_messages_writer_principal`` CHECK constraint.
 
-        Preserved behaviours from pre-rev-4:
         - ``_assert_state_in_session`` cross-session guard fires when
           ``composition_state_id`` is not None.
         - ``sessions_table.updated_at`` is bumped to ``now``.
         - ``raw_content`` is persisted verbatim when supplied.
-        - Returns ``ChatMessageRecord``, not just an id string.
-
-        New in rev 4:
+        - Returns ``ChatMessageRecord``.
         - ``sequence_no`` is allocated under ``_session_write_lock``
-          (PostgreSQL advisory lock or SQLite per-session process lock),
-          replacing the implicit "last write wins" ordering.
+          (PostgreSQL advisory lock or SQLite per-session process lock).
         - ``tool_call_id`` and ``parent_assistant_id`` MUST be set when
           ``role='tool'`` and MUST be ``None`` otherwise; the
           ``ck_chat_messages_tool_call_id_role`` and
@@ -6863,24 +6881,8 @@ class SessionServiceImpl:
         transcript[-1] = message
         return MessageIngressFresh(operation_id=operation_id, message=message, transcript=tuple(transcript))
 
-    def _row_to_chat_message_record(self, row: Any, *, operation_id: str | None = None) -> ChatMessageRecord:
-        if operation_id is not None and (row.role != "user" or row.writer_principal != "route_user_message"):
-            raise AuditIntegrityError("Tier 1: message ingress receipt is attached to a non-user message")
-        return ChatMessageRecord(
-            id=UUID(row.id),
-            session_id=UUID(row.session_id),
-            role=row.role,
-            content=row.content,
-            raw_content=row.raw_content,
-            tool_calls=row.tool_calls,
-            created_at=restore_utc(row.created_at),
-            sequence_no=row.sequence_no,
-            composition_state_id=UUID(row.composition_state_id) if row.composition_state_id else None,
-            writer_principal=row.writer_principal,
-            tool_call_id=row.tool_call_id,
-            parent_assistant_id=UUID(row.parent_assistant_id) if row.parent_assistant_id else None,
-            operation_id=UUID(operation_id) if operation_id is not None else None,
-        )
+    def _row_to_chat_message_record(self, row: Any, *, operation_id: str | None = None, for_listing: bool = False) -> ChatMessageRecord:
+        return chat_message_from_row(row._mapping, operation_id=operation_id, for_listing=for_listing)
 
     async def _read_composer_effect_receipts(self, session_id: UUID, *, unsettled_only: bool) -> tuple[ComposerEffectReceiptFinding, ...]:
         from elspeth.web.sessions.composer_effect_receipts import read_composer_effect_receipts
@@ -6920,6 +6922,7 @@ class SessionServiceImpl:
         offset: int = 0,
         *,
         include_private_evidence: bool = True,
+        for_listing: bool = False,
         required_work: RequiredWorkTicket | None = None,
     ) -> list[ChatMessageRecord]:
         """Get durable messages, with an explicit SQL-filtered transcript view.
@@ -6927,7 +6930,7 @@ class SessionServiceImpl:
         Audit readers retain private custody by default. Public and provider
         transcript readers must set ``include_private_evidence=False``.
 
-        Rev-4 (B2): the canonical ordering key is ``sequence_no``, allocated
+        The canonical ordering key is ``sequence_no``, allocated
         under the per-session advisory/process write lock. ``created_at`` is
         informational; on fast SQLite paths multiple rows in one
         ``persist_compose_turn`` share a single timestamp, so ordering by
@@ -6938,7 +6941,10 @@ class SessionServiceImpl:
 
         _validate_required_sql_ticket(required_work, sources=(RequiredWorkSource.PREPARATION_READ_SQL,), session_id=str(session_id))
 
-        def _sync() -> Sequence[Any]:
+        if for_listing and include_private_evidence:
+            raise ValueError("Public listings cannot include private evidence")
+
+        def _sync() -> list[ChatMessageRecord]:
             with self._engine.connect() as conn:
                 if not include_private_evidence:
                     validate_transcript_private_custody(conn, str(session_id))
@@ -6958,18 +6964,25 @@ class SessionServiceImpl:
                 )
                 if not include_private_evidence:
                     statement = statement.where(non_private_message_predicate(conn.dialect.name))
-                return conn.execute(statement).fetchall()
+                return [
+                    self._row_to_chat_message_record(row, operation_id=row.operation_id, for_listing=True)
+                    if for_listing
+                    else self._row_to_chat_message_record(row, operation_id=row.operation_id)
+                    for row in conn.execute(statement)
+                ]
 
-        rows = await run_required_sql_in_worker(required_work, _sync) if required_work is not None else await self._run_sync(_sync)
+        rows: list[ChatMessageRecord] = (
+            await run_required_sql_in_worker(required_work, _sync) if required_work is not None else await self._run_sync(_sync)
+        )
 
-        if not include_private_evidence:
+        if not include_private_evidence and not for_listing:
             from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND, VisibleToolEvent
 
             for row in rows:
                 for envelope in row.tool_calls or ():
-                    if "_kind" in envelope and envelope["_kind"] == VISIBLE_TOOL_EVENT_KIND:
+                    if envelope.get("_kind") == VISIBLE_TOOL_EVENT_KIND:
                         VisibleToolEvent.from_envelope(envelope)
-        return [self._row_to_chat_message_record(row, operation_id=row.operation_id) for row in rows]
+        return rows
 
     def count_tool_responses_for_assistant(
         self,
@@ -9507,7 +9520,7 @@ class SessionServiceImpl:
                         raise AuditIntegrityError("staged fork blob plan has malformed custody binding")
                     plan_candidates.append(retained_plan)
             if row.role != "audit":
-                public_messages.append(self._row_to_chat_message_record(row))
+                public_messages.append(row)
         if len(plan_candidates) != 1:
             raise AuditIntegrityError("Fork bound child must retain exactly one strict blob plan audit row")
         if not public_messages:
@@ -9590,7 +9603,7 @@ class SessionServiceImpl:
             for message in source_messages[:fork_idx]
             if message.tool_calls is None
             or not any(
-                is_diagnostic_evidence_envelope(envelope) or ("_kind" in envelope and envelope["_kind"] == ADVISOR_GRAPH_REVIEW_AUDIT_KIND)
+                is_diagnostic_evidence_envelope(envelope) or envelope.get("_kind") == ADVISOR_GRAPH_REVIEW_AUDIT_KIND
                 for envelope in message.tool_calls
             )
         ]
@@ -9627,10 +9640,8 @@ class SessionServiceImpl:
             if msg.role == "tool":
                 # CHECK constraint biconditional: tool rows must carry both
                 # ``tool_call_id`` and ``parent_assistant_id``. The source row
-                # already had them (the biconditional applies there too);
-                # an absent value here means the source row predates the
-                # cutover — that's a Tier-1 audit anomaly, crash with a named
-                # error rather than letting the FK fire generically.
+                # already had them (the biconditional applies there too).
+                # A missing parent is damage to this fork's source.
                 if msg.parent_assistant_id is None:
                     raise RuntimeError(f"fork_session: tool message id={msg.id} has no parent assistant")
                 parent_key = str(msg.parent_assistant_id)
@@ -9763,18 +9774,7 @@ class SessionServiceImpl:
                     forbidden=frozenset(item for row in parent_blob_rows for item in (row.id, row.storage_path)),
                 )
 
-            plan = tuple(
-                BlobForkPlanEntry(
-                    source_blob_id=UUID(row.id),
-                    target_blob_id=fork_blob_id(
-                        target_session_id=new_session_id,
-                        source_blob_id=UUID(row.id),
-                    ),
-                    content_hash=row.content_hash,
-                    size_bytes=row.size_bytes,
-                )
-                for row in transaction.read_parent_ready_blobs()
-            )
+            plan = transaction.read_parent_ready_blobs()
             plan_message = SessionForkChildMessageCreation(
                 id=uuid.uuid4(),
                 role="audit",
@@ -10095,19 +10095,13 @@ class SessionServiceImpl:
 
     def _row_to_run_event_record(self, row: Any) -> RunEventRecord:
         """Convert a SQLAlchemy row to a RunEventRecord."""
-        if row.event_type not in SESSION_RUN_EVENT_TYPE_VALUES:
-            raise AuditIntegrityError(
-                f"Tier 1: run_events.event_type is {row.event_type!r}, expected one of {sorted(SESSION_RUN_EVENT_TYPE_VALUES)}"
-            )
-        if type(row.data) is not dict:
-            raise AuditIntegrityError(f"Tier 1: run_events.data for event {row.id} is not a JSON object")
         return RunEventRecord(
             id=UUID(row.id),
             run_id=UUID(row.run_id),
-            sequence=int(row.sequence),
+            sequence=row.sequence,
             timestamp=restore_utc(row.timestamp),
-            event_type=cast(SessionRunEventType, row.event_type),
-            data=cast(Mapping[str, Any], row.data),
+            event_type=row.event_type,
+            data=row.data,
         )
 
     async def _session_principal_context(

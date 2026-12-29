@@ -33,7 +33,7 @@ from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PLANNER_CONTEXT_INTERPRETATION_REQUIREMENT_FIELDS,
     PROMPT_TEMPLATE_PARTS_KEY,
-    parse_interpretation_requirements,
+    _coerce_requirement,
     project_planner_context_interpretation_requirement,
     structured_prompt_segments,
 )
@@ -319,10 +319,21 @@ def _project_component_options(options: Any, *, sink: bool = False) -> Any:
             else:
                 projected[key] = value
             continue
-        if key == INTERPRETATION_REQUIREMENTS_KEY:
-            projected[key] = [
-                project_planner_context_interpretation_requirement(row) for row in parse_interpretation_requirements(options) or ()
-            ]
+        if key == INTERPRETATION_REQUIREMENTS_KEY and isinstance(value, list):
+            # This projection also accepts direct, unfinished serializations.
+            # A malformed item cannot prevent reduction of its valid peers.
+            reviews = []
+            for item in value:
+                if isinstance(item, Mapping):
+                    try:
+                        row = _coerce_requirement(item)
+                    except (KeyError, TypeError, ValueError):
+                        reviews.append(item)
+                    else:
+                        reviews.append(project_planner_context_interpretation_requirement(row))
+                else:
+                    reviews.append(item)
+            projected[key] = reviews
             continue
         projected[key] = value
     return projected

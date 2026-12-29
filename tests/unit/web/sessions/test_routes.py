@@ -141,7 +141,7 @@ from tests.helpers.composer_operations import (
 )
 from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_USER_TERM
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_check_shape, assert_prompt_guard_wire_payloads
-from tests.helpers.proposal_admission import admitted
+from tests.helpers.proposal_admission import admitted, staged_display
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer.test_context_budget_history import stored_budget
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -627,12 +627,9 @@ def _cancelled_error_with_llm_call(call: ComposerLLMCall) -> asyncio.CancelledEr
 
 
 def _llm_call_audit_tool_calls(call: ComposerLLMCall | None = None) -> list[dict[str, Any]]:
-    return [
-        {
-            "_kind": "llm_call_audit",
-            "call": (call or _llm_call()).to_dict(),
-        }
-    ]
+    from elspeth.web.composer.audit import llm_call_audit_envelope
+
+    return [dict(llm_call_audit_envelope(call or _llm_call()))]
 
 
 def _planner_attempt_audit_tool_calls() -> list[dict[str, Any]]:
@@ -1354,7 +1351,7 @@ def test_accept_schema_stale_proposal_returns_422_and_rejects(tmp_path) -> None:
             rationale="Persisted before the current tool schema was deployed.",
             affects=("metadata",),
             arguments_json=arguments,
-            arguments_redacted_json=arguments,
+            arguments_redacted_json=staged_display("set_metadata", arguments),
             base_state_id=None,
             actor="composer-web:user:alice",
             composer_model_identifier="test-model",
@@ -1398,7 +1395,7 @@ def test_accept_failed_proposal_uses_only_the_rejection_detail(tmp_path, monkeyp
             rationale="Requested update.",
             affects=("metadata",),
             arguments_json=arguments,
-            arguments_redacted_json=arguments,
+            arguments_redacted_json=staged_display("set_metadata", arguments),
             base_state_id=None,
             actor="composer-web:user:alice",
             composer_model_identifier="test-model",
@@ -1664,7 +1661,7 @@ async def test_ordinary_reject_joins_worker_before_lease_close_and_exact_retry(
         rationale="Requested by the operator.",
         affects=("metadata",),
         arguments_json={"patch": {"name": "Unused"}},
-        arguments_redacted_json={"patch": {"name": "Unused"}},
+        arguments_redacted_json=staged_display("set_metadata", {"patch": {"name": "Unused"}}),
         base_state_id=None,
         actor="composer-web:user:alice",
     )
@@ -2013,6 +2010,7 @@ async def test_accepting_a_tool_proposal_on_a_damaged_head(tmp_path: Path, damag
     """Distinguish an unknown decision term from malformed storage before replay."""
     from sqlalchemy import null, select, update
 
+    from elspeth.web.sessions.current_state import current_state_id
     from elspeth.web.sessions.models import composition_states_table, proposal_events_table, session_operation_receipts_table
     from tests.helpers.earlier_release_reviews import (
         EARLIER_RELEASE_PUBLIC_DETAIL,
@@ -2051,7 +2049,7 @@ async def test_accepting_a_tool_proposal_on_a_damaged_head(tmp_path: Path, damag
         rationale="Requested by the operator.",
         affects=("graph",),
         arguments_json=arguments,
-        arguments_redacted_json=arguments,
+        arguments_redacted_json=staged_display("set_metadata", arguments),
         base_state_id=head.id,
         actor="composer-web:user:alice",
     )
@@ -2076,11 +2074,16 @@ async def test_accepting_a_tool_proposal_on_a_damaged_head(tmp_path: Path, damag
         assert type(body["detail"].pop("request_id")) is str
         assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
     assert (await service.list_composition_proposals(session.id))[0].status == "pending"
-    current = await service.get_current_state(session.id)
-    assert current is not None and current.id == head.id
+    if damage == "null_metadata":
+        with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be restored"):
+            await service.get_current_state(session.id)
+    else:
+        current = await service.get_current_state(session.id)
+        assert current is not None and current.id == head.id
     assert await service.get_state_versions(session.id) == history
     assert await service.get_messages(session.id, limit=None) == messages
     with service._engine.connect() as conn:
+        assert conn.scalar(select(current_state_id(str(session.id)))) == str(head.id)
         assert conn.execute(select(proposal_events_table)).all() == events
         assert conn.execute(select(session_operation_receipts_table)).first() is None
 
@@ -6421,6 +6424,8 @@ class TestMessageRoutes:
                     {
                         "id": "call-1",
                         "type": "function",
+                        "strict_sent": None,
+                        "wire_conformant": None,
                         "function": {
                             "name": "list_sources",
                             "arguments": '{"kind":"csv"}',
@@ -6440,6 +6445,8 @@ class TestMessageRoutes:
             {
                 "id": "call-1",
                 "type": "function",
+                "strict_sent": None,
+                "wire_conformant": None,
                 "function": {
                     "name": "list_sources",
                     "arguments": '{"kind":"csv"}',
@@ -6448,8 +6455,7 @@ class TestMessageRoutes:
         ]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("historical_envelope", [True, False], ids=["historical", "current-primary"])
-    async def test_get_messages_refuses_pre_0821_refusal_envelope(self, tmp_path, historical_envelope: bool) -> None:
+    async def test_tool_without_companion_is_refused_and_damaged_receipt_is_isolated(self, tmp_path) -> None:
         app, service = _make_app(tmp_path)
         session = await service.create_session("alice", "Refused tool", "local")
         call_id = "call-refused"
@@ -6458,14 +6464,32 @@ class TestMessageRoutes:
             session.id,
             "assistant",
             "Checking a node.",
-            tool_calls=[{"id": call_id, "type": "function", "function": {"name": "preview_pipeline", "arguments": "{}"}}],
+            tool_calls=[
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "strict_sent": None,
+                    "wire_conformant": None,
+                    "function": {"name": "preview_pipeline", "arguments": "{}"},
+                }
+            ],
             writer_principal="compose_loop",
         )
-        envelopes = _audit_tool_calls(call_id, version=1) if historical_envelope else None
-        if envelopes is not None:
-            invocation = envelopes[0]["invocation"]
-            invocation["result_canonical"] = content
-            invocation["result_hash"] = hashlib.sha256(content.encode()).hexdigest()
+        with pytest.raises(AuditIntegrityError):
+            await service.add_message(
+                session.id,
+                "tool",
+                content,
+                tool_calls=None,
+                tool_call_id=call_id,
+                parent_assistant_id=assistant.id,
+                writer_principal="compose_loop",
+            )
+        assert [row.id for row in await service.get_messages(session.id)] == [assistant.id]
+        envelopes = _audit_tool_calls(call_id, version=1)
+        invocation = envelopes[0]["invocation"]
+        invocation["result_canonical"] = content
+        invocation["result_hash"] = hashlib.sha256(content.encode()).hexdigest()
         await service.add_message(
             session.id,
             "tool",
@@ -6477,17 +6501,11 @@ class TestMessageRoutes:
         )
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get(f"/api/sessions/{session.id}/messages")
-        if historical_envelope:
-            assert response.status_code == 409, response.text
-            assert response.json() == {
-                "detail": {
-                    "code": "session_conversation_inconsistent",
-                    "message": "This session contains inconsistent records. Start a new session to continue.",
-                }
-            }
-        else:
-            assert response.status_code == 200, response.text
-            assert response.json()[0]["tool_calls"][0]["outcome"] == "rejected"
+        assert response.status_code == 200, response.text
+        assert response.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+        call = response.json()[0]["tool_calls"][0]
+        assert call["result_unavailable"] is True
+        assert "outcome" not in call
 
     def test_get_messages_hides_audit_tool_rows_from_chat_response(self, tmp_path) -> None:
         app, service = _make_app(tmp_path)
@@ -6654,9 +6672,6 @@ class TestMessageRoutes:
         audit_resp = client.get(f"/api/sessions/{session_id}/messages?include_llm_audit=true")
         assert audit_resp.status_code == 200
         messages = audit_resp.json()
-        # Rev-4: the LLM-call audit sidecar surfaces as ``role="audit"``
-        # in the response (it was previously surfaced as ``role="tool"``
-        # because that's how it was persisted).
         assert [message["role"] for message in messages] == ["user", "audit", "audit", "assistant"]
         assert [message["tool_calls"][0]["_kind"] for message in messages[1:3]] == [
             "llm_call_audit",

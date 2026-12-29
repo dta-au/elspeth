@@ -182,7 +182,9 @@ async def test_a_damaged_stored_proposal_is_refused_when_it_is_read(table: Table
             rationale="Requested by the user.",
             affects=("metadata",),
             arguments_json={"patch": {"name": "New"}},
-            arguments_redacted_json={"patch": {"name": "New"}},
+            arguments_redacted_json=redact_tool_call_arguments(
+                "set_metadata", {"patch": {"name": "New"}}, telemetry=NoopRedactionTelemetry()
+            ),
             base_state_id=None,
             actor="composer-web:user-alice",
         )
@@ -608,7 +610,7 @@ async def _retag_as_blob_only_proposal(service: SessionServiceImpl, proposal: Co
             .values(
                 tool_name="update_blob",
                 arguments_json=arguments,
-                arguments_redacted_json=arguments,
+                arguments_redacted_json=redact_tool_call_arguments("update_blob", arguments, telemetry=NoopRedactionTelemetry()),
             )
         )
         conn.execute(
@@ -968,7 +970,7 @@ async def test_accept_ordinary_proposal_rejects_tool_state_shape_mismatch(case: 
     current = await _save_composition_state(
         service,
         session_id,
-        CompositionStateData(metadata_={"name": "current"}, is_valid=True),
+        CompositionStateData(metadata_={"name": "current", "description": ""}, is_valid=True),
         provenance="tool_call",
     )
     proposal = await _create_ordinary_accept_proposal(
@@ -1037,7 +1039,7 @@ async def test_accept_blob_only_proposal_binds_existing_or_inserts_initial_snaps
         current = await _save_composition_state(
             service,
             session_id,
-            CompositionStateData(metadata_={"name": "current"}, is_valid=True),
+            CompositionStateData(metadata_={"name": "current", "description": ""}, is_valid=True),
             provenance="tool_call",
         )
     proposal = await _create_ordinary_accept_proposal(
