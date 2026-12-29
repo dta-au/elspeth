@@ -61,6 +61,7 @@ function selectedState(options: Record<string, unknown>): CompositionState {
     metadata: { name: "test", description: "" }, is_valid: true,
     validation_errors: null, validation_warnings: null, validation_suggestions: null,
     derived_from_state_id: null, created_at: "2026-01-01T00:00:00Z",
+    declared_order: { sources: ["main"], branches: {} },
     composer_meta: null, plugin_policy_findings: [],
   };
 }

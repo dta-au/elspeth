@@ -85,7 +85,8 @@ from elspeth.web.sessions.composer_operations import COMPOSER_OPERATION_REQUEST_
 # checkpoint passes without a count of removed e-mail addresses.
 # Epoch 86 separates published state from turn checkpoints in history and
 # records credential findings with detector version 4.
-SESSION_SCHEMA_EPOCH = 86
+# Epoch 87 records declaration order, ordered prompt inputs and automatic source decisions.
+SESSION_SCHEMA_EPOCH = 87
 
 _SQLITE_ASCII_WHITESPACE = "char(9) || char(10) || char(11) || char(12) || char(13) || char(32)"
 _POSTGRESQL_ASCII_WHITESPACE = "chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(32)"

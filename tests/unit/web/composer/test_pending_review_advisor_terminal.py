@@ -119,7 +119,7 @@ async def test_pending_graph_error_preserves_fresh_advisor_block_and_deadline(ex
     assert structural_message in result.message
     assert result.runtime_preflight is not None
     assert result.runtime_preflight.readiness.completion_ready is False
-    surface.assert_not_awaited()
+    assert surface.await_count == 1
     assert masked_preflight.await_count == 1
     assert masked_preflight.await_args.kwargs["deadline"] == deadline
     assert "The pipeline is ready." not in result.message
@@ -186,13 +186,13 @@ async def _advisor_terminal_with_findings(findings: ValidationResult | None):
             plugin_snapshot=None,
             deadline=asyncio.get_running_loop().time() + 60,
         )
-    skips = [event for event in events if event["event"] == "composer_interpretation.surface_skipped_runtime_findings"]
+    skips = [event for event in events if event["event"] == "composer_interpretation.review_runtime_findings"]
     return session_id, current_state_id, outcome, surface, skips, events
 
 
 @pytest.mark.asyncio
-async def test_advisor_terminal_logs_when_runtime_findings_pre_empt_surfacing() -> None:
-    """Graph repair takes precedence over new cards; that skip leaves one code-only line."""
+async def test_advisor_terminal_keeps_findings_and_surfaces_cards() -> None:
+    """The advisor sees the same state and graph problems remain visible."""
     credential = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     structural_message = f"tidy_columns requires str while attach_sla emits Any ({credential})"
     findings = ValidationResult(
@@ -217,10 +217,16 @@ async def test_advisor_terminal_logs_when_runtime_findings_pre_empt_surfacing() 
 
     session_id, current_state_id, outcome, surface, skips, events = await _advisor_terminal_with_findings(findings)
     assert outcome.action == "return"
-    surface.assert_not_awaited()
+    assert surface.await_count == 1
+    assert outcome.result is not None
+    assert isinstance(outcome.result.advisor_gate_decision, AdvisorGateBlocked)
+    assert outcome.result.runtime_preflight is not None
+    assert "tidy_columns requires str while attach_sla emits Any" in outcome.result.message
+    assert any(error.error_code == "advisor_signoff_blocked" for error in outcome.result.runtime_preflight.errors)
+    assert not outcome.result.runtime_preflight.readiness.completion_ready
     assert skips == [
         {
-            "event": "composer_interpretation.surface_skipped_runtime_findings",
+            "event": "composer_interpretation.review_runtime_findings",
             "log_level": "warning",
             "session_id": session_id,
             "composition_state_id": current_state_id,
@@ -230,7 +236,7 @@ async def test_advisor_terminal_logs_when_runtime_findings_pre_empt_surfacing() 
             "error_codes": ["graph_structure"],
             "blocker_codes": [],
             # complaint_triage_state(pending=True): vague_term, prompt template, model choice
-            "unsurfaced_site_count": 3,
+            "review_site_count": 3,
         }
     ]
     rendered = repr(events)

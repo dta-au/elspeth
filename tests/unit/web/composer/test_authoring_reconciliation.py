@@ -153,6 +153,7 @@ def _resolved_source_contract_state(*, required_fields: list[str]) -> Compositio
         accepted_value=draft,
         accepted_artifact_hash=source_data_contract_artifact_hash(acknowledged_fields),
     )
+    requirement["settled_by_opt_out"] = False
     return _state(
         nodes=(
             _node(

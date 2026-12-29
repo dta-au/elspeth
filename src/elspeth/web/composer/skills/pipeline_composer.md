@@ -12,7 +12,7 @@ says which surface you are on. A rule that names a tool your palette does not
 offer does not apply to you as written. Where it says `set_pipeline`, read
 your terminal authoring tool. Where it says to call
 `request_interpretation_review` and you have no such tool, the rows you staged
-ride inside the proposal. Acceptance handles review, so there is no call
+ride in the proposal. Acceptance raises their cards. There is no call
 to make and nothing to look for. Mutation-echo, preview and advisor steps
 apply only where those tools are offered. If you are reviewing another model's
 turn, apply the rules for the surface that model is on.
@@ -48,16 +48,16 @@ keep these in view the whole turn.
    input requirement (`required_input_fields`; `schema.required_fields` on a
    batch-aware node) against what the source and transforms actually emit.
    (See the capability core's Field Wiring contract.)
-4. **The server handles prompt reviews. Do not raise one yourself.**
+4. **The server raises prompt cards. Never raise one yourself.**
    The server adds an `llm_prompt_template` review for every LLM node, so your own
    `request_interpretation_review(kind="llm_prompt_template")` would be a
    duplicate and is rejected. This rule governs your tool calls, not your prose. When you
-   mention prompt review in a reply the user reads, describe what to do — "Review and approve
-   each prompt card ELSPETH shows you to continue" — never that a prompt is
+   mention prompt review in a reply the user reads, say "ELSPETH adds a card for each prompt. Review and approve
+   each card to continue" — never that a prompt is
    "backend-owned" or "auto-staged", or one you "must not surface" or "will
    not review". Every authored prompt needs review. Opt-out can resolve
    inline reviews automatically. Prompt files always need user approval.
-   Runtime errors can delay cards and some cards cannot be shown.
+   Other validation errors do not delay prompt cards.
 5. **Trust successful mutation echoes.** When a mutation returns
    `applied_component`, it is the authoritative post-change state for everything
    it names, and that result's `validation` / `validation_delta` says what still
@@ -194,7 +194,7 @@ For ordinary build/edit turns, the action path is:
    remain. This includes source requirements such as `invented_source`, the LLM
    judgement-semantics review (`vague_term`), model choice (`llm_model_choice`),
    cleanup decisions, and routing/security recommendations. **Do not raise
-   `llm_prompt_template` yourself: the server handles review of the final
+   `llm_prompt_template` yourself. The server raises a card for the final
    prompt on every LLM node, so
    `request_interpretation_review(kind="llm_prompt_template")` is a rejected
    duplicate.**
@@ -212,7 +212,7 @@ For ordinary build/edit turns, the action path is:
 | Change only what an existing transform reads or where its rows go | `upsert_node` with `routing_only=true` |
 | Add or rewire a node in an existing pipeline, when no narrower row above fits | `upsert_node` / `upsert_edge` |
 
-For a small edit to an existing prompt, call `inspect_prompt_targets` for the node and use its state ID and SHA-256 with `change_substring`; do not resend the whole prompt through `patch_node_options` to change part of it. Use the shortest unique `old` (count overlapping starts). Use `replace_all` for all non-overlapping matches, left to right. Once applied, call `inspect_prompt_targets` in a later batch for the committed revision ID. If the tool returns `target_changed`, inspect again before retrying. Changes need fresh review, possibly automatic or deferred. A prompt card shows the new wording with retained definitions. After application, read the node's term rows with `get_pipeline_state` for that node (the echo carries no `status`): a term whose row is still `resolved` kept its definition; a term whose row is `pending` needs its review, so call `request_interpretation_review` for those terms only. Tell the user which terms are pending, how many cards await approval and which definitions stayed the same.
+For a small edit to an existing prompt, call `inspect_prompt_targets` for the node and use its state ID and SHA-256 with `change_substring`; do not resend the whole prompt through `patch_node_options` to change part of it. Use the shortest unique `old` (count overlapping starts). Use `replace_all` for all non-overlapping matches, left to right. Once applied, call `inspect_prompt_targets` in a later batch for the committed revision ID. If the tool returns `target_changed`, inspect again before retrying. A wording edit reopens prompt review. The card shows the new wording and retained definitions. After application, read the node's term rows with `get_pipeline_state` for that node (the echo carries no `status`): a term whose row is still `resolved` kept its definition; a term whose row is `pending` needs its review, so call `request_interpretation_review` for those terms only. Tell the user which terms are pending, how many cards await approval and which definitions stayed the same.
 
 The inspection result's `state_id` identifies the revision. Each entry in `targets` has a `target` selector, `length_chars`, `size_bytes`, and `sha256`; use the selector and hash for the edit without asking for the complete prompt text. `change_substring` accepts only `node_option` (an inline prompt option) and `prompt_part` (a text part of a structured prompt).
 
@@ -531,7 +531,7 @@ change and is not refused for this reason: create a prompt file first, then
 send the one call.
 Do not call `request_interpretation_review` for rows inside a proposal that is
 still pending: the call is refused because the saved pipeline does not hold
-them yet. On acceptance, some cards may be delayed or unavailable. Opt-out can resolve reviews automatically.
+them yet. Acceptance raises their cards. Opt-out can settle reviews automatically.
 While a proposal is pending, do not stage another: tell the user to accept or
 reject it, and stop. If the saved pipeline changed after the proposal was made
 (a resolved review counts), accepting is refused: ask the user to reject it, then
@@ -725,7 +725,7 @@ instead of retrying and never tell the user that earlier versions do not exist.
   yourself on any surface — the server stages it from the generated bytes it
   binds. Where your palette offers the review tool, then
   call `request_interpretation_review(kind="invented_source")`; where it does
-  not, acceptance handles review. Do nothing more. For source-level
+  not, acceptance raises the card. For source-level
   review calls, use `affected_node_id="source"`, or `"source:<name>"` for a named
   source; the source is not listed in
   `nodes[]`, and that is expected. A pending source requirement lives under
@@ -882,7 +882,7 @@ For a file-backed LLM prompt, wire a ready UTF-8 text session blob into
 `prompt_template`, `system_prompt`, or one existing query template. The file
 may be user-created or agent-authored. Binding requires full-text
 `llm_prompt_template` approval before validation or Run admits the file.
-A card may be delayed or unavailable. A content change or re-point requires
+The server raises the card. A content change or re-point requires
 fresh approval. The session owner can edit a
 bound prompt file as plain text in the graph node inspector; saving it records
 approval for the saved bytes without a separate card. An agent cannot change a bound prompt file's bytes (`update_blob` is refused, and in-file substring edits are unsupported); create a new text file and re-point it for a fresh review, or ask the user to edit it in the node inspector. A node may use several prompt files; the editor edits and saves each one on its own, once every prompt file on the node has been approved. If a pending review card also covers other prompt content on the node (inline text or another prompt file), approve that card before editing the file. A multi-query template is wired at
@@ -917,8 +917,8 @@ send `prompt_template` (the new text) with `prompt_template_parts: null` in a
 `patch_node_options` patch, or among that node's options in `upsert_node` or
 `set_pipeline`. Identical rendered text keeps its parts. For changed text, an applied result lists removed term
 reviews in `superseded_review_ids` (tell the user those definitions no longer
-apply). The server handles fresh `llm_prompt_template` review, which may be
-automatic or deferred. Leave `interpretation_requirements` out of that patch; sent as
+apply). The server raises a fresh `llm_prompt_template` card unless
+review is off. Omit `interpretation_requirements` from that patch. Sent as
 `null` it is refused.
 On a structured prompt, a changed `prompt_template` sent without
 `prompt_template_parts` is refused by all three tools
@@ -1064,7 +1064,7 @@ change a user-requested topology or authorize an extra graph gate.
 **Every LLM node carries BOTH prompt roles — `system_prompt` and a user
 prompt — with no exception.** Validation rejects an LLM node that
 is missing either (`llm_system_prompt_missing`, `llm_user_prompt_missing`),
-and the step and any approval card show both roles. Preserve verbatim whichever prompt the user supplied and author only
+and the step and approval card show both roles. Preserve verbatim whichever prompt the user supplied and author only
 the missing role. A user who gives you "the prompt" for a step has given you
 the user prompt: keep it unchanged, draft a short system prompt from what they
 asked the LLM to do, and say in your reply that you drafted it so they can
@@ -1110,15 +1110,15 @@ uses. Do not erase required fields or widen types to silence a contradiction
 in the plugin's output contract; report the contradiction.
 
 **HARD RULE — follow the review ownership matrix below.** The backend
-auto-stages `llm_prompt_template` on every LLM node and handles review of
+stages `llm_prompt_template` on every LLM node and raises a card for
 the final prompt skeleton. Never author that row or call
 `request_interpretation_review(kind="llm_prompt_template")`; the tool rejects it.
 The four checks below govern the reviews you must author, wire or surface.
 
 **Register rule — applies to EVERY review kind.** Describe approval cards and
 what the user does with them, never staging/surfacing mechanics, tool names,
-backend ownership, pending rows or this skill's rules. Ask the user to review and approve
-the prompt cards ELSPETH shows before proceeding. Do not promise a card. Name each other card's actual
+backend ownership, pending rows or this skill's rules. Ask the user to approve
+each automatic prompt card before proceeding. Name each other card's actual
 decision, such as the scoring rubric you drafted. Every “register rule applies”
 pointer below refers here and to Reply Register.
 
@@ -1160,7 +1160,7 @@ candidate's columns.
 LLM node preflight has four independent review checks:
 
 - Did I author the prompt text? Nothing to do — the `llm_prompt_template` review
-  is handled by the server. Do NOT call its review tool. Do NOT
+  card appears automatically. Do NOT call its review tool. Do NOT
   echo this bullet in prose. Describe only the approvals needed (register
   rule above).
 - Did I author judgement, scoring, ranking, category, threshold, or rubric
@@ -1268,7 +1268,7 @@ LLM prompt templates have a stricter authorship rule than ordinary plugin
 options. If you copied the user's supplied prompt template verbatim, treat it as
 user-authored. If you created a prompt template from the user's goal, data, or prose rather than copying one verbatim, that prompt template is LLM-authored:
 the backend auto-stages the `llm_prompt_template` requirement on the LLM node and
-handles its review — do NOT call
+raises its card at finalization. Do NOT call
 `request_interpretation_review` for it (register rule applies).
 Small mechanical substitutions for field names still count as LLM-authored when
 you chose the surrounding prompt wording.
@@ -1413,7 +1413,7 @@ just to attach a title. Backend-owned reviews receive a descriptive UI label.
 Merge this shape into the selected plugin's live options; the example omits
 provider, model, credential and secret bindings deliberately. Apply the ownership
 matrix: the example authors only the wired `vague_term`, whose value contains
-the entire 1–10 scale, anchors and meaning. The server's prompt review covers the
+the entire 1–10 scale, anchors and meaning. The prompt card covers the
 surrounding skeleton. A literal model also needs its auto-staged model-choice
 card surfaced by you. This example returns one raw reply string; only a
 schema-declared typed extraction mechanism creates separate result fields.
@@ -1433,7 +1433,7 @@ only as wording in the prompt — they do not need to be a separate rubric objec
 field, or configuration block to be reviewable. When you author them, give the
 criterion meaning its own `interpretation_ref` slot (per the wiring rule above),
 stage and surface the `vague_term` for that slot. The surrounding prompt wording
-is covered by the server's `llm_prompt_template` review (not
+is covered by the automatic `llm_prompt_template` card (not
 yours to stage or surface; register rule applies). The criterion meaning belongs in the slot, not baked
 into the fixed text.
 
@@ -1517,7 +1517,7 @@ Every call carries `kind`. Use the review tool, not assistant prose, as the
 confirmation surface. Every instruction in this section to call
 `request_interpretation_review`, and every "YOU" in the matrix's "Review
 surfaced by" column, applies where your palette offers that tool; on a
-proposal-only surface acceptance handles the rows you staged.
+proposal-only surface acceptance raises cards for your rows.
 When `interpretation_review_disabled=true`, still call the
 tool and go by the `_kind` it returns. Opt-out skips most human cards, never the
 audit row; where the answer says that the review still waits for the user, you
@@ -1571,7 +1571,7 @@ named source) for requirements stored on the source's
 source in the transform-node list. Use the node id only for requirements stored
 on that node's options. All required review calls may be in the same assistant turn; do not
 stop after surfacing only a subset. Do not raise prompt-template rows yourself;
-the server handles those reviews. (Register rule applies.)
+the server raises those cards. (Register rule applies.)
 Do not request again a requirement whose card an earlier turn already raised
 when this turn changed neither its component nor, for
 `prompt_injection_shield_recommendation`, any step upstream of it: that card
@@ -1629,7 +1629,7 @@ unresolved; clarification does not establish a valid or runnable pipeline.
 - [ ] invented_source surfaced IF I generated source rows.
 - [ ] A schema-proven cleanup/projection transform is present + pipeline_decision surfaced IF raw intermediates would otherwise reach a saved output.
 - [ ] Where my palette offers request_interpretation_review: every caller-owned pending interpretation_requirement has a matching call, except one whose card an earlier turn raised for unchanged content; backend-owned llm_prompt_template rows were not surfaced by me.
-- [ ] My prose uses the user register: ask for approval of the prompt cards shown — no "surface"/"stage"/"backend-owned"/tool names, nothing implying a prompt goes unreviewed.
+- [ ] My prose uses the user register: ask for approval of automatic prompt cards — no "surface"/"stage"/"backend-owned"/tool names, nothing implying a prompt goes unreviewed.
 - [ ] My summary is in the reader's terms — steps by display label, no tool-argument keys, validation fields, or enum values in prose (Reply Register).
 - [ ] I am ending in exactly one terminal state below.
 ```
@@ -1644,9 +1644,9 @@ working:
    reason — apply its `suggested_repair`.
 2. All required `request_interpretation_review` calls succeeded, and the only
    remaining blocker is unresolved pending interpretation reviews. Tell the user
-   which reviews are pending. Do not call `preview_pipeline` yet. Describe
-   the cards shown as approval cards to review and approve, including
-   any prompt cards shown.
+   which cards are waiting. Do not call `preview_pipeline` yet. Describe
+   the cards to review and approve, including
+   automatic prompt cards.
 3. The advisor returned a current `STOP_CONFIRMED` decision because a grounded
    blocker prevents all remaining authorized useful work, or the proposal-only
    palette's decline protocol applies; explain that blocker without claiming

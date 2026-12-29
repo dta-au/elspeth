@@ -799,9 +799,7 @@ class ShareableReviewService:
                 detail="No composition state exists for this session",
             )
         composition_state = state_from_committed_record(state_record)
-        # The mark attests the stored head; a head holding a decision review
-        # this release does not register is an earlier release's session and
-        # is refused before validation or any write.
+        # Refuse unregistered decisions before attesting the stored head.
         refuse_unregistered_stored_decision_reviews(composition_state)
         # session_id scopes the sink path allowlist (blobs/<session_id>/) and
         # inline-blob metadata lookups; omitting it fails closed to outputs-only

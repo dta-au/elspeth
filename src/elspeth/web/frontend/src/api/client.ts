@@ -1,4 +1,4 @@
-import { canonicalUuid, operationKind, validateComposerRecoveryBody, decodeComposerOperationAck, decodeComposerOperationSnapshot, decodeComposerOperationFailurePage } from "./composerOperationDecoder";
+import { canonicalUuid, operationKind, validateComposerRecoveryBody, decodeComposerOperationAck, decodeComposerOperationSnapshot, decodeComposerOperationFailurePage, decodeCompositionProposal } from "./composerOperationDecoder";
 import { keyedRunId } from "@/utils/executionKeys";
 import { authFetch, currentAuthGeneration, getPageToken, isCurrentAuthGeneration, responseOwnsCredential } from "./authSession";
 import { BLOB_LIST_MAX_FILES, BLOB_LIST_PAGE_SIZE, BlobListTruncatedError } from "./blobListing";
@@ -363,7 +363,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
     // responses.
     let detail = statusText;
     let errorType: string | undefined;
-    let earlierReleaseConversation: ApiError["earlier_release_conversation"];
+    let inconsistentConversation: ApiError["inconsistent_conversation"];
     let currentState: string | undefined;
     let unavailableStateHead: ApiError["unavailable_state_head"];
     let storageQuota: ApiError["storage_quota"];
@@ -401,10 +401,10 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
         [body, nestedDetail],
         ["error_type", "error_code", "refusal", "code", "kind"],
       );
-      if (status === 409 && ownField(nestedDetail, "code") === "session_conversation_earlier_release") {
+      if (status === 409 && ownField(nestedDetail, "code") === "session_conversation_inconsistent") {
         const message = ownField(nestedDetail, "message");
         if (typeof message === "string" && message.trim().length > 0) {
-          earlierReleaseConversation = message;
+          inconsistentConversation = message;
         }
       }
       currentState = firstStringField([body, nestedDetail], ["current_state"]);
@@ -598,7 +598,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
       detail,
       error_type: errorType,
       ...(missingControls === undefined ? {} : { missing_controls: missingControls }),
-      ...(earlierReleaseConversation === undefined ? {} : { earlier_release_conversation: earlierReleaseConversation }),
+      ...(inconsistentConversation === undefined ? {} : { inconsistent_conversation: inconsistentConversation }),
       current_state: currentState,
       unavailable_state_head: unavailableStateHead,
       storage_quota: storageQuota,
@@ -1046,7 +1046,9 @@ export async function fetchCompositionProposals(
       signal,
     },
   );
-  return parseResponse<CompositionProposal[]>(response);
+  const proposals = await parseResponse<unknown>(response);
+  if (!Array.isArray(proposals)) throw new Error("Expected a list of proposals");
+  return proposals.map((item) => decodeCompositionProposal(item, sessionId));
 }
 
 /** Accept a pending composition proposal and commit its resulting state. */
@@ -1063,7 +1065,7 @@ export async function acceptCompositionProposal(
       ...(draftHash === null ? {} : { body: JSON.stringify({ draft_hash: draftHash }) }),
     },
   );
-  return parseResponse<CompositionProposal>(response);
+  return decodeCompositionProposal(await parseResponse<unknown>(response), sessionId);
 }
 
 /** Reject a pending composition proposal. */
@@ -1079,7 +1081,7 @@ export async function rejectCompositionProposal(
       body: JSON.stringify({ reason: null }),
     },
   );
-  return parseResponse<CompositionProposal>(response);
+  return decodeCompositionProposal(await parseResponse<unknown>(response), sessionId);
 }
 
 /**

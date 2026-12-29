@@ -6,9 +6,7 @@ with no trace: the state kept ``interpretation_review_pending`` with no card
 and nothing said why. The line carries identifiers and the exception class
 only; the refusal message embeds the user term and is never logged.
 
-The second half covers the more common silent path: runtime findings make the
-no-tool finalize tail return before surfacing at all, which now leaves one
-code-only line too.
+Runtime findings leave a code-only line alongside the review cards.
 """
 
 from __future__ import annotations
@@ -131,6 +129,16 @@ async def _writer_pass(sessions: _Sessions, *, session_id: str, state_id: str, o
         only_missing_evidence=only_missing_evidence,
         session_operation_context=_context(session_id),
     )
+
+
+def test_review_card_guidance_retains_the_promise_and_the_unavailable_card_notice() -> None:
+    """Removing the qualification would hide the writer refusal covered below."""
+    from pathlib import Path
+
+    guidance = (Path(__file__).resolve().parents[4] / "docs/reference/composer-tools.md").read_text(encoding="utf-8")
+    assert "their cards are raised when the user accepts the proposal" in guidance
+    assert "**Not yet met in 0.8.22:** even with reviews enabled, a card can be delayed or absent after acceptance." in guidance
+    assert "A card can be delayed or unavailable, even when approval is required." in guidance
 
 
 def _skips(events: list[dict[str, object]]) -> list[dict[str, object]]:
@@ -260,7 +268,7 @@ async def test_non_prompt_kind_skip_logs_in_settlement_mode_too() -> None:
 # missing secret, an unavailable profile). No card is written; the line below
 # is the only trace that surfacing was skipped and why.
 
-RUNTIME_SKIP_EVENT = "composer_interpretation.surface_skipped_runtime_findings"
+RUNTIME_FINDINGS_EVENT = "composer_interpretation.review_runtime_findings"
 TRAVERSAL_TEXT = f"Path traversal blocked: sink 'out' resolves outside allowed directories: /srv/moved/{CREDENTIAL}/out.csv"
 
 
@@ -330,23 +338,22 @@ async def _finalize_gate(tmp_path, monkeypatch, *, runtime_findings):
     return str(session_id), str(state_id), result, cards, events
 
 
-def _runtime_skips(events: list[dict[str, object]]) -> list[dict[str, object]]:
-    return [event for event in events if event["event"] == RUNTIME_SKIP_EVENT]
+def _runtime_findings(events: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [event for event in events if event["event"] == RUNTIME_FINDINGS_EVENT]
 
 
 @pytest.mark.asyncio
-async def test_runtime_findings_early_return_logs_codes_once_and_writes_no_card(tmp_path, monkeypatch) -> None:
+async def test_runtime_findings_keep_the_failure_and_the_prompt_card(tmp_path, monkeypatch) -> None:
     findings = _path_allowlist_findings()
 
     session_id, state_id, result, cards, events = await _finalize_gate(tmp_path, monkeypatch, runtime_findings=findings)
 
-    # Control flow unchanged: the preflight-failed result, no card.
     assert result is not None
     assert result.runtime_preflight is findings
-    assert cards == []
-    assert _runtime_skips(events) == [
+    assert [card.kind for card in cards] == [InterpretationKind.LLM_PROMPT_TEMPLATE]
+    assert _runtime_findings(events) == [
         {
-            "event": RUNTIME_SKIP_EVENT,
+            "event": RUNTIME_FINDINGS_EVENT,
             "log_level": "warning",
             "session_id": session_id,
             "composition_state_id": state_id,
@@ -355,7 +362,7 @@ async def test_runtime_findings_early_return_logs_codes_once_and_writes_no_card(
             "blocker_count": 1,
             "error_codes": [],
             "blocker_codes": ["path_allowlist"],
-            "unsurfaced_site_count": 1,
+            "review_site_count": 1,
         }
     ]
     # Codes and counts only: no finding text, path or credential reaches a log.
@@ -371,9 +378,9 @@ async def test_no_runtime_findings_surfaces_the_card_without_a_skip_line(tmp_pat
 
     assert result is None
     assert [card.kind for card in cards] == [InterpretationKind.LLM_PROMPT_TEMPLATE]
-    assert _runtime_skips(events) == []
+    assert _runtime_findings(events) == []
     assert _skips(events) == []
 
     # Positive control on the same instrument: the findings arm does log.
     _, _, _, _, findings_events = await _finalize_gate(tmp_path / "findings", monkeypatch, runtime_findings=_path_allowlist_findings())
-    assert len(_runtime_skips(findings_events)) == 1
+    assert len(_runtime_findings(findings_events)) == 1

@@ -1148,6 +1148,39 @@ async def test_mark_ready_for_review_pending_review_gets_honest_reason(
 
 
 @pytest.mark.asyncio
+async def test_mark_ready_allows_reading_a_long_prompt_without_import(
+    session_engine_with_row,
+    payload_store,
+    signer,
+    session_record,
+    state_record,
+    session_operation_context,
+):
+    """Applying import limits here would prevent reading a valid review."""
+    from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
+
+    data = _amended_approved_state(amendments={"category": "many words " * 60, "audience": "new users"}).to_dict()
+    head = replace(state_record, sources=data["sources"], nodes=data["nodes"], edges=data["edges"], outputs=data["outputs"])
+    service, _, execution, _ = _build_service(
+        engine=session_engine_with_row,
+        payload_store=payload_store,
+        signer=signer,
+        session_record=session_record,
+        state_record=head,
+        validation=_ok_validation(),
+        readiness=_readiness_snapshot(session_record.id),
+    )
+    response = await service.mark_ready_for_review(
+        session_id=session_record.id,
+        user_id=session_record.user_id,
+        username=_OWNER_USERNAME,
+        session_operation_context=session_operation_context,
+    )
+    assert response.token
+    assert execution.validate_state_await_count == 1
+
+
+@pytest.mark.asyncio
 async def test_mark_ready_for_review_refuses_an_earlier_release_review_before_validation(
     session_engine_with_row,
     payload_store,

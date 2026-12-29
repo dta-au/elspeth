@@ -501,6 +501,7 @@ export function AcknowledgementCard({
     submitDisabled,
     primaryButtonsDisabled,
     handleUseMine,
+    handleEarlierAnswer,
     handleOpenAmend,
     handleCancelAmend,
     handleSubmitAmend,
@@ -969,6 +970,17 @@ export function AcknowledgementCard({
           </div>
         )}
       </div>
+
+      {showAmend && chooseMode && event.kind === "vague_term" && event.earlier_answer && (
+        <div className="ack-card-amend">
+          <strong>Your earlier answer</strong>
+          <p style={{ whiteSpace: "pre-wrap" }}>{event.earlier_answer}</p>
+          <Button disabled={primaryButtonsDisabled} aria-label={`Use my earlier answer for ${userTerm}`}
+            onClick={() => void handleEarlierAnswer()}>
+            Use my earlier answer
+          </Button>
+        </div>
+      )}
 
       {hasInlineValue && (
         <CodeBlock

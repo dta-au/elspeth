@@ -14,6 +14,7 @@ function stateWithErrors(validation_errors: unknown) {
     metadata: { name: null, description: null }, is_valid: false,
     validation_errors, validation_warnings: null, validation_suggestions: null,
     derived_from_state_id: null, created_at: "2026-09-13T00:00:00Z",
+    declared_order: { sources: [], branches: {} },
     composer_meta: null, plugin_policy_findings: [],
   };
 }

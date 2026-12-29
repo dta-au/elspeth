@@ -3167,9 +3167,8 @@ class ExecutionServiceImpl:
 
         # An unreadable owned row is an integrity failure, not absence or policy refusal.
         authored_state = state_from_committed_record(state_record)
-        # Run gate: a stored decision review whose term this release does not
-        # register refuses the session (409, earlier release) before any other
-        # check, pending or resolved alike. The validation lane keeps reporting
+        # Refuse unregistered stored decisions before any other run check,
+        # pending or resolved alike. The validation lane keeps reporting
         # the review through materialize_state_for_execution.
         refuse_unregistered_stored_decision_reviews(authored_state)
         try:

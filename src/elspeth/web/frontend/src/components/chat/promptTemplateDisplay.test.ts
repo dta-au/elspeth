@@ -434,6 +434,19 @@ describe("promptSlotStatus", () => {
     accepted_value: "short and direct",
   });
 
+  it("shows one reopened term as pending beside historical answers", () => {
+    const pending = event("e2", "pending");
+    expect(promptSlotStatus(unlinked, "node-1", { e2: pending }, [settled])).toBe("pending");
+    expect(promptSlotStatus(unlinked, "node-1", { e2: pending, e3: event("e3", "pending") }, [settled])).toBe("unknown");
+  });
+
+  it("refuses an unnamed linked slot even when the event also has no name", () => {
+    const review = snapshot({ ...PARTS_SURFACE, prompt_template: "Summarise short and direct for an auditor.",
+      interpretation_requirements: [{ id: PARTS_SURFACE.interpretation_requirements[0].id, event_id: settled.id, user_term: null }] });
+    const rendered = promptReviewDisplay("evt-1", review);
+    expect(promptSlotViews(rendered, review, "node-1", {}, [{ ...settled, user_term: null }]).failure).toContain("does not match");
+  });
+
   it("identifies a unique unlinked term used without review", () => {
     expect(promptSlotStatus(unlinked, "node-1", {}, [settled])).toBe("opted_out");
     expect(promptSlotStatus(unlinked, "node-1", {}, [settled, event("e2", "amended")])).toBe("unknown");

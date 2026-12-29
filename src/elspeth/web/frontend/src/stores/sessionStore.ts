@@ -26,7 +26,7 @@ import * as api from "@/api/client";
 import {
   COMPOSE_CONTEXT_BUDGET_EXCEEDED,
   COMPOSE_USER_CANCEL_ABORT_REASON,
-  EARLIER_RELEASE_CONVERSATION,
+  INCONSISTENT_CONVERSATION,
   isComposeRefreshOnlyFailureCode,
   isComposePermanentRefusal,
 } from "@/config/composer";
@@ -51,6 +51,7 @@ function getExecutionStore() {
 }
 
 const COMPOSER_PROGRESS_POLL_INTERVAL_MS = 1500;
+const ACCEPT_REFRESH_ERROR = "Proposal accepted, but the updated pipeline could not be loaded. Choose Reload draft.";
 const LLM_UNAVAILABLE_MESSAGE =
   "The AI service is temporarily unavailable. Please try again in a moment.";
 const LLM_AUTH_ERROR_MESSAGE =
@@ -58,10 +59,10 @@ const LLM_AUTH_ERROR_MESSAGE =
 const GRAPH_UNAVAILABLE_MESSAGE =
   "The saved graph is unavailable. Select Recover draft in the header to review your options. Your session history will be kept.";
 
-function earlierReleaseConversationMessage(error: unknown): string | null {
+function inconsistentConversationMessage(error: unknown): string | null {
   return typeof error === "object" && error !== null &&
-    "earlier_release_conversation" in error && typeof error.earlier_release_conversation === "string"
-    ? error.earlier_release_conversation
+    "inconsistent_conversation" in error && typeof error.inconsistent_conversation === "string"
+    ? error.inconsistent_conversation
     : null;
 }
 
@@ -472,7 +473,8 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
   const generation = sessionPublicationGeneration;
   const authGeneration = currentAuthGeneration();
   const current = () => isCurrentAuthGeneration(authGeneration) && sessionPublicationIsCurrent(sessionId, generation);
-  const beforeVersion = useSessionStore.getState().compositionState?.version ?? null;
+  const beforeState = useSessionStore.getState().compositionState;
+  const beforeVersion = beforeState?.version ?? null;
   let result: import("@/types/index").MessageWithStateResponse | null = null;
   let failure: unknown = null;
   try {
@@ -507,9 +509,9 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
   let refreshed = false;
   const error = failure as ApiError | null;
   const terminalFailure = failure instanceof ComposerActiveAttachment ? failure.terminal.status === "failed" ? failure.terminal.error : null : error;
-  const earlierReleaseConversation = earlierReleaseConversationMessage(terminalFailure);
-  const localFailureCode = earlierReleaseConversation !== null
-    ? EARLIER_RELEASE_CONVERSATION
+  const inconsistentConversation = inconsistentConversationMessage(terminalFailure);
+  const localFailureCode = inconsistentConversation !== null
+    ? INCONSISTENT_CONVERSATION
     : terminalFailure?.error_type === "stale_compose_state" ? "stale_compose_state" : terminalFailure?.failure_code ?? terminalFailure?.error_type;
   const failureDetail = error === null ? null : error.error_type === "audit_integrity_error" ? formatAuditIntegrityError(error) : error.error_type === "llm_unavailable" ? formatLlmUnavailableError(error) : error.error_type === "llm_auth_error" ? formatLlmAuthError(error) : error.error_type === "convergence" ? formatConvergenceError(error) : error.detail ?? (failure instanceof Error ? failure.message : "Composer action failed.");
   const errorText = error?.partial_state && !error.partial_state_save_failed && error.error_type !== "convergence"
@@ -564,13 +566,21 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
       ? "Composition stopped. Your pipeline is unchanged."
       : errorText;
     if (changed && (surface === "terminal" || surface === "state")) getExecutionStore().clearValidation();
-    const recovery = error && isComposerRecoveryError(error) ? { recoveryError: error, recoveryStartedCompositionVersion: beforeVersion } : {};
+    const recovery = error && isComposerRecoveryError(error) ? {
+      recoveryError: error,
+      recoveryBaseline: beforeState,
+      recoveryStartedCompositionVersion: nextState?.id === error.partial_state.id ? nextState.version : beforeVersion,
+    } : {};
     const confirmedRecovery = result?.recovery_notice != null && result.state != null && nextState !== null;
     const nextProposals = proposals !== null ? proposalSnapshot.reconcile(state.compositionProposals, mergeCompositionProposals(proposals, result?.proposals ?? [])) : proposalSnapshot.isCurrent() ? mergeCompositionProposals(state.compositionProposals, result?.proposals ?? []) : state.compositionProposals;
-    const head = { compositionState: nextState, unavailableCompositionHead: nextUnavailableHead, compositionStateLoaded: refreshed || confirmedRecovery, ...(state.selectedNodeId && componentOptionsById(nextState, state.selectedNodeId) === null ? { selectedNodeId: null } : {}) };
+    const head = { compositionState: nextState, unavailableCompositionHead: nextUnavailableHead, compositionStateLoaded: refreshed || confirmedRecovery, draftRefreshFailed: false, ...(state.selectedNodeId && componentOptionsById(nextState, state.selectedNodeId) === null ? { selectedNodeId: null } : {}) };
     if (surface === "messages") return { messages };
     if (surface === "state") {
-      if (nextUnavailableHead === null) return head;
+      if (nextUnavailableHead === null) {
+        return nextState && state.recoveryError?.partial_state.id === nextState.id
+          ? { ...head, recoveryStartedCompositionVersion: nextState.version }
+          : head;
+      }
       if (error?.error_type === "audit_integrity_error" && state.error === errorText) {
         return { ...head, error: formatAuditIntegrityError(error, true) };
       }
@@ -583,8 +593,8 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
       compositionProposals: nextProposals,
       composerFailureOutcomes: observedFailure === null ? state.composerFailureOutcomes : mergeComposerFailureOutcomes(state.composerFailureOutcomes, [observedFailure]),
       isComposing: composerSessionHasCustody(sessionId),
-      earlierReleaseConversation: earlierReleaseConversation ?? state.earlierReleaseConversation,
-      error: earlierReleaseConversation !== null ? null : composerCustodyRecoveryNotice() ?? (reconciliationOnly ? state.error : terminalErrorText ?? (nextUnavailableHead === null ? null : GRAPH_UNAVAILABLE_MESSAGE)),
+      inconsistentConversation: inconsistentConversation ?? state.inconsistentConversation,
+      error: inconsistentConversation !== null ? null : composerCustodyRecoveryNotice() ?? (reconciliationOnly ? state.error : terminalErrorText ?? (nextUnavailableHead === null ? null : GRAPH_UNAVAILABLE_MESSAGE)),
       lastComposeChangedPipeline: reconciliationOnly ? state.lastComposeChangedPipeline : failure === null ? changed : null,
       ...recovery,
     };
@@ -606,6 +616,9 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
   }));
   await Promise.allSettled(refreshes);
   if (!current()) return;
+  if (!refreshed && !useSessionStore.getState().compositionStateLoaded) {
+    useSessionStore.setState({ draftRefreshFailed: true });
+  }
   const pendingScope = composerCustodyScope();
   if (!reconciliationOnly && pendingScope !== null) {
     const pending = findComposerOperationCustody(pendingScope, sessionId);
@@ -616,10 +629,8 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
   void refreshInterpretationEventsForSession(sessionId);
 }
 
-async function refreshInterpretationEventsForSession(
-  sessionId: string,
-): Promise<void> {
-  await useInterpretationEventsStore.getState().refreshAll(sessionId);
+function refreshInterpretationEventsForSession(sessionId: string): void {
+  useInterpretationEventsStore.getState().refreshInBackground(sessionId);
 }
 
 function mergeCompositionProposals(
@@ -698,10 +709,12 @@ function mergeAuthoritativeForkChild(
 
 function clearedRecoveryState(): Pick<
   SessionState,
-  "recoveryError" | "recoveryStartedCompositionVersion" | "unavailableCompositionHead"
+  "recoveryError" | "recoveryBaseline" | "recoveryStartedCompositionVersion" | "unavailableCompositionHead" | "draftRefreshFailed"
 > {
   return {
+    draftRefreshFailed: false,
     recoveryError: null,
+    recoveryBaseline: null,
     recoveryStartedCompositionVersion: null,
     unavailableCompositionHead: null,
   };
@@ -780,6 +793,8 @@ interface SessionState {
    * breaking the deep link or opening the modal on an empty pipeline.
    */
   compositionStateLoaded: boolean;
+  draftRefreshFailed: boolean;
+  retryDraftRefresh: () => Promise<void>;
   compositionProposals: CompositionProposal[];
   /**
    * source_blob_ids sidecar captured on the last export fetch, so a
@@ -819,7 +834,7 @@ interface SessionState {
   setComposerAdvisorModel: (model: string | null) => void;
   stateVersions: CompositionHistoryEntry[];
   error: string | null;
-  earlierReleaseConversation: string | null;
+  inconsistentConversation: string | null;
   /**
    * Optional structured detail rows rendered as bullet points beneath
    * `error` in the error banner. Populated when an ApiError carries
@@ -829,6 +844,8 @@ interface SessionState {
    */
   errorDetails: string[] | null;
   recoveryError: ComposerRecoveryError | null;
+  /** For comparison only. Applying a draft checks the current saved version. */
+  recoveryBaseline: CompositionState | null;
   recoveryStartedCompositionVersion: number | null;
 
   // Shared selection state for GraphView component focus.
@@ -948,7 +965,7 @@ const initialState = {
   stateVersions: [] as CompositionHistoryEntry[],
   historyStatus: "idle" as const,
   error: null as string | null,
-  earlierReleaseConversation: null as string | null,
+  inconsistentConversation: null as string | null,
   errorDetails: null as string[] | null,
   selectedNodeId: null as string | null,
   authoringFocusRequested: false,
@@ -957,6 +974,33 @@ const initialState = {
 
 export const useSessionStore = create<SessionState>((set, get) => ({
   ...initialState,
+
+  async retryDraftRefresh() {
+    const { activeSessionId, compositionState, draftRefreshFailed, compositionStateLoaded } = get();
+    if (!activeSessionId || !draftRefreshFailed || compositionStateLoaded) return;
+    const current = captureSessionPublicationGuard(activeSessionId);
+    set({ draftRefreshFailed: false });
+    let snapshot: Awaited<ReturnType<typeof readCompositionSnapshot>>;
+    try {
+      snapshot = await boundedComposerRead((signal) => readCompositionSnapshot(activeSessionId, signal));
+    } catch {
+      if (current() && !get().compositionStateLoaded) set({ draftRefreshFailed: true });
+      return;
+    }
+    if (!current() || get().compositionStateLoaded) return;
+    const next = snapshot.compositionState;
+    const version = next?.version ?? snapshot.unavailableCompositionHead?.version ?? 0;
+    if (version < (get().compositionState?.version ?? 0)) {
+      set({ draftRefreshFailed: true });
+      return;
+    }
+    if (next?.id !== compositionState?.id) getExecutionStore().clearValidation();
+    const { selectedNodeId } = get();
+    set({ ...snapshot, compositionStateLoaded: true,
+      ...(get().error === ACCEPT_REFRESH_ERROR ? { error: null } : {}),
+      ...(selectedNodeId && componentOptionsById(next, selectedNodeId) === null ? { selectedNodeId: null } : {}),
+    });
+  },
 
   async loadComposerFailureOutcomes(earlier = false, { quiet = false } = {}) {
     const sessionId = get().activeSessionId;
@@ -1123,7 +1167,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       historyStatus: "idle",
       isComposing: false,
       error: null,
-      earlierReleaseConversation: null,
+      inconsistentConversation: null,
       errorDetails: null,
       selectedNodeId: null, // Clear selection for new session
       // A collapsed authoring pane is a GLOBAL persisted preference
@@ -1171,7 +1215,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
                 composerProgress: null,
                 stateVersions: [],
                 isComposing: false,
-                earlierReleaseConversation: null,
+                inconsistentConversation: null,
                 selectedNodeId: null,
                 ...clearedRecoveryState(),
               }
@@ -1237,7 +1281,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       historyStatus: "idle",
       isComposing: composerSessionHasCustody(id),
       error: null,
-      earlierReleaseConversation: null,
+      inconsistentConversation: null,
       errorDetails: null,
       selectedNodeId: null,
       ...clearedRecoveryState(),
@@ -1289,10 +1333,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         return;
       }
       if (sessionPublicationIsCurrent(id, selectionGeneration)) {
-        const earlierReleaseConversation = earlierReleaseConversationMessage(err);
+        const inconsistentConversation = inconsistentConversationMessage(err);
         set({
-          error: earlierReleaseConversation === null ? "Failed to load session. Please refresh the page." : null,
-          earlierReleaseConversation,
+          error: inconsistentConversation === null ? "Failed to load session. Please refresh the page." : null,
+          inconsistentConversation,
           compositionStateLoaded: false,
         });
       }
@@ -1315,7 +1359,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       stateVersions: [],
       isComposing: false,
       error: null,
-      earlierReleaseConversation: null,
+      inconsistentConversation: null,
       selectedNodeId: null,
       ...clearedRecoveryState(),
     });
@@ -1342,7 +1386,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       stateVersions: [],
       isComposing: false,
       error: null,
-      earlierReleaseConversation: null,
+      inconsistentConversation: null,
       selectedNodeId: null,
       ...clearedRecoveryState(),
     });
@@ -1350,7 +1394,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   async sendMessage(content: string, signal?: AbortSignal, retryLocalMessageId?: string) {
     const state = get();
-    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.unavailableCompositionHead || state.earlierReleaseConversation !== null) return;
+    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.unavailableCompositionHead || state.inconsistentConversation !== null) return;
     if (isMessageTooLong(content)) { set({ error: MESSAGE_TOO_LONG }); return; }
     const scope = composerCustodyScope();
     if (scope === null) { set({ error: "Authenticate before composing." }); return; }
@@ -1474,7 +1518,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         ]);
       } catch {
         if (isCurrent()) {
-          set({ error: "Proposal accepted, but the updated pipeline could not be loaded. Reload the session to refresh it." });
+          if (!get().compositionStateLoaded) set({ draftRefreshFailed: true, error: ACCEPT_REFRESH_ERROR });
         }
         return;
       }
@@ -1485,6 +1529,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         ) ? state.compositionState : compositionState,
         unavailableCompositionHead: null,
         compositionStateLoaded: true,
+        draftRefreshFailed: false,
         compositionProposals: mergeCompositionProposals(
           snapshot.reconcile(state.compositionProposals, proposals ?? []),
           [proposal],
@@ -1824,7 +1869,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   async retryMessage(messageId: string, signal?: AbortSignal) {
     const state = get();
-    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.unavailableCompositionHead || state.earlierReleaseConversation !== null) return;
+    if (!state.activeSessionId || state.isComposing || !state.compositionStateLoaded || state.unavailableCompositionHead || state.inconsistentConversation !== null) return;
     const message = state.messages.find((row) => row.id === messageId);
     if (!message || message.role !== "user") return;
     if (isComposePermanentRefusal(message.local_failure_code)) return;
@@ -1868,7 +1913,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const retry = acquisition.handle;
     let responseReceived = false;
     let childPublished = false;
-    set({ isComposing: true, error: null, earlierReleaseConversation: null });
+    set({ isComposing: true, error: null, inconsistentConversation: null });
     try {
       const result = await api.forkFromMessage(
         activeSessionId,
@@ -1936,7 +1981,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           stateVersions: [],
           isComposing: false,
           error: null,
-          earlierReleaseConversation: null,
+          inconsistentConversation: null,
           selectedNodeId: null,
           ...clearedRecoveryState(),
         };
@@ -1948,7 +1993,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       useBlobStore.getState().loadBlobs(result.session_id);
       useInterpretationEventsStore.getState().refreshInBackground(result.session_id);
     } catch (err) {
-      const earlierReleaseConversation = earlierReleaseConversationMessage(err);
+      const inconsistentConversation = inconsistentConversationMessage(err);
       if (childPublished && get().activeSessionId !== activeSessionId) {
         clearSessionOperationRetry(retry);
       }
@@ -1963,8 +2008,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         set({
           isComposing: false,
           composerProgress: null,
-          error: earlierReleaseConversation === null ? "Failed to fork conversation. Please try again." : null,
-          earlierReleaseConversation,
+          error: inconsistentConversation === null ? "Failed to fork conversation. Please try again." : null,
+          inconsistentConversation,
         });
       }
     }
@@ -1976,6 +2021,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
     set({
       recoveryError: error,
+      recoveryBaseline: get().compositionState,
       recoveryStartedCompositionVersion,
     });
     return true;
@@ -2014,7 +2060,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   },
 
   discardRecovery() {
-    set({ recoveryError: null, recoveryStartedCompositionVersion: null });
+    set({ recoveryError: null, recoveryBaseline: null, recoveryStartedCompositionVersion: null });
   },
 
 
@@ -2057,7 +2103,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
   async revertToVersion(stateId: string, expectedCurrentStateId?: string | null) {
     const { activeSessionId, unavailableCompositionHead: unavailable, compositionState: headAtDispatch } = get();
-    if (!activeSessionId || get().isComposing || get().earlierReleaseConversation !== null) return;
+    if (!activeSessionId || get().isComposing || get().inconsistentConversation !== null) return;
     const targetUnavailable = () => get().stateVersions.some((row) => row.id === stateId && "error_type" in row);
     if (targetUnavailable()) return;
     if (unavailable !== null) {
@@ -2075,7 +2121,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const reconciled = await reconcileOrphanedSessionOperationRetry(acquisition.existing, activeSessionId);
       // A refresh can supersede the confirmed head. Don't take custody of
       // an operation that we can no longer dispatch.
-      if (!sameHead() || targetUnavailable() || get().isComposing || get().earlierReleaseConversation !== null ||
+      if (!sameHead() || targetUnavailable() || get().isComposing || get().inconsistentConversation !== null ||
         (unavailable && !get().compositionStateLoaded)) return;
       if (reconciled) acquisition = acquireSessionOperationRetry("state_revert", activeSessionId, identity);
     }
@@ -2136,9 +2182,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         clearSessionOperationRetry(retry);
       }
       if (!sameHead()) return;
-      const earlierReleaseConversation = earlierReleaseConversationMessage(err);
-      if (earlierReleaseConversation !== null) {
-        set({ earlierReleaseConversation, error: null });
+      const inconsistentConversation = inconsistentConversationMessage(err);
+      if (inconsistentConversation !== null) {
+        set({ inconsistentConversation, error: null });
       } else if (unavailable && isHttpConflict(err)) {
         await get().selectSession(activeSessionId);
       } else {

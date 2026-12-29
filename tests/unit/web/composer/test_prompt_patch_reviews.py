@@ -31,7 +31,9 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.unit.web.composer.test_tools import _empty_state, _llm_options_with_forged_resolved_reviews, _mock_catalog, execute_tool
 
 
-def _amended_approved_state(*, pending_audience: bool = False, literal_prefix: str = "") -> CompositionState:
+def _amended_approved_state(
+    *, pending_audience: bool = False, literal_prefix: str = "", amendments: dict[str, str] | None = None
+) -> CompositionState:
     """Use owned render/hash producers for two amended interpretation references."""
     state = _approved_state(structured=True)
     options = deep_thaw(state.nodes[0].options)
@@ -55,6 +57,11 @@ def _amended_approved_state(*, pending_audience: bool = False, literal_prefix: s
             "resolved_prompt_template_hash": None if pending_audience else stable_hash("new users"),
         }
     )
+    if amendments is not None:
+        for row in options["interpretation_requirements"]:
+            if row["kind"] == "vague_term" and row["status"] == "resolved":
+                row["accepted_value"] = amendments[row["id"]]
+                row["resolved_prompt_template_hash"] = stable_hash(row["accepted_value"])
     state = materialize_state_for_authoring(state.with_node(replace(state.nodes[0], options=options)))
     options = deep_thaw(state.nodes[0].options)
     prompt_review = next(row for row in options["interpretation_requirements"] if row["kind"] == "llm_prompt_template")
@@ -71,6 +78,27 @@ def _amended_approved_state(*, pending_audience: bool = False, literal_prefix: s
     # The real reconciler derives the current artifact even when another
     # required review remains pending; that digest does not admit execution.
     return reconcile_authoritative_reviews(state, state, turn_start=None)
+
+
+@pytest.mark.parametrize("pending_audience", [False, True])
+def test_inline_limit_counts_definition_slots_in_every_review_state(pending_audience: bool) -> None:
+    """Counting rendered answers rejects the legal boundary, ignoring slots admits the next word."""
+    from elspeth.web.composer.inline_prompt_limit import new_long_inline_prompt, publication_prompt_refusal
+    from elspeth.web.composer.yaml_generator import generate_public_yaml
+    from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
+
+    answers = {"category": "many words " * 50, "audience": "new users"}
+    state = _amended_approved_state(literal_prefix="word " * 93, amendments=answers, pending_audience=pending_audience)
+    assert new_long_inline_prompt(None, state) is None
+    longer = _amended_approved_state(literal_prefix="word " * 94, amendments=answers, pending_audience=pending_audience)
+    refusal = new_long_inline_prompt(state, longer)
+    assert refusal is not None and refusal[2] == 101
+    if not pending_audience:
+        flat = composition_state_from_runtime_yaml(generate_public_yaml(state))
+        assert "prompt_template_parts" not in flat.nodes[0].options
+        assert new_long_inline_prompt(state, flat) is not None
+        advice = publication_prompt_refusal(state)
+        assert advice and "prompt_template" in advice and "UTF-8 text file" in advice
 
 
 @pytest.mark.parametrize("pending_audience", [False, True])

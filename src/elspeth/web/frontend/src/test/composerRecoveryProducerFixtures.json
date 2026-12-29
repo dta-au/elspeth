@@ -105,6 +105,7 @@
     "rationale": "requested",
     "affects": [],
     "arguments_redacted_json": {},
+    "declared_order": { "sources": [], "branches": {} },
     "base_state_id": null,
     "committed_state_id": null,
     "audit_event_id": null,
@@ -141,6 +142,7 @@
       "sinks"
     ],
     "arguments_redacted_json": {},
+    "declared_order": { "sources": [], "branches": {} },
     "base_state_id": null,
     "committed_state_id": null,
     "audit_event_id": null,

@@ -42,6 +42,7 @@ function makeProposal(
     summary: "Replace the pipeline.",
     rationale: "Requested by the current composer turn.",
     affects: ["yaml"],
+    declared_order: { sources: [], branches: {} },
     arguments_redacted_json: {},
     base_state_id: null,
     committed_state_id: null,
@@ -69,7 +70,7 @@ describe("YamlView", () => {
       activeSessionId: null,
       sessions: [],
       compositionState: null,
-      earlierReleaseConversation: null,
+      inconsistentConversation: null,
       compositionProposals: [],
       staleProposalIds: [],
       // Reset the export sidecar binding (setState merges); the binding tests
@@ -133,8 +134,8 @@ describe("YamlView", () => {
       activeSessionId: sessionId,
       sessions: [{ id: sessionId, title, created_at: "", updated_at: "" }],
       compositionState: compositionVersion === null ? null : makeState(compositionVersion),
-      earlierReleaseConversation: compositionVersion === null
-        ? "This session was recorded by an earlier release."
+      inconsistentConversation: compositionVersion === null
+        ? "This session contains inconsistent records. Start a new session to continue."
         : null,
     });
 

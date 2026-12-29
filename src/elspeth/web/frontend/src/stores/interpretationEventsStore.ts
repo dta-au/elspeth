@@ -185,8 +185,8 @@ interface InterpretationEventsState {
   /**
    * Record the per-session opt-out decision.
    *
-   * On success: flips optedOutBySession[sessionId] to true, clears
-   * pendingBySession[sessionId], increments the opted_out counter by 1
+   * On success, record the preference, refresh outstanding cards
+   * and increment the opted_out counter by 1
    * (representing the opt-out event itself; subsequent auto-baked
    * opt-out rows are NOT pre-counted here — the audit-readiness panel
    * fetches /opt_out_summary on demand).
@@ -330,7 +330,6 @@ async function loadSnapshot(
   } catch (error) {
     const state = get();
     if (
-      status === "all" &&
       state.refreshRequestBySession[sessionId] === lifetime &&
       state.refreshOrderBySession[sessionId].started === request
     ) {
@@ -607,6 +606,12 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
         throw error;
       }
 
+      // Opt-out changes the policy. Only a server snapshot can retire a card.
+      if (get().mutationRequests.has(request) && !get().optedOutBySession[sessionId] &&
+          Object.keys(get().pendingBySession[sessionId] ?? {}).length > 0) {
+        // A failed read leaves the cards and the retry notice in place.
+        await get().refreshPending(sessionId).catch(() => undefined);
+      }
       set((state) => {
         if (!state.mutationRequests.has(request)) return state;
         const mutationRequests = withoutMutationRequest(state.mutationRequests, request);
@@ -614,10 +619,6 @@ export const useInterpretationEventsStore = create<InterpretationEventsState>(
         return {
           mutationRequests,
           optedOutBySession: { ...state.optedOutBySession, [sessionId]: true },
-          // Clear the cards of the session: the next message settles most of
-          // them. What the server still lists after that is shown again; the
-          // panel owns the lazy opt-out summary fetch.
-          pendingBySession: { ...state.pendingBySession, [sessionId]: {} },
           // Count the opt-out event itself.
           resolvedCountBySession: incrementResolvedCount(
             state.resolvedCountBySession,

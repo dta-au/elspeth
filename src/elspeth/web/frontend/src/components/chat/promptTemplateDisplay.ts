@@ -104,7 +104,7 @@ function readableSurface(surface: Record<string, unknown>): Record<string, unkno
 }
 
 /** Match Python str.strip() on review names. Both a snapshot and a requested event can keep edge spaces. */
-function reviewTermName(value: unknown): string | null {
+export function reviewTermName(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const space = /[\p{White_Space}\u001c-\u001f]/u;
   let start = 0;
@@ -595,8 +595,9 @@ export function promptSlotStatus(
     const matches = [...events.values()].filter(
       (event) => event.kind === "vague_term" && event.affected_node_id === nodeId && reviewTermName(event.user_term) === slot.userTerm,
     );
-    if (matches.length !== 1) return "unknown";
-    review = matches[0];
+    const open = matches.filter((event) => event.choice === "pending");
+    if (matches.length !== 1 && open.length !== 1) return "unknown";
+    review = open[0] ?? matches[0];
   }
   if (review === undefined) return "unknown";
   if (review.choice === "pending") return "pending";

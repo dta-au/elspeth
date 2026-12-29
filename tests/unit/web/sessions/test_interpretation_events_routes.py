@@ -47,7 +47,7 @@ from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
-    EarlierReleaseStoredDataError,
+    InconsistentSessionDataError,
     UnregisteredStoredDecisionReviewError,
     prompt_review_draft_from_options,
 )
@@ -1659,8 +1659,8 @@ def _install_production_refusal_handler(test_client: TestClient, tmp_path: Path)
         cleanup.callback(production.state.readiness_probe_runner.close)
         cleanup.callback(production.state._session_engine_finalizer)
         cleanup.callback(production.state._auth_audit_finalizer)
-        handler = production.exception_handlers[EarlierReleaseStoredDataError]
-    test_client.app.add_exception_handler(EarlierReleaseStoredDataError, handler)
+        handler = production.exception_handlers[InconsistentSessionDataError]
+    test_client.app.add_exception_handler(InconsistentSessionDataError, handler)
     test_client.app.add_middleware(RequestIdMiddleware)
 
 

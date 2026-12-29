@@ -350,7 +350,10 @@ def _plan_seed(snapshot: ParsedSnapshot, dialect: Dialect) -> _SeedPlan:
     except CompositionRestoreError as exc:
         raise unreadable_shared_composition(exc) from exc
     require_draft_that_can_be_opened(
-        composition, dialect=dialect, remedy="Ask the person who shared it to correct the pipeline and share it again."
+        composition,
+        dialect=dialect,
+        remedy="Ask the person who shared it to correct the pipeline and share it again.",
+        prompt_remedy="Ask the person who shared it to put the complete prompt in a UTF-8 text file, bind it to this field and share it again.",
     )
     public_yaml = generate_public_yaml(composition)
     # Validate the request shape that does not depend on the new blob ids

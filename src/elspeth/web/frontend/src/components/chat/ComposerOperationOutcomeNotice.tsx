@@ -18,7 +18,7 @@ export function ComposerOperationOutcomeNotice({ outcome }: { outcome: ComposerO
   const saved = outcome.saved_revisions;
   const [restoring, setRestoring] = useState(false);
   const canRestore = useSessionStore((s) => s.activeSessionId === outcome.session_id && s.compositionStateLoaded &&
-    !s.isComposing && s.unavailableCompositionHead === null && s.earlierReleaseConversation === null);
+    !s.isComposing && s.unavailableCompositionHead === null && s.inconsistentConversation === null);
   const current = useSessionStore((s) => s.compositionState);
   const offeredInDialog = useSessionStore((s) => s.recoveryError?.partial_state.id === saved.latest_state_id);
   async function restore() {

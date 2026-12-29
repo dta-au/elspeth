@@ -684,7 +684,7 @@ class RequiredWorkTicket:
 
 def required_failure_leaves(root: BaseException) -> tuple[BaseException, ...]:
     from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
-    from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+    from elspeth.web.interpretation_state import InconsistentSessionDataError
     from elspeth.web.required_executor import RequiredGenerationUnavailable
     from elspeth.web.sessions.composer_operations import ComposerRequiredRecoveryFailure
 
@@ -701,7 +701,7 @@ def required_failure_leaves(root: BaseException) -> tuple[BaseException, ...]:
                 leaf,
                 (
                     AuditIntegrityError,
-                    EarlierReleaseStoredDataError,
+                    InconsistentSessionDataError,
                     SQLAlchemyError,
                     AsyncWorkerAdmissionTimeoutError,
                     RequiredGenerationUnavailable,
@@ -719,7 +719,7 @@ def _category(leaf: BaseException, key: RequiredWorkKey) -> tuple[int, int]:
     from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
     from elspeth.web.coordination.contracts import SessionOperationFenceLost
     from elspeth.web.coordination.repository import SessionOperationConflictError
-    from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+    from elspeth.web.interpretation_state import InconsistentSessionDataError
     from elspeth.web.required_executor import RequiredGenerationUnavailable
     from elspeth.web.sessions.composer_operations import ComposerOperationCancel, ComposerOperationCancelReason, ComposerOperationFenceLost
     from elspeth.web.sessions.protocol import StaleComposeStateError
@@ -764,7 +764,7 @@ def _category(leaf: BaseException, key: RequiredWorkKey) -> tuple[int, int]:
         FingerprintKeyMissingError,
         SecretDecryptionError,
         HTTPException,
-        EarlierReleaseStoredDataError,
+        InconsistentSessionDataError,
     )
     for ordinal, kind in enumerate(public, 1):
         if isinstance(leaf, kind):

@@ -1459,6 +1459,8 @@ def test_01_tool_registered_in_get_tool_definitions() -> None:
     assert "review surface" in tool["description"]
     assert "affected_node_id='source' for the default source or 'source:<name>' for a named source" in tool["description"]
     assert "Check _kind before telling the user a card is waiting" in tool["description"]
+    assert "Prompt-template reviews are surfaced automatically by the backend; never request one through this tool." in tool["description"]
+    assert "The user will see your draft and resolve it in the review surface." in tool["description"]
     assert "interpretation_review_suppressed_by_opt_out" in tool["description"]
 
 

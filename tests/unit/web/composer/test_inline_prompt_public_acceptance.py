@@ -201,7 +201,7 @@ def test_query_path_shapes_refuse_long_text(tmp_path: Path, query_form: str) -> 
 
 
 @pytest.mark.parametrize("change", ("node-name", "query-name", "move-field", "swap-fields", "delete-readd"))
-def test_long_prompt_identity_changes_are_refused(tmp_path: Path, change: str) -> None:
+def test_long_prompt_identity_follows_list_text_but_not_a_different_step_or_field(tmp_path: Path, change: str) -> None:
     args = _structured_llm_args(tmp_path)
     first = build_set_pipeline_candidate(args, _empty_state(), _trained_context(data_dir=tmp_path))
     assert first.acceptable
@@ -218,6 +218,10 @@ def test_long_prompt_identity_changes_are_refused(tmp_path: Path, change: str) -
         changed_node["id"] = "renamed"
     elif change == "query-name":
         changed_node["options"]["queries"] = [{**old_options["queries"][0], "name": "renamed"}]
+        renamed = build_set_pipeline_candidate(args, prior, _trained_context(data_dir=tmp_path))
+        assert renamed.result.success, renamed.result.validation.errors
+        assert not any(error.error_code == "inline_prompt_too_long" for error in renamed.result.validation.errors)
+        changed_node["options"]["queries"][0]["template"] = long_a + "changed"
     elif change == "move-field":
         old_options["system_prompt"] = "short"
         prior = replace(prior, nodes=(replace(prior_node, options=old_options),))

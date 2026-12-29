@@ -358,9 +358,7 @@ async def _settle_pipeline_proposal_under_compose_lock(
         validation_ticket = proposal_work.reserve(RequiredWorkSource.PREPARATION_VALIDATION_PRODUCER)
         try:
             committed_state = _state_from_record(state)
-            # The replayed head is stored data: a decision review in it whose
-            # term this release does not register refuses the session as
-            # recorded by an earlier release before its cohort is prepared.
+            # Refuse unregistered stored decisions before preparing the cohort.
             refuse_unregistered_stored_decision_reviews(committed_state)
             prepared_interpretations = services.interpretation_surfacing.prepare_pending_interpretation_reviews(committed_state)
         except BaseException as exc:

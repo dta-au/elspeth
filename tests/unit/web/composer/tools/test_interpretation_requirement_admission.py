@@ -156,6 +156,7 @@ def test_source_writers_admit_only_exact_current_or_full_review_echoes(
                 "event_id": "source-contract-event",
                 "accepted_value": card,
                 "accepted_artifact_hash": source_data_contract_artifact_hash(fields),
+                "settled_by_opt_out": False,
             }
             source_options = deep_thaw(source.options)
             source_options[INTERPRETATION_REQUIREMENTS_KEY] = [requirement]
@@ -253,6 +254,7 @@ _RESOLVER_OWNED_FIELDS: Final[tuple[str, ...]] = (
     "accepted_value",
     "accepted_artifact_hash",
     "resolved_prompt_template_hash",
+    "settled_by_opt_out",
 )
 _IDENTITY_COLLISION_ERROR: Final[str] = "duplicate or colliding interpretation requirement identities"
 
@@ -555,6 +557,16 @@ def test_canonical_invariant_requires_kind_appropriate_resolved_evidence(
         "accepted_artifact_hash": None,
         "resolved_prompt_template_hash": None,
     }
+
+    if kind == "source_data_contract":
+        assert (
+            invariant(
+                {INTERPRETATION_REQUIREMENTS_KEY: [resolved | {required_hash_field: "kind-appropriate-hash"}]},
+                tool_name="test_tool",
+            )
+            is not None
+        )
+        resolved["settled_by_opt_out"] = False
 
     missing_error = invariant(
         {INTERPRETATION_REQUIREMENTS_KEY: [resolved]},

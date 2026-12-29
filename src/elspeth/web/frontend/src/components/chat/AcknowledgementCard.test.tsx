@@ -616,6 +616,7 @@ describe("AcknowledgementCard — amend", () => {
   it("Change… reveals a textarea pre-filled with llm_draft and focuses it", async () => {
     const user = userEvent.setup();
     renderCard(makeEvent({ llm_draft: "interesting and engaging" }));
+    expect(screen.queryByRole("button", { name: /use my earlier answer/i })).toBeNull();
 
     await user.click(
       screen.getByRole("button", { name: /change the interpretation of cool/i }),
@@ -624,6 +625,25 @@ describe("AcknowledgementCard — amend", () => {
     const textarea = screen.getByRole("textbox") as HTMLTextAreaElement;
     expect(textarea.value).toBe("interesting and engaging");
     expect(document.activeElement).toBe(textarea);
+  });
+
+  it("labels the earlier answer separately and submits it as my amendment", async () => {
+    const user = userEvent.setup();
+    const event = makeEvent({ user_term: "cool", llm_draft: "old draft", earlier_answer: "Below ten degrees" });
+    vi.mocked(api.resolveInterpretation).mockResolvedValue(
+      makeResolveResponse(event, {
+        event: { ...event, choice: "amended", accepted_value: "Below ten degrees" },
+      }),
+    );
+    renderCard(event);
+    expect(screen.getByText("Your earlier answer")).toBeVisible();
+    expect(screen.getByText("Below ten degrees")).toBeVisible();
+    expect(screen.getByText(/old draft/)).toBeVisible();
+    expect(api.resolveInterpretation).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Use my earlier answer for cool" }));
+    await waitFor(() => expect(api.resolveInterpretation).toHaveBeenCalledWith("sess-1", "evt-1", {
+      choice: "amended", amended_value: "Below ten degrees",
+    }));
   });
 
   it("Submit resolves with choice='amended' and the new text", async () => {

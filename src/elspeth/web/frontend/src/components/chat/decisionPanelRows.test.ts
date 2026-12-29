@@ -41,6 +41,7 @@ function proposal(overrides: Partial<CompositionProposal> = {}): CompositionProp
     summary: "Change one option on colour_questions.",
     rationale: "Requested by the current composer turn.",
     affects: ["nodes"],
+    declared_order: { sources: [], branches: {} },
     arguments_redacted_json: {},
     base_state_id: null,
     committed_state_id: null,

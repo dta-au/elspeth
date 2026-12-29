@@ -233,7 +233,7 @@ async def test_auto_title_rejects_non_title_characters(monkeypatch, content: str
 @pytest.mark.parametrize(
     "content",
     [
-        "Fix AKIA1234567890ABCDEF Key Error",  # secret-scan: allow-this-line
+        "Fix AKIA" + "A2" * 8 + " Key Error",
     ],
     ids=["aws-access-key"],
 )

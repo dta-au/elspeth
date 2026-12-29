@@ -17,6 +17,12 @@
           "on_validation_failure": "discard"
         }
       },
+      "declared_order": {
+        "sources": [
+          "primary"
+        ],
+        "branches": {}
+      },
       "nodes": [
         {
           "id": "classify",
@@ -69,6 +75,12 @@
           "on_validation_failure": "discard"
         }
       },
+      "declared_order": {
+        "sources": [
+          "primary"
+        ],
+        "branches": {}
+      },
       "nodes": [
         {
           "id": "classify",
@@ -120,6 +132,12 @@
           },
           "on_validation_failure": "discard"
         }
+      },
+      "declared_order": {
+        "sources": [
+          "primary"
+        ],
+        "branches": {}
       },
       "nodes": [
         {
@@ -179,6 +197,12 @@
           "on_validation_failure": "discard"
         }
       },
+      "declared_order": {
+        "sources": [
+          "primary"
+        ],
+        "branches": {}
+      },
       "nodes": [
         {
           "id": "classify",
@@ -237,6 +261,12 @@
           "on_validation_failure": "discard"
         }
       },
+      "declared_order": {
+        "sources": [
+          "primary"
+        ],
+        "branches": {}
+      },
       "nodes": [
         {
           "id": "classify",
@@ -294,6 +324,12 @@
           },
           "on_validation_failure": "discard"
         }
+      },
+      "declared_order": {
+        "sources": [
+          "primary"
+        ],
+        "branches": {}
       },
       "nodes": [
         {
@@ -355,6 +391,12 @@
           "on_validation_failure": "discard"
         }
       },
+      "declared_order": {
+        "sources": [
+          "primary"
+        ],
+        "branches": {}
+      },
       "nodes": [
         {
           "id": "classify",
@@ -409,6 +451,12 @@
           "on_validation_failure": "discard"
         }
       },
+      "declared_order": {
+        "sources": [
+          "primary"
+        ],
+        "branches": {}
+      },
       "nodes": [
         {
           "id": "classify",
@@ -462,6 +510,12 @@
           },
           "on_validation_failure": "discard"
         }
+      },
+      "declared_order": {
+        "sources": [
+          "primary"
+        ],
+        "branches": {}
       },
       "nodes": [
         {
@@ -523,6 +577,12 @@
           "on_validation_failure": "discard"
         }
       },
+      "declared_order": {
+        "sources": [
+          "primary"
+        ],
+        "branches": {}
+      },
       "nodes": [
         {
           "id": "classify",
@@ -583,6 +643,12 @@
           "on_validation_failure": "discard"
         }
       },
+      "declared_order": {
+        "sources": [
+          "primary"
+        ],
+        "branches": {}
+      },
       "nodes": [
         {
           "id": "classify",
@@ -642,6 +708,12 @@
           },
           "on_validation_failure": "discard"
         }
+      },
+      "declared_order": {
+        "sources": [
+          "primary"
+        ],
+        "branches": {}
       },
       "nodes": [
         {

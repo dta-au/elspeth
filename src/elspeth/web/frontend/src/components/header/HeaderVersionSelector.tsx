@@ -29,7 +29,7 @@ import { relativeTime } from "@/utils/time";
 function RecoverDraft(): JSX.Element | null {
   const head = useSessionStore((s) => s.unavailableCompositionHead);
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
-  const available = useSessionStore((s) => s.compositionStateLoaded && !s.isComposing && s.earlierReleaseConversation === null);
+  const available = useSessionStore((s) => s.compositionStateLoaded && !s.isComposing && s.inconsistentConversation === null);
   const [confirmedHead, setConfirmedHead] = useState<typeof head>(null);
   useEffect(() => setConfirmedHead(null), [head, activeSessionId, available]);
   if (!available || !head || head.sessionId !== activeSessionId) return null;

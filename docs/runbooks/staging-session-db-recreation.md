@@ -9,11 +9,12 @@ The current guidance below supersedes every legacy reset procedure later in
 this document. Those procedures are historical reference only and do not
 apply to the current candidate. They do not authorize a deployment or a reset.
 
-## Current Cutover: 0.8.22 candidate (session epoch 86, Landscape epoch 58)
+## Current Cutover: 0.8.22 candidate (session epoch 87, Landscape epoch 58)
 
-Sessions epoch 86 records the current pipeline version in the session and
-records credential findings with detector version 4. Earlier Sessions stores
-are refused at startup.
+Sessions epoch 87 preserves declaration order in Composer results and prompt
+inputs and distinguishes automatic source decisions from user answers.
+It retains the published pipeline version and uses credential detector version 4.
+Earlier Sessions stores are refused at startup.
 
 Sessions epoch 85 records the version of the credential check as 3 and stores
 advisor checkpoint records without `email_redactions`. Epoch 84 records the
@@ -23,8 +24,27 @@ Epoch 82 records shared pipeline
 imports, their files and publication attempts. It retains the Composer tool
 effect receipts from epoch 80 and the private replay indexes from epoch 81.
 Finish pending exports and imports with the earlier application. Preserve
-it with its databases and files. Provision a new epoch-86 Sessions store,
+it with its databases and files. Provision a new epoch-87 Sessions store,
 epoch-58 Landscape database and empty payload directory together.
+
+Before importing an exported pipeline, check each inline LLM prompt, including
+system and query prompts. Public YAML contains the rendered wording of approved
+definitions. If a prompt exceeds 100 words or 1,000 prose characters, copy its
+complete text into a UTF-8 text file. Remove just that option from the YAML.
+Upload the file to the destination session and bind it during import. For
+example, for the step `classify` and option `prompt_template`, include
+`"inline_blob_bindings": {"node:classify.options.prompt_template": {"blob_id": "<uploaded file ID>"}}`
+in the import request alongside `yaml`. Replace the example ID with the upload's
+ID. Use `system_prompt` for a system prompt. For a query use
+`queries.<query name>.template` in a mapping or its zero-based position
+in a list, such as `queries.0.template` for the first query.
+Review the file on the new draft before running it.
+
+An existing inline prompt can stay in place when you edit other settings
+or fork your own session. You can share a review for reading. If the
+rendered prompt exceeds the import limit, bind the text file before
+publishing to the library or sharing a copy intended for import.
+
 There is no migration. Reissue review links in version 3.
 Drain and isolate old and new deployments.
 They must not share either store, and compatibility keys do not automatically
@@ -72,7 +92,7 @@ store automatically.
 2. Finish interrupted runs and export pipelines with the original installation
    before shutdown. Stop all clients and back up both databases, payloads,
    change journals and Web data together. Keep them with the old application.
-   Use Sessions 86 and Landscape 58 on fresh targets.
+   Use Sessions 87 and Landscape 58 on fresh targets.
    Choose a new Web data directory and a separate empty or absent payload
    directory per Landscape. For [managed SQLite](../../deploy/linux-systemd/README.md)
    enrol with database files and sidecars absent before writes, account setup or startup.
@@ -83,12 +103,12 @@ store automatically.
    create a database:
 
 ```bash
-sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 86 (== SESSION_SCHEMA_EPOCH)
+sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 87 (== SESSION_SCHEMA_EPOCH)
 sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 58 (== SQLITE_SCHEMA_EPOCH)
 ```
 
 These epoch probes supplement exact shape admission; they do not replace it.
-Record the session-epoch-86/Landscape-epoch-58 result for the candidate. On a
+Record the session-epoch-87/Landscape-epoch-58 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
 After separately authorized startup, a fresh test session can complete the
 freeform Build step, run the pipeline, and inspect its recorded audit story.

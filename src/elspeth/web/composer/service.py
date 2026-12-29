@@ -19,7 +19,7 @@ import hashlib
 import json
 import math
 import os
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final, TypedDict, TypeGuard, cast
@@ -218,7 +218,7 @@ from elspeth.web.execution.runtime_preflight import RuntimePreflightCoordinator
 from elspeth.web.execution.schemas import (
     ValidationResult,
 )
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+from elspeth.web.interpretation_state import InconsistentSessionDataError
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.required_work import RequiredWorkBinding
@@ -1570,7 +1570,7 @@ class ComposerServiceImpl:
     def _enforce_tool_call_cap(
         self,
         *,
-        assistant_tool_calls: Sequence[_AdmittedToolCall],
+        observed: int,
         state: CompositionState,
         initial_version: int,
         composition_turns_used: int,
@@ -1581,7 +1581,6 @@ class ComposerServiceImpl:
     ) -> None:
         """Reject an admitted completion whose tool batch exceeds the shared cap."""
 
-        observed = len(assistant_tool_calls)
         if observed <= self._max_tool_calls_per_turn:
             return
         self._telemetry.tool_call_cap_exceeded_total.add(1)
@@ -1992,6 +1991,7 @@ class ComposerServiceImpl:
         provider_owner: ProviderInvocationOwner | None = None,
         turn_evidence: TurnEvidence | None = None,
         last_chance: bool = False,
+        persisted_tool_call_turn: bool = False,
     ) -> _CallModelOutcome:
         """Phase P1 of the compose loop — one LLM call with cap enforcement.
 
@@ -2062,6 +2062,33 @@ class ComposerServiceImpl:
                 )
                 await self._require_unused_tool_call_ids(completion, session_id, recorder)
             except _MalformedLLMResponseError as unusable:
+                if last_chance and unusable.empty_reply is not None:
+                    # The final editing round can close without prose. Keep the
+                    # admitted reply for normal qualification and publication.
+                    completion = unusable.empty_reply
+                    break
+                if last_chance and unusable.rejected_reply_calls:
+                    # An unoffered edit never reaches dispatch. Account for its
+                    # batch against the same cap and preserve the saved draft.
+                    self._enforce_tool_call_cap(
+                        observed=unusable.rejected_reply_calls,
+                        state=state,
+                        initial_version=initial_version,
+                        composition_turns_used=composition_turns_used,
+                        discovery_turns_used=discovery_turns_used,
+                        recorder=recorder,
+                        failed_turn=failed_turn,
+                        persisted_tool_call_turn=persisted_tool_call_turn,
+                    )
+                    raise ComposerConvergenceError.capture(
+                        max_turns=composition_turns_used + discovery_turns_used,
+                        budget_exhausted="composition",
+                        state=state,
+                        initial_version=initial_version,
+                        tool_invocations=() if persisted_tool_call_turn else recorder.invocations,
+                        llm_calls=recorder.llm_calls,
+                        failed_turn=failed_turn,
+                    ) from unusable
                 if unusable.rerequest_reason is None or rerequests >= _RESPONSE_REREQUEST_BUDGET:
                     raise
                 rerequests += 1
@@ -2116,9 +2143,8 @@ class ComposerServiceImpl:
             break
         if last_chance:
             return _CallModelOutcome(completion=completion, delivery=delivery)
-        assistant_tool_calls = completion.tool_batch.calls
         self._enforce_tool_call_cap(
-            assistant_tool_calls=assistant_tool_calls,
+            observed=len(completion.tool_batch.calls),
             state=state,
             initial_version=initial_version,
             composition_turns_used=composition_turns_used,
@@ -2959,8 +2985,14 @@ class ComposerServiceImpl:
                 # is resent once with the earlier turns left out, as on every
                 # other compose-loop call.
                 last_chance_call = await self._call_model_turn(
-                    llm_messages=llm_messages,
-                    tools=tools,
+                    llm_messages=[
+                        *llm_messages,
+                        SystemMessage(
+                            "Editing has ended. Give a closing reply based on the tool results, or use one recovery control alone.",
+                            trust=PromptGuardTrust.INSTRUCTION,
+                        ),
+                    ],
+                    tools=recovery_tool_definitions(self._planner_dialect),
                     state=state,
                     initial_version=initial_version,
                     deadline=deadline,
@@ -2977,6 +3009,7 @@ class ComposerServiceImpl:
                     provider_owner=provider_owner,
                     turn_evidence=turn_evidence,
                     last_chance=True,
+                    persisted_tool_call_turn=persisted_tool_call_turn,
                 )
                 completion = last_chance_call.completion
                 final_delivery = last_chance_call.delivery
@@ -2986,7 +3019,7 @@ class ComposerServiceImpl:
                 if recovery_result is not None:
                     return _ClassifyOutcome(action="return", result=recovery_result)
                 self._enforce_tool_call_cap(
-                    assistant_tool_calls=completion.tool_batch.calls,
+                    observed=len(completion.tool_batch.calls),
                     state=state,
                     initial_version=initial_version,
                     composition_turns_used=new_composition_turns_used,
@@ -3635,7 +3668,7 @@ class ComposerServiceImpl:
                     RecursionError,
                     SystemError,
                     AuditIntegrityError,
-                    EarlierReleaseStoredDataError,
+                    InconsistentSessionDataError,
                     BaseExceptionGroup,
                 ) as fatal_failure:
                     from elspeth.web.composer.tool_batch import requires_tool_integrity_drain

@@ -33,7 +33,7 @@ from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from elspeth.web.sessions.routes._helpers import (
-    EarlierReleaseConversationError,
+    InconsistentConversationError,
     _message_response,
     _tool_call_outcomes_by_call_id,
     _ToolCallOutcomeKind,
@@ -307,7 +307,7 @@ class TestFallbackWriterRows:
             content=json.dumps({"success": False}),
             tool_calls=[self._envelope(result_canonical=json.dumps({"success": False}))],
         )
-        with pytest.raises(EarlierReleaseConversationError):
+        with pytest.raises(InconsistentConversationError):
             _tool_call_outcomes_by_call_id([row], state_versions_by_id={})
 
 

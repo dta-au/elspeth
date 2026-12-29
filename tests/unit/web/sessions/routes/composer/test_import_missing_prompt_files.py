@@ -146,6 +146,102 @@ async def _import(env: _Env, session_id: uuid.UUID, yaml: str, **fields: Any) ->
     return env.import_yaml(session_id, {"yaml": yaml, "source_blob_ids": {"source": str(csv.id)}, "sink_path_bindings": SINKS, **fields})
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preview", [True, False])
+@pytest.mark.parametrize("field", ["prompt_template", "system_prompt", "queries.q01.template"])
+async def test_import_inline_prompt_limits(tmp_path: Path, preview: bool, field: str) -> None:
+    env = _Env(tmp_path)
+    session_id = await env.session()
+    document = _yaml(MAPPING_ONE_INLINE + COMMON, marker="")
+    target = {"prompt_template": "COMMON", "system_prompt": "You rate reviews.", "queries.q01.template": "ONE"}[field]
+    long_text = "x" * 1001 if field == "system_prompt" else " ".join(["word"] * 101)
+
+    async def submit(text: str) -> Any:
+        yaml = document.replace(target, text)
+        if preview:
+            return env.client.post(f"/api/sessions/{session_id}/state/yaml/missing-files", json={"yaml": yaml})
+        return await _import(env, session_id, yaml)
+
+    refused = await submit(long_text)
+    assert refused.status_code == 400
+    detail = refused.json()["detail"]
+    assert all(part in detail for part in (NODE, field, "100 words", "1000", "Shorten"))
+    assert await env.service.get_current_state(session_id) is None
+    accepted = await submit(" ".join(["word"] * 100))
+    assert accepted.status_code == 200, accepted.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("listed", [False, True])
+async def test_import_long_prompt_using_the_named_file_binding(tmp_path: Path, listed: bool) -> None:
+    """A missing or inaccurate binding instruction strands the refused import."""
+    env = _env(tmp_path)
+    session_id = await env.session()
+    text = "word " * 101 + "{{ row['review'] }}"
+    corrected = LISTED + COMMON if listed else ""
+    original = (
+        corrected.replace("name: q01,", f'name: q01, template: "{text}",') if listed else COMMON.replace("COMMON {{ row['review'] }}", text)
+    )
+    refused = await _import(env, session_id, _yaml(original, marker=""))
+    assert refused.status_code == 400
+    field = "queries.0.template" if listed else "prompt_template"
+    slot = f"node:{NODE}.options.{field}"
+    detail = refused.json()["detail"]
+    assert all(word in detail for word in ("UTF-8", f"remove {field}", "upload", "inline_blob_bindings", slot, "blob_id"))
+    blob = await env.upload(session_id, "prompt.txt", text.encode(), "text/plain")
+    result = await _import(env, session_id, _yaml(corrected, marker=""), inline_blob_bindings={slot: {"blob_id": str(blob.id)}})
+    assert result.status_code == 200, result.text
+    assert _error_codes(result) == ["interpretation_review_pending"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preview", [True, False])
+async def test_scrape_header_import_keeps_the_draft_until_corrected(tmp_path: Path, preview: bool) -> None:
+    env = _Env(tmp_path)
+    session_id = await env.session()
+    document = """
+sources:
+  source:
+    plugin: csv
+    on_success: reviews
+    options:
+      on_validation_failure: discard
+      schema: {mode: flexible, fields: ['review: str']}
+transforms:
+- name: fetch
+  plugin: web_scrape
+  input: reviews
+  on_success: main
+  on_error: discard
+  options:
+    schema: {mode: observed}
+    url_field: review
+    content_field: content
+    fingerprint_field: fingerprint
+    http: {scraping_reason: 'Check — pages', abuse_contact: 'ops@dta.gov.au'}
+sinks:
+  main:
+    plugin: json
+    on_write_failure: discard
+    options: {format: json, schema: {mode: observed}}
+"""
+
+    async def submit(text: str) -> Any:
+        if preview:
+            return env.client.post(f"/api/sessions/{session_id}/state/yaml/missing-files", json={"yaml": text})
+        return await _import(env, session_id, text)
+
+    refused = await submit(document)
+    assert refused.status_code == 400, refused.text
+    detail = refused.json()["detail"]
+    assert detail["error_code"] == "plugin_options_invalid"
+    assert "Step fetch" in detail["message"]
+    assert "http.scraping_reason: replace U+2014 with '-'" in detail["message"]
+    assert await env.service.get_current_state(session_id) is None
+    corrected = await submit(document.replace("—", "-"))
+    assert corrected.status_code == 200, corrected.text
+
+
 async def _prompt_cards(env: _Env, session_id: uuid.UUID) -> list[Any]:
     return [event for event in await env.pending(session_id) if event.kind is InterpretationKind.LLM_PROMPT_TEMPLATE]
 

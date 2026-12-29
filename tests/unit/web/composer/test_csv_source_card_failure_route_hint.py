@@ -133,3 +133,23 @@ def test_blob_binding_requires_a_new_route_but_preserves_an_existing_named_route
             assert explicit.updated_state.sources["source"].on_validation_failure == "discard"
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("field", ["on_error", "on_validation_failure", "on_write_failure"])
+@pytest.mark.parametrize("route", [" discard", "rejected_rows\t"])
+def test_failure_route_refuses_edge_whitespace(field, route):
+    """Trimming routes silently would accept the first call."""
+    from elspeth.web.composer.tools._common import (
+        DiscardFailureRoute,
+        FailureRouteChoiceError,
+        NamedFailureRoute,
+        SuppliedFailureRoute,
+        resolve_failure_route_choice,
+    )
+
+    with pytest.raises(FailureRouteChoiceError, match=field + " has leading or trailing whitespace. Remove it"):
+        resolve_failure_route_choice(SuppliedFailureRoute(route), field=field)
+    plain = route.strip()
+    assert resolve_failure_route_choice(SuppliedFailureRoute(plain), field=field) == (
+        DiscardFailureRoute() if plain == "discard" else NamedFailureRoute(plain)
+    )

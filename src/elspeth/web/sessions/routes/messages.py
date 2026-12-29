@@ -4,7 +4,7 @@ from typing import Annotated
 
 from fastapi import Response
 
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+from elspeth.web.interpretation_state import InconsistentSessionDataError
 from elspeth.web.sessions.schemas import ComposerOperationAcceptedResponse
 
 from ._helpers import (
@@ -159,7 +159,7 @@ def register_message_routes(router: APIRouter) -> None:
                 messages,
                 state_versions_by_id=await service.get_state_version_numbers(session.id) if has_tool_rows else {},
             )
-        except EarlierReleaseStoredDataError as exc:
+        except InconsistentSessionDataError as exc:
             raise HTTPException(status_code=409, detail=exc.http_detail()) from exc
         rejections = (
             _rejections_by_tool_call_id(await service.list_composition_rejection_events(session.id)) if include_rejection_reasons else None

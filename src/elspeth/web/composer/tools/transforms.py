@@ -95,6 +95,7 @@ from elspeth.web.composer.tools._common import (
     _validate_transform_provider_config_path,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
+    scrape_header_refusal,
     supplied_failure_route,
 )
 from elspeth.web.composer.tools._naming_disclosure import _disclose_node_name_constraints
@@ -918,6 +919,9 @@ def _execute_upsert_node(
             return _saved_graph_rejection_result(
                 state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref
             )
+    header_error = scrape_header_refusal(node_id, plugin, node_options)
+    if header_error is not None:
+        return _saved_graph_rejection_result(state, header_error, error_code="plugin_options_invalid", rejected_component=node_ref)
     review_options = _options_with_default_llm_reviews(
         node_id=node_id,
         plugin=plugin,
@@ -2425,6 +2429,9 @@ def _apply_guarded_node_option_patch(
                 state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref
             )
     new_options: Mapping[str, Any] = _apply_merge_patch(base_options, dict(patch))
+    header_error = scrape_header_refusal(node_id, current.plugin, new_options)
+    if header_error is not None:
+        return _saved_graph_rejection_result(state, header_error, error_code="plugin_options_invalid", rejected_component=node_ref)
     new_options = _options_with_default_llm_reviews(
         node_id=node_id,
         plugin=current.plugin,
@@ -2811,7 +2818,7 @@ _CHANGE_SUBSTRING_DECLARATION = ToolDeclaration(
         effects=_substring_target_effects,
     ),
     kind=ToolKind.MUTATION,
-    description="Edit one LLM prompt. Inspect its hash and state ID first. Match old once (count overlapping starts) or use replace_all for one or more non-overlapping matches, left to right without rematching inserted text. Changes need review, possibly automatic or deferred. Resolved terms keep their definitions. Applied `target` names the text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Once applied, inspect in a later batch for the revision ID.",
+    description="Edit one LLM prompt. Inspect its hash and state ID first. Match old once (count overlapping starts) or use replace_all for one or more non-overlapping matches, left to right without rematching inserted text. Edits reopen prompt review on a fresh card. Resolved terms keep their definitions. Applied `target` names the text, `changed` reports whether it differs, `replacement_count` counts replacements, `length_chars` and `size_bytes` measure the result, and `sha256` hashes it. Once applied, inspect in a later batch for the revision ID.",
     json_schema={
         "type": "object",
         "properties": {
@@ -2916,7 +2923,7 @@ _PATCH_NODE_OPTIONS_DECLARATION = ToolDeclaration(
     "To REPLACE the whole prompt, send new prompt_template text with prompt_template_parts: null "
     "and no interpretation_requirements key. Identical text keeps its parts. Changed text removes parts and all old vague-term reviews. "
     "After application, `superseded_review_ids` lists removed reviews. "
-    "Changed prompt context requires fresh review, possibly automatic or deferred. "
+    "Changed prompt context reopens prompt review on a fresh card. "
     "Do not use this for node routing fields such as on_success/on_error/input/routes; "
     "use upsert_edge or upsert_node (routing_only=true for a transform) for routing edits. "
     "Gate on_error is node-level and must use upsert_node.",
@@ -3001,6 +3008,9 @@ def _prepare_transform_candidate(
         component_id=node_id,
         existing_options=existing_options,
     )
+    header_error = scrape_header_refusal(node_id, plugin, options)
+    if header_error is not None:
+        return _saved_graph_rejection_result(state, header_error, error_code="plugin_options_invalid", rejected_component=node_ref)
     review_options = _options_with_default_llm_reviews(
         node_id=node_id,
         plugin=plugin,

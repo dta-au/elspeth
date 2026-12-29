@@ -221,7 +221,7 @@ def errors(start: str, key: str) -> list[Row]:
             "alone, or send the node whole and unedited if get_pipeline_state(component='set_pipeline_arguments') returns "
             "it. To keep the term, edit the text in prompt_template_parts and preserve its interpretation_ref entries. "
             "Only to REPLACE the whole prompt with new text, send prompt_template together with "
-            "prompt_template_parts: null; the old prompt's term reviews are removed and the new text needs review."
+            "prompt_template_parts: null; the old prompt's term reviews are removed and the new text gets a review card."
         )
         issue = edit.finding("rejected_mutation", message, "prompt_template_parts_required")
         findings.append(dict(issue, rejected_component="node:code_themes"))
@@ -679,7 +679,7 @@ def teaching(n: str, registry: Any) -> list[list[str]]:
     if n == SOURCE:
         labels["Source root name to patch."] = ["approve", "The approval names orders among three sources"]
     for text in texts:
-        if n == NODE and text == "Changed prompt context requires fresh review, possibly automatic or deferred.":
+        if n == NODE and text == "Changed prompt context reopens prompt review on a fresh card.":
             labels[text] = ["open", "test_changed_approved_prompt_is_accepted_and_requires_fresh_review covers the pending case only"]
         elif any(part in text for part in known):
             labels[text] = ["known", "qualification needed"]
