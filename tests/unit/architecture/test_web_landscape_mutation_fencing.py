@@ -3827,6 +3827,7 @@ def _startup_payload_scope(owner, resolver):
     Require the exact staged context, the ExitStack registration/removal
     around the exact unpack and the two matching cleanup receivers. Only the
     later effect callback may rebind the factory and store, never the token.
+    Secret accesses of a command are linked to the run by their occurrence under the same token.
     """
     path = "src/elspeth/engine/orchestrator/run_lifecycle.py"
     if resolver.unit.path != path or _symbol(owner) != "RunLifecycleCoordinator.run":
@@ -3860,7 +3861,7 @@ def _startup_payload_scope(owner, resolver):
         if (
             isinstance(statement, ast.With)
             and hashlib.sha256(stable_ast_dump(statement).encode()).hexdigest()
-            == "914801800cb68090e5c8f8f4c609448f15049ade6adb505732be5f79d6045313"
+            == "9884ddd24c3c2618ee03575403683af3f557053388b0e977e86544c433465838"
             and resolver.qualified_name(statement.items[0].context_expr.func, use=statement) == "contextlib.ExitStack"
             and all(
                 resolver.qualified_name(node, use=node) == expected
