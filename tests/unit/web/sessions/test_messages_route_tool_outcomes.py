@@ -33,8 +33,10 @@ from sqlalchemy import func, insert, select
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+from elspeth.web.composer.redaction import GetBlobContentValidationModel
 from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, StoredToolInvocationEnvelope
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -45,7 +47,8 @@ from elspeth.web.sessions.models import (
     composition_states_table,
     sessions_table,
 )
-from elspeth.web.sessions.routes._helpers import _tool_call_outcomes_by_call_id
+from elspeth.web.sessions.routes._helpers import _message_response, _tool_call_outcomes_by_call_id
+from elspeth.web.sessions.routes.messages import _project_listing
 from tests.helpers.composer_operations import SettledComposerOperation, settle_composer_operation
 from tests.helpers.session_fences import fenced_operation_context, make_compose_context
 from tests.helpers.tool_calls import begin_dispatch
@@ -65,6 +68,12 @@ async def _get(test_client: TestClient, url: str) -> Response:
         return response
 
 
+def _validation(*, valid: bool = True) -> GetBlobContentValidationModel:
+    return GetBlobContentValidationModel(
+        is_valid=valid, errors=[], warnings=[], suggestions=[], semantic_contracts=[], graph_repair_suggestions=[]
+    )
+
+
 def _seed_compose_turn_with_outcomes(
     test_client: TestClient,
     *,
@@ -80,11 +89,22 @@ def _seed_compose_turn_with_outcomes(
     (``chat_messages.content`` is append-only, so it is chosen at insert).
     """
     contents: dict[str, dict[str, Any]] = {
-        "call_mutate": {"success": True, "validation": {}, "affected_nodes": [], "version": 2},
-        "call_read": {"success": True, "data": {"transforms": []}},
+        "call_mutate": {"success": True, "validation": _validation().model_dump(), "affected_nodes": [], "version": 2},
+        "call_read": {
+            "success": True,
+            "validation": _validation().model_dump(),
+            "affected_nodes": [],
+            "version": 2,
+            "data": {"transforms": []},
+        },
         "call_reject": {
             "success": False,
-            "validation": {"errors": [{"error_code": "plugin_options_invalid", "message": "<redacted-response-text>"}]},
+            "validation": {
+                **_validation(valid=False).model_dump(),
+                "errors": [
+                    {"component": "node", "severity": "high", "error_code": "plugin_options_invalid", "message": "<redacted-response-text>"}
+                ],
+            },
             "affected_nodes": [],
             "version": 2,
         },
@@ -103,7 +123,7 @@ def _seed_compose_turn_with_outcomes(
             selected_result, selected_variant = (
                 read_selected
                 if call_id == "call_read" and read_selected is not None
-                else (json.dumps(contents[call_id] | {"version_after": 999}), ToolResultVariant.COMPLETED)
+                else (json.dumps(contents[call_id] | {"version": 999}), ToolResultVariant.COMPLETED)
             )
             event = VisibleToolEvent.capture(
                 context=context,
@@ -187,7 +207,7 @@ def _seed_compose_turn_with_outcomes(
                     "id": str(uuid4()),
                     "session_id": session_id,
                     "role": "tool",
-                    "content": json.dumps(contents["call_read"]),
+                    "content": canonical_json(contents["call_read"]) if read_envelope is not None else json.dumps(contents["call_read"]),
                     "raw_content": None,
                     "tool_calls": envelopes.get("call_read"),
                     "tool_call_id": "call_read",
@@ -265,7 +285,7 @@ async def test_returned_composer_hints_are_text_on_every_path(test_client: TestC
     assert expected
     result = {
         "success": True,
-        "validation": {},
+        "validation": _validation().model_dump(),
         "affected_nodes": [],
         "version": 2,
         "data": PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(schema).to_wire(),
@@ -342,7 +362,7 @@ async def test_returned_composer_hints_are_text_on_every_path(test_client: TestC
         (receipt,) = row["tool_calls"]
         with test_client.app.state.phase3_engine.connect() as conn:
             stored = conn.execute(select(chat_messages_table).where(chat_messages_table.c.id == row["id"])).one()
-        assert stored.content == json.dumps(result)
+        assert stored.content == canonical_json(result) == invocation.result_canonical
         assert stored.tool_calls == [deep_thaw(envelope)]
         (stored_receipt,) = stored.tool_calls
         stored_invocation = StoredToolInvocation.from_envelope(stored_receipt)
@@ -384,7 +404,7 @@ async def test_returned_composer_hints_are_text_on_every_path(test_client: TestC
 
 @pytest.mark.asyncio
 async def test_untouched_fallback_listing_keeps_stored_hashes(test_client: TestClient) -> None:
-    result = {"success": True, "validation": {}, "affected_nodes": [], "version": 2}
+    result = {"success": True, "validation": _validation().model_dump(), "affected_nodes": [], "version": 2}
     invocation = finish_success(
         begin_dispatch("call_read", "set_pipeline", {"sources": {}}, version_before=1, actor="compose_loop"),
         result_payload=result,
@@ -493,9 +513,17 @@ async def test_tool_row_listing_refuses_an_incomplete_stored_planner_schema(test
     )
     path = f"/api/sessions/{seeded['session_id']}/messages"
     assert (await _get(test_client, path)).status_code == 200
+    records = await test_client.app.state.session_service.get_messages(UUID(seeded["session_id"]), limit=None)
+    with pytest.raises(AuditIntegrityError):
+        _message_response(next(row for row in records if row.tool_call_id == "call_read"))
     response = await _get(test_client, f"{path}?include_tool_rows=true")
-    assert response.status_code == 500, response.text
-    assert response.json()["error_type"] == "audit_integrity_error"
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+    tools = {row["tool_call_id"]: row for row in response.json() if row["role"] == "tool"}
+    assert json.loads(tools["call_read"]["content"]) == {"error_type": "tool_result_unavailable"}
+    assert tools["call_read"]["tool_calls"] is None
+    assert json.loads(tools["call_mutate"]["content"])["success"] is True
+    assert json.loads(tools["call_reject"]["content"])["success"] is False
 
 
 @pytest.mark.asyncio
@@ -505,7 +533,7 @@ async def test_tool_row_listing_refuses_an_incomplete_stored_planner_schema(test
 )
 async def test_get_messages_refuses_damaged_tool_history(test_client: TestClient, tmp_path: Path, shape: str, status: int) -> None:
     _install_stored_review_handlers(test_client.app, tmp_path)
-    result = {"success": True, "data": {"transforms": []}}
+    result = {"success": True, "validation": _validation().model_dump(), "affected_nodes": [], "version": 2, "data": {"transforms": []}}
     dispatch = begin_dispatch("call_read", "list_transforms", {}, version_before=2, actor="compose_loop")
     invocation = finish_success(dispatch, result_payload=result, version_after=2)
     envelope = StoredToolInvocation.for_write(
@@ -848,49 +876,17 @@ async def test_envelopes_without_tool_rows_are_left_unstamped(
     assert "outcome" not in entry
 
 
-def _stored_old_shape_repair_suggestion() -> list[dict[str, Any]]:
-    """``graph_repair_suggestions`` as rows stored before it became facts-only (redacted at write time)."""
-    return [
-        {
-            "code": "<redacted-response-text>",
-            "connection": "<redacted-response-text>",
-            "strategy": "<redacted-response-text>",
-            "reason": "<redacted-response-text>",
-            "affected_consumers": [
-                {"id": "<redacted-response-text>", "current_input": "<redacted-response-text>", "new_input": "<redacted-response-text>"}
-            ],
-            "tool_sequence": [
-                {"tool": "<redacted-response-text>", "arguments": "<redacted-repair-arguments>"},
-                {"tool": "<redacted-response-text>", "arguments": "<redacted-repair-arguments>"},
-            ],
-        }
-    ]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_tool_rows", [False, True], ids=["conversation", "tool-opt-in"])
-async def test_stored_rows_in_the_old_repair_suggestion_shape_still_read(test_client: TestClient, include_tool_rows: bool) -> None:
-    """A stored tool row whose validation carries the pre-facts-only suggestion still reads, unchanged.
-
-    No read path re-validates a stored result against the narrowed shadow
-    model: the outcome projection decodes the JSON generically and the
-    conversation view returns the row's text as stored.
-    """
-    old_contents: dict[str, dict[str, Any]] = {
-        "call_mutate": {
-            "success": True,
-            "validation": {"is_valid": False, "errors": [], "graph_repair_suggestions": _stored_old_shape_repair_suggestion()},
-        },
-        "call_reject": {
-            "success": False,
-            "validation": {
-                "is_valid": False,
-                "errors": [{"error_code": "plugin_options_invalid", "message": "<redacted-response-text>"}],
-                "graph_repair_suggestions": _stored_old_shape_repair_suggestion(),
-            },
-        },
+async def test_current_repair_facts_round_trip_in_admission_and_refusal(test_client: TestClient, include_tool_rows: bool) -> None:
+    suggestion = {"code": "<redacted-response-text>", "reason": "<redacted-response-text>"}
+    validation = {**_validation(valid=False).model_dump(), "graph_repair_suggestions": [suggestion]}
+    entry = {"error_code": "plugin_options_invalid", "message": "<redacted-response-text>", "component": "node", "severity": "high"}
+    contents = {
+        "call_mutate": {"success": True, "validation": validation, "affected_nodes": [], "version": 2},
+        "call_reject": {"success": False, "validation": {**validation, "errors": [entry]}, "affected_nodes": [], "version": 2},
     }
-    seeded = _seed_compose_turn_with_outcomes(test_client, stored_contents=old_contents)
+    seeded = _seed_compose_turn_with_outcomes(test_client, stored_contents=contents)
     session_id = seeded["session_id"]
 
     response = await _get(test_client, f"/api/sessions/{session_id}/messages?include_tool_rows={str(include_tool_rows).lower()}")
@@ -905,6 +901,84 @@ async def test_stored_rows_in_the_old_repair_suggestion_shape_still_read(test_cl
     }
     tools = {row["tool_call_id"]: row for row in rows if row["role"] == "tool"}
     if include_tool_rows:
-        assert {call_id: json.loads(tools[call_id]["content"]) for call_id in old_contents} == old_contents
+        assert {call_id: json.loads(tools[call_id]["content"]) for call_id in contents} == contents
     else:
         assert tools == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_tool_rows", [False, True])
+@pytest.mark.parametrize("damage", ["extra_key", "display", "validation", "repair_facts"])
+async def test_only_the_unreadable_tool_result_is_withheld(test_client: TestClient, include_tool_rows: bool, damage: str) -> None:
+    validation = _validation().model_dump()
+    if damage == "validation":
+        validation["errors"] = 42
+    elif damage == "repair_facts":
+        validation["graph_repair_suggestions"] = [{"code": "x", "reason": "y", "tool_sequence": []}]
+    result = {"success": True, "validation": validation, "affected_nodes": [], "version": 2, "data": {"transforms": []}}
+    invocation = finish_success(
+        begin_dispatch("call_read", "list_transforms", {}, version_before=2, actor="compose_loop"), result_payload=result, version_after=2
+    )
+    envelope = StoredToolInvocation.for_write(
+        invocation,
+        arguments_canonical=invocation.arguments_canonical,
+        authority_arguments_canonical=None,
+        result_canonical=invocation.result_canonical,
+        error_class=None,
+        error_message=None,
+    ).to_envelope()
+    if damage == "extra_key":
+        dict.update(envelope["invocation"], unexpected=1)
+    if damage == "display":
+        result["version"] = 5
+    seeded = _seed_compose_turn_with_outcomes(test_client, stored_contents={"call_read": result}, read_envelope=envelope)
+    response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages?include_tool_rows={str(include_tool_rows).lower()}")
+    assert response.status_code == 200
+    assert response.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+    rows = response.json()
+    assistant = next(row for row in rows if row["role"] == "assistant")
+    applied, unreadable, rejected = assistant["tool_calls"]
+    assert applied["outcome"] == "applied"
+    assert rejected["outcome"] == "rejected"
+    assert "outcome" not in unreadable
+    assert "applied_state_version" not in unreadable
+    if include_tool_rows:
+        tool_rows = [row for row in rows if row["role"] == "tool"]
+        assert [row["tool_call_id"] for row in tool_rows] == ["call_mutate", "call_read", "call_reject"]
+        assert json.loads(tool_rows[1]["content"]) == {"error_type": "tool_result_unavailable"}
+        assert tool_rows[1]["tool_calls"] is None
+        assert tool_rows[1]["rejection"] is None
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_listing_withholds_only_the_corrupt_call_status(paired: bool) -> None:
+    from elspeth.web.composer.audit import llm_call_audit_envelope
+    from elspeth.web.composer.visible_tool_event import visible_response_gap
+    from elspeth.web.sessions.protocol import ChatMessageRecord
+    from tests.unit.web.composer.test_llm_call_audit_summary import _call
+
+    sid = uuid4()
+    call = _call()
+    public = llm_call_audit_envelope(call)
+    gap = visible_response_gap(call, make_compose_context(sid), public)
+    good = ChatMessageRecord(
+        id=uuid4(),
+        session_id=sid,
+        role="audit",
+        content="Call recorded",
+        created_at=datetime.now(UTC),
+        writer_principal="compose_loop",
+        sequence_no=1,
+        tool_calls=[public, gap] if paired else [public],
+    )
+    damaged = deep_thaw(good.tool_calls)
+    damaged[0]["call"]["status"] = False
+    if paired:
+        damaged[1]["status"] = False
+        damaged[1]["public_call_hash"] = hashlib.sha256(json.dumps(damaged[0], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    rows = [good, replace(good, id=uuid4(), sequence_no=2, tool_calls=damaged)]
+    listing, count = _project_listing(rows, rows, state_versions_by_id={}, include_raw_content=True, rejections=None)
+    assert count == 1
+    assert listing[0] == _message_response(good)
+    assert listing[1].tool_calls is None
+    assert json.loads(listing[1].content) == {"error_type": "tool_result_unavailable"}

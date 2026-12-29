@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from types import MappingProxyType
 from typing import Annotated
 
 from fastapi import Response
 
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError
+from elspeth.web.composer.stored_tool_invocation import UnexpectedInvocationFields
+from elspeth.web.composer.visible_tool_event import VISIBLE_RESPONSE_GAP_KIND, recorded_call_status, validate_visible_response_gap
+from elspeth.web.sessions.protocol import ChatMessageRecord, CompositionRejectionEventRecord
 from elspeth.web.sessions.schemas import ComposerOperationAcceptedResponse
 
 from ._helpers import (
@@ -25,6 +32,7 @@ from ._helpers import (
     _message_response,
     _rejections_by_tool_call_id,
     _tool_call_outcomes_by_call_id,
+    _ToolCallOutcome,
     _verify_session_ownership,
     get_rate_limiter,
     require_pipeline_user,
@@ -32,6 +40,93 @@ from ._helpers import (
 from .composer.operations import admit, parse_message_body
 from .diagnostics import register_diagnostic_routes
 from .end_review_view import END_REVIEW_ROWS_OMITTED_HEADER, with_end_review_rows
+
+
+def _require_listed_call_status(row: ChatMessageRecord) -> None:
+    """The opt-in audit view also lists public calls without a companion."""
+    entries = row.tool_calls or ()
+    public = [entry for entry in entries if entry.get("_kind") == "llm_call_audit"]
+    gaps = [entry for entry in entries if entry.get("_kind") == VISIBLE_RESPONSE_GAP_KIND]
+    if gaps:
+        if len(entries) != 2 or len(public) != 1:
+            raise AuditIntegrityError("Detached visible response gap")
+        validate_visible_response_gap(gaps[0], public[0])
+        return
+    for envelope in public:
+        call = envelope.get("call")
+        if (type(call) is not dict and type(call) is not MappingProxyType) or "status" not in call:
+            raise AuditIntegrityError("Public call lacks a status")
+        recorded_call_status(call["status"])
+
+
+def _unavailable_result(row: ChatMessageRecord) -> ChatMessageResponse:
+    # Keep the page position without publishing a result, receipt,
+    # raw text, rejection or state link from the refused row.
+    return _message_response(
+        replace(
+            row,
+            content='{"error_type":"tool_result_unavailable"}',
+            tool_calls=None,
+            raw_content=None,
+            composition_state_id=None,
+        )
+    )
+
+
+def _project_listing(
+    messages: Sequence[ChatMessageRecord],
+    page: Sequence[ChatMessageRecord],
+    *,
+    state_versions_by_id: Mapping[str, int],
+    include_raw_content: bool,
+    rejections: Mapping[str, CompositionRejectionEventRecord] | None,
+) -> tuple[list[ChatMessageResponse], int]:
+    """Isolate unreadable displays without attributing a result to the assistant.
+
+    A tool row and its assistant can be on different pages. Render the requested
+    tool rows first, using the same display admission for outcome-only reads.
+    Failures of the underlying audit binding still propagate.
+    """
+    from elspeth.web.composer.hint_projection import require_bound_tool_display, require_primary_tool_display
+
+    assistant_ids = {row.id for row in page if row.role == "assistant"}
+    tool_ids = {row.id for row in page if row.role == "tool"}
+    tools: dict[UUID, ChatMessageResponse] = {}
+    outcomes: dict[str, _ToolCallOutcome] = {}
+    unavailable = 0
+    for row in messages:
+        if row.role not in ("tool", "audit"):
+            continue
+        try:
+            if row.role == "tool":
+                if row.id not in tool_ids and row.parent_assistant_id not in assistant_ids:
+                    continue
+                if not row.tool_calls:
+                    require_primary_tool_display(row.content)
+                elif row.id not in tool_ids:
+                    require_bound_tool_display(row)
+                if row.id in tool_ids:
+                    tools[row.id] = _message_response(row, include_raw_content=include_raw_content, rejections=rejections)
+            if row.role == "audit" or row.parent_assistant_id in assistant_ids:
+                outcomes.update(_tool_call_outcomes_by_call_id((row,), state_versions_by_id=state_versions_by_id))
+        except (CorruptDiscoveryResultError, UnexpectedInvocationFields):
+            unavailable += 1
+            if row.id in tool_ids:
+                tools[row.id] = _unavailable_result(row)
+    listing: list[ChatMessageResponse] = []
+    for row in page:
+        if row.role == "tool":
+            listing.append(tools[row.id])
+            continue
+        if row.role == "audit":
+            try:
+                _require_listed_call_status(row)
+            except AuditIntegrityError:
+                unavailable += 1
+                listing.append(_unavailable_result(row))
+                continue
+        listing.append(_message_response(row, include_raw_content=include_raw_content, tool_outcomes=outcomes, rejections=rejections))
+    return listing, unavailable
 
 
 def _requests_audit_grade_messages_view(
@@ -154,22 +249,16 @@ def register_message_routes(router: APIRouter) -> None:
         # from durable rows — never from tool names. The version map is a
         # lean id/version projection, fetched only when tool rows exist.
         has_tool_rows = any(m.role == "tool" and m.tool_call_id is not None for m in messages)
-        try:
-            tool_outcomes = _tool_call_outcomes_by_call_id(
-                messages,
-                state_versions_by_id=await service.get_state_version_numbers(session.id) if has_tool_rows else {},
-            )
-        except EarlierReleaseStoredDataError as exc:
-            raise HTTPException(status_code=409, detail=exc.http_detail()) from exc
         rejections = (
             _rejections_by_tool_call_id(await service.list_composition_rejection_events(session.id)) if include_rejection_reasons else None
         )
-        return [
-            _message_response(
-                m,
-                include_raw_content=include_raw_content,
-                tool_outcomes=tool_outcomes,
-                rejections=rejections,
-            )
-            for m in paged_messages
-        ]
+        listing, unavailable = _project_listing(
+            messages,
+            paged_messages,
+            state_versions_by_id=await service.get_state_version_numbers(session.id) if has_tool_rows else {},
+            include_raw_content=include_raw_content,
+            rejections=rejections,
+        )
+        if unavailable:
+            response.headers["X-Elspeth-Tool-Results-Unavailable"] = str(unavailable)
+        return listing

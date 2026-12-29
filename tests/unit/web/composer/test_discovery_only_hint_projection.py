@@ -66,7 +66,15 @@ def _origin(name: str, variant: ToolResultVariant = ToolResultVariant.COMPLETED)
 
 
 def _completed(*, success: bool, data: object | None = None) -> dict[str, object]:
-    result: dict[str, object] = {"success": success, "validation": {}, "affected_nodes": [], "version": 2}
+    validation = {
+        "is_valid": success,
+        "errors": [],
+        "warnings": [],
+        "suggestions": [],
+        "semantic_contracts": [],
+        "graph_repair_suggestions": [],
+    }
+    result: dict[str, object] = {"success": success, "validation": validation, "affected_nodes": [], "version": 2}
     if data is not None:
         result["data"] = data
     return result

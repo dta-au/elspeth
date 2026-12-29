@@ -846,7 +846,7 @@ files:
   src/elspeth/web/composer/diagnostic_evidence.py:
     mapping[str, JsonValue]: 4
   src/elspeth/web/composer/hint_projection.py:
-    mapping[str, JsonValue]: 10
+    mapping[str, JsonValue]: 6
   src/elspeth/web/composer/implicit_decisions.py:
     Mapping[str, Any]: 3
     dict[str, object]: 2
@@ -925,7 +925,7 @@ files:
     dict[str, object]: 3
     mapping[str, JsonValue]: 2
   src/elspeth/web/composer/stored_tool_invocation.py:
-    mapping[str, JsonValue]: 7
+    mapping[str, JsonValue]: 6
   src/elspeth/web/composer/tool_batch.py:
     Mapping[str, Any]: 3
     dict[str, Any]: 1
@@ -1004,7 +1004,7 @@ files:
   src/elspeth/web/composer/tutorial_service.py:
     dict[str, Any]: 3
   src/elspeth/web/composer/visible_tool_event.py:
-    Mapping[str, Any]: 4
+    Mapping[str, Any]: 2
     mapping[str, JsonValue]: 3
   src/elspeth/web/composer/yaml_generator.py:
     mapping[str, JsonValue]: 15
@@ -1041,11 +1041,8 @@ files:
   src/elspeth/web/execution/_validation_runtime.py:
     Mapping[str, object]: 1
     dict[str, object]: 2
-  src/elspeth/web/execution/completion_gates.py:
-    Mapping[str, Any]: 1
   src/elspeth/web/execution/diagnostics.py:
     dict[str, Any]: 1
-    dict[str, object]: 2
   src/elspeth/web/execution/envelope.py:
     Mapping[str, Any]: 1
     mapping[str, JsonValue]: 3
@@ -1175,14 +1172,14 @@ files:
     mapping[str, JsonValue]: 1
 totals:
   JsonSchemaNode: 5
-  Mapping[str, Any]: 627
+  Mapping[str, Any]: 624
   Mapping[str, object]: 359
   MutableMapping[str, Any]: 9
   PluginOptions: 11
   UnparsedObject: 10
   boundary: 69
   dict[str, Any]: 789
-  dict[str, object]: 387
-  mapping[str, JsonValue]: 211
+  dict[str, object]: 385
+  mapping[str, JsonValue]: 206
   mapping[str, wider Any]: 17
-  soft: 2214
+  soft: 2209

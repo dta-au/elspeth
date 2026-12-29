@@ -30,6 +30,7 @@ from elspeth.web.composer.context_budget import CONTEXT_BUDGET_FALLBACK_BYTES_PE
 from elspeth.web.composer.context_budget_history import require_public_call_fields
 from elspeth.web.composer.control_messages import replay_composer_control_message
 from elspeth.web.composer.prompt_guard_rendering import JsonPath, json_content_parts
+from elspeth.web.composer.stored_result import require_invocation_display
 from elspeth.web.composer.stored_tool_invocation import (
     StoredToolInvocation,
     is_stored_tool_invocation_envelope,
@@ -39,6 +40,7 @@ from elspeth.web.composer.visible_tool_event import (
     VISIBLE_RESPONSE_GAP_KIND,
     VISIBLE_TOOL_EVENT_KIND,
     VisibleToolEvent,
+    recorded_call_status,
     validate_visible_response_gap,
 )
 from elspeth.web.composer.withheld_replies import COMPOSER_WITHHELD_REPLY_KIND, COMPOSER_WITHHELD_REPLY_SCHEMA, WithheldReplyOrigin
@@ -186,7 +188,7 @@ class _TranscriptInvocation(TypedDict):
 class _ResponseCoverageGap(TypedDict):
     provider_call_id: str | None
     physical_call_identity: Literal["recorded", "unavailable"]
-    status: str | None
+    status: str
     reason: str
     operation_provenance: Literal[
         "historical_operation_binding_unavailable", "write_time_COMPOSE_attested", "copied_source_session_not_child_authority"
@@ -229,7 +231,6 @@ class _StoredEvent(TypedDict):
     content: NotRequired[str]
     shortened: NotRequired[_ShortenedRequest]
     visible_response_coverage_gap: NotRequired[_ResponseCoverageGap]
-    response_coverage_record_id: NotRequired[str]
     provider_visible_prose_char_range: NotRequired[list[int]]
     provider_visible_prose_before_backend_augmentation: NotRequired[str]
     tool_calls: NotRequired[list[_VisibleCall]]
@@ -414,7 +415,7 @@ class AdvisorAnchorCall:
         cls,
         *,
         model_requested: object,
-        status: object,
+        status: ComposerLLMCallStatus,
         prompt_tokens: object,
         request_bytes: object,
         carries_tools: bool,
@@ -423,14 +424,13 @@ class AdvisorAnchorCall:
         """A stored public call projection's fields (Tier 1): a malformed one is corruption and raises."""
         if (
             type(model_requested) is not str
-            or type(status) is not str
             or (prompt_tokens is not None and type(prompt_tokens) is not int)
             or (request_bytes is not None and type(request_bytes) is not int)
         ):
             raise AuditIntegrityError("Stored composer call lacks a well-formed model, status, prompt token count or request size")
         return cls(
             model_requested=model_requested,
-            succeeded=status == ComposerLLMCallStatus.SUCCESS.value,
+            succeeded=status is ComposerLLMCallStatus.SUCCESS,
             prompt_tokens=prompt_tokens,
             request_bytes=request_bytes,
             carries_tools=carries_tools,
@@ -503,7 +503,7 @@ class AdvisorTranscriptHistory:
         prior_sequence: int | None = None
         found_current = False
         # By physical call: the row whose only public call it is, and that row's event.
-        public_call_records: dict[str, tuple[ChatMessageRecord, _StoredEvent]] = {}
+        public_call_ids: set[str] = set()
         anchor_calls: list[AdvisorAnchorCall] = []
         for row in records:
             if type(row) is ChatMessageRecord:
@@ -533,23 +533,19 @@ class AdvisorTranscriptHistory:
             withheld = None
             response_gaps = [envelope for envelope in row.tool_calls or () if envelope.get("_kind") == VISIBLE_RESPONSE_GAP_KIND]
             public_calls = [envelope for envelope in row.tool_calls or () if envelope.get("_kind") == "llm_call_audit"]
-            checkpointed_public_event = None
+            gap = None
             if response_gaps:
-                if len(response_gaps) == 1 and not public_calls:
-                    # The joined writer filters a public call already durably
-                    # checkpointed by its provider owner. Bind the remaining
-                    # coverage row to that exact earlier public record; never
-                    # duplicate its token accounting or infer response bytes.
-                    recorded_call_id = response_gaps[0].get("provider_call_id")
-                    if type(recorded_call_id) is not str:
-                        raise AuditIntegrityError("Visible response coverage lacks its physical call identity")
-                    recorded = public_call_records.get(recorded_call_id)
-                    if recorded is not None:
-                        public_calls = [envelope for envelope in recorded[0].tool_calls or () if envelope.get("_kind") == "llm_call_audit"]
-                        checkpointed_public_event = recorded[1]
-                if row.role != "audit" or row.writer_principal != "compose_loop" or len(response_gaps) != 1 or len(public_calls) != 1:
+                # The checkpoint writer retains both on one row and drops the
+                # entire duplicate pair during settlement.
+                if (
+                    row.role != "audit"
+                    or row.writer_principal != "compose_loop"
+                    or len(response_gaps) != 1
+                    or len(public_calls) != 1
+                    or len(row.tool_calls or ()) != 2
+                ):
                     raise AuditIntegrityError("Visible response coverage lacks its exact public Composer audit")
-                validate_visible_response_gap(response_gaps[0], public_calls[0])
+                gap = validate_visible_response_gap(response_gaps[0], public_calls[0])
             visible_envelopes = [envelope for envelope in row.tool_calls or () if envelope.get("_kind") == VISIBLE_TOOL_EVENT_KIND]
             invocation_envelopes = [envelope for envelope in row.tool_calls or () if is_stored_tool_invocation_envelope(envelope)]
             stored_invocations = [StoredToolInvocation.from_envelope(envelope) for envelope in invocation_envelopes]
@@ -609,39 +605,39 @@ class AdvisorTranscriptHistory:
                 if type(public_metadata) not in (dict, MappingProxyType):
                     raise AuditIntegrityError("Visible public call metadata lacks its physical identity")
                 require_public_call_fields(public_metadata)
-                physical_id = public_metadata["call_id"]
-                if physical_id is not None and (type(physical_id) is not str or not physical_id):
-                    raise AuditIntegrityError("Visible public call metadata lacks its physical identity")
-                gap = response_gaps[0] if response_gaps else None
+                if gap is None:
+                    physical_id = public_metadata["call_id"]
+                    if physical_id is not None and (type(physical_id) is not str or not physical_id):
+                        raise AuditIntegrityError("Visible public call metadata lacks its physical identity")
+                    status = recorded_call_status(public_metadata["status"])
+                else:
+                    physical_id = gap.provider_call_id
+                    status = gap.status
                 event["authorship"] = "backend_public_call_metadata"
                 event["visible_response_coverage_gap"] = {
                     "provider_call_id": physical_id,
                     "physical_call_identity": "recorded" if physical_id is not None else "unavailable",
-                    "status": public_metadata["status"],
-                    "reason": gap["reason"]
+                    "status": status.value,
+                    "reason": gap.reason
                     if gap is not None
                     else "Historical public call metadata contains no response bytes; unrecorded visible fields are unavailable.",
                     "operation_provenance": (
                         "historical_operation_binding_unavailable"
                         if gap is None
                         else "write_time_COMPOSE_attested"
-                        if gap["session_id"] == session_id
+                        if gap.session_id == session_id
                         else "copied_source_session_not_child_authority"
                     ),
                 }
-                if checkpointed_public_event is not None:
-                    checkpointed_public_event["visible_response_coverage_gap"] = event["visible_response_coverage_gap"]
-                    checkpointed_public_event["response_coverage_record_id"] = str(row.id)
-                    continue
                 if physical_id is not None:
-                    if physical_id in public_call_records:
+                    if physical_id in public_call_ids:
                         raise AuditIntegrityError("Advisor public call history repeats a physical identity")
-                    public_call_records[physical_id] = (row, event)
+                    public_call_ids.add(physical_id)
                 split = public_metadata["request_byte_split"]
                 anchor_calls.append(
                     AdvisorAnchorCall.from_public_fields(
                         model_requested=public_metadata["model_requested"],
-                        status=public_metadata["status"],
+                        status=status,
                         prompt_tokens=public_metadata["prompt_tokens"],
                         request_bytes=None if split is None else split["total_bytes"],
                         carries_tools=public_metadata["tools_spec_hash"] is not None,
@@ -674,22 +670,20 @@ class AdvisorTranscriptHistory:
                         event["tool_name"] = match["tool_name"]
                 public_record = None
                 if invocation_envelopes:
-                    if any(
-                        invocation.session_id not in {None, session_id}
-                        or (row.tool_call_id is not None and invocation.tool_call_id != row.tool_call_id)
-                        for invocation in stored_invocations
-                    ):
-                        raise AuditIntegrityError("Historical tool audit belongs to a different session or call")
+                    if len(stored_invocations) != 1:
+                        raise AuditIntegrityError("Stored tool row repeats its invocation")
+                    public_record = stored_invocations[0]
+                    if row.tool_call_id is not None and public_record.tool_call_id != row.tool_call_id:
+                        raise AuditIntegrityError("Historical tool audit belongs to a different call")
+                    require_invocation_display(row.content, public_record)
                     invocations = [_transcript_invocation(invocation) for invocation in stored_invocations]
                     event["legacy_invocations"] = invocations
                     event["invocation_provenance"] = "public_canonical_audit_without_parent_protocol"
-                    if len(stored_invocations) == 1:
-                        public_record = stored_invocations[0]
-                        event["tool_name"] = public_record.tool_name
-                        event["display_variant"] = public_record.display_variant.value
-                        if row.content == public_record.result_canonical:
-                            del event["content"]
-                            event["content_ref"] = "legacy_invocations[0].result_canonical"
+                    event["tool_name"] = public_record.tool_name
+                    event["display_variant"] = public_record.display_variant.value
+                    if public_record.result_canonical is not None:
+                        del event["content"]
+                        event["content_ref"] = "legacy_invocations[0].result_canonical"
                 if visible_envelopes:
                     if len(visible_envelopes) != 1:
                         raise AuditIntegrityError("Stored tool row repeats visible evidence")
@@ -716,9 +710,7 @@ class AdvisorTranscriptHistory:
                         event["visible_event_availability"] = "unavailable_original_session_or_operation_binding"
                     else:
                         linked: _TranscriptInvocation | _VisibleCall
-                        if invocation_envelopes:
-                            if public_record is None:
-                                raise AuditIntegrityError("Visible invocation lacks its exact public canonical event")
+                        if public_record is not None:
                             linked = event["legacy_invocations"][0]
                             display_args = public_record.arguments_canonical
                             call_id, name = public_record.tool_call_id, public_record.tool_name

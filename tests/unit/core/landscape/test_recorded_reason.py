@@ -21,7 +21,7 @@ import pandas as pd
 import pytest
 
 import elspeth.contracts.errors as contract_errors
-from elspeth.contracts import EarlierReleaseTransformVerdictError, NodeStateStatus, NodeType, RoutingMode, recorded_error
+from elspeth.contracts import NodeStateStatus, NodeType, RoutingMode, recorded_error
 from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.errors import AuditIntegrityError, PluginContractViolation, TransformErrorReason
 from elspeth.contracts.results import FailureInfo
@@ -623,7 +623,7 @@ _ENVELOPE = {
 }
 
 
-_EARLIER_ENVELOPE = {"__non_canonical__": True, "repr": "DISTINCT_ROW_VALUE", "serialization_error": "DISTINCT_SERIALIZER_DETAIL"}
+_REPR_ENVELOPE = {"__non_canonical__": True, "repr": "DISTINCT_ROW_VALUE", "serialization_error": "DISTINCT_SERIALIZER_DETAIL"}
 
 
 @pytest.mark.parametrize(
@@ -631,38 +631,29 @@ _EARLIER_ENVELOPE = {"__non_canonical__": True, "repr": "DISTINCT_ROW_VALUE", "s
     [
         {**_ENVELOPE, "repr": "RAW"},
         {"reason": "test_error", "repr": "RAW"},
-        {**_EARLIER_ENVELOPE, "reason": "RAW"},
-        {**_EARLIER_ENVELOPE, "extra": "RAW"},
-        {**_EARLIER_ENVELOPE, "__non_canonical__": 1},
-        {**_EARLIER_ENVELOPE, "serialization_error": []},
-        {**_EARLIER_ENVELOPE, "repr": None},
+        {**_REPR_ENVELOPE, "reason": "RAW"},
+        {**_REPR_ENVELOPE, "extra": "RAW"},
+        {**_REPR_ENVELOPE, "__non_canonical__": 1},
+        {**_REPR_ENVELOPE, "serialization_error": []},
+        {**_REPR_ENVELOPE, "repr": None},
     ],
 )
-def test_malformed_repr_is_corruption_not_an_earlier_release(details: object) -> None:
+def test_malformed_repr_is_corruption(details: object) -> None:
     _assert_corrupt_verdict(json.dumps(details))
 
 
 @pytest.mark.parametrize("with_category", [True, False], ids=["with-category", "without-category"])
-def test_restore_refuses_earlier_release_transform_verdict(with_category: bool) -> None:
-    details = _EARLIER_ENVELOPE.copy()
+def test_restore_refuses_repr_in_transform_verdict(with_category: bool) -> None:
+    details = _REPR_ENVELOPE.copy()
     if with_category:
         details["reason"] = "batch_failed"
     text = json.dumps(details)
-
-    with pytest.raises(EarlierReleaseTransformVerdictError) as caught:
-        audit.restore_recorded_reason(text)
-    exc = caught.value
-    assert type(exc) is EarlierReleaseTransformVerdictError
-    assert exc.code == "earlier_release_transform_verdict"
-    message = str(exc)
-    assert "earlier release" in message
-    assert "Rerun the pipeline from its source" in message
-    assert "DISTINCT_ROW_VALUE" not in message
-    assert "DISTINCT_SERIALIZER_DETAIL" not in message
-
-    with pytest.raises(EarlierReleaseTransformVerdictError) as read_error:
-        audit.read_transform_verdict(text)
-    assert str(read_error.value) == message
+    _assert_corrupt_verdict(text)
+    for reader in (audit.restore_recorded_reason, audit.read_transform_verdict):
+        with pytest.raises(AuditIntegrityError, match="Malformed non-canonical transform error envelope") as caught:
+            reader(text)
+        assert "DISTINCT_ROW_VALUE" not in str(caught.value)
+        assert "DISTINCT_SERIALIZER_DETAIL" not in str(caught.value)
 
 
 @pytest.mark.parametrize(

@@ -198,10 +198,6 @@ owed:
     sites:
       - {file: src/elspeth/web/composer/redaction.py, context: 'redact_source_storage_path._redact_one', position: 'param:source', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/redaction.py, context: 'redact_source_storage_path._redact_one', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
-  - data: The stored envelope of a tool invocation, after it was read.
-    closes_with: The typing of the audit records.
-    sites:
-      - {file: src/elspeth/web/composer/stored_tool_invocation.py, context: 'project_tool_invocation_listing', position: 'param:envelope', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - data: The knob records of a plugin schema response.
     closes_with: The typing of the reads of the draft.
     sites:
@@ -241,20 +237,13 @@ owed:
   - data: A tool result of ELSPETH, projected for the model.
     closes_with: The typing of the model request.
     sites:
-      - {file: src/elspeth/web/composer/hint_projection.py, context: '_project_completed', position: 'param:result', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/hint_projection.py, context: '_project_event_result', position: 'param:field', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/hint_projection.py, context: '_project_feedback', position: 'param:result', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/hint_projection.py, context: '_project_hints', position: 'param:card', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/hint_projection.py, context: '_project_offered_result', position: 'param:result', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/hint_projection.py, context: '_project_offered_result', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/hint_projection.py, context: '_project_planner_contract', position: 'param:card', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/hint_projection.py, context: '_project_post_call_hints', position: 'annassign:visible', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/hint_projection.py, context: '_project_post_call_hints', position: 'param:result', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/hint_projection.py, context: '_project_result', position: 'param:result', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/hint_projection.py, context: '_project_result', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/hint_projection.py, context: '_project_schema_card', position: 'param:card', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/hint_projection.py, context: '_reference_paths', position: 'param:result', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/hint_projection.py, context: 'project_listed_tool_result', position: 'param:envelope', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/hint_projection.py, context: 'project_wire_result', position: 'param:result', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/hint_projection.py, context: 'project_wire_result', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - data: The messages and tool list ELSPETH sends to the model.
@@ -369,7 +358,6 @@ owed:
   - data: The composer metadata column, written by ELSPETH.
     closes_with: The typing of the session, preference and review records.
     sites:
-      - {file: src/elspeth/web/execution/completion_gates.py, context: 'parse_completion_gates', position: 'param:composer_meta', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/fork_custody.py, context: '_refuse_unrewritable_fork_custody', position: 'param:composer_meta', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/proposal_authority.py, context: '_final_composer_metadata_hash', position: 'param:metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/proposal_authority.py, context: '_pipeline_accepted_payload', position: 'param:final_composer_metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
@@ -525,8 +513,6 @@ owed:
       - {file: src/elspeth/web/composer/stored_tool_invocation.py, context: 'read_recorded_variant', position: 'param:fields', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'VisibleToolEvent.from_envelope', position: 'param:envelope', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'validate_visible_audit_row', position: 'param:envelopes', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'validate_visible_response_gap', position: 'param:gap', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'validate_visible_response_gap', position: 'param:public_call', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - data: The composition state or a part of it, read back by the Composer.
     closes_with: The typing of the reads of the draft.
     sites:
@@ -711,11 +697,6 @@ owed:
       - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionServiceProtocol.append_run_event', position: 'param:data', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl._row_to_run_event_record', position: 'cast', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.append_run_event', position: 'param:data', form: 'Mapping[str, Any]', boundary: false, count: 1}
-  - data: The error record of a node, written by the engine.
-    closes_with: The typing of the run document.
-    sites:
-      - {file: src/elspeth/web/execution/diagnostics.py, context: '_node_state_error_envelope', position: 'param:payload', form: 'erasure:nested Any', boundary: true, count: 1}
-      - {file: src/elspeth/web/execution/diagnostics.py, context: '_summarize_error_payload_for_llm', position: 'param:error_payload', form: 'erasure:nested Any', boundary: true, count: 1}
   - data: The knob fields of a plugin schema. KnobField decides the keys.
     closes_with: The typing of the reads of the draft.
     sites:
@@ -850,7 +831,6 @@ owed:
   - data: 'A small value of ELSPETH with fixed types: names, counts, or a key of several fields.'
     closes_with: The typing of the web services outside the Composer.
     sites:
-      - {file: src/elspeth/web/execution/diagnostics.py, context: '<module>', position: 'annassign:_SAFE_TRANSFORM_ERROR_REASONS', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/diagnostics.py, context: '_count_by_value', position: 'return', form: 'erasure:nested Any', boundary: false, count: 2}
       - {file: src/elspeth/web/execution/envelope.py, context: 'build_run_execution_input', position: 'annassign:registry_ids', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/routes.py, context: '_summarize_counts', position: 'param:counts', form: 'erasure:nested Any', boundary: false, count: 1}
@@ -859,16 +839,7 @@ owed:
   - data: The run diagnosis as the model gets it, built from RunDiagnosticsResponse.
     closes_with: The typing of the web services outside the Composer.
     sites:
-      - {file: src/elspeth/web/execution/diagnostics.py, context: '_summarize_error_payload_for_llm', position: 'annassign:summary', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/execution/diagnostics.py, context: '_summarize_error_payload_for_llm', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/diagnostics.py, context: 'llm_safe_diagnostics_snapshot', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-  - data: What a node recorded as its error or its success, written by the engine.
-    closes_with: The typing of the run document.
-    sites:
-      - {file: src/elspeth/web/execution/diagnostics.py, context: '_decode_json', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/execution/diagnostics.py, context: '_summarize_success_for_llm', position: 'param:reason', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/execution/schemas.py, context: 'RunDiagnosticNodeState', position: 'annassign:error', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/execution/schemas.py, context: 'RunDiagnosticNodeState', position: 'annassign:success_reason', form: 'erasure:nested Any', boundary: false, count: 1}
   - data: A table, column, index, clause or listener of the database library.
     closes_with: The typing of the web services outside the Composer.
     sites:
@@ -1028,6 +999,19 @@ owed:
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:composition_snapshot', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:pipeline_metadata', form: 'erasure:Any', boundary: false, count: 1}
 reasons:
+  - reason: The detached chat column is raw JSON. The storage reader verifies the invocation or supplies the admitted visible event before replacing that object with the typed listing.
+    sites:
+      - {file: src/elspeth/web/composer/hint_projection.py, context: 'project_listed_tool_result', position: 'param:envelope', form: 'erasure:object', boundary: false, count: 1}
+  - reason: Stored metadata arrives as an unparsed value. The gate reader requires a JSON object or SQL absence before key lookup.
+    sites:
+      - {file: src/elspeth/web/execution/completion_gates.py, context: 'parse_completion_gates', position: 'param:composer_meta', form: 'erasure:object', boundary: false, count: 1}
+  - reason: At the storage boundary the paired public record and gap must be objects before their status and binding can be read.
+    sites:
+      - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'validate_visible_response_gap', position: 'param:gap', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'validate_visible_response_gap', position: 'param:public_call', form: 'erasure:object', boundary: false, count: 1}
+  - reason: The status reader admits only exact strings from the stored public call and constructs the declared status enum.
+    sites:
+      - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'recorded_call_status', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
   - reason: The export walks nested plugin options to report omitted paths. Each plugin determines which keys and values occur.
     sites:
       - {file: src/elspeth/web/composer/yaml_generator.py, context: 'omitted_options.compare', position: 'param:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
@@ -1721,7 +1705,6 @@ reasons:
       - {file: src/elspeth/web/composer/advisor_transcript.py, context: 'AdvisorAnchorCall.from_public_fields', position: 'param:model_requested', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/advisor_transcript.py, context: 'AdvisorAnchorCall.from_public_fields', position: 'param:prompt_tokens', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/advisor_transcript.py, context: 'AdvisorAnchorCall.from_public_fields', position: 'param:request_bytes', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/advisor_transcript.py, context: 'AdvisorAnchorCall.from_public_fields', position: 'param:status', form: 'erasure:object', boundary: false, count: 1}
   - reason: Walks a JSON tree and collects its texts by path; reads no key.
     sites:
       - {file: src/elspeth/web/composer/advisor_transcript.py, context: 'AdvisorVisibleTranscript.untrusted_content_parts.walk', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
@@ -1883,9 +1866,6 @@ reasons:
       - {file: src/elspeth/web/composer/hint_projection.py, context: '_record_tool_name', position: 'param:tool_name', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/hint_projection.py, context: '_recorded_variant', position: 'param:tool_name', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/stored_tool_invocation.py, context: 'read_recorded_variant', position: 'param:tool_name', form: 'erasure:JsonValue', boundary: false, count: 1}
-  - reason: 'Reading step of a stored tool result: reads the variant tag of the record or refuses.'
-    sites:
-      - {file: src/elspeth/web/composer/hint_projection.py, context: '_recorded_variant', position: 'param:fields', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - reason: The disclosed value of one decision, for the most part any plugin option; it is only shown.
     sites:
       - {file: src/elspeth/web/composer/implicit_decisions.py, context: 'ImplicitDecisionEntry', position: 'annassign:value', form: 'erasure:object', boundary: false, count: 1}

@@ -18,10 +18,10 @@ Spec: docs-archive/specs/2026-08-01-composer-completion-gate-persistence-design.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Final, NotRequired, TypedDict
 
 from elspeth.contracts.provider_rejection import SafeRequestRejection, SafeRequestRejectionData
 from elspeth.core.canonical import stable_hash
@@ -110,6 +110,10 @@ def project_committed_graph_review(
 
     if stored.review_projection is not None:
         raise ValueError("Graph review projection requires the raw stored snapshot")
+    # The review replaces the gate, but the surrounding fields are carried
+    # forward. Never let dict() reinterpret stored arrays as key/value pairs.
+    if stored.composer_meta is not None and type(stored.composer_meta) not in (dict, MappingProxyType):
+        raise ValueError("Tier 1: composer_meta must be a dict or frozen dict")
     metadata = dict(stored.composer_meta) if stored.composer_meta is not None else {}
     metadata[COMPLETION_GATES_META_KEY] = completion_gates_meta_from_facts(review.gates)
     return replace(
@@ -293,9 +297,7 @@ def completion_gate_decision_changes(
     return effective != previous
 
 
-def parse_completion_gates(
-    composer_meta: Mapping[str, Any] | None,
-) -> CompletionGateFacts | None:
+def parse_completion_gates(composer_meta: object) -> CompletionGateFacts | None:
     """Parse the persisted envelope off a ``composition_states`` row.
 
     Returns ``None`` when no envelope was written (for example, fork/revert
@@ -304,12 +306,14 @@ def parse_completion_gates(
     a malformed shape means corruption or writer drift — raise, never skip
     the gate.
 
-    Nested envelopes are canonical JSON dicts or the exact MappingProxyType
+    The column and nested envelopes are canonical JSON dicts or the exact MappingProxyType
     produced by freezing a CompositionStateRecord. Arbitrary Mapping
     implementations are not part of either owned representation.
     """
     if composer_meta is None:
         return None
+    if type(composer_meta) is not dict and type(composer_meta) is not MappingProxyType:
+        raise ValueError("Tier 1: composer_meta must be a dict or frozen dict")
     # Sentinel probe: never-reviewed and fork/revert rows can lack the key.
     if COMPLETION_GATES_META_KEY not in composer_meta:
         return None
