@@ -823,12 +823,34 @@ async def _poll_loop_with_claim_failures(
 
 
 async def _until(predicate, *, seconds: float = 10.0) -> bool:
-    deadline = asyncio.get_running_loop().time() + seconds
+    # A machine that stands still must not use up the wait: one look counts for a
+    # fortieth of it at most, so the worker gets its turns before the wait ends.
+    loop = asyncio.get_running_loop()
+    left = seconds
+    before = loop.time()
     while not predicate():
-        if asyncio.get_running_loop().time() >= deadline:
+        if left <= 0:
             return False
         await asyncio.sleep(0.01)
+        now = loop.time()
+        left -= min(now - before, seconds / 40)
+        before = now
     return True
+
+
+@pytest.mark.asyncio
+async def test_a_wait_outlasts_a_machine_that_stands_still() -> None:
+    looks = 0
+
+    def third_look() -> bool:
+        nonlocal looks
+        looks += 1
+        if looks == 1:
+            time.sleep(0.2)
+        return looks == 3
+
+    assert await _until(third_look, seconds=0.1)
+    assert not await _until(lambda: False, seconds=0.1)
 
 
 @pytest.mark.asyncio
