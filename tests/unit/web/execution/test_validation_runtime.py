@@ -31,6 +31,7 @@ from elspeth.core.config import ElspethSettings, load_bounded_pipeline_yaml
 from elspeth.core.dag.graph import ExecutionGraph
 from elspeth.core.dag.models import EdgeContractError, GraphValidationError, GraphValidationWarning
 from elspeth.core.secrets import resolve_secret_refs
+from elspeth.core.security.secret_audit import SecretAccessRecorder
 from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
 from elspeth.engine.orchestrator.types import RouteValidationError
 from elspeth.engine.orchestrator.value_source_validation import ValueSourceFinding, ValueSourceValidationError
@@ -261,6 +262,7 @@ def test_settings_phase_loads_exact_yaml_without_host_expansion_and_detaches_evi
         user_id=None,
         load_settings_dict=load_settings_dict,
         reframe_missing_parts=_reframe_missing,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
     assert isinstance(result, PhaseReport)
     materialized.authored.semantic_contracts[0].outcome = "conflict"
@@ -291,6 +293,7 @@ def test_settings_phase_reframes_missing_parts_but_retains_raw_check_detail() ->
         user_id=None,
         load_settings_dict=_autospec_callable(load_settings_from_config_dict, side_effect=exc_info.value),
         reframe_missing_parts=_reframe_missing,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
 
     assert isinstance(result, PhaseFailure)
@@ -310,6 +313,7 @@ def test_settings_phase_converts_only_expected_non_pydantic_errors(error: Except
         user_id=None,
         load_settings_dict=_autospec_callable(load_settings_from_config_dict, side_effect=error),
         reframe_missing_parts=_reframe_missing,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
 
     assert isinstance(result, PhaseFailure)
@@ -327,6 +331,7 @@ def test_settings_phase_propagates_unexpected_exceptions() -> None:
             user_id=None,
             load_settings_dict=_autospec_callable(load_settings_from_config_dict, side_effect=RuntimeError("loader invariant")),
             reframe_missing_parts=_reframe_missing,
+            secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
         )
 
 
@@ -370,6 +375,7 @@ def test_private_validation_refuses_nonlive_before_secret_access(
         user_id="test",
         load_settings_dict=load_settings_dict,
         reframe_missing_parts=_reframe_missing,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
     assert isinstance(result, PhaseFailure)
     assert result.failed_check.name == "settings_load"
@@ -398,6 +404,7 @@ def test_private_validation_live_invocation_reaches_ordinary_secret_resolution(i
         user_id="test",
         load_settings_dict=loader,
         reframe_missing_parts=_reframe_missing,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
     assert isinstance(result, PhaseReport)
     assert result.artifact.settings is parsed_settings
@@ -1127,6 +1134,7 @@ def test_settings_failure_never_echoes_a_value_resolved_at_an_admitted_site(verb
         user_id="user",
         load_settings_dict=loader,
         reframe_missing_parts=_reframe_settings_missing_parts,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
 
     assert isinstance(result, PhaseFailure)
@@ -1192,6 +1200,7 @@ def test_a_profile_marker_alone_resolves_its_one_site_and_nothing_else() -> None
         user_id="user",
         load_settings_dict=loader,
         reframe_missing_parts=_reframe_missing,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
     )
 
     assert isinstance(result, PhaseReport)

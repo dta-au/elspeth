@@ -49,6 +49,7 @@ from elspeth.web.secrets.wiring_policy import SecretWiringComponentType, SecretW
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 
 
 def _authorizing_policy(secret: str, component_type: str, plugin: str, option_key: str) -> SecretWiringPolicy:
@@ -820,7 +821,7 @@ class _CallRecordingScopedResolver(ScopedSecretResolver):
     """The production resolver over real stores, recording which methods validation calls."""
 
     def __init__(self, service: WebSecretService) -> None:
-        super().__init__(service, auth_provider_type="local")
+        super().__init__(service, auth_provider_type="local", secret_recorder_factory=recorded_scoped_secret_accesses)
         self.value_calls: list[tuple[str, str]] = []
         self.scoped_existence_calls: list[tuple[str, SecretScope]] = []
 
