@@ -1,18 +1,70 @@
 {
   "teaching": [
-    ["Update pipeline metadata (name and description only).", "effect", "Draft equality outside patch and version"],
-    ["Omit description to leave it unchanged.", "effect", "Saved description after rename and strict null"],
-    ["Pass an empty string to clear it.", "effect", "Stored empty description"],
-    ["Name can only be replaced with a nonblank string.", "answer", "Blank and replacement names"],
-    ["When the change is applied, `changed_fields` lists the fields whose values changed.", "answer", "Patch against the prior metadata"],
-    ["When nothing changed it is empty, and `message` says so.", "answer", "Repeated name and unchanged receipt"],
-    ["- **Build / edit:** `set_source`, `patch_source_options`, `clear_source`, `set_pipeline`, `upsert_node`, `splice_transform`, `upsert_edge`, `remove_node`, `remove_edge`, `set_metadata`, `patch_node_options`, `change_substring`, `set_output`, `remove_output`, `patch_output_options`", "test_teaching", "Registered edit tools"],
-    ["Partial metadata update.", "effect", "Rename and clear separately"],
-    ["Only included fields are changed.", "effect", "Fields outside the patch"],
-    ["Pipeline name.", "effect", "Saved name after rename"],
-    ["Cannot be cleared; a pipeline always has a name.", "answer", "Blank name refused"],
-    ["Remove unsupported root properties.", "answer", "Extra rejected and corrected call applied"],
-    ["Allowed properties: patch.", "test_teaching", "Closed root schema"]
+    [
+      "Update pipeline metadata (name and description only).",
+      "effect",
+      "Draft equality outside patch and version"
+    ],
+    [
+      "Omit description to leave it unchanged.",
+      "effect",
+      "Saved description after rename and strict null"
+    ],
+    [
+      "Pass an empty string to clear it.",
+      "effect",
+      "Stored empty description"
+    ],
+    [
+      "Name can only be replaced with a nonblank string.",
+      "answer",
+      "Blank and replacement names"
+    ],
+    [
+      "When the change is applied, `changed_fields` lists the fields whose values changed.",
+      "answer",
+      "Patch against the prior metadata"
+    ],
+    [
+      "When nothing changed it is empty, and `message` says so.",
+      "answer",
+      "Repeated name and unchanged receipt"
+    ],
+    [
+      "- **Build / edit:** `set_source`, `patch_source_options`, `clear_source`, `set_pipeline`, `upsert_node`, `splice_transform`, `upsert_edge`, `remove_node`, `remove_edge`, `set_metadata`, `patch_node_options`, `change_substring`, `set_output`, `remove_output`, `patch_output_options`",
+      "test_teaching",
+      "Registered edit tools"
+    ],
+    [
+      "Partial metadata update.",
+      "effect",
+      "Rename and clear separately"
+    ],
+    [
+      "Only included fields are changed.",
+      "effect",
+      "Fields outside the patch"
+    ],
+    [
+      "Pipeline name.",
+      "effect",
+      "Saved name after rename"
+    ],
+    [
+      "Cannot be cleared; a pipeline always has a name.",
+      "answer",
+      "Blank name refused"
+    ],
+    [
+      "Remove unsupported root properties.",
+      "answer",
+      "Extra rejected and corrected call applied"
+    ],
+    [
+      "Allowed properties: patch.",
+      "test_teaching",
+      "Closed root schema"
+    ]
   ],
   "web": {
     "variants": [
@@ -29,19 +81,6 @@
             "answer": {
               "$block": "e5237bf5992a43a9"
             },
-            "before": {
-              "$block": "6555af10b8a71d80"
-            },
-            "after": {
-              "$block": "6555af10b8a71d80"
-            },
-            "changes": {
-              "chat_messages.added": 6,
-              "composition_rejection_events": 1,
-              "quota_provider_attempts.reserved_or_settled": 1,
-              "sessions.updated_at": 0,
-              "token_usage_ledger.added": 1
-            },
             "receipt": {
               "status": "arg_error",
               "args": {
@@ -56,17 +95,6 @@
               "hit": false,
               "conform": false,
               "strict": null
-            }
-          },
-          {
-            "case": "blank",
-            "arguments": {
-              "patch": {
-                "name": "  "
-              }
-            },
-            "answer": {
-              "$block": "8c2be38413a1e5e7"
             },
             "before": {
               "$block": "6555af10b8a71d80"
@@ -80,6 +108,17 @@
               "quota_provider_attempts.reserved_or_settled": 1,
               "sessions.updated_at": 0,
               "token_usage_ledger.added": 1
+            }
+          },
+          {
+            "case": "blank",
+            "arguments": {
+              "patch": {
+                "name": "  "
+              }
+            },
+            "answer": {
+              "$block": "8c2be38413a1e5e7"
             },
             "receipt": {
               "status": "arg_error",
@@ -94,6 +133,19 @@
               "hit": false,
               "conform": true,
               "strict": null
+            },
+            "before": {
+              "$block": "6555af10b8a71d80"
+            },
+            "after": {
+              "$block": "6555af10b8a71d80"
+            },
+            "changes": {
+              "chat_messages.added": 6,
+              "composition_rejection_events": 1,
+              "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.updated_at": 0,
+              "token_usage_ledger.added": 1
             }
           },
           {
@@ -105,20 +157,6 @@
             },
             "answer": {
               "$block": "8d02cc2a9e0066d4"
-            },
-            "before": {
-              "$block": "6555af10b8a71d80"
-            },
-            "after": {
-              "$block": "c38611cc1ed51406"
-            },
-            "changes": {
-              "approvals": 0,
-              "chat_messages.added": 6,
-              "composition_states": 1,
-              "quota_provider_attempts.reserved_or_settled": 1,
-              "sessions.updated_at": 0,
-              "token_usage_ledger.added": 1
             },
             "receipt": {
               "status": "success",
@@ -133,6 +171,21 @@
               "hit": false,
               "conform": true,
               "strict": null
+            },
+            "before": {
+              "$block": "6555af10b8a71d80"
+            },
+            "after": {
+              "$block": "c38611cc1ed51406"
+            },
+            "changes": {
+              "approvals": 0,
+              "chat_messages.added": 6,
+              "composition_states": 1,
+              "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.current_state_id": 0,
+              "sessions.updated_at": 0,
+              "token_usage_ledger.added": 1
             }
           },
           {
@@ -144,19 +197,6 @@
             },
             "answer": {
               "$block": "2760f4ed3cd6ff11"
-            },
-            "before": {
-              "$block": "c38611cc1ed51406"
-            },
-            "after": {
-              "$block": "1af7fafff49a666a"
-            },
-            "changes": {
-              "chat_messages.added": 6,
-              "composition_states": 1,
-              "quota_provider_attempts.reserved_or_settled": 1,
-              "sessions.updated_at": 0,
-              "token_usage_ledger.added": 1
             },
             "receipt": {
               "status": "success",
@@ -171,6 +211,20 @@
               "hit": false,
               "conform": true,
               "strict": null
+            },
+            "before": {
+              "$block": "c38611cc1ed51406"
+            },
+            "after": {
+              "$block": "1af7fafff49a666a"
+            },
+            "changes": {
+              "chat_messages.added": 6,
+              "composition_states": 1,
+              "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.current_state_id": 0,
+              "sessions.updated_at": 0,
+              "token_usage_ledger.added": 1
             }
           },
           {
@@ -182,6 +236,20 @@
             },
             "answer": {
               "$block": "775c0b45b99cc10a"
+            },
+            "receipt": {
+              "status": "success",
+              "args": {
+                "patch": {
+                  "description": ""
+                }
+              },
+              "result": {
+                "$block": "775c0b45b99cc10a"
+              },
+              "hit": false,
+              "conform": true,
+              "strict": null
             },
             "before": {
               "$block": "1af7fafff49a666a"
@@ -226,22 +294,9 @@
               "chat_messages.added": 6,
               "composition_states": 1,
               "quota_provider_attempts.reserved_or_settled": 1,
+              "sessions.current_state_id": 0,
               "sessions.updated_at": 0,
               "token_usage_ledger.added": 1
-            },
-            "receipt": {
-              "status": "success",
-              "args": {
-                "patch": {
-                  "description": ""
-                }
-              },
-              "result": {
-                "$block": "775c0b45b99cc10a"
-              },
-              "hit": false,
-              "conform": true,
-              "strict": null
             }
           }
         ]

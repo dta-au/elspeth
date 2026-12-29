@@ -298,9 +298,25 @@ def seed(s: Any, *, assistant: bool = False) -> None:
 
 async def picture(s: Any) -> Any:
     state = await store.stored_draft(s.sessions, s.sid)
+    # A single turn may contain several edits. Check the page at the time of
+    # each snapshot, before another edit can replace the published version.
+    page = await s.sessions.read_current_composition_graph(s.sid)
+    assert page.record is not None and page.record.version == state.version
     with s.sessions._engine.connect() as c:
         files = {r.id: r._asdict() for r in c.execute(select(models.blobs_table))}
-        return state, store.held(c, s.root), files
+        held = store.held(c, s.root)
+    assert held.sessions[str(s.sid)]["current_state_id"] == str(page.record.id)
+    return state, held, files
+
+
+def assert_published_edit(s: Any, before: Any, after: Any) -> None:
+    """Each accepted edit publishes exactly the next stored version, even for multi-step graph changes."""
+    states = models.composition_states_table.c
+    with s.sessions._engine.connect() as c:
+        expected_id = c.execute(
+            select(states.id).where(states.session_id == str(s.sid), states.version == before[0].version + 1)
+        ).scalar_one()
+    assert after[1].sessions[str(s.sid)]["current_state_id"] == expected_id
 
 
 def changes(before: Any, after: Any) -> Row:
@@ -753,7 +769,9 @@ async def effect(s: Any, n: str, k: str, path: str, before: Any, after: Any, wri
     wanted = expected(initial, n, k) if saved else initial
     same_draft(current, replace(wanted, version=initial.version + 1) if saved and n in GRAPH else wanted)
     if (n == META or n in GRAPH) and saved:
+        assert_published_edit(s, before, after)
         writes["composition_states"] = 1
+        writes["sessions.current_state_id"] = 0
         if initial.version == 1:
             writes["approvals"] = 0
             with s.sessions._engine.connect() as c:
