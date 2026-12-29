@@ -30,7 +30,8 @@ TURN = "src/elspeth/web/sessions/composer_turn.py"
 # unchanged.
 GRAMMARS = {
     # Two secret resolvers get the recorder of declared secret accesses. Worker construction and its calls are unchanged.
-    "_create_app": "5e7a99e01c16b18d2846993a77976619c1788deb69ab5e1171cf64c8a5e5baea",
+    # The recorder of secret accesses takes the shared store handle of the server. Worker construction and its calls are unchanged.
+    "_create_app": "91b13f2967ad12f3489769c43d14c45f314efb4f0a053bf5cf90cbc582cd6045",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }

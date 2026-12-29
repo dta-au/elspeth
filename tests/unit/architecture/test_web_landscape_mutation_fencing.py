@@ -16253,7 +16253,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # The six payload tables change schema requirements only. The stamp still requires locked EMPTY admission.
     # The secret access record adds its required columns, checks, indexes and triggers to the schema admission.
     # Locked EMPTY admission and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "8e8ff0b9eccc13bc7268af10d044139ab17dd7dfe9a8763d003b86e189a3c2c0",
+    # The insert of a secret access record has its own trigger entry. Admission and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "8243db509d85718b8f2d0cb42944042388bf5f501a1062bc97623ea8ff79d53d",
     # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
     "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
 }
@@ -18422,7 +18423,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # asks with a shorter limit. Guard installation and order, write intent and clock issuance are unchanged.
     # The secret access record adds its required columns, checks, indexes and triggers to the schema admission.
     # Deadline guard installation, journal attachment and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "5722fd175b744306f61cabe6991b2da207117e656c44fe3084e00f8f0c965acd",
+    # The insert of a secret access record has its own trigger entry. Guards, journal and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "15c03c31cfe76b679685ed61d13ae08c3d61dddf8cdd729c5dae43430a6bafca",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the

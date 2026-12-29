@@ -33,7 +33,8 @@ REVIEWED_GRAMMARS = {
     # It also makes the reader that says since when a run waits for the audit database.
     # An error handler logs the route and the session and run ids, not the full path.
     # Two secret resolvers get the recorder of declared secret accesses. Worker construction and its calls are unchanged.
-    "_create_app": "1f02a4b8f4c91da2cb23eb05edfc38cf07c49442aa474f2044a8f3fb79127fa1",
+    # The recorder of secret accesses takes the shared store handle of the server. Worker construction and its calls are unchanged.
+    "_create_app": "98ce1706a27690460c77ba8f7dee8c9226b023b7975052ba758730d793a37f5d",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }
 SELECTED = (
