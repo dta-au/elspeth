@@ -1375,11 +1375,11 @@ def run(
     Use --dry-run with console output to validate configuration without executing.
     JSON output requires --execute without --dry-run.
     """
+    refuse_deferred_secret_validation_in_run()
     _record_secret_accesses("run", settings)
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
-    refuse_deferred_secret_validation_in_run()
     settings_path = Path(settings).expanduser()
 
     # Load and validate config with Key Vault secrets (same flow as other commands)
@@ -3856,11 +3856,11 @@ def resume(
         # Resume with explicit database path
         elspeth resume run-abc123 --database ./landscape.db --execute
     """
+    refuse_deferred_secret_validation_in_run()
     _record_secret_accesses("resume", settings_file or "settings.yaml", database=database, run_id=run_id)
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
-    refuse_deferred_secret_validation_in_run()
     from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 
     # Settings are REQUIRED for topology validation
@@ -4867,11 +4867,11 @@ def join(
         # Attach with explicit settings and database
         elspeth join run-abc123 --settings ./settings.yaml --database ./landscape.db
     """
+    refuse_deferred_secret_validation_in_run()
     _record_secret_accesses("join", settings_file or "settings.yaml", database=database, run_id=run_id)
     if output_format == "json":
         route_elspeth_logs_to_stderr()
 
-    refuse_deferred_secret_validation_in_run()
     import traceback
 
     from elspeth.contracts.errors import FollowerSeatDeadError, JoinNotReadyError, JoinRefusedError

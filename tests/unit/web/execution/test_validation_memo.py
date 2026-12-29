@@ -46,6 +46,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.session_fences import make_blob_read_context
 from tests.unit.web.execution.test_routes import _composition_state_record, _create_test_app
 
@@ -170,6 +171,7 @@ def _service(tmp_path: Path, custody: ExecutionTestCustody) -> ExecutionServiceI
                 shareable_link_signing_key=SecretBytes(b"\x00" * 32),
             ),
             session_service=cast(Any, _UnusedSessionService()),
+            secret_service=scoped_secret_service_without_secrets(),
             yaml_generator=composer_yaml_generator,
             telemetry=build_sessions_telemetry(),
             execution_lease_release_registry=custody.registry(custody.loop),
@@ -448,13 +450,11 @@ async def test_secret_inventory_change_recomputes(
     service = _service(tmp_path, execution_fixture)
     inventory: list[SecretInventoryItem] = []
 
-    class _Secrets:
-        def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
-            del user_id
-            return list(inventory)
+    def list_refs(user_id: str) -> list[SecretInventoryItem]:
+        return list(inventory)
 
     try:
-        monkeypatch.setattr(service, "_secret_service", _Secrets())
+        monkeypatch.setattr(service._secret_service, "list_refs", list_refs)
         spy = inner_spy(service)
         state = _state(tmp_path, session_id)
         await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)

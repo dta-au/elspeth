@@ -52,7 +52,9 @@ _ADJUDICATION_CANDIDATES = {
     # Same closed-union discrimination as review_interpretations, at the
     # compiled-id identity seam (elspeth-ba01834a57): the strict materializer
     # returns CompositionState | InterpretationReviewPending, both owned types.
-    "validation.py": ["R5:_identity_state_for_compiled_ids", "R5:_validate_pipeline_impl"],
+    # The second check in _validate_pipeline_impl asks whether the resolver is
+    # the owned one that records each secret access; any other is refused.
+    "validation.py": ["R5:_identity_state_for_compiled_ids", "R5:_validate_pipeline_impl", "R5:_validate_pipeline_impl"],
 }
 
 _EXPECTED_SUPPRESSION_OBSERVATIONS = {

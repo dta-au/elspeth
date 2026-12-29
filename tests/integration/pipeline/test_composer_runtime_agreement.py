@@ -779,6 +779,7 @@ from tests.fixtures.plugins import (
 )
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 
 execution_fixture = execution_custody.execution_fixture
 
@@ -4402,6 +4403,7 @@ sinks:
                 broadcaster=cast(Any, _FakeProgressBroadcaster()),
                 settings=settings,
                 session_service=session_service,
+                secret_service=scoped_secret_service_without_secrets(),
                 yaml_generator=cast(Any, SimpleNamespace()),
                 telemetry=build_sessions_telemetry(),
                 execution_lease_release_registry=execution_fixture.registry(execution_fixture.loop),

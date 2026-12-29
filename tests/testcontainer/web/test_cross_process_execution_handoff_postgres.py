@@ -18,6 +18,7 @@ import pytest
 from sqlalchemy import func, select, update
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.testcontainer.web.test_cross_process_run_reconciliation_postgres import (
     _expire_dead_owner,
     _process,
@@ -69,6 +70,7 @@ def _execution(sessions, engine, session_url, landscape_url, data_dir, *, execut
                 payload_store_path=Path(data_dir) / "payloads",
             ),
             session_service=sessions,
+            secret_service=scoped_secret_service_without_secrets(engine),
             yaml_generator=yaml_generator,
             telemetry=telemetry,
             blob_service=blobs,

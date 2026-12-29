@@ -48,6 +48,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
 from elspeth.web.secrets.service import ScopedSecretResolver
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 
 _SESSION_ID = "test-session"
 _PROMPT = "Summarise: {{ row.text }}"
@@ -89,6 +90,7 @@ class _ScopedResolver(ScopedSecretResolver):
         # Deliberately does not call super().__init__ — the fake carries its
         # own store instead of a WebSecretService/auth-provider pair.
         self._secrets = secrets
+        self._secret_recorder_factory = recorded_scoped_secret_accesses
 
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
         del user_id
@@ -96,6 +98,10 @@ class _ScopedResolver(ScopedSecretResolver):
 
     def has_ref(self, user_id: str, name: str) -> bool:
         del user_id
+        return name in self._secrets
+
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        del user_id, scope
         return name in self._secrets
 
     def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:

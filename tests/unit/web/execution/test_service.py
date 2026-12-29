@@ -129,6 +129,7 @@ from tests.fixtures.landscape import claim_test_work_item, leader_coordination_t
 from tests.helpers import execution_custody
 from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_NODE_ID, EARLIER_RELEASE_USER_TERM, earlier_release_state_dict
 from tests.helpers.execution_custody import CanonicalExecutionAuthorityObservation, ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.session_fences import (
     adopt_execute_lease,
     close_adopted_lease,
@@ -396,7 +397,7 @@ def _configure_runtime_success(
 def _admitted_runtime_setup() -> Iterator[None]:
     """Give status/resource-ordering tests a fully admitted runtime boundary."""
     with (
-        patch("elspeth.web.execution.service.load_settings_from_yaml_string", return_value=_mock_pipeline_settings()),
+        patch("elspeth.web.execution.service.load_settings_from_config_dict", return_value=_mock_pipeline_settings()),
         patch("elspeth.web.execution.preflight.instantiate_plugins_from_config", return_value=_plugin_bundle_stub()),
         patch("elspeth.web.execution.preflight.ExecutionGraph") as graph_cls,
     ):
@@ -994,6 +995,7 @@ def service(
             broadcaster=broadcaster,
             settings=mock_settings,
             session_service=mock_session_service,
+            secret_service=scoped_secret_service_without_secrets(),
             yaml_generator=yaml_generator,
             telemetry=build_sessions_telemetry(),
             execution_lease_release_registry=execution_fixture.registry(execution_fixture.loop),
@@ -1094,7 +1096,7 @@ def test_worker_settles_terminal_saga_only_after_output_finalization(
         service._blob_service = blob_service
     with (
         patch("elspeth.web.execution.service.Orchestrator") as orchestrator,
-        patch("elspeth.web.execution.service.load_settings_from_yaml_string") as load,
+        patch("elspeth.web.execution.service.load_settings_from_config_dict") as load,
         patch("elspeth.web.execution.preflight.instantiate_plugins_from_config") as instantiate,
         patch("elspeth.web.execution.preflight.ExecutionGraph") as graph,
         patch("elspeth.web.execution.service.open_landscape_db"),
@@ -1802,7 +1804,7 @@ class TestB3Construction:
     """
 
     @patch("elspeth.web.execution.service.Orchestrator")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
@@ -1839,7 +1841,7 @@ class TestB3Construction:
         assert mock_payload_cls.call_args.kwargs["run_id"] == mock_orch_cls.return_value.run.call_args.kwargs["run_id"]
 
     @patch("elspeth.web.execution.service.Orchestrator")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
@@ -2156,7 +2158,7 @@ sinks:
 
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_audit_write_failure_prevents_settings_load(
@@ -2221,7 +2223,7 @@ sinks:
 
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_oversized_inline_content_metadata_fails_before_blob_read(
@@ -2289,7 +2291,7 @@ sinks:
 
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_aggregate_inline_content_metadata_fails_before_blob_read(
@@ -2374,7 +2376,7 @@ sinks:
 
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_prompt_marker_hash_mismatch_is_stale_review_without_integrity_alert(
@@ -2444,7 +2446,7 @@ sinks:
 
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_hash_mismatch_increments_zero_threshold_counter_without_run_id_label(
@@ -2730,7 +2732,7 @@ sinks:
     )
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.build_validated_runtime_graph")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_run_pipeline_rejects_cross_session_inline_blob_uniformly(
@@ -3320,49 +3322,26 @@ class TestB7ExceptionHandling:
     Layer 2: future.add_done_callback() logs as safety net.
     """
 
+    @pytest.mark.parametrize("signal", [KeyboardInterrupt("ctrl-c"), SystemExit(1)])
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service._stage_web_payloads")
-    def test_keyboard_interrupt_skips_failed_status_update(
+    def test_shutdown_signal_skips_failed_status_update(
         self,
-        mock_payload: MagicMock,
         mock_landscape: MagicMock,
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
+        signal: BaseException,
     ) -> None:
-        """R6 fix: KeyboardInterrupt skips _call_async for the 'failed' update.
-
-        The initial 'running' update succeeds (before LandscapeDB raises).
-        The except block skips the 'failed' update — orphan cleanup handles it.
-        """
-        mock_landscape.side_effect = KeyboardInterrupt("ctrl-c")
-
-        with _admitted_runtime_setup(), pytest.raises(KeyboardInterrupt):
+        """A shutdown signal after the running transition leaves failure recording to orphan cleanup."""
+        with (
+            _admitted_runtime_setup(),
+            patch("elspeth.web.execution.service.assemble_and_validate_pipeline_config", side_effect=signal),
+            pytest.raises(type(signal)) as caught,
+        ):
             service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
 
-        # R6: The 'running' update went through, but the 'failed' update was skipped
+        assert caught.value is signal
         calls = mock_session_service.update_run_status.call_args_list
-        assert len(calls) == 1  # Only the initial "running" call
-        assert calls[0][1].get("status") == "running"
-
-    @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service._stage_web_payloads")
-    def test_system_exit_skips_failed_status_update(
-        self,
-        mock_payload: MagicMock,
-        mock_landscape: MagicMock,
-        service: ExecutionServiceImpl,
-        mock_session_service: MagicMock,
-    ) -> None:
-        """R6 fix: SystemExit skips _call_async for the 'failed' update."""
-        mock_landscape.side_effect = SystemExit(1)
-
-        with _admitted_runtime_setup(), pytest.raises(SystemExit):
-            service._run_pipeline(str(uuid4()), _TEST_PIPELINE_YAML, threading.Event(), **_worker_args())
-
-        # R6: The 'running' update went through, but the 'failed' update was skipped
-        calls = mock_session_service.update_run_status.call_args_list
-        assert len(calls) == 1  # Only the initial "running" call
-        assert calls[0][1].get("status") == "running"
+        assert [call.kwargs["status"] for call in calls] == ["running"]
 
     def test_shutdown_event_cleaned_up_in_finally(
         self,
@@ -3507,7 +3486,7 @@ class TestB7ExceptionHandling:
 
         with (
             patch(
-                "elspeth.web.execution.service.load_settings_from_yaml_string",
+                "elspeth.web.execution.service.load_settings_from_config_dict",
                 side_effect=validation_error,
             ),
             patch("elspeth.web.execution.service.slog") as mock_slog,
@@ -3779,7 +3758,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_runs_error_carries_class_message_and_structural_frames(
@@ -3832,7 +3811,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_failed_node_id_reaches_event_and_runs_error(
@@ -3878,7 +3857,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_absent_failed_node_state_yields_none_not_a_guess(
@@ -3923,7 +3902,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_secret_shaped_message_is_scrubbed_before_persist_and_log(
@@ -3967,7 +3946,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_pydantic_input_values_never_reach_runs_error(
@@ -4043,7 +4022,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_slog_record_carries_chain_message_node_and_frames(
@@ -4091,7 +4070,7 @@ class TestOperatorFailureDiagnostic:
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_diagnostic_log_fires_even_when_audit_row_is_already_terminal(
@@ -4150,14 +4129,8 @@ class TestOperatorFailureDiagnostic:
         mock_landscape: MagicMock,
         service: ExecutionServiceImpl,
     ) -> None:
-        """Signals are excluded deliberately: the event loop is shutting down.
-
-        Pairs with ``test_keyboard_interrupt_skips_failed_status_update`` —
-        the same posture that skips the status update also skips the audit
-        read, so a signal-killed run does no avoidable work during teardown.
-        """
+        """An interruption before Landscape opens has no audit record to query or diagnose."""
         mock_landscape.side_effect = KeyboardInterrupt("ctrl-c")
-
         with (
             _admitted_runtime_setup(),
             patch.object(service, "_lookup_failed_node_id", side_effect=AssertionError("must not query Landscape on a signal")),
@@ -4774,6 +4747,8 @@ class TestP2aSubmitNoReturnCustody:
         lease = await execution_fixture.acquire(
             registry, observed.authority, session_id=session_id, owner_instance_id="p2a-submit-owner", lease_seconds=30
         )
+        # If setup fails before submit, the caller still owns the lease.
+        execution_fixture.track_route_lease(lease)
         obligation = lease.execution_obligation
         assert obligation is not None
         original = RuntimeError("pool shutdown")
@@ -5414,6 +5389,7 @@ class TestVerifyRunOwnership:
                 broadcaster=broadcaster,
                 settings=settings,
                 session_service=session_svc,
+                secret_service=scoped_secret_service_without_secrets(),
                 yaml_generator=_YamlGeneratorStub(),
                 telemetry=build_sessions_telemetry(),
                 execution_lease_release_registry=execution_fixture.registry(execution_fixture.loop),
@@ -6908,7 +6884,7 @@ class TestEdgeCompatibility:
     schema-incompatible pipelines are rejected before execution begins."""
 
     @patch("elspeth.web.execution.service.Orchestrator")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
@@ -6943,7 +6919,7 @@ class TestEdgeCompatibility:
         mock_graph.validate.assert_called_once()
         mock_graph.validate_edge_compatibility.assert_called_once()
 
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.service.open_landscape_db")
@@ -7024,6 +7000,7 @@ class TestFinalizeOutputBlobsCatchWidening:
                 broadcaster=MagicMock(spec=ProgressBroadcaster),
                 settings=mock_settings,
                 session_service=mock_session_service,
+                secret_service=scoped_secret_service_without_secrets(),
                 yaml_generator=_YamlGeneratorStub(),
                 telemetry=build_sessions_telemetry(),
                 blob_service=blob_service,
@@ -7679,7 +7656,7 @@ class TestFailureSampleClientEgress:
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_failed_run_egresses_category_and_node_but_never_row_text(
@@ -7756,7 +7733,7 @@ class TestFailureSampleClientEgress:
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.preflight.ExecutionGraph")
     @patch("elspeth.web.execution.preflight.instantiate_plugins_from_config")
-    @patch("elspeth.web.execution.service.load_settings_from_yaml_string")
+    @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
     @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_completed_with_failures_run_never_egresses_row_text(

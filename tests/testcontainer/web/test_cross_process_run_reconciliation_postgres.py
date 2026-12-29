@@ -22,6 +22,7 @@ from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_
 from tests.fixtures.landscape import leader_coordination_token, register_test_node
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.process_diagnostics import ProcessDiagnostics, trace_child_process
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.testcontainer.web.test_cross_process_run_control_postgres import _envelope
 from tests.testcontainer.web.test_global_run_recovery_postgres import _expire_fence, _expire_instance, _register_live_instance
 from tests.unit.web.blobs.test_service_fencing import _reserve_output_blob
@@ -189,6 +190,7 @@ def _run_reconciler(session_url, landscape_url, data_dir, crash_before_outputs, 
                     broadcaster=ProgressBroadcaster(asyncio.get_running_loop(), telemetry=telemetry),
                     settings=_settings(Path(data_dir)),
                     session_service=sessions,
+                    secret_service=scoped_secret_service_without_secrets(engine),
                     yaml_generator=yaml_generator,
                     telemetry=telemetry,
                     blob_service=blobs,

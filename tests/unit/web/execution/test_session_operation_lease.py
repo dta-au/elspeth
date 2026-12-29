@@ -107,6 +107,7 @@ from tests.helpers.execution_custody import (
     ExecutionTestCustody,
     PhysicalPipelineCompletionControl,
 )
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.web_reserve_proposal_child_transfers import copy_ast_fields
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -334,6 +335,7 @@ def _execution_service(
             broadcaster=ProgressBroadcaster(loop),
             settings=cast(Any, _ExecutionSettings()),
             session_service=session_service,
+            secret_service=scoped_secret_service_without_secrets(),
             yaml_generator=_YamlGenerator(),
             telemetry=build_sessions_telemetry(),
             execution_lease_release_registry=execution_fixture.registry(execution_fixture.loop),
@@ -2512,8 +2514,21 @@ def _is_scheduled_local_coroutine(
     return True
 
 
-def _is_exact_envelope_blob_verifier_edge(call: ast.Call, keyword: ast.keyword) -> bool:
-    """The trusted worker forwards this verifier to the trusted envelope restorer."""
+def _is_exact_envelope_blob_verifier_edge(
+    call: ast.Call, keyword: ast.keyword, function: _FunctionNode, enclosing: dict[int, _FunctionNode]
+) -> bool:
+    """A local worker body hands this verifier to the trusted envelope restorer.
+
+    The body itself is reached only through the exact worker delegation. The
+    restorer's name must be free in the body and in every scope around it.
+    """
+    scope = enclosing.get(id(function))
+    if scope is None:
+        return False
+    while scope is not None:
+        if _binding_nodes(scope, _walk_function_body_without_nested_functions(scope), name="restore_execution_envelope"):
+            return False
+        scope = enclosing.get(id(scope))
     expected_keywords = {
         "current_snapshot",
         "user_id",
@@ -2522,16 +2537,15 @@ def _is_exact_envelope_blob_verifier_edge(call: ast.Call, keyword: ast.keyword) 
         "implementation_fingerprint",
         "deployment_generation",
         "secret_wiring_hash",
+        "secret_recorder",
         "configured_profiles",
         "blob_verifier",
     }
     return (
         isinstance(call.func, ast.Name)
-        and call.func.id == "run_sync_in_worker"
-        and len(call.args) == 2
-        and isinstance(call.args[0], ast.Name)
-        and call.args[0].id == "restore_execution_envelope"
-        and not isinstance(call.args[1], ast.Starred)
+        and call.func.id == "restore_execution_envelope"
+        and len(call.args) == 1
+        and not isinstance(call.args[0], ast.Starred)
         and len(call.keywords) == len(expected_keywords)
         and {candidate.arg for candidate in call.keywords} == expected_keywords
         and keyword.arg == "blob_verifier"
@@ -2882,7 +2896,7 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
             delegated_edges.extend(
                 keyword.value
                 for keyword in call.keywords
-                if exact_worker_bound and exact_envelope_bound and _is_exact_envelope_blob_verifier_edge(call, keyword)
+                if exact_envelope_bound and _is_exact_envelope_blob_verifier_edge(call, keyword, function, enclosing)
             )
             admitted.update(id(edge) for edge in delegated_edges)
             callable_edges.extend(delegated_edges)
@@ -6495,9 +6509,13 @@ _ENVELOPE_BLOB_VERIFIER_EDGE = """
         def verify_blob(blob_id):
             return self._call_async({receiver}.get_blob(blob_id, session_operation_context={context}))
 
-        return {worker}({consumer}, state{extra_argument}, current_snapshot=state, user_id=None,
-            auth_provider_type=None, resolver=None, implementation_fingerprint="implementation",
-            deployment_generation="generation", secret_wiring_hash="wiring", configured_profiles=(), {keyword}=verify_blob{extra_keyword})
+        def restore():
+            return {consumer}(state{extra_argument}, current_snapshot=state, user_id=None,
+                auth_provider_type=None, resolver=None, implementation_fingerprint="implementation",
+                deployment_generation="generation", secret_wiring_hash="wiring", secret_recorder=None,
+                configured_profiles=(), {keyword}=verify_blob{extra_keyword})
+
+        return {worker}(restore)
 """
 
 
@@ -6511,6 +6529,7 @@ def _envelope_blob_verifier_case(
     extra_keyword: str = "",
     receiver: str = "self._blob_service",
     context: str = "session_operation_context",
+    closure: str = "verify_blob",
     admitted: bool,
     context_offenders: tuple[str, ...] = (),
     unresolved_receiver_count: int = 0,
@@ -6526,7 +6545,7 @@ def _envelope_blob_verifier_case(
             receiver=receiver,
             context=context,
         ),
-        closure="verify_blob",
+        closure=closure,
         admitted=admitted,
         context_offenders=context_offenders,
         unresolved_receiver_count=unresolved_receiver_count,
@@ -6537,12 +6556,15 @@ def _envelope_blob_verifier_case(
     ("case_id", "case"),
     [
         ("exact-shape-admitted", _envelope_blob_verifier_case(admitted=True)),
-        ("other-worker-escapes", _envelope_blob_verifier_case(worker="other_worker", admitted=False)),
+        ("other-worker-escapes", _envelope_blob_verifier_case(worker="other_worker", closure="restore", admitted=False)),
         ("other-consumer-escapes", _envelope_blob_verifier_case(consumer="other_restore", admitted=False)),
         ("other-keyword-escapes", _envelope_blob_verifier_case(keyword="verify_blob", admitted=False)),
         ("extra-positional-escapes", _envelope_blob_verifier_case(extra_argument=", state", admitted=False)),
         ("expanded-keywords-escape", _envelope_blob_verifier_case(extra_keyword=", **state", admitted=False)),
-        ("rebound-worker-escapes", _envelope_blob_verifier_case(rebinding="run_sync_in_worker = self._runner", admitted=False)),
+        (
+            "rebound-worker-escapes",
+            _envelope_blob_verifier_case(rebinding="run_sync_in_worker = self._runner", closure="restore", admitted=False),
+        ),
         ("rebound-consumer-escapes", _envelope_blob_verifier_case(rebinding="restore_execution_envelope = self._restore", admitted=False)),
         (
             "other-module-consumer-escapes",
