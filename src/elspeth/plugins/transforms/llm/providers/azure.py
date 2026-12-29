@@ -390,7 +390,7 @@ class AzureLLMProvider:
                 else:
                     self._sdk_header_refused = False
                 http_client = deadline_bound_client(
-                    timeout=DEFAULT_TIMEOUT, limits=DEFAULT_CONNECTION_LIMITS, follow_redirects=True, scoped=False
+                    timeout=DEFAULT_TIMEOUT, limits=DEFAULT_CONNECTION_LIMITS, follow_redirects=False, scoped=False
                 )
                 try:
                     self._underlying_client = AzureOpenAI(

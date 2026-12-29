@@ -909,21 +909,43 @@ class TestLLMTransformAzurePipelining:
         self, ctx: PluginContext, transform: LLMTransform, collector: CollectorOutputPort
     ) -> None:
         """AzureOpenAI client is created with correct credentials."""
-        with patch("openai.AzureOpenAI") as mock_azure_class:
+        import httpx
+        from openai import DEFAULT_TIMEOUT
+
+        from elspeth.plugins.infrastructure.clients.deadline import GuardedClient, deadline_bound_client
+
+        paths: list[str] = []
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            paths.append(request.url.path)
+            status = 200 if request.url.path == "/final" else int(request.url.path.removeprefix("/"))
+            return httpx.Response(status, headers={"location": "/final"})
+
+        client = deadline_bound_client(
+            timeout=DEFAULT_TIMEOUT,
+            follow_redirects=False,
+            transport=httpx.MockTransport(respond),
+            scoped=False,
+        )
+        with (
+            patch("elspeth.plugins.transforms.llm.providers.azure.deadline_bound_client", return_value=client),
+            patch("openai.AzureOpenAI") as mock_azure_class,
+        ):
             azure_client = _make_azure_sdk_client(_make_azure_sdk_response())
             mock_azure_class.return_value = azure_client
 
             transform.accept(make_pipeline_row({"text": "hello"}), ctx)
             transform.flush_batch_processing(timeout=10.0)
 
-            from openai import DEFAULT_TIMEOUT
-
-            from elspeth.plugins.infrastructure.clients.deadline import GuardedClient
-
             http_client = mock_azure_class.call_args.kwargs["http_client"]
             assert isinstance(http_client, GuardedClient)
             assert http_client.timeout == DEFAULT_TIMEOUT
-            assert http_client.follow_redirects
+            assert not http_client.follow_redirects
+            for status in (301, 307, 308):
+                before = len(paths)
+                assert http_client.get(f"https://configured.example/{status}").status_code == status
+                assert len(paths) == before + 1
+            assert http_client.get("https://configured.example/final").status_code == 200
             mock_azure_class.assert_called_once_with(
                 http_client=http_client,
                 azure_endpoint="https://my-resource.openai.azure.com",
@@ -931,6 +953,7 @@ class TestLLMTransformAzurePipelining:
                 api_version="2024-10-21",
                 max_retries=0,
             )
+        client.close()
 
 
 class TestLLMTransformAzureIntegration:

@@ -23,6 +23,7 @@ from pydantic import BaseModel, Field, JsonValue, ValidationError, field_validat
 
 from elspeth.contracts import CallStatus, CallType, Determinism, PluginSchema, SourceRow
 from elspeth.contracts.audit import ValidationErrorSchemaMode
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
 from elspeth.contracts.enums import CallEffect, RunMode
@@ -106,6 +107,7 @@ def _azure_provider_exception_types() -> tuple[type[Exception], ...]:
 @dataclass(frozen=True, slots=True)
 class _AzureBlobDownloadFailure:
     provider_error_type: str
+    message: str | None = None
 
 
 # Sentinel distinguishing "iterator exhausted" from a real CSV row when peeking
@@ -417,7 +419,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:145cf934e97a57ae"
+    source_file_hash: str | None = "sha256:775db42d93039e78"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -594,7 +596,8 @@ class AzureBlobSource(BaseSource):
         except ImportError:
             raise
         except _azure_provider_exception_types() as error:
-            return _AzureBlobDownloadFailure(provider_error_type=type(error).__name__)
+            message = CONFIGURED_ADDRESS_ERROR if configured_address_response(error) else None
+            return _AzureBlobDownloadFailure(provider_error_type=type(error).__name__, message=message)
 
     def load(self, ctx: SourceContext) -> Iterator[SourceRow]:
         """Load rows from Azure Blob Storage.
@@ -669,7 +672,8 @@ class AzureBlobSource(BaseSource):
                     live_response_data=None,
                     live_error_data=error_data,
                 )
-            raise RuntimeError(f"Failed to download blob {self._blob_path!r} from container {self._container!r}.") from None
+            message = download_result.message or f"Failed to download blob {self._blob_path!r} from container {self._container!r}."
+            raise RuntimeError(message) from None
 
         blob_data = download_result
         if type(blob_data) is not bytes:

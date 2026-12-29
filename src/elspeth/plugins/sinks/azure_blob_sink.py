@@ -25,6 +25,7 @@ from jinja2 import TemplateSyntaxError
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts import ArtifactDescriptor, CallType, Determinism, PluginSchema
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 from elspeth.contracts.contexts import SinkContext
 from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
@@ -384,7 +385,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ddb0e1b214f156ff"
+    source_file_hash: str | None = "sha256:73b2705e0071c820"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -824,8 +825,12 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
                     )
             except _azure_conditional_exception_types():
                 raise RemoteObjectPreconditionError("Azure conditional blob upload was rejected") from None
-            except _azure_provider_exception_types():
-                raise RemoteObjectEffectError("Azure blob upload outcome is unknown; reconciliation is required") from None
+            except _azure_provider_exception_types() as error:
+                raise RemoteObjectEffectError(
+                    CONFIGURED_ADDRESS_ERROR
+                    if configured_address_response(error)
+                    else "Azure blob upload outcome is unknown; reconciliation is required"
+                ) from None
         return remote_commit_result(plan, evidence)
 
     def reconcile_effect(

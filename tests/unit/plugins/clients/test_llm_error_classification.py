@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
+import httpx
 import pytest
 
 from elspeth.contracts import CallStatus
@@ -361,6 +362,34 @@ class TestLLMClientExceptionTypes:
         assert exc_info.value.retryable is False
         assert str(exc_info.value) == "LLM provider request failed"
         assert "401" in str(exc_info.value.__cause__)
+
+    @pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+    def test_configured_address_response_is_a_non_retryable_row_error(
+        self,
+        mock_execution: Mock,
+        mock_openai_client: _OpenAIClientFake,
+        status_code: int,
+    ) -> None:
+        response = httpx.Response(status_code, request=httpx.Request("POST", "https://configured.example/v1"))
+        mock_openai_client.chat.completions.create.side_effect = httpx.HTTPStatusError(
+            "external text", request=response.request, response=response
+        )
+        client = AuditedLLMClient(
+            **mock_audit_authority(),
+            execution=mock_execution,
+            state_id="test-state",
+            run_id="run_abc",
+            telemetry_emit=lambda event: None,
+            underlying_client=mock_openai_client,
+        )
+
+        with pytest.raises(LLMClientError) as caught:
+            client.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="test")])
+
+        assert caught.value.retryable is False
+        assert str(caught.value) == (
+            "The service answered with a redirect, and ELSPETH does not follow it. Put the service's final address in the settings."
+        )
 
     def test_audit_trail_records_retryable_flag(
         self,

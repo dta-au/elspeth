@@ -29,6 +29,8 @@ import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
+
 if TYPE_CHECKING:
     from azure.keyvault.secrets import SecretClient
 
@@ -102,7 +104,7 @@ def _get_keyvault_client(vault_url: str) -> SecretClient:
         ) from e
 
     credential = DefaultAzureCredential()
-    return SecretClient(vault_url=vault_url, credential=credential)
+    return SecretClient(vault_url=vault_url, credential=credential, permit_redirects=False)
 
 
 def _is_azure_resource_not_found(exc: Exception) -> bool:
@@ -260,6 +262,8 @@ class KeyVaultSecretLoader:
             try:
                 secret = client.get_secret(name)
             except Exception as e:
+                if configured_address_response(e):
+                    raise RuntimeError(CONFIGURED_ADDRESS_ERROR) from None
                 # HTTP 404 - secret genuinely doesn't exist in Key Vault.
                 # This is the ONLY Azure exception that triggers fallback; all
                 # other Azure exceptions (auth errors, rate limits, network issues)

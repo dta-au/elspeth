@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -11,9 +12,10 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
-from azure.core.exceptions import AzureError
+from azure.core.exceptions import AzureError, HttpResponseError
 
 from elspeth.contracts import CallStatus
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.plugin_context import PluginContext
@@ -1157,6 +1159,21 @@ class TestAzureBlobSourceAuditAndErrors:
         with (
             patch(PATCH_AUTH, return_value=fake_service),
             pytest.raises(RuntimeError, match="Failed to download blob"),
+        ):
+            list(source.load(ctx))
+
+    @pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+    def test_configured_address_response_has_operator_message(self, ctx: PluginContext, status_code: int) -> None:
+        source = _make_source(_base_config())
+        failure = HttpResponseError("external text")
+        failure.status_code = status_code
+
+        with (
+            patch(PATCH_AUTH, return_value=_fake_blob_service(download_error=failure)),
+            pytest.raises(
+                RuntimeError,
+                match=re.escape(CONFIGURED_ADDRESS_ERROR),
+            ),
         ):
             list(source.load(ctx))
 

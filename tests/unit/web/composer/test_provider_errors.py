@@ -26,6 +26,7 @@ from openai import RateLimitError as OpenAIRateLimitError
 from pydantic import ValidationError
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
@@ -37,6 +38,7 @@ from elspeth.web.composer.provider_errors import (
     _provider_error_disposition,
     classify_provider_failure,
     observe_rate_limit,
+    public_provider_error_class,
     refusal_cost_source,
     request_size_rejection,
 )
@@ -45,6 +47,58 @@ from elspeth.web.composer.provider_retry import retry_delay_seconds
 _SECRET = "UPSTREAM-RESPONSE-BODY-SECRET"
 _PROVIDER = "test-provider"
 _MODEL = "test/model"
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+def test_configured_address_response_is_a_non_retryable_composer_error(status_code: int) -> None:
+    response = httpx.Response(status_code, request=httpx.Request("POST", "https://configured.example/v1"))
+    failure = APIStatusError(_SECRET, response=response, body=None)
+
+    classified = classify_provider_failure(failure)
+
+    assert classified is not None
+    assert classified.retryable is False
+    assert public_provider_error_class(failure) == CONFIGURED_ADDRESS_ERROR
+    assert f"LLM unavailable ({public_provider_error_class(failure)})" == f"LLM unavailable ({CONFIGURED_ADDRESS_ERROR})"
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+def test_openai_route_keeps_configured_address_status_after_litellm_mapping(status_code: int) -> None:
+    sends = 0
+
+    async def mapped_failure() -> OpenAIError:
+        nonlocal sends
+
+        def respond(request: httpx.Request) -> httpx.Response:
+            nonlocal sends
+            sends += 1
+            return httpx.Response(status_code, request=request, headers={"location": "https://other.example/final"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=False) as http_client:
+            client = AsyncOpenAI(
+                api_key="invented-key",
+                base_url="https://configured.example/v1",
+                http_client=http_client,
+                max_retries=0,
+            )
+            with pytest.raises(OpenAIError) as caught:
+                await litellm.acompletion(
+                    model="openai/test-model",
+                    messages=[{"role": "user", "content": "hello"}],
+                    api_key="invented-key",
+                    client=client,
+                    num_retries=0,
+                    max_retries=0,
+                )
+            return caught.value
+
+    mapped = asyncio.run(mapped_failure())
+    assert sends == 1
+    assert mapped.__dict__.get("status_code") == status_code
+    assert configured_address_response(mapped)
+    assert public_provider_error_class(mapped) == CONFIGURED_ADDRESS_ERROR
+    classified = classify_provider_failure(mapped)
+    assert classified is not None and classified.retryable is False
 
 
 def test_ambiguous_failures_are_not_proof_of_a_free_attempt() -> None:

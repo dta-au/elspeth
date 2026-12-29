@@ -11,6 +11,7 @@ from collections.abc import Iterator
 from enum import StrEnum
 from importlib import metadata
 from pathlib import Path
+from threading import Thread
 from unittest.mock import patch
 from uuid import UUID
 
@@ -1112,3 +1113,146 @@ def test_installed_provider_environment_inventory() -> None:
                         assert caught.value.category is (EnvironmentRefusal.LINE if name in route.multiline else EnvironmentRefusal.VALUE)
                         continue
                     require_provider_environment(f"{provider}/example", explicit_key_role="composer" if explicit else None)
+
+
+_ADDRESS_STATUSES = (301, 307, 308)
+
+
+def _address_transport() -> tuple[httpx.MockTransport, list[str]]:
+    paths: list[str] = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        if request.url.path == "/final":
+            return httpx.Response(200, text="ok")
+        return httpx.Response(int(request.url.path.removeprefix("/")), headers={"location": "/final"})
+
+    return httpx.MockTransport(respond), paths
+
+
+def _check_sync_address(client: httpx.Client, paths: list[str]) -> None:
+    for status in _ADDRESS_STATUSES:
+        before = len(paths)
+        assert client.get(f"https://configured.example/{status}").status_code == status
+        assert len(paths) == before + 1
+    before = len(paths)
+    assert client.get("https://configured.example/final").status_code == 200
+    assert len(paths) == before + 1
+
+
+async def _check_async_address(client: httpx.AsyncClient, paths: list[str]) -> None:
+    for status in _ADDRESS_STATUSES:
+        before = len(paths)
+        assert (await client.get(f"https://configured.example/{status}")).status_code == status
+        assert len(paths) == before + 1
+    before = len(paths)
+    assert (await client.get("https://configured.example/final")).status_code == 200
+    assert len(paths) == before + 1
+
+
+def test_litellm_clients_send_requests_to_the_configured_address_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+    from litellm.llms.openai.common_utils import BaseOpenAILLM
+
+    from elspeth.web.composer.provider_config import _configure_litellm_clients
+
+    async_cases: list[tuple[httpx.AsyncClient, list[str]]] = []
+    sync_cases: list[tuple[httpx.Client, list[str]]] = []
+
+    def make_async(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
+        transport, paths = _address_transport()
+        client = httpx.AsyncClient(transport=transport, follow_redirects=True)
+        async_cases.append((client, paths))
+        return client
+
+    def make_sync(*_args: object, **_kwargs: object) -> httpx.Client:
+        transport, paths = _address_transport()
+        client = httpx.Client(transport=transport, follow_redirects=True)
+        sync_cases.append((client, paths))
+        return client
+
+    monkeypatch.setattr(AsyncHTTPHandler, "create_client", make_async)
+    monkeypatch.setattr(HTTPHandler, "create_client", make_sync)
+    monkeypatch.setattr(BaseOpenAILLM, "_get_async_http_client", staticmethod(make_async))
+    monkeypatch.setattr(BaseOpenAILLM, "_get_sync_http_client", staticmethod(make_sync))
+    threads = [Thread(target=_configure_litellm_clients) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    installed = (
+        AsyncHTTPHandler.create_client,
+        HTTPHandler.create_client,
+        BaseOpenAILLM._get_async_http_client,
+        BaseOpenAILLM._get_sync_http_client,
+    )
+    _configure_litellm_clients()
+    assert installed == (
+        AsyncHTTPHandler.create_client,
+        HTTPHandler.create_client,
+        BaseOpenAILLM._get_async_http_client,
+        BaseOpenAILLM._get_sync_http_client,
+    )
+
+    async_handler = AsyncHTTPHandler()
+    sync_handler = HTTPHandler()
+    openai_async = BaseOpenAILLM._get_async_http_client()
+    openai_sync = BaseOpenAILLM._get_sync_http_client()
+    assert openai_async is not None and openai_sync is not None
+
+    async def check_async() -> None:
+        first = async_handler.client
+        await first.aclose()
+        recreated = async_handler.client
+        assert recreated is not first
+        for client, paths in ((recreated, async_cases[-1][1]), (openai_async, async_cases[-2][1])):
+            assert not client.follow_redirects
+            await _check_async_address(client, paths)
+
+    async def close_async() -> None:
+        await asyncio.gather(*(client.aclose() for client, _paths in async_cases))
+
+    try:
+        asyncio.run(check_async())
+        for client, paths in ((sync_handler.client, sync_cases[0][1]), (openai_sync, sync_cases[1][1])):
+            assert not client.follow_redirects
+            _check_sync_address(client, paths)
+        transport, paths = _address_transport()
+        with httpx.Client(transport=transport, follow_redirects=True) as control:
+            assert control.get("https://configured.example/307").status_code == 200
+        assert paths == ["/307", "/final"]
+    finally:
+        asyncio.run(close_async())
+        for client, _paths in sync_cases:
+            client.close()
+
+
+def test_litellm_operator_sessions_keep_their_own_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from litellm.llms.openai.common_utils import BaseOpenAILLM
+
+    from elspeth.web.composer.provider_config import _configure_litellm_clients
+
+    shared_async = httpx.AsyncClient(follow_redirects=True)
+    shared_sync = httpx.Client(follow_redirects=True)
+    monkeypatch.setattr(BaseOpenAILLM, "_get_async_http_client", staticmethod(lambda: shared_async))
+    monkeypatch.setattr(BaseOpenAILLM, "_get_sync_http_client", staticmethod(lambda: shared_sync))
+    try:
+        with patch.object(litellm, "aclient_session", shared_async), patch.object(litellm, "client_session", shared_sync):
+            _configure_litellm_clients()
+            assert BaseOpenAILLM._get_async_http_client() is shared_async
+            assert BaseOpenAILLM._get_sync_http_client() is shared_sync
+            assert shared_async.follow_redirects and shared_sync.follow_redirects
+    finally:
+        asyncio.run(shared_async.aclose())
+        shared_sync.close()
+
+
+def test_litellm_client_contract_change_fails_startup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.custom_httpx.http_handler import HTTPHandler
+
+    from elspeth.web.composer.provider_config import _configure_litellm_clients
+
+    monkeypatch.delattr(HTTPHandler, "create_client")
+    with pytest.raises(RuntimeError, match=r"^LiteLLM client construction changed; update ELSPETH before starting\.$"):
+        _configure_litellm_clients()

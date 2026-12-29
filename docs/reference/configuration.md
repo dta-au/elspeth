@@ -238,6 +238,7 @@ operator-owned `credential_ref`. A server-scoped profile resolves only through
 the server store; a user-scoped profile resolves only through that principal's
 store. Web-authored pipeline state stores the opaque profile alias, not the
 provider, model, endpoint, or credential binding.
+Model requests go to the configured provider address only.
 
 An operator may set `pool_size` to an integer of at least 1 in an `llm_profiles`
 entry. It bounds concurrent provider calls within each profile-bound LLM
@@ -706,7 +707,7 @@ secrets:
 Web deployments authorize Composer secret destinations with `secret_wiring_allowlist`. Azure Blob SAS and service-principal rules
 name the secret, destination and exact HTTPS origin; managed-identity rules name `use_managed_identity` and the origin but omit
 `secret`. Host case, port 443, a DNS trailing dot and one trailing slash normalize; other ports are preserved. User information,
-wildcards, longer paths, queries and fragments are refused. The client disables redirects for these three methods.
+wildcards, longer paths, queries and fragments are refused. Azure Blob requests go to the configured address only for all four sign-in methods.
 Omit `origin` for every other option, including `connection_string`.
 
 ### Source Options
@@ -1623,7 +1624,7 @@ Bedrock uses the AWS default credential chain unless you supply
 | `model` | string | **Yes** | — | Model identifier such as `anthropic/claude-sonnet-4.6`; must appear in the OpenRouter catalog while `base_url` is the canonical endpoint |
 | `api_key` | string | **Yes** | — | OpenRouter API key |
 | `base_url` | string | No | `https://openrouter.ai/api/v1` | API base URL; HTTPS is required except for loopback hosts |
-| `timeout_seconds` | float | No | `60.0` | Positive wall-clock limit in seconds for the provider HTTP request only, including DNS, connect, TLS, send, headers, body, and redirects. Configure limiter waits under `rate_limit`. |
+| `timeout_seconds` | float | No | `60.0` | Positive wall-clock limit in seconds for the provider HTTP request only, including DNS, connect, TLS, send, headers and body; a redirect ends the request. Configure limiter waits under `rate_limit`. |
 | `tracing` | mapping | No | (none) | Optional plugin-internal tracing (`langfuse` only; `azure_ai` is not supported for OpenRouter) |
 
 ```yaml

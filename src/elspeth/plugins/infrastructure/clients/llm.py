@@ -28,6 +28,7 @@ from elspeth.contracts.completion_verdict import (
     read_completion_finish_reason,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.events import ExternalCallCompleted
@@ -1334,9 +1335,12 @@ class AuditedLLMClient(AuditedClientBase):
                 image_rejected=_unsafe_image_diagnostic(messages, decoding_error),
             ) from None
         except Exception as exc:
-            category = _classify_llm_error(exc)
             status = _http_status(exc)
+            configured_address = configured_address_response(exc)
+            category = "client" if configured_address else _classify_llm_error(exc)
             provider_error = _provider_error(category, service_away=is_unreachable(exc) or status in SERVICE_AWAY_STATUSES)
+            if configured_address:
+                provider_error = LLMClientError(CONFIGURED_ADDRESS_ERROR)
             provider_error.key_refused = category == "client" and status == 401
             provider_error.call_id = record_sdk_attempt(
                 None,

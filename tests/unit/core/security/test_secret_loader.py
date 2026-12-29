@@ -3,14 +3,23 @@
 from __future__ import annotations
 
 import builtins
+import json
+import re
 import sys
 import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import ModuleType
+from typing import Any
 
 import pytest
+import requests
+from azure.core.credentials import AccessToken
+from azure.core.exceptions import HttpResponseError
+from azure.core.pipeline.transport import RequestsTransport
+from azure.core.pipeline.transport._requests_basic import RequestsTransportResponse
 
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.core.security.secret_loader import (
     CachedSecretLoader,
     CompositeSecretLoader,
@@ -35,9 +44,10 @@ def _install_fake_azure_modules(monkeypatch: pytest.MonkeyPatch) -> type[Excepti
         pass
 
     class FakeSecretClient:
-        def __init__(self, *, vault_url: str, credential: object) -> None:
+        def __init__(self, *, vault_url: str, credential: object, permit_redirects: bool) -> None:
             self.vault_url = vault_url
             self.credential = credential
+            self.permit_redirects = permit_redirects
 
         def get_secret(self, name: str) -> object:  # pragma: no cover - patched in tests
             raise RuntimeError(name)
@@ -78,6 +88,35 @@ class _KeyVaultClientDouble:
         return self._secret
 
 
+class _KeyVaultTransport(RequestsTransport):
+    def __init__(self, status_code: int) -> None:
+        super().__init__()
+        self.status_code = status_code
+        self.urls: list[str] = []
+
+    def send(self, request: Any, **_kwargs: Any) -> RequestsTransportResponse:
+        self.urls.append(request.url)
+        response = requests.Response()
+        response.status_code = self.status_code
+        response.headers["content-type"] = "application/json"
+        if self.status_code == 200:
+            response._content = b'{"value":"direct-value","id":"https://unit-test-vault.vault.azure.net/secrets/EXAMPLE/version"}'
+        else:
+            response.headers["Location"] = "/final"
+            response._content = b""
+        return _KeyVaultResponse(request, response)
+
+
+class _KeyVaultResponse(RequestsTransportResponse):
+    def json(self) -> Any:
+        return json.loads(self.body())
+
+
+class _KeyVaultCredential:
+    def get_token(self, *_scopes: str, **_kwargs: Any) -> AccessToken:
+        return AccessToken("invented-token", 4102444800)
+
+
 def test_get_keyvault_client_creates_secret_client(monkeypatch: pytest.MonkeyPatch) -> None:
     """_get_keyvault_client should construct a usable SecretClient."""
     _install_fake_azure_modules(monkeypatch)
@@ -85,6 +124,60 @@ def test_get_keyvault_client_creates_secret_client(monkeypatch: pytest.MonkeyPat
 
     assert client is not None
     assert client.vault_url == "https://unit-test-vault.vault.azure.net"
+    assert client.permit_redirects is False
+
+
+@pytest.mark.parametrize("status_code", [301, 307, 308])
+def test_keyvault_client_sends_once_to_the_configured_address(monkeypatch: pytest.MonkeyPatch, status_code: int) -> None:
+    import azure.identity
+    import azure.keyvault.secrets
+
+    real_client = azure.keyvault.secrets.SecretClient
+    transport = _KeyVaultTransport(status_code)
+
+    def client(*args: Any, **kwargs: Any) -> Any:
+        assert kwargs["permit_redirects"] is False
+        return real_client(*args, **kwargs, transport=transport, retry_total=0)
+
+    monkeypatch.setattr(azure.identity, "DefaultAzureCredential", _KeyVaultCredential)
+    monkeypatch.setattr(azure.keyvault.secrets, "SecretClient", client)
+    loader = KeyVaultSecretLoader("https://unit-test-vault.vault.azure.net")
+
+    with pytest.raises(RuntimeError, match=re.escape(CONFIGURED_ADDRESS_ERROR)):
+        loader.get_secret("EXAMPLE")
+    assert len(transport.urls) == 1
+
+
+def test_keyvault_client_direct_response_works(monkeypatch: pytest.MonkeyPatch) -> None:
+    import azure.identity
+    import azure.keyvault.secrets
+
+    real_client = azure.keyvault.secrets.SecretClient
+    transport = _KeyVaultTransport(200)
+
+    def client(*args: Any, **kwargs: Any) -> Any:
+        return real_client(*args, **kwargs, transport=transport, retry_total=0)
+
+    monkeypatch.setattr(azure.identity, "DefaultAzureCredential", _KeyVaultCredential)
+    monkeypatch.setattr(azure.keyvault.secrets, "SecretClient", client)
+    loader = KeyVaultSecretLoader("https://unit-test-vault.vault.azure.net")
+
+    assert loader.get_secret("EXAMPLE")[0] == "direct-value"
+    assert len(transport.urls) == 1
+
+
+@pytest.mark.parametrize("status_code", [301, 302, 303, 307, 308])
+def test_keyvault_configured_address_response_has_operator_message(status_code: int) -> None:
+    failure = HttpResponseError("external text")
+    failure.status_code = status_code
+    loader = KeyVaultSecretLoader("https://unit-test-vault.vault.azure.net")
+    loader._client = _KeyVaultClientDouble(error=failure)
+
+    with pytest.raises(
+        RuntimeError,
+        match=re.escape(CONFIGURED_ADDRESS_ERROR),
+    ):
+        loader.get_secret("EXAMPLE")
 
 
 def test_get_keyvault_client_raises_helpful_import_error(monkeypatch: pytest.MonkeyPatch) -> None:
