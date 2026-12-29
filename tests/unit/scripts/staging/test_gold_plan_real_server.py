@@ -156,6 +156,8 @@ def deployment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugins: tuple[s
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", secrets.token_urlsafe(40))
     monkeypatch.setenv("TEST_BATTERY_PASSWORD", "test-password")
     monkeypatch.setenv(PROVIDER_KEY, "invented-provider-key")
+    # Without a key for its model the server refuses every turn.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "invented-composer-key")
     for name in (FIRST_SECRET, SECOND_SECRET):
         monkeypatch.setenv(name, f"postgresql+psycopg://writer:invented@database.invalid/{name.lower()}")
     data_dir = tmp_path / "data"
