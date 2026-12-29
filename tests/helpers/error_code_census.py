@@ -603,16 +603,21 @@ class CodeCensus:
         self._roots = [index.root for index in scanned]
         self._bases: dict[_Scope, list[_Scope]] = defaultdict(list)
         self._subclasses: dict[_Scope, list[_Scope]] = defaultdict(list)
+        self._inherited_init: dict[_Scope, _Scope] = {}
         for node, child in self._defs.items():
             if not isinstance(node, ast.ClassDef) or child.parent is None:
                 continue
             for base in node.bases:
                 name = _dotted_name(base.value if isinstance(base, ast.Subscript) else base)
-                if name is not None:
-                    for parent in self._definitions(self._references(child.parent, name)):
-                        if isinstance(parent.node, ast.ClassDef):
-                            self._bases[child].append(parent)
-                            self._subclasses[parent].append(child)
+                if name is None:
+                    continue
+                refs = self._references(child.parent, name)
+                for parent in self._definitions(refs):
+                    if isinstance(parent.node, ast.ClassDef):
+                        self._bases[child].append(parent)
+                        self._subclasses[parent].append(child)
+                if len(refs) == len(node.bases) == len(self._bases[child]) == 1:
+                    self._index_inherited_init(child, self._bases[child][0])
 
         self._calls = [
             _Call(scope, node, *self._callee(scope, node.func, followed=self._followed)) for index in scanned for scope, node in index.calls
@@ -622,6 +627,8 @@ class CodeCensus:
             if call.resolved or self._shared_code_keyword(call):
                 for target in call.targets:
                     self._callers[target].append(call)
+                    if target in self._inherited_init:
+                        self._callers[self._inherited_init[target]].append(call)
         self._sinks = [site for index in scanned for site in index.sinks]
         self._sinks.extend(
             (scope, expression)
@@ -639,6 +646,24 @@ class CodeCensus:
             ]
             for source in self._return_codes
         }
+
+    def _index_inherited_init(self, child: _Scope, parent: _Scope) -> None:
+        """A single plain base supplies its explicit initializer to the derived class."""
+        node = child.node
+        assert isinstance(node, ast.ClassDef)
+        if (
+            not isinstance(node.bases[0], (ast.Name, ast.Attribute))
+            or node.decorator_list
+            or node.keywords
+            or "__init__" in child.bindings
+            or "__init__" not in parent.bindings
+        ):
+            return
+        signature = self._signature(parent)
+        if isinstance(signature[0].node, _Function):
+            self._signatures[child] = signature
+            self._inherited_init[child] = parent
+            self._followed.add(node.bases[0])
 
     def _references(
         self,
@@ -1304,6 +1329,26 @@ class CodeCensus:
             if parent is not None and (token := _code_token(node)) is not None:
                 record(scope, token, parent, grandparent)
 
+            # An unshadowed isinstance reads the classes in its type union.
+            # Keep ordinary arguments, calls inside the union and shadowed
+            # functions subject to the callable-use check.
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "isinstance"
+                and _lookup(scope, node.func.id) is None
+                and len(node.args) == 2
+            ):
+                operands = [node.args[1]]
+                while operands:
+                    operand = operands.pop()
+                    if isinstance(operand, ast.BinOp) and isinstance(operand.op, ast.BitOr):
+                        operands.extend((operand.left, operand.right))
+                    elif isinstance(operand, (ast.Name, ast.Attribute)):
+                        classes, bound = self._callee(scope, operand, allow_fallback=False)
+                        if bound is False and len(classes) == 1 and isinstance(classes[0].node, ast.ClassDef):
+                            self._followed.add(operand)
+
             if (
                 (
                     (isinstance(node, (ast.Name, ast.Attribute)) and isinstance(node.ctx, ast.Load))
@@ -1378,6 +1423,8 @@ class CodeCensus:
                 assert isinstance(node, _Definition)
                 defaults[outer, parameter.default] = node.name
             callers = self._callers[target]
+            if target in self._inherited_init:
+                track(self._inherited_init[target], name)
             if (
                 isinstance(target.node, _Function)
                 and target.node.name == "__init__"

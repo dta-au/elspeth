@@ -464,12 +464,7 @@ async def test_surfacer_skips_bare_vague_term(tmp_path, sessions_service) -> Non
 
 
 def _model_only_node(model: str = "anthropic/claude-sonnet-4.6") -> NodeSpec:
-    # W1: an llm node with `model` + a staged llm_model_choice requirement but
-    # NO prompt_template. The model_choice SITE emitter fires on `model` alone,
-    # so the surfacer's precondition would be met — but the strict writer
-    # boundary's else-branch REQUIRES a non-empty prompt_template and would
-    # reject the shape with InterpretationResolveError(ValueError). The surfacer
-    # must SKIP (precondition guard + try/except backstop), never raise.
+    # The author has chosen a model and has yet to supply the prompt.
     return NodeSpec(
         id="rate_node",
         node_type="transform",
@@ -503,13 +498,7 @@ def _model_only_node(model: str = "anthropic/claude-sonnet-4.6") -> NodeSpec:
 
 
 @pytest.mark.asyncio
-async def test_surfacer_skips_model_only_node_without_prompt_template(tmp_path, sessions_service) -> None:
-    # W1: the surfacer's model_choice precondition is necessary-but-not-sufficient
-    # — the writer ALSO requires a non-empty prompt_template. A model-only node
-    # must be SKIPPED (left fail-closed at the run-time gate), NOT raised as a 500
-    # at the persist seam. Note: if interpretation_sites does not emit a
-    # model_choice site for a prompt_template-less node, this assertion still holds
-    # (no event surfaced) and the guard is belt-and-suspenders — correct either way.
+async def test_surfacer_offers_only_the_model_choice_while_the_prompt_is_missing(tmp_path, sessions_service) -> None:
     composer = _composer(tmp_path, sessions_service)
     state = CompositionState(
         source=None,
@@ -520,11 +509,13 @@ async def test_surfacer_skips_model_only_node_without_prompt_template(tmp_path, 
         version=1,
     )
     session_id, state_id = await _persist(sessions_service, state)
-    # Must NOT raise even though the writer boundary would reject this shape.
     await _surface(composer, sessions_service, state, session_id=session_id, state_id=state_id)
-    events = await sessions_service.list_interpretation_events(session_id, status="pending")
-    mc = [e for e in events if e.kind is InterpretationKind.LLM_MODEL_CHOICE]
-    assert mc == []
+    (event,) = await sessions_service.list_interpretation_events(session_id, status="pending")
+    assert event.kind is InterpretationKind.LLM_MODEL_CHOICE
+    assert event.composition_state_id == state_id
+    assert (event.affected_node_id, event.user_term) == ("rate_node", "llm_model_choice:rate_node")
+    assert event.llm_draft == state.nodes[0].options["model"]
+    assert event.approved_prompt_artifact_hash is None
 
 
 def _llm_authored_source() -> SourceSpec:

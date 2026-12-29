@@ -1764,8 +1764,10 @@ class TestSkillFollowsCurrentToolBehaviour:
         assert (
             "Do not call `request_interpretation_review` for rows inside a proposal that is still pending: "
             "the call is refused because the saved pipeline does not hold them yet. "
-            "On acceptance, some cards may be delayed or unavailable. Opt-out can resolve reviews automatically."
+            "Acceptance raises their cards. Opt-out can settle reviews automatically."
         ) in flattened
+        assert "Opt-out can resolve inline reviews automatically. Prompt files always need user approval." in flattened
+        assert "Other validation errors do not delay prompt cards." in flattened
 
     def test_declared_schema_modes_say_which_need_fields(self) -> None:
         # contracts.schema refuses mode fixed/flexible without `fields`; three

@@ -19,6 +19,7 @@ from elspeth.web.composer.anti_anchor import AntiAnchorTracker
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl
+from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools.sessions import _SESSION_AWARE_TOOL_HANDLERS
 from elspeth.web.dependencies import create_catalog_service
@@ -99,21 +100,24 @@ async def test_mutation_feedback_checks_real_graph_while_reviews_pending(
 
     monkeypatch.setitem(_SESSION_AWARE_TOOL_HANDLERS, "request_interpretation_review", review_handler)
     if tool_name == "finalize":
+        surface_calls = []
 
-        async def surface(*_args: Any, **kwargs: Any) -> None:
-            review_calls.append(kwargs)
+        async def surface(draft: CompositionState, **kwargs: Any) -> None:
+            surface_calls.append((draft, kwargs))
 
         async def missing(*_args: Any, **_kwargs: Any) -> tuple[()]:
             return ()
 
         monkeypatch.setattr(service._interpretation_surfacing, "surface_pending_interpretation_reviews", surface)
         monkeypatch.setattr(service._interpretation_surfacing, "_missing_pending_interpretation_review_sites", missing)
+        state_id = str(uuid4())
+        context = SessionOperationContext(SessionOperationFence(session_id, str(uuid4()), str(uuid4()), 1), SessionOperationKind.COMPOSE)
         result = await service._completion._surface_and_finalize_no_tools(
             assistant_message=_admit_composer_llm_completion(_fake_llm_response(content="The pipeline is ready.")).message,
             state=state,
             turn_start_state=state,
             session_id=session_id,
-            current_state_id=str(uuid4()),
+            current_state_id=state_id,
             progress=None,
             recorder=BufferingRecorder(),
             initial_version=0,
@@ -125,11 +129,9 @@ async def test_mutation_feedback_checks_real_graph_while_reviews_pending(
             mutation_success_seen=True,
             repair_turns_used=2,
             plugin_snapshot=snapshot,
-            session_operation_context=SessionOperationContext(
-                SessionOperationFence(session_id, str(uuid4()), str(uuid4()), 1), SessionOperationKind.COMPOSE
-            ),
+            session_operation_context=context,
         )
-        assert bool(review_calls) is not narrow_consumer
+        assert surface_calls == [(state, {"session_id": session_id, "current_state_id": state_id, "session_operation_context": context})]
         if narrow_consumer:
             assert result.runtime_preflight is not None
             assert result.runtime_preflight.readiness.completion_ready is False

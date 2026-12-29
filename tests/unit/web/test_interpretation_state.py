@@ -3022,11 +3022,11 @@ def test_multi_query_review_draft_shows_the_live_prompts_and_marks_the_dead_slot
 
 def test_well_formed_multi_query_review_anchors_are_pinned() -> None:
     """A moved anchor reopens every resolved multi-query review, so it moves only
-    with what the review covers. Measured when each query's input fields joined it."""
+    with what the review covers. Each query binds its input fields in declaration order."""
     from elspeth.web.interpretation_state import prompt_review_anchor_hash_from_options
 
     assert (
-        prompt_review_anchor_hash_from_options(_multi_query_options()) == "31c044c6bc26fec877b13017206c21eb314b45077c06a033d8deccd4e39db72c"
+        prompt_review_anchor_hash_from_options(_multi_query_options()) == "0cc74306c1fc706c4a0869fe45c5d77fb503f60229c0a1267cf4c9f84d7b17fb"
     )
     queries = {
         "good_pair": {
@@ -3037,7 +3037,7 @@ def test_well_formed_multi_query_review_anchors_are_pinned() -> None:
     }
     assert (
         prompt_review_anchor_hash_from_options(_multi_query_options(queries=queries))
-        == "beabf92fc305061b24127e8e360b497fd082bf28be65f9f0a0246768c81d2333"
+        == "784baa3b2244036a973aa7801bf3d271eb517877dc80471c23a6b6ead0301fea"
     )
     list_form = {
         "prompt_template": "Dead node prompt",
@@ -3046,7 +3046,7 @@ def test_well_formed_multi_query_review_anchors_are_pinned() -> None:
             {"name": "two", "input_fields": {"a": "b"}},
         ],
     }
-    assert prompt_review_anchor_hash_from_options(list_form) == "0b489b36418b4e0a4bb4840a38f30e589f2754a7e4ea7933d6dac55d155feb50"
+    assert prompt_review_anchor_hash_from_options(list_form) == "1dfd8681068dd09a15e7d9b21868ab55df48d48839e93c602100e6a3f94a3497"
 
 
 @pytest.mark.parametrize("bad_template", [["not", "text"], 7, {"nested": "x"}])
@@ -3117,14 +3117,16 @@ def test_multi_query_review_covers_the_field_behind_each_variable() -> None:
     base = options({"text": "note", "about": 'a "b"\nc'})
     draft = prompt_review_draft_from_options(base)
     assert draft is not None
-    assert 'Query \'own\':\nReads: row.about = "a \\"b\\"\\nc", row.text = "note"\nIs this kind? {{ row.text }}\n' in draft
+    reads = 'Reads: row.text = "note", row.about = "a \\"b\\"\\nc"'
+    assert f"Query 'own':\n{reads}\nIs this kind? {{{{ row.text }}}}\n" in draft
     assert "Query 'shared': uses the node-level prompt_template (below).\nReads: row.text = \"note\"\n" in draft
 
-    # Another field behind the same text is another review; the order of the pairs is not.
+    # A template can iterate the inputs, so both field identity and order matter.
     anchor = prompt_review_anchor_hash_from_options(base)
     assert prompt_review_anchor_hash_from_options(options({"text": "private_note", "about": 'a "b"\nc'})) != anchor
     turned = options({"about": 'a "b"\nc', "text": "note"})
-    assert (prompt_review_anchor_hash_from_options(turned), prompt_review_draft_from_options(turned)) == (anchor, draft)
+    assert prompt_review_anchor_hash_from_options(turned) != anchor
+    assert prompt_review_draft_from_options(turned) == draft.replace(reads, 'Reads: row.about = "a \\"b\\"\\nc", row.text = "note"')
 
     ordered = options({"text": "note", "about": 'a "b"\nc'}, query_input_mode="ordered")
     assert prompt_review_anchor_hash_from_options(ordered) != anchor
