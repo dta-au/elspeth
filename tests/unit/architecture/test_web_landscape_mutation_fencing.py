@@ -11205,11 +11205,13 @@ _reserve_SINK_OWNER_DIGESTS = {
     # which complete_aggregation_result and _probe_existing_aggregation_receipt both call. No sink effect use changed.
     # A node state takes its attempt with the place where its claim began, and superseded_call_ids reads the calls that a
     # later claim made again. No sink effect use changed.
-    "ExecutionRepository": "0fdf153ea26ba11ae7649496e5f98973722638de17f3debea1cfa8a9b1899c73",
+    # Reviewed: begin_call and the effect class are handed to the call recorder. No sink effect use changed.
+    "ExecutionRepository": "90d9af842ee907b19649aa698360f715db2e43e11b9f7f25a660473c68d44a6e",
     # Reviewed: published_before reads the effects before one and their artifacts, and writes nothing.
     # Reviewed: heartbeat_lease passes the retry flag to the same lifecycle owner. The reservation receiver is unchanged.
     # Reviewed: first_publication reads the first finalized publication of a stream and writes nothing.
-    "SinkEffectRepository": "19aa5755cfc56f46a76cb183c0c0e249da8e5cb42dbb28bdaba581fa163113de",
+    # Reviewed: an admitted attempt can be recorded at its first send, and a late answer names its attempt; the lifecycle owner checks both.
+    "SinkEffectRepository": "3c4582428c77af686f4f1f99f992ad6a25d3f32bc3a615a30a3fda6d7ea63458",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
     # The read of the open states finds them by token ID and only checks the run.
     "SinkEffectReservation": "d71007d23a46fb5d92e8428f98e95cd94abe3f625bb792d9213f6313d916c94b",
@@ -11231,7 +11233,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Reviewed: reconciliation distinguishes a current record lookup from a delivery status.
     # The uncertainty report reads the durable members. Reservation and write authority are unchanged.
     # An error that ends a member pass carries the uncertain writes as a note. Reservation and write authority are unchanged.
-    "SinkEffectCoordinator": "c351bd38635f993601f450c0a0629711eb9eb2733acc5dfb6c7a2f064909d3ee",
+    # Reviewed: every returned answer is recorded by _record_returned, which renews the lease first and keeps a late answer beside the new owner's intent. Reservation is unchanged.
+    "SinkEffectCoordinator": "8e5b25da59f5ee880daea570ec7404f239799192ed8e52e9cceb71b773b97d17",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11262,7 +11265,7 @@ _reserve_SINK_COORDINATOR_USES = {
     "_execute": ("self._effects.get_members()", "self._effects.reserve()", "self._execute_effect(sink)"),
     "_wait_until_predecessor_finalized": ("self._effects.get_effect()",),
     "_held_lease_remaining_seconds": ("self._effects.lease_validity_seconds()",),
-    "_member_attempt_context": ("self._factory.execution",),
+    "_member_attempt_context": ("self._effects.begin_attempt()", "self._factory.execution"),
     "_execute_effect": (
         "self._factory.data_flow.get_node_contracts()",
         "self._plan_and_execute(sink)",
@@ -11306,22 +11309,15 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._reconcile_member(sink)",
     ),
     "_member_check": ("isinstance(sink)", "sink.write_was_refused()"),
-    "_member_dispatch": ("self._effects.mark_response_lost()", "self._effects.record_attempt_result()"),
+    "_member_dispatch": ("self._effects.mark_response_lost()",),
     "_reconcile_member": (
         "isinstance(sink)",
         "self._effects.begin_attempt()",
-        "self._effects.record_attempt_result()",
         "sink.effect_call_type",
         "sink.reconcile_fresh_member_effect()",
         "sink.reconcile_member_effect()",
     ),
-    "_commit_member": (
-        "isinstance(sink)",
-        "self._effects.begin_attempt()",
-        "self._effects.record_attempt_result()",
-        "sink.commit_member_effect()",
-        "sink.effect_call_type",
-    ),
+    "_commit_member": ("isinstance(sink)", "self._effects.begin_attempt()", "sink.commit_member_effect()", "sink.effect_call_type"),
     "_latest_exact_member_result": ("self._effects.get_attempts()",),
     "_request_for_effect": ("self._effects.get_members()",),
     "_target_snapshot_members": ("self._effects.get_members()",),
@@ -11343,7 +11339,8 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._effects.first_publication()",
         "self._effects.get_attempts()",
         "self._effects.mark_response_lost()",
-        "self._effects.record_attempt_result()",
+        "self._is_member_effect_adapter(sink)",
+        "sink.effect_call_type",
         "sink.effect_call_type",
         "sink.inspect_effect()",
         "sink.needs_first_publication",
@@ -11359,18 +11356,11 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._effects.begin_attempt()",
         "self._effects.get_attempts()",
         "self._effects.mark_response_lost()",
-        "self._effects.record_attempt_result()",
         "self._needs_new_plan(sink)",
         "sink.effect_call_type",
         "sink.reconcile_effect()",
     ),
-    "_commit": (
-        "self._effects.begin_attempt()",
-        "self._effects.mark_response_lost()",
-        "self._effects.record_attempt_result()",
-        "sink.commit_effect()",
-        "sink.effect_call_type",
-    ),
+    "_commit": ("self._effects.begin_attempt()", "self._effects.mark_response_lost()", "sink.commit_effect()", "sink.effect_call_type"),
     "_close_abandoned_attempts": ("self._effects.get_attempts()", "self._effects.mark_response_lost()"),
     "_build_returned_record": (
         "self._effects.mark_response_lost()",
@@ -11385,6 +11375,12 @@ _reserve_SINK_COORDINATOR_USES = {
     "_predecessor_descriptor": ("self._effects.published_before()",),
     "_load_finalized": ("self._factory.execution.get_artifacts()",),
     "_require_effect": ("self._effects.get_effect()",),
+    "_record_returned": (
+        "self._effects.lease_validity_seconds()",
+        "self._effects.mark_response_lost()",
+        "self._effects.record_attempt_result()",
+        "self._effects.record_attempt_result()",
+    ),
 }
 
 
@@ -16260,7 +16256,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # The secret access record adds its required columns, checks, indexes and triggers to the schema admission.
     # Locked EMPTY admission and stamping are unchanged.
     # The insert of a secret access record has its own trigger entry. Admission and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "8243db509d85718b8f2d0cb42944042388bf5f501a1062bc97623ea8ff79d53d",
+    # The schema names the secret access and call columns, and opening an existing store says whether one was found. Stamping, guards and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "dc5e8fcc5acdf91db10e9c19396a325baccccac73c92b0e75ff0ce05d3c272bd",
     # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
     "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
 }
@@ -18430,7 +18427,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # The secret access record adds its required columns, checks, indexes and triggers to the schema admission.
     # Deadline guard installation, journal attachment and clock issuance are unchanged.
     # The insert of a secret access record has its own trigger entry. Guards, journal and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "15c03c31cfe76b679685ed61d13ae08c3d61dddf8cdd729c5dae43430a6bafca",
+    # The schema names the secret access and call columns, and opening an existing store says whether one was found. Stamping, guards and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "5982825c3239b9738b5e4638ae1599eb5c0cfe7ce8216a24f1722fd0a39d8934",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the

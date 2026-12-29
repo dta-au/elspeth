@@ -1200,6 +1200,7 @@ rejection_binding.validate_context(session_operation_context)
 cancellation_state = _DeferredCancellationState()
 if draft_hash != authority.proposal.draft_hash:
     raise HTTPException(status_code=409, detail=...)
+checked_proposal_display(proposal)
 if proposal.status == "committed":
     ...
     replay_cancellation = cancellation_state

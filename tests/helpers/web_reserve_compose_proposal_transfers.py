@@ -387,7 +387,8 @@ _REVIEWED_METHOD_SHAPES = {
     # The stored-data error the turn re-raises has a new class name.
     TURN: "7e8d686d35ccd7185e70f6f2fd02a5368f2712589f5e40c4f3a08c3c9a6212a0",
     SERVICE: "2bc9e2805d0525c75d1fddb84ad3a2d106dc7cb7733cc7c6dec88dcf5d0d6093",
-    PROPOSALS: "65c77c7db88ba25d41af2c7e5d8136ad52b514a1106cca80442ee064d55c91c4",
+    # Reviewed: accepting first checks that the stored display belongs to the proposal; a mismatch releases the lease like a missing proposal.
+    PROPOSALS: "ae27b0c6f8af7d7821810a64f790f1483a2527ecccdaaa26ed6edc5a3611ee41",
     # The metadata parameter has its record type; the calls are unchanged.
     SETTLEMENT: "3b187a51467d1c55fbcf39424a8ee0b2477da275583b63de2b84cd53b9b95bf9",
 }

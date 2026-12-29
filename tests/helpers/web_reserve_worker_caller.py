@@ -35,7 +35,8 @@ REVIEWED_GRAMMARS = {
     # Two secret resolvers get the recorder of declared secret accesses. Worker construction and its calls are unchanged.
     # The recorder of secret accesses takes the shared store handle of the server. Worker construction and its calls are unchanged.
     # One more response header is readable for the page. Worker construction and its calls are unchanged.
-    "_create_app": "98ce1706a27690460c77ba8f7dee8c9226b023b7975052ba758730d793a37f5d",
+    # The secret resolver gets the recorder of the open Landscape, and two response headers are exposed. Worker construction and its calls are unchanged.
+    "_create_app": "3296de26d2179cd101fd4456a7442524d5604d12ad6ef8c46653270ea002ef0f",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }
 SELECTED = (

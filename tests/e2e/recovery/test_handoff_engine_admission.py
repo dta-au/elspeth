@@ -248,7 +248,7 @@ def test_fresh_run_guard_is_after_landscape_and_before_plugins() -> None:
 @pytest.mark.parametrize(
     ("failure_point", "error"),
     [
-        ("RunLifecycleCoordinator._record_deferred_secret_resolutions", RuntimeError("initialization failed")),
+        ("RunLifecycleCoordinator._link_secret_occurrence", RuntimeError("initialization failed")),
         ("RunLifecycleCoordinator._record_preflight_results", RuntimeError("preflight recording failed")),
         ("RunHeartbeatThread", RuntimeError("heartbeat construction failed")),
         ("RunHeartbeatThread.start", RuntimeError("heartbeat start failed")),

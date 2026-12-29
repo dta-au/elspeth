@@ -32,7 +32,8 @@ GRAMMARS = {
     # The handler of the stored-data error has a new class name. Worker construction and its calls are unchanged.
     # The recorder of secret accesses takes the shared store handle of the server. Worker construction and its calls are unchanged.
     # One more response header is readable for the page. Worker construction and its calls are unchanged.
-    "_create_app": "8dc245e1b025c4283cd40ee927f71461d64bd4164e8442fe29ff276902bf8b59",
+    # The secret resolver gets the recorder of the open Landscape, and two response headers are exposed. Worker construction and its calls are unchanged.
+    "_create_app": "107cf49fdba5dd6a640ced224b886016f9772cb74478e5c84b36a3436016c90f",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }
