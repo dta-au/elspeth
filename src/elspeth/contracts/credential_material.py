@@ -109,11 +109,12 @@ _WRITTEN_BLANK_BOUNDARY = r"(?<=\\[nrt])"
 _LEFT_TOKEN_BOUNDARY = rf"(?:(?<![A-Za-z0-9_-])|{_WRITTEN_BLANK_BOUNDARY})"
 _LEFT_ALNUM_BOUNDARY = rf"(?:(?<![A-Za-z0-9])|{_WRITTEN_BLANK_BOUNDARY})"
 _LEFT_AZURE_AD_BOUNDARY = rf"(?:(?<![A-Za-z0-9_~.-])|{_WRITTEN_BLANK_BOUNDARY})"
-_RIGHT_FIXED_BOUNDARY = r"(?![A-Za-z0-9])"
+_RIGHT_ALNUM_BOUNDARY = r"(?![A-Za-z0-9])"
+_RIGHT_TOKEN_BOUNDARY = r"(?![A-Za-z0-9_-])"
 _OPENAI_KEY_BODY = r"[A-Za-z0-9_-]{20,}T3BlbkFJ[A-Za-z0-9_-]{20,}"
 _WEB_TOKEN_BODY = r"eyJ[A-Za-z0-9_-]{14,}\.eyJ[A-Za-z0-9_-]{14,}\.[A-Za-z0-9_-]+"
 _SLACK_GROUPS = r"[0-9]+-[0-9]+(?:-[A-Za-z0-9]+)+"
-_SLACK_APP_BODY = r"[0-9]-[A-Za-z0-9]+-[0-9]+-[0-9A-Fa-f]+"
+_SLACK_APP_BODY = r"[0-9]-[A-Za-z0-9]+-[0-9]+-[A-Za-z0-9]+"
 
 
 def _pattern(
@@ -123,12 +124,11 @@ def _pattern(
     kind: str,
     match_word: CredentialMatchWord = "starting",
     *,
-    fixed_length: bool = False,
     left_boundary: str = _LEFT_TOKEN_BOUNDARY,
+    right_boundary: str = "",
     flags: int = 0,
 ) -> CredentialPattern:
-    right = _RIGHT_FIXED_BOUNDARY if fixed_length else ""
-    return CredentialPattern(name, re.compile(f"{left_boundary}{body}{right}", flags), marker, kind, match_word)
+    return CredentialPattern(name, re.compile(f"{left_boundary}{body}{right_boundary}", flags), marker, kind, match_word)
 
 
 # Every free-text entry has a maker-chosen marker plus that maker's character
@@ -139,45 +139,110 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
     _pattern("openai_service_account_key", rf"sk-svcacct-{_OPENAI_KEY_BODY}", "sk-svcacct-", "OpenAI API key"),
     _pattern("openai_service_key", rf"sk-service-{_OPENAI_KEY_BODY}", "sk-service-", "OpenAI API key"),
     _pattern("openai_admin_key", rf"sk-admin-{_OPENAI_KEY_BODY}", "sk-admin-", "OpenAI API key"),
-    _pattern("openai_key", rf"sk-{_OPENAI_KEY_BODY}", "sk-", "OpenAI API key"),
-    _pattern("anthropic_api_key", r"sk-ant-api03-[A-Za-z0-9_-]{93}AA", "sk-ant-api03-", "Anthropic API key", fixed_length=True),
+    _pattern(
+        "api_key",
+        rf"sk-(?:{_OPENAI_KEY_BODY}|(?:(?:[a-z0-9]{{32}}|[A-Za-z0-9]{{48}}){_RIGHT_TOKEN_BOUNDARY}))",
+        "sk-",
+        "API key",
+    ),
+    _pattern(
+        "langfuse_secret_key",
+        r"sk-lf-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+        "sk-lf-",
+        "Langfuse secret key",
+    ),
+    _pattern(
+        "anthropic_api_key",
+        r"sk-ant-api03-[A-Za-z0-9_-]{93}AA",
+        "sk-ant-api03-",
+        "Anthropic API key",
+        right_boundary=_RIGHT_ALNUM_BOUNDARY,
+    ),
     _pattern(
         "anthropic_admin_key",
         r"sk-ant-admin01-[A-Za-z0-9_-]{93}AA",
         "sk-ant-admin01-",
         "Anthropic admin key",
-        fixed_length=True,
+        right_boundary=_RIGHT_ALNUM_BOUNDARY,
     ),
-    _pattern("anthropic_token", r"sk-ant-[A-Za-z0-9]{2,}-[A-Za-z0-9_-]{80,}", "sk-ant-", "Anthropic token"),
-    _pattern("openrouter_key", r"sk-or-v1-[A-Za-z0-9]{40,}", "sk-or-v1-", "OpenRouter API key"),
+    _pattern(
+        "anthropic_token",
+        r"sk-ant-[A-Za-z0-9]{2,}-[A-Za-z0-9_-]{80,}",
+        "sk-ant-",
+        "Anthropic token",
+    ),
+    _pattern(
+        "openrouter_key",
+        r"sk-or-v1-[A-Za-z0-9]{40,}",
+        "sk-or-v1-",
+        "OpenRouter API key",
+    ),
     _pattern("github_server_token", rf"ghs_[0-9]+_{_WEB_TOKEN_BODY}", "ghs_", "GitHub server token"),
     _pattern(
         "github_fine_grained_pat",
-        r"github_pat_[A-Za-z0-9_]{82}",
+        r"github_pat_[A-Za-z0-9_]{82,}",
         "github_pat_",
         "GitHub fine-grained token",
-        fixed_length=True,
     ),
     *(
-        _pattern(f"github_{prefix}_token", rf"{prefix}_[A-Za-z0-9]{{36,}}", f"{prefix}_", "GitHub token")
+        _pattern(
+            f"github_{prefix}_token",
+            rf"{prefix}_[A-Za-z0-9]{{36,}}",
+            f"{prefix}_",
+            "GitHub token",
+        )
         for prefix in ("ghp", "gho", "ghu", "ghs", "ghr")
     ),
-    _pattern("google_api_key", r"AIza[0-9A-Za-z_-]{35}", "AIza", "Google API key", fixed_length=True),
+    _pattern(
+        "google_api_key",
+        r"AIza[0-9A-Za-z_-]{35}",
+        "AIza",
+        "Google API key",
+        right_boundary=_RIGHT_ALNUM_BOUNDARY,
+    ),
     *(
-        _pattern(f"aws_{prefix.lower()}_access_key", rf"{prefix}[A-Z2-7]{{16}}", prefix, "AWS access key ID", fixed_length=True)
+        _pattern(
+            f"aws_{prefix.lower()}_access_key",
+            rf"{prefix}[A-Z0-9]{{16}}",
+            prefix,
+            "AWS access key ID",
+            right_boundary=_RIGHT_ALNUM_BOUNDARY,
+        )
         for prefix in ("AKIA", "ASIA", "ABIA", "ACCA")
     ),
     _pattern("slack_extended_app_token", rf"xoxe\.xapp-{_SLACK_APP_BODY}", "xoxe.xapp-", "Slack app token"),
     _pattern("slack_app_token", rf"xapp-{_SLACK_APP_BODY}", "xapp-", "Slack app token"),
     _pattern("slack_workflow_token", rf"xwfp-{_SLACK_GROUPS}", "xwfp-", "Slack workflow token"),
-    _pattern("slack_xoxb_token", r"xoxb-[0-9]{8,14}-[A-Za-z0-9]{18,26}", "xoxb-", "Slack token", fixed_length=True),
-    *(
-        _pattern(f"slack_{prefix}_token", rf"{prefix}-[0-9]+-[A-Za-z0-9-]{{10,}}", f"{prefix}-", "Slack token")
-        for prefix in ("xoxp", "xoxa", "xoxr")
+    _pattern(
+        "slack_bot_token",
+        r"(?:xoxb-[0-9]{8,14}-(?:[0-9]{10,13}-)?[A-Za-z0-9]{18,}|xoxe\.xoxb-[0-9]+-[A-Za-z0-9]{80,})",
+        "xoxb-",
+        "Slack bot token",
     ),
-    _pattern("slack_xoxe_token", r"xoxe-[0-9]+-[A-Za-z0-9]{80,}", "xoxe-", "Slack refresh token"),
-    _pattern("slack_rotated_bot_token", r"xoxe\.xoxb-[0-9]+-[A-Za-z0-9]{80,}", "xoxe.xoxb-", "Slack bot refresh token"),
-    _pattern("slack_rotated_user_token", r"xoxe\.xoxp-[0-9]+-[A-Za-z0-9]{80,}", "xoxe.xoxp-", "Slack user refresh token"),
+    _pattern(
+        "slack_user_token",
+        r"(?:xoxp-[0-9]+-[A-Za-z0-9-]{10,}|xoxe\.xoxp-[0-9]+-[A-Za-z0-9]{80,})",
+        "xoxp-",
+        "Slack user token",
+    ),
+    _pattern(
+        "slack_workspace_token",
+        r"xoxa-[0-9]+-[A-Za-z0-9-]{10,}",
+        "xoxa-",
+        "Slack workspace token",
+    ),
+    _pattern(
+        "slack_refresh_token",
+        r"xoxr-[0-9]+-[A-Za-z0-9-]{10,}",
+        "xoxr-",
+        "Slack workspace refresh token",
+    ),
+    _pattern(
+        "slack_xoxe_token",
+        r"xoxe-(?:(?:[0-9]{10,13}-){3}[A-Za-z0-9-]{28,}|[0-9]+-[A-Za-z0-9-]{80,})",
+        "xoxe-",
+        "Slack refresh token",
+    ),
     _pattern("oauth_web_token", _WEB_TOKEN_BODY, "eyJ", "OAuth web token"),
     _pattern(
         "azure_storage_key",
@@ -185,7 +250,7 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "+ASt",
         "Azure Storage key",
         "containing",
-        fixed_length=True,
+        right_boundary=_RIGHT_ALNUM_BOUNDARY,
     ),
     _pattern(
         "azure_function_key",
@@ -193,7 +258,7 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "AzFu",
         "Azure Functions key",
         "containing",
-        fixed_length=True,
+        right_boundary=_RIGHT_ALNUM_BOUNDARY,
     ),
     _pattern(
         "azure_cosmos_key",
@@ -201,7 +266,7 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "ACDb",
         "Azure Cosmos DB key",
         "containing",
-        fixed_length=True,
+        right_boundary=_RIGHT_ALNUM_BOUNDARY,
     ),
     _pattern(
         "azure_batch_key",
@@ -209,7 +274,7 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "+ABa",
         "Azure Batch key",
         "containing",
-        fixed_length=True,
+        right_boundary=_RIGHT_ALNUM_BOUNDARY,
     ),
     _pattern(
         "azure_service_bus_key",
@@ -217,7 +282,7 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "+ASb",
         "Azure Service Bus key",
         "containing",
-        fixed_length=True,
+        right_boundary=_RIGHT_ALNUM_BOUNDARY,
     ),
     _pattern(
         "azure_event_hubs_key",
@@ -225,7 +290,7 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "+AEh",
         "Azure Event Hubs key",
         "containing",
-        fixed_length=True,
+        right_boundary=_RIGHT_ALNUM_BOUNDARY,
     ),
     _pattern(
         "azure_search_key",
@@ -233,25 +298,25 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
         "AzSe",
         "Azure AI Search key",
         "containing",
-        fixed_length=True,
         left_boundary=_LEFT_ALNUM_BOUNDARY,
+        right_boundary=_RIGHT_ALNUM_BOUNDARY,
     ),
     _pattern(
         "azure_container_registry_key",
-        r"[A-Za-z0-9+/]{42}\+ACR[A-D][A-Za-z0-9+/]{5}",
+        r"[A-Za-z0-9+/]{42}\+ACR[A-Za-z0-9][A-Za-z0-9+/]{5}",
         "+ACR",
         "Azure Container Registry key",
         "containing",
-        fixed_length=True,
+        right_boundary=_RIGHT_ALNUM_BOUNDARY,
     ),
     _pattern(
         "azure_ad_client_secret",
-        r"[A-Za-z0-9_~.-]{3}[78]Q~[A-Za-z0-9_~.-]{31,34}",
+        r"[A-Za-z0-9_~.-]{3}[0-9]Q~[A-Za-z0-9_~.-]{31,34}",
         "Q~",
         "Azure AD client secret",
         "containing",
-        fixed_length=True,
         left_boundary=_LEFT_AZURE_AD_BOUNDARY,
+        right_boundary=_RIGHT_ALNUM_BOUNDARY,
     ),
     _pattern(
         "authorization_bearer",

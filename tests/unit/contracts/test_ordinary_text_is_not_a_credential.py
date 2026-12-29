@@ -123,6 +123,17 @@ def test_a_known_key_format_is_still_found_beside_the_same_words() -> None:
         _freeze_bounded_evidence({"target": text}, "evidence")
 
 
+@pytest.mark.parametrize("header", ["Authorization", "Proxy-Authorization"])
+def test_authorization_header_bearer_is_found_and_redacted_by_the_shared_table(header: str) -> None:
+    text = header + ":" + " Bearer " + "aB3x" * 10
+
+    finding = find_credential_material(text)
+
+    assert finding is not None
+    assert finding.pattern_name == "authorization_bearer"
+    assert _redact_sensitive_content(text) == "<redacted-sensitive:authorization_bearer>"
+
+
 @pytest.mark.parametrize("host", ["example.test", "[::1", "exam]ple.test"])
 def test_an_address_with_a_password_stays_hidden_also_when_the_url_parser_rejects_it(host: str) -> None:
     password = secrets.token_hex(8)
