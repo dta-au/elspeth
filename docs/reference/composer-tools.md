@@ -351,7 +351,7 @@ Set or replace the pipeline source.
 | `source_name` | string | No | Name of the source to set; default `"source"` |
 | `description` | string | No | One short sentence about the step, shown to reviewers; it does not affect validation or execution |
 
-**Behaviour:** Replaces the source of that name entirely; other named sources stay. A pipeline must have at least one source.
+**Behaviour:** Replaces the source of that name entirely; other named sources stay. A pipeline must have at least one source. Only a single source can set `snapshot_for_resume` to `true`. With several sources, validation reports `input_copy_requires_one_source`.
 
 **Connection model:** The `on_success` value becomes the connection name that downstream nodes reference in their `input` field. Choose a descriptive name like `"raw_data"` or `"source_out"`.
 
@@ -712,11 +712,11 @@ Wire a blob as the pipeline source. For mixed documents with `set_source_from_bl
 | `on_success` | string | **Yes** | Match `input`, a `branches` value or `sink_name` |
 | `on_validation_failure` | string | For new sources | Explicit `"discard"` or an eligible named route. Omission preserves the same existing source's choice; null/empty is invalid. |
 | `source_name` | string | No | Name of the source to bind; default `"source"` |
-| `options` | object | No | Plugin options. When rebinding an existing source of the same plugin, omission keeps its configured options and the result names them once applied. Supplied options replace them all. When a CSV or JSON file changes, the kept options are checked against its first 8 KiB: settings that do not fit refuse the call with `source_options_file_mismatch`, which names them and changes nothing. When that part of the file does not show whether they fit, the options stay and a note says they were not checked. When the change needs approval, the proposal's summary carries the note. For headerless files (`columns`), check the layout yourself. The result also says when a column promise given for the earlier file was dropped. The file binding, its reviews and values derived from the earlier file always follow the new file. `set_source_from_blobs` keeps and replaces options in the same way; it reads no file content, so it checks none. |
+| `options` | object | No | Plugin options. When rebinding an existing source of the same plugin, omission keeps its configured options and the result names them once applied. Supplied options replace them all. Stored `delimiter` and `format` values stay, including ones inferred when first bound. When a CSV, JSON or text file changes, the kept options are checked against its first 8 KiB: settings that do not fit refuse the call with `source_options_file_mismatch`, which names them and changes nothing. When that part of the file does not show whether they fit, the options stay and a note says they were not checked. When the change needs approval, the proposal's summary carries the note. For headerless files (`columns`), check the layout yourself. The result also says when a column promise given for the earlier file was dropped. The file binding and its reviews follow the new file. `set_source_from_blobs` keeps and replaces options in the same way; it reads no file content, so it checks none. |
 
-**Not yet met in 0.8.22:** a stored `delimiter` or `format` can be replaced by the new file's own. The result names both values.
+For a layout or encoding refusal, retry with all source options, including `schema`, and the named correction.
 
-**Not yet met in 0.8.22:** an incompatible encoding can pass as unchecked and stay on the new file.
+A sample ending inside a character does not prove an encoding mismatch.
 
 For CSV, write the delimiter character directly in `options.delimiter`.
 If the stored delimiter refers to a file, send the complete replacement
@@ -1089,7 +1089,7 @@ delivers hints as strings only when the request offers all the tools each hint
 requires. The audit row receives the redaction manifest's projection.
 An `applied_component` echo uses authoring fields. Source entries appear under `source` or `sources`. The mutation echo shows which rows exist.
 
-**Not yet met in 0.8.22:** the echo can omit a structured prompt review. Inspect the component or full state for review status.
+For structured prompts, `applied_component.prompt_reviews` lists only `node_id`, stored `kind` and `user_term`. Inspect the component or full state for review status.
 The key vocabulary is one registry (`src/elspeth/web/composer/tool_result_envelope.py`)
 that the producer, the redaction manifest, and the planner's closed discovery
 twin all derive from, and this section is pinned to it by
@@ -1136,9 +1136,9 @@ Present only when set:
 | `post_call_hints` | when guidance applies, including after mutations and incomplete blob listings | A list of strings with next steps or notices about omitted files |
 | `plugin_schemas` | failed option-shape mutations | `"<kind>/<plugin>"` → the plugin's schema (`json_schema`, `knob_schema`, `composer_hints`, `secret_requirements`, …) |
 | `validation_guidance` | failed mutations | `codes`: each `error_code` → `explanation` and `suggested_fix`; `explain_tool` when a code had no catalogue entry |
-| `applied_component` | successful incremental mutations | The stored `source` / `sources` / `nodes` / `outputs` / `edges` the call touched — the authoritative post-change state, so no confirming read is needed. The mutation echo shows which rows exist. |
+| `applied_component` | successful incremental mutations | The stored `source` / `sources` / `nodes` / `outputs` / `edges` the call touched and any structured `prompt_reviews` identities — the authoritative post-change state, so no confirming read is needed. The mutation echo shows which rows exist. |
 
-**Not yet met in 0.8.22:** ordinary failures report in `validation.errors`, not in `data.error`. The echo gives no review status, can omit a structured prompt review, and is left out when it is too large or has no exact form. Then read the component with `get_pipeline_state`.
+**Not yet met in 0.8.22:** ordinary failures report in `validation.errors`, not in `data.error`. The echo gives no review status and is left out when it is too large or has no exact form. Then read the component with `get_pipeline_state`.
 
 `set_pipeline` results additionally carry `pipeline_content_hash_schema` and
 `pipeline_content_hash`, attached after dispatch for recovery.

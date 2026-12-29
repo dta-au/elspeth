@@ -26,6 +26,7 @@ from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, Field, StringConstraints, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
 from elspeth.contracts.audit_export import (
     AUDIT_EXPORT_MAX_CHUNK_BYTES,
@@ -1227,6 +1228,13 @@ class CoalesceSettings(BaseModel):
         Build-time validation must use the same semantics for equivalent configs.
         """
         return self.policy == "require_all" or (self.policy == "quorum" and self.quorum_count == len(self.branches))
+
+
+def input_copy_error(source_count: int, snapshot_for_resume: bool) -> str | None:
+    """The same input-copy rule applies to a draft and to executable settings."""
+    if source_count > 1 and snapshot_for_resume is True:
+        return "Keep a copy of the input works with one input only. Take the switch off, or use one input."
+    return None
 
 
 class SourceSettings(BaseModel):
@@ -2454,6 +2462,9 @@ class ElspethSettings(BaseModel):
                 raise ValueError(f"Source name '{source_name}' is reserved. Reserved source/edge labels: {sorted(_RESERVED_EDGE_LABELS)}")
             if source_name.startswith("__"):
                 raise ValueError(f"Source name '{source_name}' starts with '__', which is reserved for system edges")
+            options = v[source_name].options
+            if "snapshot_for_resume" in options and (message := input_copy_error(len(v), options["snapshot_for_resume"])):
+                raise PydanticCustomError("input_copy_requires_one_source", message)
         return v
 
     @field_validator("queues")

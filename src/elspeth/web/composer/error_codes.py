@@ -166,6 +166,7 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "locked_input_extras",
         "no_sinks_configured",
         "no_source_configured",
+        "input_copy_requires_one_source",
         "node_id_collides_with_source_or_sink",
         "node_not_found",
         "node_options_invalid",

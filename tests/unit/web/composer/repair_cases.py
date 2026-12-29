@@ -376,6 +376,12 @@ def _two_scopes(*, second_scope: str = "more_scope", second_opener: str = "explo
 
 
 CASES: tuple[RepairCase, ...] = (
+    _case(
+        "input_copy_requires_one_source",
+        _edit(_edit(_LINEAR, lambda args: args["source"]["options"].update(snapshot_for_resume=True)), _second_source),
+        _edit(_LINEAR, lambda args: args["source"]["options"].update(snapshot_for_resume=True)),
+        "use one source",
+    ),
     # --- node kinds and required fields ---
     _case(
         "transform_missing_on_success",

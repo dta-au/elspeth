@@ -79,7 +79,7 @@ def _names_a_field(schema: SchemaConfig) -> bool:
     return bool(schema.fields or schema.guaranteed_fields or schema.required_fields)
 
 
-def _encoding_shown(encoding: str, sample: FileSample) -> bool:
+def encoding_fit(encoding: str, sample: FileSample) -> RebindFit:
     """Whether the sample can be read in this encoding, and only a right one reads it like this.
 
     A single-byte encoding reads any file, so its reading proves something only
@@ -88,8 +88,8 @@ def _encoding_shown(encoding: str, sample: FileSample) -> bool:
     complete = len(sample.content) == sample.size_bytes
     text = decode_leading_text(sample.content, encoding, complete=complete, errors=BYTE_ESCAPE_ERRORS)
     if contains_escaped_bytes(text):
-        return False
-    return text.isascii() or codecs.lookup(encoding).name in ("utf-8", "utf-8-sig")
+        return RebindFit(checked=True, misfits=("encoding",))
+    return _FITS if text.isascii() or codecs.lookup(encoding).name in ("utf-8", "utf-8-sig") else _UNCHECKED
 
 
 def _only_the_header_splits(config: CSVSourceConfig, sample: FileSample, delimiter: str) -> bool:
@@ -103,7 +103,13 @@ def _only_the_header_splits(config: CSVSourceConfig, sample: FileSample, delimit
     return bool(records) and all(len(row) == 1 for row in records)
 
 
-def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample, *, require_split: bool = False) -> RebindFit:
+def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
+    layout = _csv_layout_fit(config, sample)
+    encoding = encoding_fit(config.encoding, sample)
+    return encoding if layout == _FITS or (layout == _UNCHECKED and encoding.misfits) else layout
+
+
+def _csv_layout_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
     """Check kept CSV settings against the new file's header, or its first record when ``columns`` is set."""
     usual_delimiter = delimiter_for_filename(sample.filename) or ","
 
@@ -121,10 +127,6 @@ def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample, *, require_split
 
     kept = read(config.delimiter)
     usual = read(usual_delimiter)
-    if require_split:
-        split = len(usual.observed_headers or ()) == 1 and len(kept.runtime_headers or ()) > 1
-        if not split or not kept.sample_row_count or any(w.startswith("csv_jagged_rows:") for w in kept.warnings):
-            return _UNCHECKED
     if kept.observed_headers is None:
         # Nothing is left to read. Only a kept skip_rows can hide a header that is there.
         hidden = config.skip_rows > 0 and read(config.delimiter, skip_rows=0).runtime_headers is not None
@@ -141,7 +143,8 @@ def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample, *, require_split
 
     names = kept.runtime_headers
     misfits: list[str] = []
-    if len(kept.observed_headers) == 1 and usual.runtime_headers is not None and len(usual.runtime_headers) > 1:
+    header_only = config.delimiter != usual_delimiter and _only_the_header_splits(config, sample, config.delimiter)
+    if (len(kept.observed_headers) == 1 or header_only) and usual.runtime_headers is not None and len(usual.runtime_headers) > 1:
         declared = declared_source_schema_field_names(config.schema_config)
         if not (declared and names is not None and fits(names)) and not _only_the_header_splits(config, sample, usual_delimiter):
             misfits.append("delimiter")
@@ -164,7 +167,7 @@ def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample, *, require_split
     named = bool(config.field_mapping) or _names_a_field(config.schema_config)
     if not named and (config.skip_rows or len(names) == 1):
         return _UNCHECKED
-    return _FITS if _encoding_shown(config.encoding, sample) else _UNCHECKED
+    return _FITS
 
 
 def _headerless_fit(columns: tuple[str, ...], *, kept: SourceInspectionFacts, usual: SourceInspectionFacts) -> RebindFit:
@@ -188,6 +191,9 @@ def _mapped_names(names: Sequence[str], field_mapping: dict[str, str] | None) ->
 
 def json_rebind_fit(config: JSONSourceConfig, sample: FileSample) -> RebindFit:
     """Check kept JSON settings against the keys of the sampled records."""
+    encoding = encoding_fit(config.encoding, sample)
+    if encoding.misfits:
+        return encoding
 
     def read(read_config: JSONSourceConfig) -> ConfiguredJsonInspection:
         return inspect_json_source_content(
@@ -211,7 +217,7 @@ def json_rebind_fit(config: JSONSourceConfig, sample: FileSample) -> RebindFit:
         return RebindFit(checked=True, misfits=("field_mapping",))
     if not _schema_fits(config.schema_config, records):
         return RebindFit(checked=True, misfits=("schema",))
-    return _FITS if _encoding_shown(config.encoding, sample) else _UNCHECKED
+    return encoding
 
 
 _RECORD: Final = object()
@@ -253,16 +259,7 @@ def _json_document(content: bytes, codec: str) -> tuple[object, str, int]:
     return None if fault else value, fault, len(text)
 
 
-def first_line_is_a_json_value(content: bytes, encoding: str) -> bool:
-    """Whether the first line that is not blank is one whole JSON value, as every line of JSON Lines is."""
-    try:
-        with io.TextIOWrapper(io.BytesIO(content), encoding=decoding_codec(encoding, content), errors=BYTE_ESCAPE_ERRORS) as text:
-            return next((_json_value(line.strip()) is not None for line in text if line.strip()), False)
-    except (LookupError, UnicodeError):
-        return False
-
-
-def json_format_misfit(config: JSONSourceConfig, content: bytes) -> JsonFormatMisfit | DamagedDocument | None:
+def json_format_misfit(config: JSONSourceConfig, content: bytes, *, kept: bool = False) -> JsonFormatMisfit | DamagedDocument | None:
     """What the whole file is, when the JSON format its source will use reads no row of it, or only a part.
 
     The source goes by the file name when ``config.format`` is not set. JSON
@@ -297,9 +294,16 @@ def json_format_misfit(config: JSONSourceConfig, content: bytes) -> JsonFormatMi
         return None
     several = len(head) > 1
     if config.format == "jsonl" or (config.format is None and config.path.endswith(".jsonl")):
-        if not head[0].startswith("[") or (several and _json_value(head[0]) is not None):
+        if not head[0].startswith("[") and not (kept and several and head[0].startswith("{")):
             return None
-        document, _, _ = _json_document(content, codec)
+        if several and _json_value(head[0]) is not None:
+            return None
+        document, fault, stop = _json_document(content, codec)
+        if document is _RECORD:
+            return "one_object"
+        looks_wrapped = head[0] == "[" or 0 < third_line < stop or head[-1].endswith("]")
+        if kept and fault and looks_wrapped and any(_json_value(line) is _RECORD for line in head):
+            return DamagedDocument(fault)
         return "one_document" if type(document) is list and _RECORD in document else None
 
     has_record = several and any(line.startswith("{") and _json_value(line) is _RECORD for line in head)

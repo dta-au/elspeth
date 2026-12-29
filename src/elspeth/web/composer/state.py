@@ -95,6 +95,7 @@ from elspeth.core.config import (
     _validate_connection_or_sink_name,
     _validate_max_length,
     _validate_node_name_chars,
+    input_copy_error,
     validate_sink_name,
 )
 from elspeth.core.dag.bound_regions import BOUND_REGION_EXIT_RULE, nested_collector_output_error
@@ -9375,6 +9376,10 @@ class CompositionState:
                 component = "source" if source_name == "source" else f"source:{source_name}"
                 errors.append(_err(component, source_name_error, "high", "source_name_invalid"))
             errors.extend(_source_path_file_reference_errors(source_name, self.sources[source_name]))
+            options = self.sources[source_name].options
+            if "snapshot_for_resume" in options and (copy_error := input_copy_error(len(self.sources), options["snapshot_for_resume"])):
+                component = "source" if source_name == "source" else f"source:{source_name}"
+                errors.append(_err(component, copy_error, "high", "input_copy_requires_one_source"))
 
         # 1b. Every routing label the runtime settings model validates
         # (elspeth-2ed41f0a4a): connection/route/branch labels and sink names.

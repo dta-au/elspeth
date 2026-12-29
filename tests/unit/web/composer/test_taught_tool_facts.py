@@ -130,21 +130,26 @@ def test_another_plugin_never_inherits_options(blob_env: dict[str, Any]) -> None
     assert refused.updated_state is bound.updated_state
 
 
-def test_what_the_server_derived_from_the_earlier_file_does_not_carry_over(blob_env: dict[str, Any]) -> None:
+def test_a_stored_tab_needs_an_explicit_replacement(blob_env: dict[str, Any]) -> None:
     tabbed = _upload_csv(blob_env, "a.tsv", "order_id\ttotal\n1\t10\n")
     plain = _upload_csv(blob_env, "b.csv", "order_id,total\n2,20\n")
     bound = _bind(blob_env, _SINGLE, tabbed, _empty_state(), options={"schema": {"mode": "observed"}})
     assert _options(bound)["delimiter"] == "\t"
-    rebound = _bind(blob_env, _SINGLE, plain, bound.updated_state)
-    assert "delimiter" not in _options(rebound)
-    assert "Source 'source' changed delimiter from '\\t' to ','." in rebound.approval_notes
+    rebound = _execute(_SINGLE, {"blob_id": plain, "on_success": "rows"}, bound.updated_state, blob_env)
+    assert not rebound.success and rebound.updated_state is bound.updated_state
+    assert rebound.validation.errors[0].message == (
+        "The kept delimiter does not split the new file. Nothing was changed. "
+        "Retry with all source options, including schema, and set delimiter to ','."
+    )
+    retry = {"schema": {"mode": "observed"}, "delimiter": ","}
+    assert _options(_bind(blob_env, _SINGLE, plain, bound.updated_state, options=retry))["delimiter"] == ","
 
     # The user's promise about the first file's columns stays with that file.
     source = bound.updated_state.sources["source"]
     promised = replace(source, options={**source.options, "schema": {"mode": "observed", "guaranteed_fields": ["order_id"]}})
     state = replace(bound.updated_state, sources={"source": promised})
     assert _options(_bind(blob_env, _SINGLE, tabbed, state))["schema"] == {"mode": "observed", "guaranteed_fields": ["order_id"]}
-    assert _options(_bind(blob_env, _SINGLE, plain, state))["schema"] == {"mode": "observed"}
+    assert _options(_bind(blob_env, _SINGLE, plain, state, options=retry))["schema"] == {"mode": "observed"}
 
 
 def test_rebind_texts_state_the_options_rule() -> None:
@@ -273,13 +278,16 @@ def test_the_echo_omits_review_status_and_the_component_read_has_it(tmp_path: Pa
     rows = echoed["options"][INTERPRETATION_REQUIREMENTS_KEY]
     assert rows
     assert not any({"id", "status"} & row.keys() for row in rows)
+    assert deep_thaw(edited.applied_component["prompt_reviews"]) == [
+        {"node_id": "classify", "kind": "llm_prompt_template", "user_term": "llm_prompt_template:classify"}
+    ]
 
     pointer = {"component": "classify", "field_path": f"/options/{INTERPRETATION_REQUIREMENTS_KEY}"}
     read = execute_tool("get_pipeline_state", pointer, edited.updated_state, catalog, data_dir=str(tmp_path))
     assert '"status":"pending"' in str(read.to_dict()).replace(" ", "").replace("\\", "")
 
     skill = _skill("pipeline_composer")
-    assert "authoring form can omit the structured prompt review" in skill
+    assert "Structured prompt reviews appear in `applied_component.prompt_reviews`" in skill
     assert "Review rows omit `id` and `status`" in skill
     assert "`outputs`, `edges` as stored)" not in skill
     assert "Review rows omit `id` and `status`" in _skill("pipeline_capabilities")

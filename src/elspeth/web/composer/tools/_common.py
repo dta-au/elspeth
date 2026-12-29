@@ -904,6 +904,12 @@ class _SetPipelineArgumentsPayload(TypedDict):
     sources: NotRequired[dict[str, _SetPipelineSourcePayload]]
 
 
+class PromptReviewIdentity(TypedDict):
+    node_id: str
+    kind: str
+    user_term: str
+
+
 class AppliedComponentEcho(TypedDict, total=False):
     """The post-change components a successful incremental mutation echoes (``_applied_component_echo``).
 
@@ -916,6 +922,7 @@ class AppliedComponentEcho(TypedDict, total=False):
     nodes: list[_SetPipelineNodePayload]
     outputs: list[_DiagnosticOutputStatePayload]
     edges: list[CompositionEdgePayload]
+    prompt_reviews: list[PromptReviewIdentity]
 
 
 type _RuntimePreflightValue = None | bool | str | tuple[str, ...] | list[_RuntimePreflightValue] | dict[str, _RuntimePreflightValue]
@@ -4388,7 +4395,7 @@ def _applied_component_echo(
 ) -> AppliedComponentEcho | Literal["no_exact_form"] | None:
     """Project the components a successful mutation applied, post-finalizer.
 
-    The echo is the exact ``set_pipeline`` arguments that
+    Alongside identities of structured prompt reviews, the echo gives the exact ``set_pipeline`` arguments that
     ``get_pipeline_state(component="set_pipeline_arguments")`` already serves
     to this same surface, narrowed to the components named in ``affected``
     plus the edges on their endpoints. After a successful mutation the model
@@ -4473,6 +4480,17 @@ def _applied_component_echo(
     edges = [edge for edge in payload["edges"] if edge["from_node"] in edge_endpoints or edge["to_node"] in edge_endpoints]
     if edges:
         echo["edges"] = edges
+    # Keep the identity alongside the writable fields. A staged draft may
+    # predate a term amendment and must never be offered for write-back.
+    reviews = [
+        PromptReviewIdentity(node_id=node.id, kind=row["kind"], user_term=row["user_term"])
+        for node in state.nodes
+        if node.id in node_ids and "prompt_template_parts" in node.options and node.options["prompt_template_parts"] is not None
+        for row in parse_interpretation_requirements(node.options) or ()
+        if row["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value
+    ]
+    if reviews:
+        echo["prompt_reviews"] = reviews
     if not echo:
         return None
 

@@ -58,7 +58,7 @@ reads, which carry what a re-read cannot. Where your palette also carries
 state-mutating tools, a turn's calls apply in order against the state each one
 leaves behind. `applied_component` gives the authoritative post-change state
 in authoring form. For named components, do not call `get_pipeline_state` to confirm.
-Review rows omit `id` and `status` and may exclude the structured prompt review.
+Review rows omit `id` and `status` and the echo lists structured prompt reviews under `applied_component.prompt_reviews`.
 Use `get_pipeline_state` only for untouched components, whole-document questions,
 review status or a missing echo after success. Never recheck an echo or a
 successful no-op. For applied routing-only edits, trust `routing_update`

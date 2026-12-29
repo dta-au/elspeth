@@ -111,18 +111,25 @@ def test_a_kept_setting_that_does_not_fit_the_new_file_is_refused(
     assert refused.success is False
     assert refused.updated_state is state
     (error,) = [error for error in refused.validation.errors if error.error_code == _CODE]
-    assert f"kept settings ({', '.join(misfits)})" in error.message
     assert "Nothing was changed" in error.message
-    assert "send options for it" in error.message
-    if "delimiter" in misfits:
-        separator = "\t" if filename.endswith(".tsv") else ","
-        assert f"send options with delimiter {separator!r}" in error.message
+    separator = "\t" if filename.endswith(".tsv") else ","
+    if misfits == ("delimiter",):
+        assert error.message == (
+            "The kept delimiter does not split the new file. Nothing was changed. "
+            f"Retry with all source options, including schema, and set delimiter to {separator!r}."
+        )
+    else:
+        assert f"kept settings ({', '.join(misfits)})" in error.message
+        assert "send options for it" in error.message
+        if "delimiter" in misfits:
+            assert f"send options with delimiter {separator!r}" in error.message
     # No column of either file or raw control character.
     for word in ("order_id", "email", "oid", "flexible", "\t", ";"):
         assert word not in error.message.replace("; ", " ")
 
     # The taught repair: look at the new file, send options for it.
-    repaired = _call(blob_env, state, new_file, _OBSERVED)
+    retry = {**options, "delimiter": separator} if misfits == ("delimiter",) else _OBSERVED
+    repaired = _call(blob_env, state, new_file, retry)
     assert repaired.success is True, [error.message for error in repaired.validation.errors]
 
 
@@ -239,14 +246,30 @@ def test_options_that_only_seem_to_fit_are_reported_as_not_checked(
     assert ("not checked against the new file" not in " ".join(_hints(kept))) is checked
 
 
-def test_bytes_the_kept_encoding_cannot_read_are_reported_as_not_checked() -> None:
+@pytest.mark.parametrize(("plugin", "content"), [("csv", "a,b\ncafé,2\n"), ("json", '[{"a":"café"}]'), ("text", "café")])
+def test_kept_encoding_retry(blob_env: dict[str, Any], plugin: str, content: str) -> None:
+    options = {**_OBSERVED, **({"column": "line"} if plugin == "text" else {})}
+    state = _bound(blob_env, "a.csv", content.replace("é", "e"), {**options, "encoding": "ascii"}, plugin=plugin)
+    new = _upload_csv(blob_env, "b.csv", content)
+    result = _call(blob_env, state, new, plugin=plugin)
+    assert not result.success and result.updated_state is state
+    assert result.validation.errors[0].error_code == _CODE
+    assert result.validation.errors[0].message == (
+        "The kept encoding cannot read the new file. Nothing was changed. "
+        "Retry with all source options, including schema, and set encoding to 'utf-8'."
+    )
+    retry = _call(blob_env, state, new, {**options, "encoding": "utf-8"}, plugin=plugin)
+    assert retry.success and retry.updated_state.sources["source"].options["encoding"] == "utf-8"
+
+
+def test_bytes_the_kept_encoding_cannot_read_are_distinct_from_a_cut_character() -> None:
     def fit(content: bytes, **options: Any) -> RebindFit:
         config = {"path": "b.csv", "on_validation_failure": "discard", "schema": _ORDERS, **options}
         return csv_rebind_fit(CSVSourceConfig.from_dict(config), FileSample(content, "b.csv", "text/csv", len(content) + 100))
 
     table = "order_id,total\n1,caf\u00e9"
     assert fit(table.encode()) == RebindFit(checked=True)
-    assert fit(table.encode("latin-1") + b"\n2,3\n") == RebindFit(checked=False)
+    assert fit(table.encode("latin-1") + b"\n2,3\n") == RebindFit(checked=True, misfits=("encoding",))
     # The sample may end inside a character.
     assert fit(table.encode()[:-1]) == RebindFit(checked=True)
     # A proven misfit is still refused.

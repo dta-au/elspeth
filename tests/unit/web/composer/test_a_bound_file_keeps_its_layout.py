@@ -153,21 +153,38 @@ def test_another_plugin_gets_no_json_format(blob_env: dict[str, Any], way: str) 
 
 
 @pytest.mark.parametrize("way", _WAYS[:2])
-def test_a_format_kept_from_another_file_yields_to_the_type_of_the_new_one(blob_env: dict[str, Any], way: str) -> None:
+def test_a_kept_format_is_refused_with_a_complete_retry(blob_env: dict[str, Any], way: str) -> None:
     document = _file(blob_env, way, "orders.json", _DOCUMENT, "application/json")
     bound = _bind(blob_env, way, document, options={"format": "json"}).updated_state
     lines = _file(blob_env, way, "more.json", _LINES, "application/x-jsonlines")
     rebound = _bind(blob_env, way, lines, options=None, state=bound)
-    assert _format(rebound) == "jsonl"
-    assert "Source 'source' changed format from 'json' to 'jsonl'." in rebound.approval_notes
+    assert not rebound.success and rebound.updated_state is bound
+    assert rebound.validation.errors[0].message == (
+        "The new file contains JSON Lines. Nothing was changed. "
+        "Retry with all source options, including schema, set format to 'jsonl' and omit data_key."
+    )
+    assert _format(_bind(blob_env, way, lines, options={"format": "jsonl"}, state=bound)) == "jsonl"
 
 
 @pytest.mark.parametrize("way", _WAYS[:2])
-def test_a_format_the_server_set_is_not_carried_to_a_json_document(blob_env: dict[str, Any], way: str) -> None:
+def test_a_format_the_server_set_needs_an_explicit_replacement(blob_env: dict[str, Any], way: str) -> None:
     lines = _file(blob_env, way, "orders.json", _LINES, "application/x-jsonlines")
     bound = _bind(blob_env, way, lines, options={}).updated_state
     document = _file(blob_env, way, "more.json", _DOCUMENT, "application/json")
-    assert _format(_bind(blob_env, way, document, options=None, state=bound)) == "not set"
+    refused = _bind(blob_env, way, document, options=None, state=bound)
+    assert not refused.success and refused.updated_state is bound
+    assert refused.validation.errors[0].message == (
+        "The new file is one JSON document. Nothing was changed. Retry with all source options, including schema, and set format to 'json'."
+    )
+    assert _format(_bind(blob_env, way, document, options={"format": "json"}, state=bound)) == "json"
+
+
+def test_explicit_jsonl_keeps_a_single_row_under_another_type(blob_env: dict[str, Any]) -> None:
+    way = "set_source_from_blob"
+    lines = _file(blob_env, way, "orders.jsonl", _LINES, "text/jsonl")
+    bound = _bind(blob_env, way, lines, options={"format": "jsonl"}).updated_state
+    row = _file(blob_env, way, "row.json", '{"id":3}', "application/json")
+    assert _format(_bind(blob_env, way, row, options=None, state=bound)) == "jsonl"
 
 
 @pytest.mark.parametrize("way", _WAYS[:2])
