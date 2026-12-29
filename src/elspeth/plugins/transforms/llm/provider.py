@@ -181,7 +181,6 @@ class LLMAuditParent:
     coordination_token: CoordinationToken | None = None
     member_token: WorkerMembershipToken | None = None
     work_item: TokenWorkItem | None = None
-    first_http_count: int = 0
 
     def __post_init__(self) -> None:
         for field_name, value in (
@@ -256,13 +255,6 @@ class LLMAuditParent:
             return recorder.allocate_operation_call_index(self.operation_id, coordination_token=self._require_coordination_token())
         if self.state_id is None:
             raise RuntimeError("validated row parent lost state_id")
-        if self.first_http_count:
-            return recorder.allocate_call_index(
-                self.state_id,
-                member_token=self._require_member_token(),
-                work_item=self._require_work_item(),
-                first_http_count=self.first_http_count,
-            )
         return recorder.allocate_call_index(self.state_id, member_token=self._require_member_token(), work_item=self._require_work_item())
 
     def admit_http_completion(

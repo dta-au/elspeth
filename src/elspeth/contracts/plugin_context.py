@@ -35,7 +35,7 @@ from elspeth.contracts.token_usage import TokenUsage
 from elspeth.contracts.trust_boundary import observation_boundary
 
 if TYPE_CHECKING:
-    from elspeth.contracts import Call, CallStatus, CallType, TransformErrorReason
+    from elspeth.contracts import Call, CallEffect, CallStatus, CallType, TransformErrorReason
     from elspeth.contracts.audit_protocols import PluginAuditWriter
     from elspeth.contracts.call_data import CallPayload
     from elspeth.contracts.call_mode import CallModeSession
@@ -444,6 +444,7 @@ class PluginContext:
         error: dict[str, Any] | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         provider: str = "unknown",
     ) -> Call | None:
@@ -487,6 +488,7 @@ class PluginContext:
         token_usage = _observed_response_token_usage(response_data) if call_type == CallTypeEnum.LLM and response_data is not None else None
         recorded_call = self.landscape.record_operation_call(
             operation_id=self.operation_id,
+            effect_class=effect_class,
             call_type=call_type,
             status=status,
             request_data=RawCallPayload(request_data),

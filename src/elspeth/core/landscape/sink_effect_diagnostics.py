@@ -117,7 +117,7 @@ def reconcile_request_hash(plan: SinkEffectPlan) -> str:
     return stable_hash({"effect_id": plan.effect_id, "plan_hash": plan.plan_hash, "schema": "sink-effect-reconcile-request-v1"})
 
 
-def uncertain_write(plan: SinkEffectPlan, name: str, members: Iterable[SinkEffectMemberRecord]) -> UncertainWrite:
+def uncertain_write(plan: SinkEffectPlan, name: str, members: Iterable[SinkEffectMemberRecord], *, attempt_id: str) -> UncertainWrite:
     """Describe a write whose target can only confirm the entire batch."""
     sequences = (member.ingest_sequence for member in members if member.prepared_disposition != "diverted")
     target = plan.target
@@ -125,7 +125,7 @@ def uncertain_write(plan: SinkEffectPlan, name: str, members: Iterable[SinkEffec
         # A database reference identifies the connection by digest. The
         # plan also names the two tables the operator needs to check.
         target = f"{plan.safe_evidence['target_table']} (ledger {plan.safe_evidence['ledger_table']}, {target})"
-    return UncertainWrite(plan.effect_id, name, target, _uncertain_rows(sequences, whole=True))
+    return UncertainWrite(plan.effect_id, name, target, _uncertain_rows(sequences, whole=True), attempt_id)
 
 
 class OutputRowRanges:
@@ -135,11 +135,14 @@ class OutputRowRanges:
         self._ranges: list[tuple[int, int]] = []
         self._overflow = False
         self.count = 0
+        self.first_attempt_id: str | None = None
 
     def __bool__(self) -> bool:
         return bool(self._ranges)
 
-    def add(self, sequence: int) -> None:
+    def add(self, sequence: int, *, attempt_id: str | None = None) -> None:
+        if not self.count:
+            self.first_attempt_id = attempt_id
         self.count += 1
         ranges = self._ranges
         number = sequence + 1
@@ -187,12 +190,9 @@ def uncertainty_message(writes: Iterable[UncertainWrite], *, web: bool, finished
         parts.append("Independent writes finished. Later writes to the same output wait.")
     if waiting:
         parts.append(waiting)
-    parts.append("A resume checks again without repeating confirmed writes.")
     if any(write.target.startswith("dataverse:") for write in writes):
         parts.append("In Dataverse, verify the changes with the record owner and leave exactly one record with the planned key and values.")
-    parts.append(
-        "Without proof, resuming cannot finish this write. For a separate repair run, include only the rows you verified are missing."
-    )
+    parts.append("Without proof, resuming cannot finish this write.")
     return " ".join(parts)
 
 
@@ -205,7 +205,7 @@ def _output_name(node_id: str) -> str:
     return name
 
 
-def _contradicted_members(conn: Connection, effect_id: str) -> Generator[int]:
+def _contradicted_members(conn: Connection, effect_id: str) -> Generator[tuple[int, str]]:
     """Only an actual returned contradiction counts. Stream in row order, even after repeated checks."""
     attempts = sink_effect_attempts_table.c
     members = sink_effect_members_table.c
@@ -224,7 +224,7 @@ def _contradicted_members(conn: Connection, effect_id: str) -> Generator[int]:
     with conn.execute(query.execution_options(yield_per=64)) as result:
         for row in result:
             if reconcile_verdict(SinkEffectAttemptLoader().load(row)) is SinkEffectReconcileKind.UNKNOWN:
-                yield row.ingest_sequence
+                yield row.ingest_sequence, row.attempt_id
 
 
 def recover_uncertain_writes(db: LandscapeDB, effects: Iterable[SinkEffect]) -> str | None:
@@ -249,21 +249,28 @@ def recover_uncertain_writes(db: LandscapeDB, effects: Iterable[SinkEffect]) -> 
                 attempts.member_ordinal.is_(None),
             )
             with conn.execute(query.execution_options(yield_per=64)) as result:
-                whole = any(reconcile_verdict(SinkEffectAttemptLoader().load(row)) is SinkEffectReconcileKind.UNKNOWN for row in result)
-            if not whole:
+                whole = next(
+                    (
+                        row.attempt_id
+                        for row in result
+                        if reconcile_verdict(SinkEffectAttemptLoader().load(row)) is SinkEffectReconcileKind.UNKNOWN
+                    ),
+                    None,
+                )
+            if whole is None:
                 sequences = _contradicted_members(conn, effect.effect_id)
                 try:
                     first = next(sequences, None)
                     if first is not None:
-                        summary = _uncertain_rows(chain((first,), sequences), whole=False)
-                        writes.append(UncertainWrite(plan.effect_id, _output_name(effect.sink_node_id), plan.target, summary))
+                        summary = _uncertain_rows((number for number, _ in chain((first,), sequences)), whole=False)
+                        writes.append(UncertainWrite(plan.effect_id, _output_name(effect.sink_node_id), plan.target, summary, first[1]))
                 finally:
                     sequences.close()
                 continue
             rows = select(sink_effect_members_table).where(members.effect_id == effect.effect_id).order_by(members.ordinal)
             with conn.execute(rows.execution_options(yield_per=64)) as result:
                 records = (SinkEffectMemberLoader().load(row) for row in result)
-                writes.append(uncertain_write(plan, _output_name(effect.sink_node_id), records))
+                writes.append(uncertain_write(plan, _output_name(effect.sink_node_id), records, attempt_id=whole))
     return uncertainty_message(writes, web=True) if writes else None
 
 

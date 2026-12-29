@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pytest
 
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest, parse_http_origin
@@ -224,6 +225,7 @@ class TestRedirectAllowedRangesThreading:
         )
 
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,
             state_id="test-state",
@@ -285,6 +287,7 @@ class TestRedirectAllowedRangesThreading:
             headers={"location": "https://other.gov.au/search"},
         )
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,
             state_id="test-state",
@@ -338,6 +341,7 @@ class TestRedirectAllowedRangesThreading:
         )
 
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,
             state_id="test-state",
@@ -394,6 +398,7 @@ class TestRedirectAllowedRangesThreading:
         )
 
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,
             state_id="test-state",

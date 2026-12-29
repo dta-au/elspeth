@@ -821,6 +821,7 @@ class GatewayLLMProvider:
 
     def _check_readyz(self, *, operation_id: str, model: str, coordination_token: CoordinationToken) -> None:
         http_client = AuditedHTTPClient(
+            post_effect=CallEffect.READS,
             execution=self._recorder,
             state_id=None,
             operation_id=operation_id,

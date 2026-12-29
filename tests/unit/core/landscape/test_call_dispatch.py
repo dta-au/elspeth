@@ -47,6 +47,51 @@ def begin(run: _Run, *, index: int = 0, prompt: float = 1) -> PendingCall:
 
 
 class DispatchCases:
+    @pytest.mark.parametrize("loss", ["failed", "expired"])
+    def test_follower_repeats_the_claim_with_both_call_references(self, call_url, loss):
+        from elspeth.contracts.audit import NodeAttempt
+        from elspeth.core.landscape import LandscapeDB
+        from tests.fixtures.landscape import expire_lease, member_token_for, register_test_worker
+
+        with LandscapeDB.from_url(call_url) as db:
+            _, factory, state = _setup(db=db)
+            leader = leader_coordination_token(factory, "run-1")
+            member = leader.membership
+            if loss == "expired":
+                register_test_worker(db, run_id="run-1", worker_id="first")
+                member = member_token_for(db.engine, worker_id="first", run_id="run-1")
+            item = _claim_state(factory, state, member_token=member)
+            for index, effect in enumerate((CallEffect.READS, CallEffect.PAID)):
+                factory.execution.begin_call(
+                    state_id=state,
+                    member_token=member,
+                    work_item=item,
+                    call_type=CallType.HTTP,
+                    effect_class=effect,
+                    call_index=index,
+                    request_data=RawCallPayload({"q": index}),
+                )
+            opened = factory.query.get_calls(state)
+            assert len(opened) == 2
+            if loss == "expired":
+                expire_lease(db.engine, item.work_item_id)
+                assert factory.scheduler.recover_expired_leases(coordination_token=leader, stall_budget_seconds=0) == 1
+            else:
+                factory.scheduler.mark_failed(member_token=member, work_item_id=item.work_item_id, expected_lease_owner=member.worker_id)
+                assert factory.scheduler.leases.requeue_undecided_failed_work(coordination_token=leader) == 1
+            register_test_worker(db, run_id="run-1", worker_id="next")
+            follower = member_token_for(db.engine, worker_id="next", run_id="run-1")
+            claimed = factory.scheduler.claim_ready(member_token=follower, lease_owner="next", lease_seconds=60)
+            assert claimed and claimed.attempt == 2
+
+            def visit(attempt):
+                return factory.execution.begin_node_state("tok-1", "transform-1", 0, {}, member_token=follower, attempt=attempt)
+
+            repeat = visit(NodeAttempt.begins_claim(1))
+            assert json.loads(repeat.context_before_json) == {"repeat_call_ids": [c.call_id for c in opened]}
+            assert visit(NodeAttempt(number=2, claim_first=1)).context_before_json is None
+            assert factory.query.get_calls(state) == opened
+
     def test_separate_publications_and_journal(self, call_url: str, tmp_path: Path):
         with _run(call_url, tmp_path) as run:
             mutations = []
@@ -90,6 +135,24 @@ class DispatchCases:
                 begin(run)
             assert not run.factory.execution.get_operation_calls(run.operation_id)
 
+    def test_settle_requires_own_transaction(self, call_url: str, tmp_path: Path):
+        with _run(call_url, tmp_path) as run:
+            pending = begin(run)
+            with run.db.write_connection(), pytest.raises(NestedAcquisitionError):
+                pending.settle(status=CallStatus.SUCCESS)
+            assert run.factory.execution.get_operation_calls(run.operation_id)[0].status is CallStatus.SENT
+
+    @pytest.mark.parametrize("kind", [CallType.HTTP, CallType.HTTP_REDIRECT])
+    def test_http_requires_class(self, call_url: str, tmp_path: Path, kind: CallType):
+        with _run(call_url, tmp_path) as run, pytest.raises(ValueError, match="effect_class"):
+            run.factory.execution.record_operation_call(
+                operation_id=run.operation_id,
+                coordination_token=run.token,
+                call_type=kind,
+                status=CallStatus.SUCCESS,
+                request_data=RawCallPayload({}),
+            )
+
     def test_response_file_error_keeps_outcome(self, call_url: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         with _run(call_url, tmp_path) as run:
             pending = begin(run)
@@ -130,6 +193,7 @@ class DispatchCases:
                     CallType.HTTP,
                     CallStatus.ERROR,
                     RawCallPayload({"url": "https://example.org/"}),
+                    effect_class=CallEffect.READS,
                     error=error,
                     coordination_token=run.token,
                     limiter_wait_ms=float(index),
@@ -213,21 +277,15 @@ class TestSQLiteDispatch(DispatchCases):
     pass
 
 
-def test_pool_keeps_transport_slots_when_the_first_answer_precedes_the_next_request():
+def test_interleaved_pairs_follow_allocation_order():
     db, factory, state = _setup()
     with closing(db):
         member = leader_coordination_token(factory, "run-1").membership
         item = _claim_state(factory, state, member_token=member)
         writer = factory.plugin_audit_writer()
-        with pytest.raises(ValueError, match="first_http_count"):
-            writer.allocate_call_index(state, member_token=member, work_item=item, first_http_count=-1)
-        with pytest.raises(TypeError, match="first_http_count"):
-            writer.allocate_call_index(state, member_token=member, work_item=item, first_http_count=True)
 
         def send(kind: CallType) -> int:
-            index = writer.allocate_call_index(
-                state, member_token=member, work_item=item, first_http_count=3 if kind is CallType.LLM else 0
-            )
+            index = writer.allocate_call_index(state, member_token=member, work_item=item)
             pending = writer.begin_call(
                 state_id=state,
                 call_index=index,
@@ -240,9 +298,9 @@ def test_pool_keeps_transport_slots_when_the_first_answer_precedes_the_next_requ
             return pending.settle(status=CallStatus.SUCCESS).call_index
 
         assert send(CallType.HTTP) == 0
-        assert send(CallType.LLM) == 3
-        assert [call.call_index for call in factory.query.get_calls(state)] == [0, 3]
-        assert [send(kind) for kind in [CallType.HTTP, CallType.LLM] * 3] == [1, 4, 2, 5, 6, 7]
+        assert send(CallType.LLM) == 1
+        assert [call.call_index for call in factory.query.get_calls(state)] == [0, 1]
+        assert [send(kind) for kind in [CallType.HTTP, CallType.LLM] * 3] == [2, 3, 4, 5, 6, 7]
         assert [call.call_index for call in factory.query.get_calls(state)] == list(range(8))
 
 

@@ -13,6 +13,7 @@ from sqlalchemy.engine.interfaces import ExecutionContext
 from elspeth.contracts import Call, CallStatus, CallType, Determinism, NodeType
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import mint_worker_id
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -174,7 +175,12 @@ class CallPublicationCases:
             writer = RecorderFactory(run.db, payload_store=MockPayloadStore() if bound else None)
             with pytest.raises(AuditIntegrityError, match="RUNNABLE"):
                 writer.execution.record_operation_call(
-                    run.operation_id, CallType.HTTP, CallStatus.SUCCESS, RawCallPayload({}), coordination_token=run.token
+                    run.operation_id,
+                    CallType.HTTP,
+                    CallStatus.SUCCESS,
+                    RawCallPayload({}),
+                    effect_class=CallEffect.READS,
+                    coordination_token=run.token,
                 )
             with run.db.read_only_connection() as conn:
                 assert conn.execute(select(calls_table)).all() == []
@@ -204,7 +210,12 @@ class CallPublicationCases:
             writer = RecorderFactory(db, payload_store=raw)
             with pytest.raises(AuditIntegrityError, match="bound"):
                 writer.execution.record_operation_call(
-                    op.operation_id, CallType.HTTP, CallStatus.SUCCESS, RawCallPayload({}), coordination_token=token
+                    op.operation_id,
+                    CallType.HTTP,
+                    CallStatus.SUCCESS,
+                    RawCallPayload({}),
+                    effect_class=CallEffect.READS,
+                    coordination_token=token,
                 )
             assert list(raw.base_path.iterdir()) == []
             with db.read_only_connection() as conn:
@@ -220,7 +231,13 @@ class CallPublicationCases:
             assert competing.allocate_operation_call_index(run.operation_id, coordination_token=run.token) == 0
             assert repo.allocate_operation_call_index(run.operation_id, coordination_token=run.token) == 0
             original = competing.record_operation_call(
-                run.operation_id, CallType.HTTP, CallStatus.SUCCESS, RawCallPayload({}), call_index=0, coordination_token=run.token
+                run.operation_id,
+                CallType.HTTP,
+                CallStatus.SUCCESS,
+                RawCallPayload({}),
+                effect_class=CallEffect.READS,
+                call_index=0,
+                coordination_token=run.token,
             )
             req = _existing_request(run)
             resp = sha256(_RESPONSE).hexdigest()
@@ -319,6 +336,7 @@ class CallPublicationCases:
                         CallStatus.SUCCESS,
                         data,
                         data,
+                        effect_class=CallEffect.READS,
                         request_ref=ref,
                         member_token=member,
                         work_item=item,
@@ -334,10 +352,26 @@ class CallPublicationCases:
                 return
             with pytest.raises(AuditIntegrityError, match="worker"):
                 factory.execution.record_call(
-                    state.state_id, 0, CallType.HTTP, CallStatus.SUCCESS, data, data, member_token=member, work_item=item
+                    state.state_id,
+                    0,
+                    CallType.HTTP,
+                    CallStatus.SUCCESS,
+                    data,
+                    data,
+                    effect_class=CallEffect.READS,
+                    member_token=member,
+                    work_item=item,
                 )
             call = worker.execution.record_call(
-                state.state_id, 0, CallType.HTTP, CallStatus.SUCCESS, data, data, member_token=member, work_item=item
+                state.state_id,
+                0,
+                CallType.HTTP,
+                CallStatus.SUCCESS,
+                data,
+                data,
+                effect_class=CallEffect.READS,
+                member_token=member,
+                work_item=item,
             )
             ref = sha256(_REQUEST).hexdigest()
             assert _coverage(run.db) == _fields(call.call_id, request_ref=ref, response_ref=ref)
@@ -360,6 +394,7 @@ class CallPublicationCases:
                     CallType.HTTP,
                     CallStatus.SUCCESS,
                     RawCallPayload({"prompt": 1}),
+                    effect_class=CallEffect.READS,
                     call_index=index,
                     request_ref=ref,
                     coordination_token=run.token,
@@ -382,6 +417,7 @@ class CallPublicationCases:
                 CallStatus.SUCCESS,
                 RawCallPayload({"prompt": 1}),
                 RawCallPayload({"answer": 2}),
+                effect_class=CallEffect.READS,
                 coordination_token=run.token,
             )
             fresh = RunPayloadStore.resume(run.db, binding=run.store.binding, token=run.token)
@@ -410,6 +446,7 @@ class CallPublicationCases:
                     CallStatus.SUCCESS,
                     data,
                     data if has_response else None,
+                    effect_class=CallEffect.READS,
                     request_ref=ref,
                     response_ref=ref,
                     coordination_token=run.token,
@@ -433,6 +470,7 @@ class CallPublicationCases:
                     CallType.HTTP,
                     CallStatus.SUCCESS,
                     RawCallPayload({"prompt": 1}),
+                    effect_class=CallEffect.READS,
                     request_ref=sha256(_REQUEST).hexdigest(),
                     coordination_token=run.token,
                 )
@@ -463,6 +501,7 @@ class CallPublicationCases:
                     CallStatus.SUCCESS,
                     RawCallPayload({"prompt": 1}),
                     RawCallPayload({"answer": 2}),
+                    effect_class=CallEffect.READS,
                     request_ref=req,
                     coordination_token=run.token,
                 )
@@ -490,6 +529,7 @@ class CallPublicationCases:
                     CallStatus.SUCCESS,
                     RawCallPayload({"prompt": 1}),
                     RawCallPayload({"answer": 2}),
+                    effect_class=CallEffect.READS,
                     request_ref=req,
                     coordination_token=run.token,
                 )
@@ -520,6 +560,7 @@ class TestSQLiteCallPublication(CallPublicationCases):
                     CallType.HTTP,
                     CallStatus.SUCCESS,
                     RawCallPayload({"prompt": 1}),
+                    effect_class=CallEffect.READS,
                     request_ref=ref,
                     coordination_token=run.token,
                 )

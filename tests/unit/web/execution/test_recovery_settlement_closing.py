@@ -2538,7 +2538,6 @@ async def test_each_worker_refusal_arm_takes_the_refusal_decision(
         (ResumeRefusalCause.RATE_LIMIT_POLICY_CHANGED, RATE_LIMITS_CHANGED),
         (ResumeRefusalCause.CHECKPOINT_FORMAT_MISSING, PROGRESS_UNUSABLE),
         (ResumeRefusalCause.GROUP_UNSATISFIABLE, PROGRESS_UNUSABLE),
-        (ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT, None),
     ],
 )
 async def test_an_engine_refusal_ends_the_run_or_holds_it_for_its_user(

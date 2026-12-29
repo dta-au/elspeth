@@ -14,6 +14,7 @@ import pytest
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.call_data import HTTPCallRequest, HTTPCallResponse
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
@@ -156,6 +157,7 @@ class TestHTTPClientTelemetry:
 
         with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_123",
@@ -208,6 +210,7 @@ class TestHTTPClientTelemetry:
 
         with mock_http_stream(httpx.ConnectError("Connection failed")):
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_123",
@@ -247,6 +250,7 @@ class TestHTTPClientTelemetry:
 
         with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_123",
@@ -286,6 +290,7 @@ class TestHTTPClientTelemetry:
 
         with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_123",
@@ -320,6 +325,7 @@ class TestHTTPClientTelemetry:
 
         with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_123",
@@ -355,6 +361,7 @@ class TestHTTPClientTelemetry:
 
         with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_123",
@@ -385,6 +392,7 @@ class TestHTTPClientTelemetry:
 
         with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_123",
@@ -413,6 +421,7 @@ class TestHTTPClientTelemetry:
 
         with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_123",
@@ -453,6 +462,7 @@ class TestHTTPClientTelemetry:
         with mock_http_stream(response_from_server):
             # URL with embedded credentials
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_123",
@@ -489,6 +499,7 @@ class TestHTTPClientTelemetry:
         with mock_http_stream(response_from_server):
             # URL without credentials
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_123",
@@ -524,6 +535,7 @@ class TestHTTPClientPerCallTokenId:
 
         with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_batch",
@@ -548,6 +560,7 @@ class TestHTTPClientPerCallTokenId:
 
         with mock_http_stream(response_from_server):
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_single",
@@ -569,6 +582,7 @@ class TestHTTPClientPerCallTokenId:
 
         with mock_http_stream(httpx.ConnectError("Connection failed")):
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_audit_authority(),
                 execution=execution,
                 state_id="state_err",

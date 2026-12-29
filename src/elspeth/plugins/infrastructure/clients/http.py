@@ -935,7 +935,7 @@ class AuditedHTTPClient(AuditedClientBase):
         archived_auth_for_replay: bool = False,
         semantic_managed_identity_verify: bool = False,
         audit_policy: HTTPAuditPolicy = HTTPAuditPolicy.GENERIC,
-        post_effect: CallEffect = CallEffect.CHANGES,
+        post_effect: CallEffect,
     ) -> None:
         """Initialize audited HTTP client.
 
@@ -985,6 +985,8 @@ class AuditedHTTPClient(AuditedClientBase):
         )
         self._timeout = timeout
         self._audit_policy = audit_policy
+        if not isinstance(post_effect, CallEffect):
+            raise TypeError("post_effect must be a CallEffect")
         self._post_effect = post_effect
         self._base_url = base_url
         self._default_headers = headers or {}

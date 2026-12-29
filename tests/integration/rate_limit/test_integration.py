@@ -20,6 +20,7 @@ from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow
@@ -475,6 +476,7 @@ class TestAuditedClientRateLimiting:
 
             # Create audited client WITH limiter
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_item_audit_authority("test-run-001"),
                 execution=fake_recorder,
                 state_id="test-state-001",

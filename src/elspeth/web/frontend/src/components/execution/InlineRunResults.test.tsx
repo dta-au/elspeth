@@ -1263,7 +1263,7 @@ describe("InlineRunResults", () => {
           id: "run-whole",
           session_id: "sess-1",
           status: "completed",
-          accounting: { ...COMPLETE_ACCOUNTING, sources_cut_short: [] },
+          accounting: { ...COMPLETE_ACCOUNTING, sources_cut_short: [], resume_notice: "Resume notice from Landscape" },
         } as never,
       ],
     } as never);
@@ -1271,6 +1271,7 @@ describe("InlineRunResults", () => {
     render(<InlineRunResults />);
 
     expect(screen.queryByTestId("run-sources-cut-short")).not.toBeInTheDocument();
+    expect(screen.getByText("Resume notice from Landscape")).toBeVisible();
   });
 
   it("collapses run results behind a compact retained summary", async () => {

@@ -10,7 +10,6 @@ def begin_recording(self: Any, **admission: Any) -> PendingCall:
     operation = admission.get("operation_id") is not None
     for opposite in ("state_id", "member_token", "work_item") if operation else ("operation_id", "coordination_token"):
         admission.pop(opposite, None)
-    admission.pop("effect_class")
 
     def settle(**outcome: Any) -> Any:
         outcome["created_at"] = outcome.pop("settled_at", None)

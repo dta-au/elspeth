@@ -72,7 +72,6 @@ from elspeth.core.checkpoint.recovery import (
     GroupUnsatisfiableResumeError,
     NonResumableRunError,
     check_group_satisfiability_resumable,
-    check_http_effects_resumable,
     check_run_canonical_version_resumable,
     check_run_engine_version_resumable,
     check_run_status_resumable,
@@ -1146,11 +1145,6 @@ class ResumeCoordinator:
             assert implementation_check.reason is not None
             assert implementation_check.cause is not None
             raise NonResumableRunError(guarded_run_id, implementation_check.reason, cause=implementation_check.cause)
-
-        effect_check = check_http_effects_resumable(graph)
-        if not effect_check.can_resume:
-            assert effect_check.reason is not None and effect_check.cause is not None
-            raise NonResumableRunError(guarded_run_id, effect_check.reason, cause=effect_check.cause)
 
         for sink_name, sink in config.sinks.items():
             if sink.needs_resume_field_resolution:

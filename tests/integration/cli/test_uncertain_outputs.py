@@ -59,6 +59,11 @@ def test_only_the_uncertain_middle_row_is_asked_again(tmp_path: Path, monkeypatc
             assert [m.member_state.value for m in effects.get_members(effect.effect_id)] == ["finalized", "in_flight", "finalized"]
             reads = [a.member_ordinal for a in effects.get_attempts(effect.effect_id) if a.action.value == "reconcile"]
             assert [reads.count(i) for i in range(3)] == [1, checks, 1]
+            assert any(
+                f"attempt {a.attempt_id}" in message
+                for a in effects.get_attempts(effect.effect_id)
+                if a.member_ordinal == 1 and a.action.value == "reconcile"
+            )
 
     saved = json.loads(table.read_text())
     saved["b"]["fullname"] = "B"
@@ -370,7 +375,7 @@ def test_only_missing_rows_go_to_a_separate_run_when_proof_is_impossible(tmp_pat
         _release_leases(root)
         assert result.exit_code == 4, result.output
         assert "Without proof, resuming cannot finish this write" in result.output
-        assert "For a separate repair run, include only the rows you verified are missing." in result.output
+        assert "repair run" not in result.output and "attempt " in result.output
         assert _names(root / "aux.csv") == ["finished"]
         if aside.exists():
             aside.rename(target)

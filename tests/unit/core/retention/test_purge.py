@@ -17,6 +17,7 @@ from elspeth.contracts import ReproducibilityGrade as Grade
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import mint_worker_id
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.schema import SchemaConfig
@@ -369,6 +370,7 @@ class TestPublishedReferences:
             CallStatus.SUCCESS,
             RawCallPayload({"ask": "operation"}),
             RawCallPayload(shared_response),
+            effect_class=CallEffect.READS,
             coordination_token=leader,
         )
         execution.complete_operation(op.operation_id, "completed", coordination_token=leader, output_data=op_output, duration_ms=1)
@@ -394,6 +396,7 @@ class TestPublishedReferences:
             CallStatus.SUCCESS,
             RawCallPayload({"ask": "state"}),
             RawCallPayload({"answer": "state"}),
+            effect_class=CallEffect.READS,
             member_token=member,
             work_item=work,
         )

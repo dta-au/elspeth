@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import Any
 
+from elspeth.contracts.enums import CallEffect
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from tests.fixtures.factories import make_source_context
@@ -555,6 +556,7 @@ class TestRecordCallTelemetryPayloadSnapshot:
         )
 
         ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             provider="api.example.com",
             request_data=request_data,
@@ -669,6 +671,7 @@ class TestRecordCallTelemetryTokenCorrelation:
         )
 
         ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             provider="api.example.com",
             request_data={"method": "GET"},
@@ -704,6 +707,7 @@ class TestRecordCallTelemetryTokenCorrelation:
         )
 
         ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             provider="api.example.com",
             request_data={"method": "POST"},
@@ -765,6 +769,7 @@ class TestRecordCallTelemetryResponseHash:
 
         # Call with empty dict response (valid but falsy)
         ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             provider="api.example.com",
             request_data={"endpoint": "/empty"},
@@ -858,6 +863,7 @@ class TestRecordCallTelemetryResponseHash:
 
         # Empty body in dict (e.g., HTTP 204 No Content as dict structure)
         ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             provider="api.example.com",
             request_data={"method": "DELETE"},
@@ -900,6 +906,7 @@ class TestRecordCallTelemetryResponseHash:
 
         # None response - truly no data
         ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             provider="api.example.com",
             request_data={"method": "HEAD"},
@@ -943,6 +950,7 @@ class TestRecordCallRawCallPayloadWrapping:
         )
 
         ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             provider="api.example.com",
             request_data={"method": "HEAD"},
@@ -978,6 +986,7 @@ class TestRecordCallRawCallPayloadWrapping:
         )
 
         ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             provider="api.example.com",
             request_data={"method": "GET"},
@@ -1014,6 +1023,7 @@ class TestRecordCallRawCallPayloadWrapping:
         )
 
         ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             provider="api.example.com",
             request_data={"endpoint": "/test"},
@@ -1057,6 +1067,7 @@ class TestRecordCallRawCallPayloadWrapping:
         )
 
         ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             provider="api.example.com",
             request_data={"method": "POST", "body": "data"},
@@ -1093,6 +1104,7 @@ class TestRecordCallRawCallPayloadWrapping:
         )
 
         ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             provider="api.example.com",
             request_data={"url": "https://example.com"},
@@ -1218,6 +1230,7 @@ class TestRecordCallFrozenData:
         }
 
         ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             provider="api.example.com",
             request_data=frozen_request,

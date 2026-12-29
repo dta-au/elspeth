@@ -26,7 +26,7 @@ from elspeth.contracts.audit import decode_call_error
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallRequest, HTTPCallResponse, HTTPRedirectReplayHop
 from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
@@ -162,6 +162,7 @@ def http_client(monkeypatch):
     monkeypatch.setattr("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", client_factory)
 
     client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=FakeCallRecorder(),
         state_id="test-state-001",
@@ -799,6 +800,7 @@ def test_chain_replays_archived_waits_and_verifies_fresh_calls(ssrf_validator, m
                     transport.queue_get(httpx.Response(terminal, content=b"terminal", request=httpx.Request("GET", end.connection_url)))
             with closing(
                 AuditedHTTPClient(
+                    post_effect=CallEffect.CHANGES,
                     execution=execution,
                     state_id=None,
                     operation_id=operation.operation_id,

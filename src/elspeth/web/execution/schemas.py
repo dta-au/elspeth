@@ -482,6 +482,7 @@ class RunAccounting(_StrictResponse):
     collector_groups_failed: int = Field(default=0, ge=0)
     # One sentence for each source that was not read to its end: which, why and where.
     sources_cut_short: list[str] = Field(default_factory=list)
+    resume_notice: str | None = None
     integrity: RunAccountingIntegrity
 
     @model_validator(mode="after")

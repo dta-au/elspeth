@@ -56,12 +56,8 @@ class PluginAuditWriterAdapter:
 
     # ── ExecutionRepository delegation ───────────────────────────────────
 
-    def allocate_call_index(
-        self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem, first_http_count: int = 0
-    ) -> int:
-        return self._execution.allocate_call_index(
-            state_id, member_token=member_token, work_item=work_item, first_http_count=first_http_count
-        )
+    def allocate_call_index(self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem) -> int:
+        return self._execution.allocate_call_index(state_id, member_token=member_token, work_item=work_item)
 
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         return self._execution.allocate_operation_call_index(operation_id, coordination_token=coordination_token)

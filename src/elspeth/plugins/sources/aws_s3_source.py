@@ -32,6 +32,7 @@ from elspeth.contracts.aws_s3 import (
 )
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identifiers import validate_field_names
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
@@ -933,6 +934,7 @@ def _record_download_call(
 ) -> None:
     request_data = {"operation": "read_object", **audit_identity}
     call = ctx.record_call(
+        effect_class=CallEffect.READS,
         call_type=CallType.HTTP,
         status=status,
         request_data=request_data,
@@ -971,7 +973,7 @@ class AWSS3Source(BaseSource):
     name = "aws_s3"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5963af1dd27eef8e"
+    source_file_hash: str | None = "sha256:13c697fdb08972e1"
     config_model = AWSS3SourceConfig
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
 

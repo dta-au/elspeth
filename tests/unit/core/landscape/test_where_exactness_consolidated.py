@@ -31,6 +31,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.call_data import RawCallPayload
+from elspeth.contracts.enums import CallEffect
 from tests.fixtures.landscape import claim_test_work_item, leader_coordination_token
 
 if TYPE_CHECKING:
@@ -676,6 +677,7 @@ class TestGetOperationCallsWhereExactness:
             CallStatus.SUCCESS,
             RawCallPayload({"url": "https://b.example.com"}),
             RawCallPayload({"ok": True}),
+            effect_class=CallEffect.READS,
             latency_ms=10.0,
             coordination_token=leader_coordination_token(fix.factory, fix.run("B").run_id),
         )
@@ -689,6 +691,7 @@ class TestGetOperationCallsWhereExactness:
             CallStatus.SUCCESS,
             RawCallPayload({"url": "https://c.example.com"}),
             RawCallPayload({"ok": True}),
+            effect_class=CallEffect.READS,
             latency_ms=10.0,
             coordination_token=leader_coordination_token(fix.factory, fix.run("C").run_id),
         )

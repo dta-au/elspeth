@@ -46,9 +46,7 @@ class CallRecorder(Protocol):
     for type: ignore[arg-type] at plugin call sites.
     """
 
-    def allocate_call_index(
-        self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem, first_http_count: int = 0
-    ) -> int: ...
+    def allocate_call_index(self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem) -> int: ...
 
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int: ...
 
@@ -115,9 +113,7 @@ class PluginAuditWriter(Protocol):
 
     # ── ExecutionRepository methods ──────────────────────────────────────
 
-    def allocate_call_index(
-        self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem, first_http_count: int = 0
-    ) -> int: ...
+    def allocate_call_index(self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem) -> int: ...
 
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int: ...
 

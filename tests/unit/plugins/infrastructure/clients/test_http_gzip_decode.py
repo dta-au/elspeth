@@ -14,6 +14,7 @@ import pytest
 from elspeth.contracts import CallStatus
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.call_mode import ReplayCallEvidence
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
 from elspeth.plugins.infrastructure.clients.deadline import HTTPDeadline
@@ -36,6 +37,7 @@ def _make_client(
     recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_call_index.return_value = 0
     return AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         execution=recorder,
         state_id="state-1",
         run_id="run-1",
@@ -142,6 +144,7 @@ def test_encoded_byte_cap_and_ratio_are_audited_failures() -> None:
         (len(compressed) + 1, 2, ResponseRefusedReason.DECOMPRESSION_RATIO),
     ):
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             execution=recorder,
             state_id="state-1",
             run_id="run-1",
@@ -268,6 +271,7 @@ def test_raw_deflate_stream_succeeds_with_encoded_and_decoded_limits() -> None:
     recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.allocate_call_index.return_value = 0
     client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         execution=recorder,
         state_id="state-1",
         run_id="run-1",

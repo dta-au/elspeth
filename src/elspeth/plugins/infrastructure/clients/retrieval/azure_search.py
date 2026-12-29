@@ -330,7 +330,7 @@ class AzureSearchProvider:
         if self._config.api_key:
             headers["api-key"] = self._config.api_key
         self._http_client = AuditedHTTPClient(
-            post_effect=CallEffect.READS,
+            post_effect=CallEffect.PAID if config.search_mode == "semantic" else CallEffect.READS,
             execution=self._execution,
             state_id="__init__",  # Updated per-call in _execute_search
             run_id=self._run_id,
@@ -752,6 +752,7 @@ class AzureSearchProvider:
         safe_request = self._safe_request(count_url, operation_id=operation_id)
 
         client = AuditedHTTPClient(
+            post_effect=CallEffect.READS,
             execution=self._execution,
             state_id=None,
             run_id=self._run_id,

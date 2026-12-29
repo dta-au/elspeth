@@ -75,6 +75,7 @@ class TestGetSsrfSafeCallReturn:
         recorder = _ExecutionRecorderDouble(mock_call)
 
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("run-1"),
             execution=recorder,
             state_id="state-1",

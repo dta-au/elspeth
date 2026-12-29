@@ -445,6 +445,7 @@ def test_no_follow_admits_only_httpx_redirect_targets(status: int) -> None:
     context = _plugin_context()
     recorder = cast(_Recorder, context.landscape)
     client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         member_token=context.require_member_token(),
         work_item=context.require_work_item(),
         execution=cast(Any, recorder),

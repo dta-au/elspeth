@@ -489,9 +489,9 @@ state and original payload store, and use the same compatible configuration.
 Missing/corrupt snapshot references or bytes refuse recovery. A crash before
 the snapshot and lifecycle complete still refuses mid-stream recovery.
 
-Other resume gates continue to apply: `web_scrape` configured with POST or any
-other non-GET method refuses automatic resume because a prior remote effect
-may be unrecorded. See the
+Resuming authorises the remaining work, including the cost of repeating
+unsettled queries. An unfinished web retrieval step sends its request again,
+including POST, even if an answer arrived before shutdown. See the
 [resume runbook](../runbooks/resume-failed-run.md#opt-in-source-snapshots)
 for the retention requirements and refusal cases.
 

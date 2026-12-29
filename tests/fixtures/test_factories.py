@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from elspeth.contracts import NodeType
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.hashing import CANONICAL_VERSION
 
 
@@ -194,6 +195,7 @@ class TestMakeOperationContext:
         ctx = make_operation_context()
         # Must not raise — proves operation_id FK chain is valid
         call = ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             status=CallStatus.SUCCESS,
             request_data={"url": "https://example.com"},
@@ -214,6 +216,7 @@ class TestMakeOperationContext:
         )
         # Must not raise — proves the SINK node's operation_id FK chain is valid
         call = ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             status=CallStatus.SUCCESS,
             request_data={"url": "https://example.com"},

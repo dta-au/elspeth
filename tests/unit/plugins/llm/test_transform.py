@@ -3635,7 +3635,8 @@ class TestParallelAuditMetadataThreadSafety:
             result = strategy.execute(row, ctx, provider=mock_provider, tracer=_noop_tracer())
 
         assert result.status == "success"
-        assert [call.kwargs["audit_parent"].first_http_count for call in mock_provider.execute_query.call_args_list] == [2, 2]
+        parents = [call.kwargs["audit_parent"] for call in mock_provider.execute_query.call_args_list]
+        assert [(parent.state_id, parent.token_id) for parent in parents] == [("state-123", "token-1")] * 2
         # Each successful query writes to audit_metadata_by_index under the lock.
         # 2 queries → lock acquired 2 times.
         assert lock_enter_count == len(query_specs), (
@@ -3729,9 +3730,8 @@ class TestParallelAuditMetadataThreadSafety:
         result = strategy.execute(row, ctx, provider=mock_provider, tracer=_noop_tracer())
 
         assert result.status == "success", f"Expected success, got error: {result.reason}"
-        assert [call.kwargs["audit_parent"].first_http_count for call in mock_provider.execute_query.call_args_list] == [
-            mock_executor.pool_size
-        ] * NUM_QUERIES
+        parents = [call.kwargs["audit_parent"] for call in mock_provider.execute_query.call_args_list]
+        assert [(parent.state_id, parent.token_id) for parent in parents] == [("state-123", "token-1")] * NUM_QUERIES
         # The key assertion: all 8 queries' audit metadata survived concurrent writes.
         # If the lock were missing, some entries could be lost under thread interleaving.
         assert result.success_reason is not None

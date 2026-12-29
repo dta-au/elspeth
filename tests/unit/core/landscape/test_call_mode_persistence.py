@@ -12,7 +12,7 @@ from sqlalchemy import event, select, text
 
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_data import RawCallPayload
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.row_data import CallDataState
@@ -48,6 +48,7 @@ def _record(factory: RecorderFactory, run_id: str, operation_id: str, *, source_
         operation_id,
         CallType.HTTP,
         CallStatus.SUCCESS,
+        effect_class=CallEffect.READS,
         request_data=RawCallPayload({"url": "https://example.test/a"}),
         response_data=RawCallPayload({"status": 200}),
         coordination_token=leader_coordination_token(factory, run_id),

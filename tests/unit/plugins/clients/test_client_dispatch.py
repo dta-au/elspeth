@@ -17,6 +17,7 @@ from elspeth.contracts.call_dispatch import InvalidCallRequest
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.contexts import LimiterProtocol
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.contracts.generation import LLMClientError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
@@ -26,6 +27,7 @@ from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient
 from elspeth.plugins.transforms.llm.provider import LLMAuditParent
+from elspeth.plugins.transforms.llm.providers.gateway import GatewayLLMProvider
 from elspeth.plugins.transforms.llm.providers.openrouter import OpenRouterLLMProvider
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import RecorderSetup
@@ -64,10 +66,21 @@ class _Dispatch:
             "telemetry_emit": lambda _: None,
         }
 
-    def complete(self, *, response_format: dict[str, Any] | None = None) -> None:
+    def complete(self, *, response_format: dict[str, Any] | None = None, gateway: bool = False) -> None:
         parent = LLMAuditParent.for_operation(operation_id=self.operation_id, coordination_token=self.setup.coordination_token)
         with closing(
-            OpenRouterLLMProvider(
+            GatewayLLMProvider(
+                endpoint="https://gateway.example/api/llm/v1",
+                api_key="test-key",
+                contract_major=1,
+                required_capabilities=(),
+                timeout_seconds=30,
+                recorder=self.setup.factory.plugin_audit_writer(),
+                run_id=self.setup.run_id,
+                telemetry_emit=lambda _: None,
+            )
+            if gateway
+            else OpenRouterLLMProvider(
                 api_key="test-key",
                 recorder=self.setup.factory.plugin_audit_writer(),
                 run_id=self.setup.run_id,
@@ -103,6 +116,7 @@ def dispatch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[_Dispa
         ("status", ["reads"]),
         ("sdk", ["paid"]),
         ("paired", ["paid", "paid"]),
+        ("gateway", ["paid", "paid"]),
     ],
 )
 def test_call_at_dispatch(route: str, effects: list[str], dispatch: _Dispatch, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -132,11 +146,14 @@ def test_call_at_dispatch(route: str, effects: list[str], dispatch: _Dispatch, m
         monkeypatch.setattr(sdk.chat.completions, "create", complete)
         llm = AuditedLLMClient(**dispatch.options, underlying_client=sdk, provider_header_check=admitted)
         llm.chat_completion(model="gpt-4", messages=[ChatMessage(role="user", content="Hello")])
-    elif route == "paired":
-        dispatch.complete()
+    elif route in ("paired", "gateway"):
+        dispatch.complete(gateway=route == "gateway")
+        assert [c.call_type for c in observed] == [CallType.HTTP, CallType.LLM]
     else:
         policy = HTTPAuditPolicy.POWER_AUTOMATE_V1 if route in ("write", "status") else HTTPAuditPolicy.GENERIC
-        with closing(AuditedHTTPClient(**dispatch.options, audit_policy=policy, max_response_body_bytes=4096)) as client:
+        with closing(
+            AuditedHTTPClient(post_effect=CallEffect.CHANGES, **dispatch.options, audit_policy=policy, max_response_body_bytes=4096)
+        ) as client:
             if route == "get":
                 client.get("https://example.com/", response_classifier=accept_http_response)
             elif route == "redirect":
@@ -176,7 +193,7 @@ def test_refusal_settled_locally(route: str, dispatch: _Dispatch, monkeypatch: p
         limiter = Mock(spec=LimiterProtocol)
         if route == "limiter":
             limiter.acquire.side_effect = LimiterWaitExceeded("example", 2.0)
-        with closing(AuditedHTTPClient(**dispatch.options, limiter=limiter)) as client:
+        with closing(AuditedHTTPClient(post_effect=CallEffect.CHANGES, **dispatch.options, limiter=limiter)) as client:
             if route == "serialization":
                 with pytest.raises(InvalidCallRequest):
                     client.post("https://example.com/", json=invalid, response_classifier=accept_http_response)
@@ -272,7 +289,8 @@ def test_governed_sdk_checks_final_headers_before_publishing(dispatch: _Dispatch
     settled.assert_called_once_with("attempt", "attempt")
 
 
-def test_pinned_request_publication_precedes_provider_budget(dispatch: _Dispatch, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("redirect", [False, True])
+def test_pinned_request_publication_precedes_provider_budget(dispatch: _Dispatch, monkeypatch: pytest.MonkeyPatch, redirect: bool) -> None:
     now = 1.0
     monkeypatch.setattr(LimiterWaitClock, "monotonic", lambda _: now)
     writer = dispatch.setup.factory.plugin_audit_writer()
@@ -283,11 +301,41 @@ def test_pinned_request_publication_precedes_provider_budget(dispatch: _Dispatch
         return dispatch.setup.execution.begin_call(**admission)
 
     def send(_client: httpx.Client, request: httpx.Request) -> httpx.Response:
+        if redirect and len(dispatch.calls) == 1:
+            return httpx.Response(302, headers={"location": "/target"}, request=request, stream=httpx.ByteStream(b""))
         return httpx.Response(200, headers={"content-type": "application/json"}, request=request, stream=httpx.ByteStream(b"{}"))
 
     monkeypatch.setattr(type(writer), "begin_call", publish)
     monkeypatch.setattr(httpx.Client, "_send_single_request", send)
-    with closing(AuditedHTTPClient(**dispatch.options, timeout=2.0)) as client:
-        client.request_ssrf_safe("GET", _REQUEST, response_classifier=accept_http_response)
-    [call] = dispatch.calls
-    assert call.status is CallStatus.SUCCESS
+    monkeypatch.setattr(
+        "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
+        lambda url, **kw: replace(_REQUEST, original_url=url, path="/target"),
+    )
+    with closing(AuditedHTTPClient(post_effect=CallEffect.CHANGES, **dispatch.options, timeout=2.0)) as client:
+        client.request_ssrf_safe("GET", _REQUEST, response_classifier=accept_http_response, follow_redirects=redirect)
+    assert [call.status for call in dispatch.calls] == [CallStatus.SUCCESS] * (2 if redirect else 1)
+
+
+@pytest.mark.parametrize("hop", [0, 1])
+def test_publication_failure_has_no_transport_outcome(dispatch: _Dispatch, monkeypatch: pytest.MonkeyPatch, hop: int) -> None:
+    writer = dispatch.setup.factory.plugin_audit_writer()
+    failure = OSError("publication")
+
+    def publish(_writer, **admission):
+        if admission["call_index"] == hop:
+            raise failure
+        return dispatch.setup.execution.begin_call(**admission)
+
+    def send(_client, request):
+        return httpx.Response(302, headers={"location": "/target"}, request=request, stream=httpx.ByteStream(b""))
+
+    monkeypatch.setattr(type(writer), "begin_call", publish)
+    monkeypatch.setattr(httpx.Client, "_send_single_request", send)
+    monkeypatch.setattr(
+        "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
+        lambda url, **kw: replace(_REQUEST, original_url=url, path="/target"),
+    )
+    with closing(AuditedHTTPClient(post_effect=CallEffect.CHANGES, **dispatch.options)) as client, pytest.raises(OSError) as caught:
+        client.request_ssrf_safe("GET", _REQUEST, response_classifier=accept_http_response, follow_redirects=bool(hop))
+    assert caught.value is failure
+    assert not any(c.call_index == hop for c in dispatch.calls)

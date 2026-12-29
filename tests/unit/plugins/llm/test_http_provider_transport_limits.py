@@ -29,6 +29,7 @@ from elspeth.contracts.chat_parts import ChatMessage, ImagePart, audit_messages,
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.contexts import LimiterProtocol
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     LimiterWaitExceeded,
@@ -1325,6 +1326,7 @@ def test_admission_programming_error_propagates_without_audit_or_telemetry(outco
     recorder.allocate_operation_call_index.return_value = 0
     events: list[TelemetryEvent] = []
     client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         execution=recorder,
         state_id=None,
         operation_id="operation-1",
@@ -1556,6 +1558,7 @@ def test_http_audit_projection_also_binds_replay_verify_and_telemetry(
         network_guard,
         closing(
             AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 execution=recorder,
                 state_id=None,
                 operation_id="operation-1",

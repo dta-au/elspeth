@@ -8,7 +8,7 @@ and routing-event recording with store-first reason materialization.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -19,6 +19,9 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts import (
+    CallEffect,
+    CallStatus,
+    CallType,
     CoalesceFailureReason,
     NodeState,
     NodeStateCompleted,
@@ -67,6 +70,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     require_leader_fence_on,
 )
 from elspeth.core.landscape.schema import (
+    calls_table,
     edges_table,
     node_states_table,
     nodes_table,
@@ -211,6 +215,37 @@ class NodeStateRepository:
         self._fetches_in_run = (run_id, found is not None)
         return found is not None
 
+    @staticmethod
+    def _repeat_context(conn: Connection, state: NodeStateOpen) -> str | None:
+        """Name the previous dispatches once, at the start of the replacement claim.
+
+        A claim can traverse several nodes. Match this token at this node,
+        including both parts of a model request. A second stop links to the
+        most recent dispatch, even if an intervening claim stopped before send.
+        """
+        if not state.claim_first_attempt or state.attempt != state.claim_first_attempt:
+            return None
+        nodes, calls = node_states_table.c, calls_table.c
+        dispatched = calls.effect_class.in_((CallEffect.READS.value, CallEffect.PAID.value)) & or_(
+            calls.status == CallStatus.SENT.value,
+            calls.call_type.in_((CallType.HTTP.value, CallType.HTTP_REDIRECT.value))
+            & or_(calls.status == CallStatus.SUCCESS.value, calls.latency_ms.is_not(None)),
+        )
+        previous = (
+            select(nodes.state_id)
+            .where(
+                nodes.token_id == state.token_id,
+                nodes.node_id == state.node_id,
+                nodes.attempt < state.claim_first_attempt,
+                select(calls.call_id).where(calls.state_id == nodes.state_id, dispatched).correlate(node_states_table).exists(),
+            )
+            .order_by(nodes.attempt.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        ids = list(conn.scalars(select(calls.call_id).where(calls.state_id == previous, dispatched).order_by(calls.call_index)))
+        return canonical_json({"repeat_call_ids": ids}) if ids else None
+
     def begin_node_state(
         self,
         token_id: str,
@@ -268,6 +303,9 @@ class NodeStateRepository:
         )
 
         with fenced_member_transaction(self._db.engine, member_token=member_token, verb="begin_node_state") as conn:
+            context = self._repeat_context(conn, state)
+            if context is not None:
+                state = replace(state, context_before_json=context)
             self._ops.execute_insert_on(
                 conn,
                 node_states_table.insert().values(
@@ -282,6 +320,7 @@ class NodeStateRepository:
                     input_hash=state.input_hash,
                     started_at=state.started_at,
                     resume_checkpoint_id=resume_checkpoint_id,
+                    context_before_json=state.context_before_json,
                 ),
             )
 

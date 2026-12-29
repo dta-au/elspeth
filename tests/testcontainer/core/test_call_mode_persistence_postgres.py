@@ -10,7 +10,7 @@ from tests.helpers.postgres_target import postgres_test_target
 
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_data import RawCallPayload
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -46,6 +46,7 @@ def test_postgres_call_mode_lineage_and_verdict_are_durable_and_run_bound() -> N
             CallStatus.SUCCESS,
             RawCallPayload({"url": "https://example.test/a"}),
             RawCallPayload({"status": 200}),
+            effect_class=CallEffect.READS,
             coordination_token=leader_coordination_token(factory, "source"),
         )
         current_call = factory.execution.record_operation_call(
@@ -54,6 +55,7 @@ def test_postgres_call_mode_lineage_and_verdict_are_durable_and_run_bound() -> N
             CallStatus.SUCCESS,
             RawCallPayload({"url": "https://example.test/a"}),
             RawCallPayload({"status": 200}),
+            effect_class=CallEffect.READS,
             coordination_token=leader_coordination_token(factory, "current"),
             source_call_id=source_call.call_id,
         )
@@ -69,6 +71,7 @@ def test_postgres_call_mode_lineage_and_verdict_are_durable_and_run_bound() -> N
             CallStatus.SUCCESS,
             RawCallPayload({"url": "https://example.test/a"}),
             RawCallPayload({"status": 201}),
+            effect_class=CallEffect.READS,
             coordination_token=leader_coordination_token(factory, "source"),
         )
         matched = factory.execution.find_call_for_current_parent(
@@ -145,6 +148,7 @@ def test_postgres_replayed_call_latency_is_an_exact_float_the_call_record_accept
             CallStatus.SUCCESS,
             RawCallPayload({"url": "https://example.test/a"}),
             RawCallPayload({"status": 200}),
+            effect_class=CallEffect.READS,
             latency_ms=12.5,
             coordination_token=token,
         )
@@ -159,6 +163,7 @@ def test_postgres_replayed_call_latency_is_an_exact_float_the_call_record_accept
             loaded.status,
             RawCallPayload({"url": "https://example.test/a"}),
             RawCallPayload({"status": 200}),
+            effect_class=loaded.effect_class,
             latency_ms=loaded.latency_ms,
             coordination_token=token,
         )

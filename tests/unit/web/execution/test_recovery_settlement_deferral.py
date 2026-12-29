@@ -179,7 +179,7 @@ async def test_engine_refusal_never_settles_a_terminal_session_run(monkeypatch: 
 
     # A cause that gives a run no ending: the control declines after observing, without settling.
     settled = await ExecutionServiceImpl._settle_worker_recovery_refusal(
-        execution, run.id, Mock(spec=SessionOperationLease), ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT
+        execution, run.id, Mock(spec=SessionOperationLease), ResumeRefusalCause.LEADER_LIVE
     )
 
     assert settled is WorkerRecoveryRefusalResult.DECLINED

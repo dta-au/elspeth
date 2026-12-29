@@ -16,7 +16,7 @@ from sqlalchemy import select, update
 
 from elspeth.contracts import limiter_wait
 from elspeth.contracts.call_data import HTTPCallError
-from elspeth.contracts.enums import CallStatus, CallType, RunMode
+from elspeth.contracts.enums import CallEffect, CallStatus, CallType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
@@ -768,6 +768,7 @@ class _AuditedPost(SinkEffectHTTPPost):
         )
         with closing(
             AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 execution=self.context.recorder,
                 state_id=None,
                 run_id=self.context.run_id,

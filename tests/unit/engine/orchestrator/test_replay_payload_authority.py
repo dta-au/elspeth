@@ -10,7 +10,17 @@ from sqlalchemy import select
 
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.call_data import RawCallPayload
-from elspeth.contracts.enums import CallStatus, CallType, Determinism, NodeType, RunMode, RunStatus, TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import (
+    CallEffect,
+    CallStatus,
+    CallType,
+    Determinism,
+    NodeType,
+    RunMode,
+    RunStatus,
+    TerminalOutcome,
+    TerminalPath,
+)
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.contracts.payload_dependencies import (
@@ -482,6 +492,7 @@ def exercise_replayed_calls(url: str, tmp_path: Path, mode: RunMode) -> None:
             CallStatus.SUCCESS,
             RawCallPayload({"prompt": 1}),
             RawCallPayload({"answer": 2}),
+            effect_class=CallEffect.READS,
             coordination_token=run.token,
         )
         repo.complete_operation(operation.operation_id, "completed", coordination_token=run.token, duration_ms=1.0)

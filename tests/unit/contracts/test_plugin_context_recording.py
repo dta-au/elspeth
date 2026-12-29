@@ -42,6 +42,7 @@ class _FakePluginAuditWriter:
         error: RawCallPayload | None = None,
         latency_ms: float | None = None,
         limiter_wait_ms: float | None = None,
+        effect_class: CallEffect | None = None,
         token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE,
     ) -> Call:
         if self.failure is not None:
@@ -276,7 +277,7 @@ class TestRecordCallGuards:
     def test_raises_when_landscape_is_none(self) -> None:
         ctx = PluginContext(run_id="run-1", config={}, landscape=None, operation_id="operation-001")
         with pytest.raises(FrameworkBugError, match=r"record_call\(\) called without landscape"):
-            ctx.record_call(CallType.HTTP, CallStatus.SUCCESS, {"url": "https://example.test"})
+            ctx.record_call(CallType.HTTP, CallStatus.SUCCESS, {"url": "https://example.test"}, effect_class=CallEffect.READS)
 
     @pytest.mark.parametrize(("state_id", "operation_id"), [("state-001", None), ("state-001", "operation-001"), (None, None)])
     def test_rejects_missing_or_row_parent_before_writing(self, state_id: str | None, operation_id: str | None) -> None:
@@ -290,14 +291,14 @@ class TestRecordCallGuards:
             **mock_audit_authority("run-1"),
         )
         with pytest.raises(FrameworkBugError, match="requires an operation parent"):
-            ctx.record_call(CallType.HTTP, CallStatus.SUCCESS, {"url": "https://example.test"})
+            ctx.record_call(CallType.HTTP, CallStatus.SUCCESS, {"url": "https://example.test"}, effect_class=CallEffect.READS)
         assert writer.operation_calls == []
 
     def test_operation_without_leader_fails_before_writing(self) -> None:
         writer = _FakePluginAuditWriter()
         ctx = PluginContext(run_id="run-1", config={}, landscape=cast(Any, writer), operation_id="operation-001")
         with pytest.raises(FrameworkBugError, match="requires the executor's leader token"):
-            ctx.record_call(CallType.HTTP, CallStatus.SUCCESS, {"url": "https://example.test"})
+            ctx.record_call(CallType.HTTP, CallStatus.SUCCESS, {"url": "https://example.test"}, effect_class=CallEffect.READS)
         assert writer.operation_calls == []
 
     def test_propagates_operation_write_failure_without_telemetry(self) -> None:
@@ -312,7 +313,7 @@ class TestRecordCallGuards:
             **mock_audit_authority("run-1"),
         )
         with pytest.raises(RuntimeError, match="landscape call write failed"):
-            ctx.record_call(CallType.HTTP, CallStatus.SUCCESS, {"url": "https://example.test"})
+            ctx.record_call(CallType.HTTP, CallStatus.SUCCESS, {"url": "https://example.test"}, effect_class=CallEffect.READS)
         assert emitted_events == []
 
 
@@ -332,7 +333,13 @@ class TestRecordCallHappyPath:
             telemetry_emit=events.append,
         )
         recorded = ctx.record_call(
-            CallType.HTTP, CallStatus.ERROR, {}, error={"type": "Failure"}, latency_ms=latency_ms, limiter_wait_ms=limiter_wait_ms
+            CallType.HTTP,
+            CallStatus.ERROR,
+            {},
+            effect_class=CallEffect.READS,
+            error={"type": "Failure"},
+            latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
         )
         [event] = events
         assert recorded is not None

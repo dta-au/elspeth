@@ -11,15 +11,18 @@ from pydantic import ValidationError
 from sqlalchemy import and_, case, func, or_, select
 
 from elspeth.contracts.audit import _TERMINAL_PAIR_FIELD_CONSTRAINTS, DISCARD_SINK_NAME
+from elspeth.contracts.checkpoint import RESUME_NOTICE
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, _NON_TERMINAL_PATHS, TerminalOutcome, TerminalPath
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.source_end import SourceCutShort
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.rejected_rows import discarded_by_source, refused_failed_rows
+from elspeth.core.landscape.run_coordination_repository import _REVIVING_ENTRY_POINTS
 from elspeth.core.landscape.run_status_projection import cut_short_sources
 from elspeth.core.landscape.schema import (
     rows_table,
     run_sources_table,
+    run_workers_table,
     runs_table,
     token_outcomes_table,
     tokens_table,
@@ -228,8 +231,17 @@ def load_run_accounting_map_from_db(
     present_run_ids: tuple[str, ...] = ()
 
     with db.read_only_connection() as conn:
-        present_stmt = select(runs_table.c.run_id).where(runs_table.c.run_id.in_(run_ids)).order_by(runs_table.c.run_id.asc())
-        present_run_ids = tuple(str(row.run_id) for row in conn.execute(present_stmt))
+        workers = run_workers_table.c
+        resumed = (
+            select(workers.worker_id).where(workers.run_id == runs_table.c.run_id, workers.entry_point.in_(_REVIVING_ENTRY_POINTS)).exists()
+        )
+        present_stmt = (
+            select(runs_table.c.run_id, resumed.label("resumed"))
+            .where(runs_table.c.run_id.in_(run_ids))
+            .order_by(runs_table.c.run_id.asc())
+        )
+        resumed_by_id = {str(row.run_id): row.resumed for row in conn.execute(present_stmt)}
+        present_run_ids = tuple(resumed_by_id)
         if not present_run_ids:
             return RunAccountingBatch()
 
@@ -587,6 +599,7 @@ def load_run_accounting_map_from_db(
                 ),
                 collector_groups_failed=collector_groups_failed[run_id],
                 sources_cut_short=sources_cut_short[run_id],
+                resume_notice=RESUME_NOTICE if resumed_by_id[run_id] else None,
                 integrity=RunAccountingIntegrity(
                     closure=closure,
                     missing_terminal_outcomes=missing_terminal_outcomes[run_id],

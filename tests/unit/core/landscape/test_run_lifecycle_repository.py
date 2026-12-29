@@ -41,6 +41,7 @@ from elspeth.contracts.declaration_contracts import (
     ExampleBundle,
     implements_dispatch_site,
 )
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, RunLeadershipLostError
 from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.preflight import CommencementGateResult, DependencyRunResult, PreflightResult
@@ -1298,6 +1299,7 @@ class TestCompleteRunCrashPath:
                     call_type,
                     call_status,
                     RawCallPayload({"index": index}),
+                    effect_class=CallEffect.PAID if call_type is CallType.LLM else CallEffect.READS,
                     member_token=authority.membership,
                     work_item=item,
                 )

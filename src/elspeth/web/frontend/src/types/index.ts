@@ -833,6 +833,7 @@ export interface RunAccounting {
   collector_groups_failed: number;
   /** One sentence for each source that was not read to its end. */
   sources_cut_short?: string[];
+  resume_notice?: string | null;
   integrity: RunAccountingIntegrity;
 }
 

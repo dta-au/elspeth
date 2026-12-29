@@ -121,9 +121,7 @@ class TestCallRecordingRoutesToExecution:
         result = writer.allocate_call_index("state-1", member_token=_TOKEN.membership, work_item=_WORK_ITEM)
 
         assert result == 42
-        execution.allocate_call_index.assert_called_once_with(
-            "state-1", member_token=_TOKEN.membership, work_item=_WORK_ITEM, first_http_count=0
-        )
+        execution.allocate_call_index.assert_called_once_with("state-1", member_token=_TOKEN.membership, work_item=_WORK_ITEM)
         # DataFlowRepository does not have allocate_call_index — if it
         # routed there, the adapter would have crashed.
 
@@ -149,6 +147,7 @@ class TestCallRecordingRoutesToExecution:
             response,
             None,
             12.5,
+            effect_class=CallEffect.READS,
             request_ref="blob-request",
             response_ref="blob-response",
             member_token=_TOKEN.membership,
@@ -166,7 +165,7 @@ class TestCallRecordingRoutesToExecution:
             response,
             None,
             latency_ms=12.5,
-            effect_class=None,
+            effect_class=CallEffect.READS,
             limiter_wait_ms=expected_wait,
             request_ref="blob-request",
             response_ref="blob-response",
@@ -260,6 +259,7 @@ class TestOperationCallRoutesToExecution:
             None,
             error,
             3.25,
+            effect_class=CallEffect.READS,
             request_ref="op-request-ref",
             response_ref=None,
             coordination_token=_TOKEN,
@@ -275,7 +275,7 @@ class TestOperationCallRoutesToExecution:
             None,
             error,
             latency_ms=3.25,
-            effect_class=None,
+            effect_class=CallEffect.READS,
             limiter_wait_ms=expected_wait,
             call_index=None,
             request_ref="op-request-ref",

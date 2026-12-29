@@ -25,6 +25,7 @@ from elspeth.contracts.audit import Call
 from elspeth.contracts.call_data import HTTPCallError, RawCallPayload
 from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, PluginRetryableError, TransformErrorReason
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.freeze import deep_freeze, freeze_fields
@@ -727,6 +728,7 @@ class _TextractAuditedClient(AuditedClientBase):
         poll_page: tuple[TextractPoll, ParsedAnalysisPage] | None = None,
     ) -> Call:
         call = self._record_call(
+            effect_class=CallEffect.READS if request_payload.data["operation"] == "get_document_analysis" else CallEffect.PAID,
             call_index=call_index,
             call_type=CallType.HTTP,
             status=status,

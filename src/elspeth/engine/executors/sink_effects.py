@@ -887,11 +887,11 @@ class SinkEffectCoordinator:
             raise LandscapeRecordError("sink effect reopened a plan without authority to replan")
         return result
 
-    def _unknown_write(self, plan: SinkEffectPlan, request: SinkEffectExecutionRequest) -> SinkEffectUnknownError:
+    def _unknown_write(self, plan: SinkEffectPlan, request: SinkEffectExecutionRequest, attempt_id: str) -> SinkEffectUnknownError:
         name = request.finalization_members[0].sink_name if request.finalization_members else "audit export"
         if name is None:
             name = request.reservation.sink_node_id
-        write = uncertain_write(plan, name, self._effects.get_members(plan.effect_id))
+        write = uncertain_write(plan, name, self._effects.get_members(plan.effect_id), attempt_id=attempt_id)
         return SinkEffectUnknownError((write,))
 
     def _plan_and_execute(
@@ -988,7 +988,7 @@ class SinkEffectCoordinator:
                 # the earlier answers without reading the store under a lost lease.
                 if uncertain:
                     name = request.finalization_members[0].sink_name or request.reservation.sink_node_id
-                    write = UncertainWrite(plan.effect_id, name, plan.target, uncertain.describe(whole=False))
+                    write = UncertainWrite(plan.effect_id, name, plan.target, uncertain.describe(whole=False), uncertain.first_attempt_id)
                     note_uncertain_outputs(exc, (write,))
                 raise
         returned_commit = self._returned_attempt(
@@ -1021,7 +1021,7 @@ class SinkEffectCoordinator:
         )
         if reconciliation.kind is SinkEffectReconcileKind.UNKNOWN:
             if not may_replan or not self._needs_new_plan(effect, plan, request, sink):
-                raise self._unknown_write(plan, request)
+                raise self._unknown_write(plan, request, reconcile_attempt_id)
             heartbeat.refresh_and_check(coordination_token=coordination_token)
             self._effects.reopen_plan(effect.effect_id, lease=lease, coordination_token=coordination_token)
             return None
@@ -1211,7 +1211,7 @@ class SinkEffectCoordinator:
                 # The current record could have been deleted. Only the
                 # delivery status can prove absence after a contradiction.
                 if had_unknown and check is _MemberCheck.CURRENT_RECORD and reconciliation.kind is SinkEffectReconcileKind.NOT_APPLIED:
-                    uncertain.add(durable.ingest_sequence)
+                    uncertain.add(durable.ingest_sequence, attempt_id=reconcile_attempt.attempt_id)
                     continue
             else:
                 reconciliation, reconcile_attempt = returned_reconcile
@@ -1222,7 +1222,7 @@ class SinkEffectCoordinator:
                 coordination_token=coordination_token,
             )
             if reconciliation.kind is SinkEffectReconcileKind.UNKNOWN:
-                uncertain.add(durable.ingest_sequence)
+                uncertain.add(durable.ingest_sequence, attempt_id=reconcile_attempt.attempt_id)
                 continue
             if reconciliation.kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR:
                 last_exact = (reconciliation, reconcile_attempt)
@@ -1245,7 +1245,9 @@ class SinkEffectCoordinator:
 
         if uncertain:
             name = request.finalization_members[0].sink_name or request.reservation.sink_node_id
-            raise SinkEffectUnknownError((UncertainWrite(plan.effect_id, name, plan.target, uncertain.describe(whole=False)),))
+            raise SinkEffectUnknownError(
+                (UncertainWrite(plan.effect_id, name, plan.target, uncertain.describe(whole=False), uncertain.first_attempt_id),)
+            )
         if any(
             record.member_state is not SinkEffectState.FINALIZED and record.prepared_disposition != "diverted"
             for record in self._effects.get_members(plan.effect_id)
@@ -2089,7 +2091,7 @@ class SinkEffectCoordinator:
         # In particular an empty, recreated database ledger cannot prove
         # that a write never happened. Keep the answer, but do not commit.
         if had_unknown and result.kind is SinkEffectReconcileKind.NOT_APPLIED and not self._needs_new_plan(effect, plan, request, sink):
-            raise self._unknown_write(plan, request)
+            raise self._unknown_write(plan, request, attempt.attempt_id)
         return result, attempt.attempt_id
 
     def _commit(

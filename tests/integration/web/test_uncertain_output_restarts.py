@@ -81,6 +81,18 @@ async def test_uncertain_output_releases_the_worker_and_survives_restarts(
         assert "sink_primary_" not in text and "get_sink_effect_history" not in text
         assert "person must check" in text and "run it again" not in text and "start a new run" not in text
         assert str(tmp_path) not in text
+        assert any(f"attempt {attempt}" in text for attempt in stopped[1])
+        assert "repair run" not in text
+    from elspeth.web.execution.accounting import load_run_accounting_map_from_db
+
+    with LandscapeDB.from_url(url, create_tables=False) as db:
+        with db.read_only_connection() as conn:
+            run_id = conn.scalar(select(runs_table.c.run_id))
+        accounting = load_run_accounting_map_from_db(db, [run_id]).accounting[run_id]
+        assert (
+            accounting.resume_notice
+            == "Outstanding external queries that had not settled at time of shutdown will need to be retransmitted."
+        )
 
 
 def test_web_names_a_file_safely_and_points_to_a_person_for_a_long_list() -> None:

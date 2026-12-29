@@ -169,9 +169,9 @@ JSON response as text, ready for a downstream JSON transform; `markdown` and
 `text` accept HTML and other text responses, not `application/json`.
 
 POST does not follow redirects or retry failed requests automatically.
-Pipelines containing POST retrieval refuse automatic resume. Starting a new
-run can issue the request again, so use this mode only for endpoints where
-repeated retrieval is safe. Request JSON is retained in the HTTP audit trail;
+On resume an unfinished retrieval step sends its request again, including
+POST, even if the service answered. Use endpoints where repeated retrieval
+is safe. The HTTP audit trail retains request JSON, so
 do not put credentials in the body.
 
 ### Response syntax, charset, and size limits

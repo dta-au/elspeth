@@ -29,7 +29,7 @@ from elspeth.cli_payload import check_live_destination, check_source, open_run_s
 from elspeth.config_loading import load_settings, load_store_settings
 from elspeth.contracts import ExecutionResult, SecretResolutionInput
 from elspeth.contracts.auth import AuthProviderType
-from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.checkpoint import RESUME_NOTICE, ResumeRefusalCause
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 from elspeth.contracts.database_url import InvalidDatabaseURL, database_url_location, parse_database_url
 from elspeth.contracts.enums import RunMode, RunStatus
@@ -3585,9 +3585,12 @@ def _with_output_notes(error: BaseException) -> str:
     return f"{error} {notes}" if notes else str(error)
 
 
-def _emit_uncertain_writes(error: SinkEffectUnknownError, run_id: str, output_format: str) -> None:
+def _emit_uncertain_writes(error: SinkEffectUnknownError, run_id: str, output_format: str, *, resuming: bool = False) -> None:
     if output_format == "json":
-        typer.echo(json.dumps({"event": "error", "run_id": run_id, "error_type": type(error).__name__, "error": str(error)}), err=True)
+        details = {"event": "error", "run_id": run_id, "error_type": type(error).__name__, "error": str(error)}
+        if resuming:
+            details["resume_notice"] = RESUME_NOTICE
+        typer.echo(json.dumps(details), err=True)
     else:
         typer.echo(f"Run {run_id} ({type(error).__name__}): {error}", err=True)
 
@@ -3772,6 +3775,9 @@ def resume(
     """
     if output_format == "json":
         route_elspeth_logs_to_stderr()
+        typer.echo(json.dumps({"resume_notice": RESUME_NOTICE}), err=True)
+    else:
+        typer.echo(RESUME_NOTICE)
 
     refuse_deferred_secret_validation_in_run()
     from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
@@ -3951,6 +3957,7 @@ def resume(
 
         # Display resume point information
         resume_info = {
+            "resume_notice": RESUME_NOTICE,
             "run_id": run_id,
             "can_resume": True,
             "resume_point": {
@@ -4106,7 +4113,7 @@ def resume(
             _emit_output_unavailable(e, run_id, output_format)
             raise typer.Exit(1) from e
         except SinkEffectUnknownError as e:
-            _emit_uncertain_writes(e, run_id, output_format)
+            _emit_uncertain_writes(e, run_id, output_format, resuming=True)
             raise typer.Exit(4) from e
         except contract_errors.TIER_1_ERRORS as e:
             # Tier 1 violations and framework bugs MUST be clearly distinguishable

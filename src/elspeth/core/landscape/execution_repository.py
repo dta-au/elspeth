@@ -613,11 +613,9 @@ class ExecutionRepository:
 
     # ── Call recording (CallAuditRepository) ───────────────────────────
 
-    def allocate_call_index(
-        self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem, first_http_count: int = 0
-    ) -> int:
+    def allocate_call_index(self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem) -> int:
         """Allocate next call index for a state_id (thread-safe)."""
-        return self.calls.allocate_call_index(state_id, member_token=member_token, work_item=work_item, first_http_count=first_http_count)
+        return self.calls.allocate_call_index(state_id, member_token=member_token, work_item=work_item)
 
     def begin_call(self, **admission: Unpack[CallAdmission]) -> PendingCall:
         return self.calls.begin_call(**admission)

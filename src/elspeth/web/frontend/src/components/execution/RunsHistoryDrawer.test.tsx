@@ -122,6 +122,17 @@ describe("RunsHistoryDrawer", () => {
     } as never);
   });
 
+  it("keeps the notice with the resumed run after reload", () => {
+    useExecutionStore.setState({
+      runs: [
+        { id: "r1", status: "completed", accounting: { resume_notice: "Resume notice from Landscape" } } as never,
+        { id: "r2", status: "failed" } as never,
+      ],
+    });
+    render(<RunsHistoryDrawer onClose={vi.fn()} />);
+    expect(screen.getByText("Resume notice from Landscape")).toBeVisible();
+  });
+
   it("lists every run from the store", () => {
     usePreferencesStore.setState({ showAdvanced: true });
     render(<RunsHistoryDrawer onClose={vi.fn()} />);

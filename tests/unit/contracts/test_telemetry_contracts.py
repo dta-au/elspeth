@@ -44,7 +44,7 @@ from elspeth.contracts import (
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
-from elspeth.contracts.enums import RunStatus, TelemetryGranularity
+from elspeth.contracts.enums import CallEffect, RunStatus, TelemetryGranularity
 from elspeth.contracts.events import ExternalCallCompleted, RateLimitSummary, RunStarted
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.core.canonical import stable_hash
@@ -152,6 +152,7 @@ def _http_client(
     execution: CallRecorder, telemetry_emit: Callable[[ExternalCallCompleted], None], *, run_id: str = "run-1", state_id: str = "state-1"
 ) -> AuditedHTTPClient:
     return AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         **mock_item_audit_authority(run_id),
         execution=execution,
         state_id=state_id,

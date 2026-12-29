@@ -14,7 +14,7 @@ from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping
 from concurrent.futures import Future
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import datetime
 from functools import partial
 from threading import Lock
@@ -32,7 +32,6 @@ from elspeth.contracts.call_dispatch import InvalidCallRequest, PendingCall
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallEffect, NodeType, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError
-from elspeth.contracts.freeze import require_int
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.payload_dependencies import DependencyManifest
 from elspeth.contracts.payload_identity import PayloadAuthorityError, PayloadLedgerError, PayloadRunMode
@@ -259,19 +258,12 @@ def _finished_effect(call_type: CallType, status: CallStatus, effect: CallEffect
     if status is CallStatus.SENT:
         raise ValueError("Recording a finished call requires a terminal status")
     if effect is None:
+        if call_type in (CallType.HTTP, CallType.HTTP_REDIRECT):
+            raise ValueError("HTTP calls require effect_class")
         return CallEffect.PAID if call_type is CallType.LLM else CallEffect.READS
     if not isinstance(effect, CallEffect):
         raise TypeError("effect_class must be CallEffect")
     return effect
-
-
-@dataclass(slots=True)
-class _PooledIndexes:
-    """Unused positions for the first concurrent HTTP requests and the next free index."""
-
-    next_http: int
-    first_http_count: int
-    next_index: int
 
 
 class CallAuditRepository:
@@ -291,7 +283,7 @@ class CallAuditRepository:
         self._payload_store = payload_store
 
         # Thread-safe call index allocation (internal state, not injected)
-        self._call_indices: dict[str, int | _PooledIndexes] = {}
+        self._call_indices: dict[str, int] = {}
         self._call_index_lock = Lock()
         self._operation_call_indices: dict[str, int] = {}
         self._pending_call_indices: set[tuple[str, int]] = set()
@@ -304,15 +296,12 @@ class CallAuditRepository:
         self._source_parent_index_lock = Lock()
         self._source_parent_index_limit = 16
 
-    def allocate_call_index(
-        self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem, first_http_count: int = 0
-    ) -> int:
+    def allocate_call_index(self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem) -> int:
         """Allocate a proposal only for this worker's current claimed state.
 
         The reservation stands only if the fenced transaction completes: a failure
         after it was taken releases it before the error propagates.
         """
-        require_int(first_http_count, "first_http_count", min_value=0)
         require_no_active_transaction(self._db.engine)
         reservation: list[tuple[str, int]] = []
         try:
@@ -323,13 +312,13 @@ class CallAuditRepository:
                 verb="allocate_call_index",
             ) as conn:
                 self._verify_state_parent(conn, state_id=state_id, run_id=member_token.run_id, token_id=work_item.token_id)
-                return self._allocate_call_index_on(conn, state_id, reservation=reservation, first_http_count=first_http_count)
+                return self._allocate_call_index_on(conn, state_id, reservation=reservation)
         except BaseException:
             for parent_id, index in reservation:
                 self._finish_allocation(parent_id=parent_id, proposed_index=index, recorded_index=None, operation=False)
             raise
 
-    def _allocate_call_index_on(self, conn: Connection, state_id: str, *, reservation: list[tuple[str, int]], first_http_count: int) -> int:
+    def _allocate_call_index_on(self, conn: Connection, state_id: str, *, reservation: list[tuple[str, int]]) -> int:
         """Allocate next call index for a state_id (thread-safe).
 
         Provides centralized call index allocation ensuring UNIQUE(state_id, call_index)
@@ -354,8 +343,7 @@ class CallAuditRepository:
             state_id: Node state ID to allocate index for
             reservation: Receives the reserved (state_id, index) before it is
                 marked pending, for the caller to release if its transaction fails
-            first_http_count: For a logical LLM call, leave the first positions
-                for the HTTP requests that can run concurrently on this row.
+
 
         Returns:
             Sequential call index (0-based), unique within this state_id
@@ -383,25 +371,8 @@ class CallAuditRepository:
                 row = conn.execute(select(func.max(calls_table.c.call_index)).where(calls_table.c.state_id == state_id)).fetchone()
                 existing_max = row[0] if row is not None and row[0] is not None else -1
                 self._call_indices[state_id] = existing_max + 1
-            # A logical request can reach admission before all its siblings
-            # have started. Keep the initial HTTP range free without waiting
-            # for them or creating reservations for requests that may never run.
-            cursor = self._call_indices[state_id]
-            if isinstance(cursor, _PooledIndexes):
-                if first_http_count:
-                    idx = cursor.next_index
-                    cursor.next_index += 1
-                else:
-                    idx = cursor.next_http
-                    cursor.next_http += 1
-                    if cursor.next_http == cursor.first_http_count:
-                        self._call_indices[state_id] = cursor.next_index
-            elif cursor < first_http_count:
-                idx = first_http_count
-                self._call_indices[state_id] = _PooledIndexes(cursor, first_http_count, idx + 1)
-            else:
-                idx = cursor
-                self._call_indices[state_id] = idx + 1
+            idx = self._call_indices[state_id]
+            self._call_indices[state_id] += 1
             # Recorded for the caller before the reservation exists, so whatever
             # interrupts from here on, the caller can release it.
             reservation.append((state_id, idx))
@@ -551,9 +522,6 @@ class CallAuditRepository:
             else:
                 current_index = 0
             next_recorded_index = recorded_index + 1
-            if isinstance(current_index, _PooledIndexes):
-                current_index.next_index = max(current_index.next_index, next_recorded_index)
-                return
             if current_index < next_recorded_index:
                 current_index = next_recorded_index
             counters[parent_id] = current_index
@@ -1932,7 +1900,7 @@ class CallAuditRepository:
         claim lost the row, so what it recorded decided nothing and this run
         does not repeat it.
 
-        A completed run's audit rows cannot change through repository writes.
+        A sender may settle its own outstanding call after completion. The cache indexes parents, not outcomes.
         For a still-running source (used by direct repository callers), build
         afresh so subsequent writes remain visible. The small LRU also keeps
         unrelated source rows from accumulating for the repository's lifetime.

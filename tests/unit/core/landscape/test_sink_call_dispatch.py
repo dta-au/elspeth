@@ -147,3 +147,27 @@ def test_intent_reads_do_not_authorize_late_evidence() -> None:
         repo.mark_response_lost(original.attempt_id, coordination_token=token, recovery_lease=peer)
         with db.read_only_connection() as conn:
             assert conn.scalar(select(calls_table.c.status)) == "success"
+
+
+@pytest.mark.parametrize("stage", ["send", "return"])
+def test_expired_authority_refuses_member_send_or_attempt_return(stage):
+    with closing(make_landscape_db()) as db:
+        factory = make_factory(db)
+        effect, _, lease = _prepared(factory, count=1)
+        token = leader_coordination_token(factory, effect.run_id)
+        repo = factory.execution.sink_effects
+        if stage == "send":
+            intent = repo.begin_attempt(
+                SinkEffectAttemptRequest(effect.effect_id, 0, lease.generation, SinkEffectAttemptAction.COMMIT, CallType.HTTP, "f" * 64),
+                coordination_token=token,
+            )
+        else:
+            intent = _attempt(factory, effect, lease, member_ordinal=None)
+        expire_sink_effect_lease(db.engine, effect.effect_id)
+        if stage == "send":
+            with pytest.raises(LandscapeRecordError, match="active HTTP intent"):
+                repo.begin_attempt(intent, coordination_token=token)
+        else:
+            with pytest.raises(LandscapeRecordError, match="stale lease"):
+                _return(factory, effect, intent, _commit_result())
+        assert repo.get_attempts_for_run(effect.run_id) == (intent,)

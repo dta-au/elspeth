@@ -16,6 +16,7 @@ from elspeth.contracts import CallStatus, CallType, RunMode
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -500,6 +501,7 @@ class HeadBucketClient(AuditedClientBase):
             provider_code = terminal_error.code
             observed_region = None
         call = self._record_call(
+            effect_class=CallEffect.READS,
             call_index=call_index,
             call_type=CallType.HTTP,
             status=status,
@@ -551,6 +553,7 @@ class HeadBucketClient(AuditedClientBase):
         error_payload = None if evidence.error_data is None else RawCallPayload(evidence.error_data)
         timing = CallTiming(latency_ms=evidence.latency_ms, limiter_wait_ms=evidence.limiter_wait_ms)
         self._record_call(
+            effect_class=CallEffect.READS,
             call_index=call_index,
             call_type=CallType.HTTP,
             status=evidence.status,
