@@ -8,15 +8,29 @@ from typing import Any
 import pytest
 
 from elspeth.contracts import Determinism
+from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import metadata
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.results import TransformResult
 from tests.fixtures.plugins import CallRecordingTransform
 from tests.helpers.index_order_plans import LostKey, Statement, lost_keys, recorded_statements
 from tests.integration.pipeline.payload_reference_harness import OBSERVED, PayloadPipeline, install_transform
+from tests.integration.pipeline.test_verify_branch_results import check_branch_results
 
 _ROWS = 6
 _FAILED_ROW = 3
+
+
+def test_verify_expansion_uses_child_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    with LandscapeDB.in_memory() as db:
+        with recorded_statements() as statements:
+            check_branch_results(db, monkeypatch)
+        (query,) = [item for item in statements.values() if item.sql.startswith("WITH RECURSIVE token_paths")]
+        with db.engine.connect() as conn:
+            plan = [step[3] for step in conn.exec_driver_sql("EXPLAIN QUERY PLAN " + query.sql, query.parameters)]
+        assert any("SEARCH tokens" in step and "token_id=?" in step for step in plan), plan
+        assert not any("SEARCH tokens" in step and "row_id=?" in step for step in plan), plan
+        assert not (lost := lost_keys(metadata, [query])), _described(lost)
 
 
 class CallOrFail(CallRecordingTransform):

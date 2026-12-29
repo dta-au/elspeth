@@ -49,7 +49,7 @@ def test_verify_call_free_deterministic_result(answer: int) -> None:
         if answer == 1:
             session.assert_complete()
         else:
-            with pytest.raises(VerificationMismatchError, match=r"1 difference.*calculate.*row 0"):
+            with pytest.raises(VerificationMismatchError, match=r": 1 difference\..*calculate.*row 0"):
                 session.assert_complete()
     finally:
         db.close()
@@ -141,7 +141,7 @@ def test_verify_step_evidence(case: str, differences: int) -> None:
             )
         session = _verify_pair(db, mode=RunMode.REPLAY if case == "replay" else RunMode.VERIFY)
         if differences:
-            with pytest.raises(VerificationMismatchError, match=rf"{differences} difference.*probe.*row 0"):
+            with pytest.raises(VerificationMismatchError, match=rf": {differences} differences?\..*probe.*row 0"):
                 session.assert_complete()
         else:
             session.assert_complete()
@@ -161,7 +161,7 @@ def test_verify_reports_first_in_ingest_then_step_order_and_counts_all() -> None
                     run.execution.record_completed_node_state(
                         token.token_id, node, step, {}, {"answer": run_id}, 1.0, coordination_token=run.coordination_token
                     )
-        with pytest.raises(VerificationMismatchError, match=r"4 differences.*step 1 .*z.*row 0"):
+        with pytest.raises(VerificationMismatchError, match=r": 4 differences\. First at step 1 .*z.*row 0"):
             _verify_pair(db).assert_complete()
 
 
@@ -300,7 +300,7 @@ def test_verify_persists_mismatch_and_refuses_success() -> None:
     assert recorded["current_call_id"] == "current-call"
     assert recorded["source_call_id"] == "source-call"
     assert recorded["is_match"] is False
-    with pytest.raises(VerificationMismatchError, match="1 mismatches") as exc:
+    with pytest.raises(VerificationMismatchError, match=r": 1 mismatches\.") as exc:
         session.assert_complete()
     message = str(exc.value)
     assert "Fixed response comparison policy" in message
@@ -311,6 +311,13 @@ def test_verify_persists_mismatch_and_refuses_success() -> None:
     assert "All other response fields are compared" in message
     assert "x-request-id, Set-Cookie, cf-ray, rate-limit headers, and system_fingerprint" in message
     assert "Both complete raw responses remain in the audit trail" in message
+    session.record_row_mismatch(current_state_id="current-state")
+    factory.query.verify_deterministic_results.side_effect = AuditIntegrityError("unavailable step evidence")
+    with pytest.raises(AuditIntegrityError) as integrity:
+        session.assert_complete(sink_difference="Verify sink output differs from the source run")
+    combined = str(integrity.value)
+    assert combined.startswith(message)
+    assert combined.index("Verify row outcomes differ") < combined.index("Verify sink output differs") < combined.index("unavailable step")
 
 
 def test_verify_rehashes_canonical_double_in_recorded_error_equal_to_live_error() -> None:
@@ -520,7 +527,7 @@ def test_verify_keeps_generic_http_json_identity_material() -> None:
     )
 
     assert decision.is_match is False
-    with pytest.raises(VerificationMismatchError, match="1 mismatches"):
+    with pytest.raises(VerificationMismatchError, match=r": 1 mismatches\."):
         session.assert_complete()
 
 
@@ -660,10 +667,25 @@ def test_a_row_mismatch_is_reported_at_the_end_of_a_verify_run() -> None:
     verify.assert_complete()
     for state_id in ("one", "two", "one"):
         verify.record_row_mismatch(current_state_id=state_id)
-    with pytest.raises(VerificationMismatchError, match="2 rows, and 0 call results"):
+    with pytest.raises(VerificationMismatchError, match=r": 2 rows, and 0 call results\."):
         verify.assert_complete()
     with pytest.raises(AuditIntegrityError, match="requires verify mode"):
         replay.record_row_mismatch(current_state_id="one")
+
+
+@pytest.mark.parametrize("error", [VerificationMismatchError, AuditIntegrityError])
+def test_step_failure_keeps_known_row_result(error: type[Exception]) -> None:
+    factory, _ = _factory()
+    factory.query.get_all_calls_for_run.return_value = []
+    session = AuditedCallModeSession(
+        factory, current_run_id="current", source_run_id="source", mode=RunMode.VERIFY, coordination_token=_CURRENT_TOKEN
+    )
+    session.record_row_mismatch(current_state_id="one")
+    factory.query.verify_deterministic_results.side_effect = error("at step 3")
+    with pytest.raises(error, match=r"^Verify row outcomes differ.*at step 3"):
+        session.assert_complete()
+    with pytest.raises(error, match=r"^Verify row outcomes differ.*Verify sink output differs.*at step 3"):
+        session.assert_complete(sink_difference="Verify sink output differs from the source run")
 
 
 def test_a_missing_call_is_reported_before_a_row_mismatch() -> None:

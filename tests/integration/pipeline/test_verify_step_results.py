@@ -13,7 +13,9 @@ from click.testing import Result
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.core.landscape import step_verification
 from elspeth.engine import coalesce_executor
 from elspeth.plugins.transforms.batch_stats import BatchStats
 from elspeth.plugins.transforms.passthrough import PassThrough
@@ -37,7 +39,8 @@ def _mismatch(result: Result, count: int) -> None:
     assert result.exit_code == 2, result.output
     verdict = json.loads(result.output.strip().splitlines()[-1])
     assert verdict["event"] == "verification_mismatch"
-    assert f"{count} difference" in verdict["error"]
+    unit = "difference" if count == 1 else "differences"
+    assert f"Verify deterministic step results: {count} {unit}. First at step " in verdict["error"]
     assert "row 0" in verdict["error"]
 
 
@@ -63,7 +66,7 @@ def test_first_changed_step_is_reported_even_when_the_sink_agrees(tmp_path: Path
             assert replay.exit_code == 0, replay.output
 
 
-def test_coalesce_compares_joined_content_and_parent_order_across_new_token_ids(tmp_path: Path) -> None:
+def _joined(tmp_path: Path) -> dict:
     settings = _settings(tmp_path)
     settings["gates"] = [
         {
@@ -95,6 +98,30 @@ def test_coalesce_compares_joined_content_and_parent_order_across_new_token_ids(
             "on_success": "output",
         }
     ]
+    return settings
+
+
+def test_coalesce_compares_canonical_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(step_verification, "_PAGE", 1)
+    settings = _joined(tmp_path)
+    source = tmp_path / "input.csv"
+    source.write_text("value,other\n7,x\n8,y\n")
+    _record(tmp_path, settings)
+    source.write_text("other,value\nx,7\ny,8\n")
+    equal = _run(tmp_path, settings)
+    assert equal.exit_code == 0, equal.output
+    # Lose the retained payload at the final comparison, after admission.
+    with patch.object(step_verification, "_data_hash", side_effect=PayloadNotFoundError("missing")):
+        unavailable = _run(tmp_path, settings)
+    assert unavailable.exit_code == 4, unavailable.output
+    verdict = json.loads(unavailable.output.strip().splitlines()[-1])
+    assert verdict["error_type"] == "AuditIntegrityError"
+    assert "Cannot verify deterministic step results" in verdict["error"]
+    assert "unavailable or purged" in verdict["error"]
+
+
+def test_coalesce_compares_joined_content_and_parent_order_across_new_token_ids(tmp_path: Path) -> None:
+    settings = _joined(tmp_path)
     _record(tmp_path, settings)
     equal = _run(tmp_path, settings)
     assert equal.exit_code == 0, equal.output
@@ -116,7 +143,8 @@ def test_coalesce_compares_joined_content_and_parent_order_across_new_token_ids(
 
 
 @pytest.mark.parametrize("collector", [True, False], ids=["collector", "aggregation"])
-def test_verify_batch_result_across_new_child_ids(tmp_path: Path, collector: bool) -> None:
+def test_verify_batch_result_across_new_child_ids(tmp_path: Path, collector: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(step_verification, "_PAGE", 1)
     source = tmp_path / "docs.jsonl"
     # A collector orders its siblings by opener ordinal. A plain batch
     # consumes in arrival order, so give it one member per source position
@@ -133,6 +161,15 @@ def test_verify_batch_result_across_new_child_ids(tmp_path: Path, collector: boo
     equal = _run(tmp_path, settings)
     assert equal.exit_code == 0, equal.output
     original = BatchStats.process
+
+    def reordered(self, rows, ctx):
+        result = original(self, rows, ctx)
+        row = result.row
+        return replace(result, row=PipelineRow(dict(reversed(row.to_dict().items())), row.contract))
+
+    with patch.object(BatchStats, "process", reordered):
+        equal = _run(tmp_path, settings)
+        assert equal.exit_code == 0, equal.output
 
     def changed(self, rows, ctx):
         return original(self, [PipelineRow({**row.to_dict(), "item": 0}, row.contract) for row in rows], ctx)

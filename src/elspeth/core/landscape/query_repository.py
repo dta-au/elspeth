@@ -131,9 +131,8 @@ class QueryRepository:
         self._payload_store = payload_store
 
     def verify_deterministic_results(self, *, source_run_id: str, current_run_id: str) -> None:
-        """Compare the two runs on a single read snapshot after the last drain."""
-        with self._ops.read_snapshot() as snapshot:
-            assert_deterministic_results(snapshot, source_run_id, current_run_id)
+        """Compare finalized evidence after the last drain."""
+        assert_deterministic_results(self._ops, source_run_id, current_run_id, self._payload_store)
 
     def get_rows(self, run_id: str) -> list[Row]:
         """Get all rows for a run.

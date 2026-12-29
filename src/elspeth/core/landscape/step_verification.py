@@ -3,19 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Iterator
+from contextlib import AbstractContextManager, nullcontext
+from dataclasses import dataclass
 from hashlib import sha256
 from itertools import chain, groupby
 from operator import attrgetter
 from typing import Any
 
-from sqlalchemy import ColumnElement, Select, Text, and_, case, cast, exists, func, literal, or_, select
+from sqlalchemy import ColumnElement, Select, Text, and_, case, cast, exists, func, literal, or_, select, tuple_
 from sqlalchemy.engine import Row
 from sqlalchemy.sql.selectable import CTE
 
 from elspeth.contracts.enums import Determinism, NodeStateStatus, NodeType
 from elspeth.contracts.errors import AuditIntegrityError, VerificationMismatchError
 from elspeth.contracts.hashing import canonical_json, stable_hash
-from elspeth.core.landscape._database_ops import ReadSnapshot
+from elspeth.contracts.payload_dependencies import DependencyManifest
+from elspeth.contracts.payload_store import EphemeralPayloadStore, IntegrityError, PayloadNotFoundError, PayloadStore
+from elspeth.core.index_use import checked_only
+from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps, ReadSnapshot
+from elspeth.core.landscape.data_flow.tokens import _TokenEnvelope
 from elspeth.core.landscape.schema import (
     aggregation_result_members_table,
     aggregation_results_table,
@@ -32,12 +38,19 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.payload_ledger.files import PayloadUnavailableError
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.core.payload_ledger.uses import recorded_on, site_prefix, site_uses
 
 _PAGE = 512
 
 
 def _superseded() -> ColumnElement[bool]:
-    """Same claim boundary as superseded_call_ids, including a changed route after resume."""
+    """A reclaimed inline route supersedes both transforms and gates.
+
+    superseded_call_ids only needs transforms on this route. Gates have
+    states but no calls. Barrier completions have their own attempts.
+    """
     state, node = node_states_table.c, nodes_table.c
     later = node_states_table.alias("later")
     work = token_work_items_table.c
@@ -60,7 +73,7 @@ def _superseded() -> ColumnElement[bool]:
             later.c.token_id == state.token_id,
             later.c.claim_first_attempt > state.claim_first_attempt,
             later.c.step_index <= state.step_index,
-            or_(later.c.step_index == state.step_index, and_(node.node_type == NodeType.TRANSFORM, ~intervening_work)),
+            or_(later.c.step_index == state.step_index, and_(node.node_type.in_((NodeType.TRANSFORM, NodeType.GATE)), ~intervening_work)),
         )
         .correlate(node_states_table, nodes_table)
         .exists()
@@ -85,7 +98,8 @@ def _token_paths(runs: tuple[str, str]) -> CTE:
         .select_from(roots)
         .join(token_parents_table, p.parent_token_id == roots.c.token_id)
         .join(tokens_table, t.token_id == p.token_id)
-        .where(t.row_id == roots.c.row_id, or_(t.join_group_id.is_(None), p.ordinal == 0))
+        # Check the row after finding the child by ID. A row can have 100,000 siblings.
+        .where(checked_only(t.row_id == roots.c.row_id), or_(t.join_group_id.is_(None), p.ordinal == 0))
     )
 
 
@@ -124,7 +138,7 @@ def _with_collector_outputs(query: Select[Any]) -> Select[Any]:
             released.c.member_count.label("output_count"),
             # Count once per flush, including a release with no children.
             case((and_(released.c.group_id.is_not(None), or_(p.ordinal == 0, p.ordinal.is_(None))), arrivals)).label("arrivals"),
-            p.ordinal.label("child_index"),
+            func.coalesce(p.ordinal, -1).label("child_index"),
             child.c.token_id.label("child_id"),
             child.c.token_data_ref,
         )
@@ -194,47 +208,41 @@ def _results(snapshot: ReadSnapshot, runs: tuple[str, str]) -> Select[Any]:
             query = query.add_columns(literal("").label("member_path"))
     if NodeType.COLLECTOR in kinds:
         query = _with_collector_outputs(query)
+    else:
+        query = query.add_columns(literal(-1).label("child_index"))
     return query
 
 
-def _collector_result(first: Row[Any], rows: Iterator[Row[Any]]) -> str:
-    """Check the local ID-bearing receipt, then compare just the ordered content.
+class _Release:
+    """Validate the ID-bearing local collector receipt as its children arrive."""
 
-    Stream the canonical collector_flush_summary fields in JCS key order.
-    A release can contain more outputs than one cursor partition.
-    """
-    recorded = sha256(b'{"member_count":' + canonical_json(first.arrivals).encode() + b',"ordered_outputs":[')
-    comparable = recorded.copy()
-    count = 0
-    for row in rows:
+    def __init__(self, first: Row[Any]) -> None:
+        self.first = first
+        self.recorded = sha256(b'{"member_count":' + canonical_json(first.arrivals).encode() + b',"ordered_outputs":[')
+        self.count = 0
+
+    def add(self, row: Row[Any]) -> None:
+        if row.state_id != self.first.state_id:
+            raise AuditIntegrityError("Ambiguous collector release")
         if row.child_id is None:
-            continue
-        if row.child_index != count or row.token_data_ref is None:
+            return
+        if row.child_index != self.count or row.token_data_ref is None:
             raise AuditIntegrityError("Invalid collector release order or missing child payload")
-        if count:
-            recorded.update(b",")
-            comparable.update(b",")
-        recorded.update(canonical_json((row.child_id, row.token_data_ref)).encode())
-        comparable.update(canonical_json(row.token_data_ref).encode())
-        count += 1
-    suffix = b'],"released_count":' + canonical_json(count).encode() + b"}"
-    recorded.update(suffix)
-    comparable.update(suffix)
-    if first.output_count != count or recorded.hexdigest() != first.output_hash:
-        raise AuditIntegrityError(f"Collector state {first.state_id} disagrees with its release")
-    return comparable.hexdigest()
+        if self.count:
+            self.recorded.update(b",")
+        self.recorded.update(canonical_json((row.child_id, row.token_data_ref)).encode())
+        self.count += 1
+
+    def check(self) -> None:
+        self.recorded.update(b'],"released_count":' + canonical_json(self.count).encode() + b"}")
+        if self.first.output_count != self.count or self.recorded.hexdigest() != self.first.output_hash:
+            raise AuditIntegrityError(f"Collector state {self.first.state_id} disagrees with its release")
 
 
 def _output(first: Row[Any], rest: Iterator[Row[Any]]) -> str | None:
     output: str | None = first.output_hash
     if first.status == NodeStateStatus.COMPLETED and output is None:
         raise AuditIntegrityError(f"Completed state {first.state_id} has no output hash")
-    if first.node_type == NodeType.COALESCE and first.result_token_id is not None:
-        if output != stable_hash({"merged_into": first.result_token_id}):
-            raise AuditIntegrityError(f"Coalesce state {first.state_id} disagrees with its merge")
-        return stable_hash((first.parent_index, first.expected_token_data_ref))
-    if first.node_type == NodeType.COLLECTOR and first.output_count is not None:
-        return _collector_result(first, chain((first,), rest))
     batch = first.node_type == NodeType.AGGREGATION and first.member_index is not None
     if first.route_index is not None or batch:
         digest = sha256(canonical_json(output).encode())
@@ -247,42 +255,173 @@ def _output(first: Row[Any], rest: Iterator[Row[Any]]) -> str | None:
     return output
 
 
-def _state_result(evidence: Iterator[Row[Any]]) -> tuple[str, tuple[str, str | None]]:
-    state = next(evidence)
-    return state.run_id, (state.status, _output(state, evidence))
+type _Identity = tuple[int, str, int, int, str, str, int]
+type _Token = tuple[str, str]
+type _Comparison = tuple[_Identity, _Token, _Token]
+_KEY = attrgetter("ingest_sequence", "source_node_id", "source_row_index", "step_index", "node_id", "path", "position")
 
 
-def assert_deterministic_results(snapshot: ReadSnapshot, source_run_id: str, current_run_id: str) -> None:
-    """Compare both directions in run order, retaining at most one pair across pages."""
-    differences = 0
-    first_difference = ""
-    key = attrgetter("ingest_sequence", "source_node_id", "source_row_index", "step_index", "node_id", "path", "position")
-    evidence_rows = _results(snapshot, (source_run_id, current_run_id)).subquery()
-    columns = evidence_rows.c
-    # A single outer ordering keeps all evidence for one attempt adjacent,
-    # even when its routes, batch or release span several cursor partitions.
-    ordinals = [columns[name] for name in ("route_index", "member_index", "child_index") if name in columns]
-    query = select(evidence_rows).order_by(*key(columns), columns.run_id, columns.state_id, *ordinals)
-    with snapshot.stream_partitions(query, _PAGE) as pages:
-        for identity, pair in groupby(chain.from_iterable(pages), key):
-            _, source, index, step, node, path, position = identity
-            if path is None:
-                raise AuditIntegrityError(f"Disconnected token lineage at step {step} of row {index}")
-            results: dict[str, tuple[str, str | None]] = {}
-            for _, evidence in groupby(pair, attrgetter("state_id")):
-                run_id, result = _state_result(evidence)
-                if run_id in results:
-                    raise AuditIntegrityError(f"Ambiguous deterministic state at step {step} of row {index}")
-                results[run_id] = result
-            if len(results) != 2 or results[source_run_id] != results[current_run_id]:
-                differences += 1
-                if differences == 1:
-                    first_difference = f"step {step} ({node}), source {source} row {index}, attempt {position + 1}"
-                    if path:
-                        first_difference += f", member {path}"
-    if differences:
-        unit = "difference" if differences == 1 else "differences"
+type _Result = tuple[str, str | int | tuple[int, int] | None, _Token | None]
+
+
+def _state_result(rest: Iterator[Row[Any]], releases: dict[str, _Release]) -> tuple[str, _Result]:
+    state = next(rest)
+    if state.node_type == NodeType.COALESCE and state.result_token_id is not None:
+        if state.output_hash != stable_hash({"merged_into": state.result_token_id}):
+            raise AuditIntegrityError(f"Coalesce state {state.state_id} disagrees with its merge")
+        return state.run_id, (state.status, state.parent_index, (state.result_token_id, state.expected_token_data_ref))
+    if state.node_type == NodeType.COLLECTOR and state.output_count is not None:
+        if state.run_id not in releases:
+            releases[state.run_id] = _Release(state)
+        release = releases[state.run_id]
+        release.add(state)
+        token = None if state.child_id is None else (state.child_id, state.token_data_ref)
+        return state.run_id, (state.status, (release.first.arrivals, state.output_count), token)
+    return state.run_id, (state.status, _output(state, rest), None)
+
+
+def _order(identity: _Identity) -> tuple[int, str, int, int, str, tuple[int, ...], int]:
+    sequence, source, index, step, node, path, position = identity
+    return sequence, source, index, step, node, tuple(int(part) for part in path.split("/") if part), position
+
+
+@dataclass
+class _Differences:
+    count: int = 0
+    first: _Identity | None = None
+    last: _Identity | None = None
+
+    def record(self, identity: _Identity) -> None:
+        if self.last == identity:
+            return
+        self.count += 1
+        self.last = identity
+        if self.first is None or _order(identity) < _order(self.first):
+            self.first = identity
+
+    def report(self) -> None:
+        if self.first is None:
+            return
+        _, source, index, step, node, path, position = self.first
+        first = f"step {step} ({node}), source {source} row {index}, attempt {position + 1}"
+        if path:
+            first += f", member {path}"
+        unit = "difference" if self.count == 1 else "differences"
         raise VerificationMismatchError(
-            f"Verify deterministic step results: {differences} {unit}. First at {first_difference}. "
+            f"Verify deterministic step results: {self.count} {unit}. First at {first}. "
             "Only steps declared DETERMINISTIC are compared for status and output."
         )
+
+
+def _data_hash(store: PayloadStore, token: _Token) -> str:
+    token_id, digest = token
+    envelope = _TokenEnvelope.decode(store.retrieve(digest), digest=digest, token_id=token_id)
+    # The envelope must be valid, but the result is its row data, like a
+    # transform output. Field order and contract metadata are not row values.
+    return stable_hash(envelope.row.to_dict())
+
+
+def _resolve(store: PayloadStore | None, runs: tuple[str, str], pending: list[_Comparison], differences: _Differences) -> None:
+    """Authenticate both owners in bulk, then read only nonidentical envelopes."""
+    if not pending:
+        return
+    unavailable = "Cannot verify deterministic step results: required token payload is unavailable or purged"
+    if store is None:
+        raise AuditIntegrityError(unavailable)
+    page: AbstractContextManager[object] = nullcontext()
+    try:
+        if isinstance(store, RunPayloadStore):
+            if (store.source_run_id, store.run_id) != runs:
+                raise AuditIntegrityError("Token result owners differ from the verify run and its source")
+            sites = {
+                site
+                for _, left, right in pending
+                for run, (token_id, digest) in zip(runs, (left, right), strict=True)
+                for site in site_uses(
+                    namespace=store.binding.namespace,
+                    run_id=run,
+                    prefix=site_prefix(run_id=run, table="tokens", durable_key=token_id),
+                    direct=(("token_data_ref", digest),),
+                    manifest=DependencyManifest(),
+                )
+            }
+            with store.db.read_only_connection() as conn:
+                store.require_read_authority_on(conn)
+                if recorded_on(conn, sites) != sites:
+                    raise AuditIntegrityError(f"{unavailable} or its recorded site is inconsistent")
+            page = store.reading_page({s.digest for s in sites})
+        elif not isinstance(store, EphemeralPayloadStore):
+            raise AuditIntegrityError(unavailable)
+        with page:
+            for identity, left, right in pending:
+                if _data_hash(store, left) != _data_hash(store, right):
+                    differences.record(identity)
+    except (PayloadNotFoundError, PayloadUnavailableError, IntegrityError, OSError) as exc:
+        raise AuditIntegrityError(unavailable) from exc
+    except (ValueError, TypeError, KeyError) as exc:
+        raise AuditIntegrityError("Invalid retained token envelope during deterministic step verification") from exc
+    pending.clear()
+
+
+def _slots(
+    ops: ReadOnlyDatabaseOps, runs: tuple[str, str], store: PayloadStore | None, pending: list[_Comparison], differences: _Differences
+) -> Iterator[tuple[_Identity, Iterator[Row[Any]]]]:
+    """Stream finalized results. Only a page of different refs interrupts the cursor.
+
+    Payload admission needs a closed transaction. Resume strictly after the
+    last complete pair, including within a wide release. Draining has ended
+    and both runs' terminal results are immutable at this point.
+    """
+    after = None
+    while True:
+        with ops.read_snapshot() as snapshot:
+            evidence = _results(snapshot, runs).subquery()
+            c = evidence.c
+            key = (*_KEY(c), c.child_index)
+            ordinals = [c[name] for name in ("route_index", "member_index") if name in c]
+            condition = literal(True) if after is None else tuple_(*key) > after
+            query = select(evidence).where(condition).order_by(*key, c.run_id, c.state_id, *ordinals)
+            with snapshot.stream_partitions(query, _PAGE) as pages:
+                for (identity, child), slot in groupby(chain.from_iterable(pages), lambda row: (_KEY(row), row.child_index)):
+                    if identity[5] is None:
+                        raise AuditIntegrityError(f"Disconnected token lineage at step {identity[3]} of row {identity[2]}")
+                    yield identity, slot
+                    if len(pending) >= _PAGE:
+                        after = (*identity, child)
+                        break
+                else:
+                    break
+        _resolve(store, runs, pending, differences)
+    _resolve(store, runs, pending, differences)
+
+
+def assert_deterministic_results(ops: ReadOnlyDatabaseOps, source_run_id: str, current_run_id: str, store: PayloadStore | None) -> None:
+    """Compare both directions, pairing release children before advancing to the next ordinal."""
+    runs = (source_run_id, current_run_id)
+    differences = _Differences()
+    pending: list[_Comparison] = []
+    releases: dict[str, _Release] = {}
+    previous = None
+    for identity, slot in _slots(ops, runs, store, pending, differences):
+        if releases and previous != identity:
+            for release in releases.values():
+                release.check()
+            releases.clear()
+        previous = identity
+        results: dict[str, _Result] = {}
+        for _, evidence in groupby(slot, attrgetter("state_id")):
+            run_id, result = _state_result(evidence, releases)
+            if run_id in results:
+                raise AuditIntegrityError(f"Ambiguous deterministic state at step {identity[3]} of row {identity[2]}")
+            results[run_id] = result
+        if len(results) != 2:
+            differences.record(identity)
+            continue
+        left, right = results[source_run_id], results[current_run_id]
+        if left[:2] != right[:2] or (left[2] is None) != (right[2] is None):
+            differences.record(identity)
+        elif left[2] is not None and right[2] is not None and left[2][1] != right[2][1]:
+            pending.append((identity, left[2], right[2]))
+    for release in releases.values():
+        release.check()
+    differences.report()

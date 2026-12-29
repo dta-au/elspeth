@@ -80,6 +80,15 @@ for each source row and branch. It pairs retries by position within the last
 claim, excluding work superseded on resume. Steps with any other determinism
 class are excluded from this step comparison.
 
+When a changed route skips a recorded call and sink evidence agrees, verify
+reports “unconsumed source calls” before comparing steps. This incomplete
+call history has no step verdict. For settled calls, verify reports any
+call and row differences first, followed by sink and step differences.
+At merges and collector releases the comparison uses the canonical row
+data. A different field order or contract alone leaves that value unchanged.
+If differing references require a payload that is unavailable, verify
+reports that it cannot compare the step.
+
 A row can also fail while it follows a redirect. The first request then has a
 call, which keeps the redirect answer, each later request and the failure which
 ended the chain. A refused target has the kind of refusal in `url_refusal`.

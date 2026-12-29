@@ -14,6 +14,7 @@ from hashlib import sha256
 from types import MappingProxyType
 from typing import Never, TypedDict
 
+from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.enums import CallType, NodeType, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, VerificationMismatchError
 from elspeth.contracts.freeze import deep_thaw
@@ -249,6 +250,18 @@ class VirtualReplaySinkEffect:
         raise OrchestrationInvariantError("virtual replay sink cannot reconcile publication")
 
 
+def verify_run_results(
+    factory: RecorderFactory, *, source_run_id: str, current_run_id: str, mode: RunMode, session: CallModeSession
+) -> None:
+    """Report upstream evidence even when a changed answer also reaches a sink."""
+    try:
+        verify_virtual_sink_members(factory, source_run_id=source_run_id, current_run_id=current_run_id, mode=mode)
+    except VerificationMismatchError as sink:
+        session.assert_complete(sink_difference=str(sink))
+        raise
+    session.assert_complete()
+
+
 def verify_virtual_sink_members(factory: RecorderFactory, *, source_run_id: str, current_run_id: str, mode: RunMode) -> None:
     """Require exact source/current sink-boundary membership before run success.
 
@@ -284,14 +297,7 @@ def verify_virtual_sink_members(factory: RecorderFactory, *, source_run_id: str,
     def mismatch(detail: str) -> Never:
         if mode is not RunMode.VERIFY:
             raise OrchestrationInvariantError(f"replay sink {detail} differs from the source run")
-        # Sink checks run before session completion. Preserve both diagnoses
-        # when the first divergent computation also changes the final output.
-        message = f"Verify sink {detail} differs from the source run"
-        try:
-            factory.query.verify_deterministic_results(source_run_id=source_run_id, current_run_id=current_run_id)
-        except VerificationMismatchError as exc:
-            raise VerificationMismatchError(f"{exc} {message}") from exc
-        raise VerificationMismatchError(message)
+        raise VerificationMismatchError(f"Verify sink {detail} differs from the source run")
 
     if identity(source_run_id) != identity(current_run_id):
         mismatch("output")
