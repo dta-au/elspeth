@@ -211,6 +211,7 @@ def inspect_csv_source_content(
     content_hash: str | None = None,
     total_size_bytes: int | None = None,
     encoding: str = "utf-8",
+    warn_on_decode_error: bool = False,
 ) -> SourceInspectionFacts:
     """Inspect blob bytes using CSVSource semantics instead of MIME inference."""
     inspected = content[:_MAX_BYTES]
@@ -231,6 +232,7 @@ def inspect_csv_source_content(
         skip_blank_records=True,
         sample_truncated=byte_size > len(inspected),
         encoding=encoding,
+        warn_on_decode_error=warn_on_decode_error,
     )
 
 
@@ -601,6 +603,7 @@ def _inspect_csv(
     skip_blank_records: bool = True,
     sample_truncated: bool = False,
     encoding: str | None = None,
+    warn_on_decode_error: bool = False,
 ) -> SourceInspectionFacts:
     if skip_rows < 0:
         raise ValueError(f"skip_rows must be non-negative for CSV inspection; got {skip_rows}")
@@ -626,6 +629,8 @@ def _inspect_csv(
             try:
                 text = decode_leading_text(sample, codec, complete=not sample_truncated, errors="replace")
             except UnicodeError:
+                if not warn_on_decode_error:
+                    raise
                 return SourceInspectionFacts("csv", redacted_identity, byte_range, 0, None, None, (), ("CSV header decoding failed.",))
         bom_encoding = None
     decode_replacements = _count_replacement_chars(text)

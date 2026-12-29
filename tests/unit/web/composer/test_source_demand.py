@@ -650,6 +650,18 @@ class TestSampleHeader:
         )
         assert sample_header_for_source(source) == ("colour", "size")
 
+    @pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+    def test_abstains_on_missing_byte_order_mark(self, tmp_path: Path, encoding: str) -> None:
+        csv_path = tmp_path / "upload.csv"
+        csv_path.write_bytes(b"colour,size\nred,10\n")
+        source = SourceSpec(
+            plugin="csv",
+            on_success="source",
+            options={"path": str(csv_path), "encoding": encoding},
+            on_validation_failure="discard",
+        )
+        assert sample_header_for_source(source) is None
+
     def test_honours_declared_delimiter(self, tmp_path: Path) -> None:
         csv_path = tmp_path / "upload.tsv"
         csv_path.write_text("colour\tsize\nred\t10\n", encoding="utf-8")

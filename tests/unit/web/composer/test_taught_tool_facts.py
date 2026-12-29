@@ -138,7 +138,8 @@ def test_a_stored_tab_needs_an_explicit_replacement(blob_env: dict[str, Any]) ->
     rebound = _execute(_SINGLE, {"blob_id": plain, "on_success": "rows"}, bound.updated_state, blob_env)
     assert not rebound.success and rebound.updated_state is bound.updated_state
     assert rebound.validation.errors[0].message == (
-        "The kept delimiter does not split the file. To split the columns, send all options except blob_ref and set delimiter to ','. "
+        "Nothing was changed. The kept delimiter does not split the file. "
+        "To split the columns, send all options except blob_ref and set delimiter to ','. "
         "To keep one column, send all options except blob_ref with the original delimiter."
     )
     retry = {"schema": {"mode": "observed"}, "delimiter": ","}

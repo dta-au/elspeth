@@ -1459,7 +1459,7 @@ def _check_kept_options(
         if "delimiter" in fit.misfits:
             delimiter = delimiter_for_filename(sample.filename) or ","
             if fit.misfits == ("delimiter",):
-                message = "The kept delimiter does not split the file. "
+                message = "Nothing was changed. The kept delimiter does not split the file. "
                 message += f"To split the columns, send all options except blob_ref and set delimiter to {delimiter!r}. "
                 message += "To keep one column, send all options except blob_ref with the original delimiter."
                 return refuse(message, "source_options_file_mismatch")
@@ -2288,6 +2288,7 @@ def _execute_inspect_source(
             content_hash=blob["content_hash"],
             total_size_bytes=blob["size_bytes"],
             encoding=encoding,
+            warn_on_decode_error=True,
         )
         facts = replace(
             facts,

@@ -2179,6 +2179,27 @@ class TestInspectSourceTool:
                 .values(filename=filename, mime_type=mime_type, size_bytes=len(content), content_hash=self.content_hash_hex)
             )
 
+    @pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+    def test_missing_byte_order_mark_warns_on_inspection(self, encoding: str) -> None:
+        with _blob_operation(self.engine, self.session_id) as (authority, context):
+            result = execute_tool(
+                "inspect_source",
+                {"blob_id": self.blob_id, "encoding": encoding},
+                _empty_state(),
+                _mock_catalog(),
+                data_dir=str(self.data_dir),
+                session_engine=self.engine,
+                session_id=self.session_id,
+                session_operation_authority=authority,
+                session_operation_context=context,
+            )
+        assert result.success, result.data
+        assert result.data["observed_headers"] is None and result.data["runtime_headers"] is None
+        assert result.data["sample_row_count"] == 0
+        warning, scope = result.data["warnings"]
+        assert warning == "CSV header decoding failed."
+        assert scope.startswith(f"csv_explicit_encoding: {encoding};")
+
     @pytest.mark.parametrize(("filename", "delimiter"), [("orders.csv", ","), ("orders.tsv", "\t")])
     def test_explicit_encoding_resolves_bom_runtime_headers(self, filename: str, delimiter: str) -> None:
         from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
@@ -2665,6 +2686,8 @@ class TestPreviewProofStep:
         fields: tuple[object, ...] = (),
         on_validation_failure: str = "discard",
         columns: tuple[str, ...] | None = None,
+        encoding: str | None = None,
+        on_success: str = "rows",
     ):
         """Build a state with a CSV blob source via the composer tool API."""
         schema: dict[str, object] = {"mode": schema_mode}
@@ -2676,13 +2699,15 @@ class TestPreviewProofStep:
         # Wire source via set_source_from_blob — this is the canonical way to
         # produce a state with source.options.blob_ref set.
         source_options: dict[str, object] = {"schema": schema}
+        if encoding is not None:
+            source_options["encoding"] = encoding
         if columns is not None:
             source_options["columns"] = list(columns)
         result = execute_tool(
             "set_source_from_blob",
             {
                 "blob_id": self.csv_blob_id,
-                "on_success": "rows",
+                "on_success": on_success,
                 "on_validation_failure": on_validation_failure,
                 "options": source_options,
             },
@@ -4726,6 +4751,33 @@ class TestPreviewProofStep:
             codes = [d["code"] for d in result.data["proof_diagnostics"]]
             assert "source_blob_unavailable" in codes
             assert result.data["preview_is_valid"] is False
+
+    @pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+    def test_missing_byte_order_mark_blocks_preview(self, encoding: str, passing_runtime_preflight: _SyncCallRecorder) -> None:
+        with _blob_operation(self.engine, self.session_id) as (authority, context):
+            state = self._state_with_csv_source(
+                session_operation_authority=authority,
+                session_operation_context=context,
+                schema_mode="observed",
+                encoding=encoding,
+                on_success="out",
+            )
+            result = execute_tool(
+                "preview_pipeline",
+                {},
+                state,
+                _mock_catalog(),
+                session_engine=self.engine,
+                session_id=self.session_id,
+                data_dir=str(self.data_dir),
+                session_operation_authority=authority,
+                session_operation_context=context,
+                runtime_preflight=passing_runtime_preflight,
+            )
+        assert result.validation.is_valid
+        assert result.runtime_preflight is not None and result.runtime_preflight.is_valid
+        assert [d["code"] for d in result.data["proof_diagnostics"] if d["severity"] == "blocking"] == ["csv_source_field_resolution_error"]
+        assert result.data["preview_is_valid"] is False
 
     def test_blocking_proof_overrides_authoring_validation(self, passing_runtime_preflight: _SyncCallRecorder) -> None:
         """Authoring is valid but a blocking proof diagnostic still flips ``preview_is_valid``.

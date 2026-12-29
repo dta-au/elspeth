@@ -117,7 +117,7 @@ def test_a_kept_setting_that_does_not_fit_the_new_file_is_refused(
     separator = "\t" if filename.endswith(".tsv") else ","
     if misfits == ("delimiter",):
         assert error.message == (
-            "The kept delimiter does not split the file. "
+            "Nothing was changed. The kept delimiter does not split the file. "
             f"To split the columns, send all options except blob_ref and set delimiter to {separator!r}. "
             "To keep one column, send all options except blob_ref with the original delimiter."
         )
@@ -295,7 +295,8 @@ def test_delimiter_retry_reads_the_chosen_columns(blob_env: dict[str, Any], comp
     assert not refused.success and refused.updated_state is state
     (error,) = [entry for entry in refused.validation.errors if entry.error_code == _CODE]
     assert error.message == (
-        "The kept delimiter does not split the file. To split the columns, send all options except blob_ref and set delimiter to ','. "
+        "Nothing was changed. The kept delimiter does not split the file. "
+        "To split the columns, send all options except blob_ref and set delimiter to ','. "
         "To keep one column, send all options except blob_ref with the original delimiter."
     )
     stored.pop("blob_ref", None)

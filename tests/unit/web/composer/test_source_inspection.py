@@ -517,12 +517,11 @@ class TestCsvInspection:
 
 
 @pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
-def test_missing_byte_order_mark_leaves_the_csv_header_unknown(encoding: str) -> None:
-    facts = inspect_csv_source_content(
-        content=b"id,name\n1,Sam\n", filename="a.csv", mime_type="text/csv", delimiter=",", skip_rows=0, encoding=encoding
-    )
-    assert facts.observed_headers is None and facts.runtime_headers is None and facts.sample_row_count == 0
-    assert facts.warnings == ("CSV header decoding failed.",)
+def test_missing_byte_order_mark_raises_during_configured_csv_inspection(encoding: str) -> None:
+    with pytest.raises(UnicodeError):
+        inspect_csv_source_content(
+            content=b"id,name\n1,Sam\n", filename="a.csv", mime_type="text/csv", delimiter=",", skip_rows=0, encoding=encoding
+        )
 
 
 class TestCsvSampleRecordBoundaries:

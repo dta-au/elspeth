@@ -107,7 +107,10 @@ def _only_the_header_splits(config: CSVSourceConfig, sample: FileSample, delimit
 
 
 def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
-    layout = _csv_layout_fit(config, sample)
+    try:
+        layout = _csv_layout_fit(config, sample)
+    except UnicodeError:
+        return RebindFit(checked=True, misfits=("encoding",))
     encoding = encoding_fit(config.encoding, sample)
     if "schema" in layout.misfits and encoding != _FITS:
         utf8 = config.model_copy(update={"encoding": "utf-8"})
