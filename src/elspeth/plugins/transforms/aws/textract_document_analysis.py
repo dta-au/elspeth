@@ -366,8 +366,9 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:0d2d16188d950615"
+    source_file_hash: str | None = "sha256:4824c0d5412797d2"
     config_model = AWSTextractDocumentAnalysisConfig
+    secret_config_paths = frozenset({("aws_access_key_id",), ("aws_secret_access_key",), ("aws_session_token",)})
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
     creates_tokens = False

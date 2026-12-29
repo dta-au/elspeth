@@ -497,13 +497,23 @@ optional group-claim assertion no longer exist.
 
 | Recorded | Detail |
 |----------|--------|
-| Vault source | Azure Key Vault URL or environment-variable namespace |
-| Secret name | The reference key used to look up the secret |
-| Resolution timestamp | When the secret was retrieved |
-| HMAC fingerprint | Keyed hash of the resolved value (NOT the value itself) |
-| Latency | Resolution time in milliseconds |
+| Source | `env`, `keyvault` or `user`; Key Vault rows also carry the vault URL and provider secret name |
+| Trusted reference | The ELSPETH declaration used to look up the secret |
+| Occurrence and run | The command, request, server or worker occurrence; the run when one exists |
+| Begin and outcome | The begin is committed before access; the row is then pending, successful, or settled with one closed failure class |
+| HMAC fingerprint | Optional keyed hash on success (NOT the value itself) |
+| Timing | Begin, settlement and resolution latency |
 
-The HMAC fingerprint allows an auditor to verify that the same value was used across runs without ever recording or transmitting the value itself.
+An access without a writable Landscape produces one structured log record with
+the trusted secret name, occurrence kind and outcome. It never includes a
+value, value length or provider error text. Repeating a prepared Web start
+retains the first records; each server and worker access remains distinct. A
+pending row has no success or failure meaning. Credentials that a provider SDK
+obtains through its own default credential chain are not resolved by ELSPETH.
+
+When present, the HMAC fingerprint allows an auditor to compare successful
+resolutions under the same fingerprint key without recording or transmitting
+the value itself.
 
 ### 12.3 Failed Resolution Fails the Run
 

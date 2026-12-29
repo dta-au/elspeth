@@ -87,11 +87,16 @@ def resolve_secret_refs(
     result = deepcopy(config)
     resolutions: list[ResolvedSecret] = []
     missing: list[str] = []
+    from elspeth.contracts.audit import SecretDeclaration
+
+    # Verify every admitted position before beginning the known access group.
+    # A malformed document is refused without creating records for lookups that
+    # never started.
+    replace_at_admitted_sites(result, sites, lambda _site, _held: None)
+    attempts = iter(recorder.begin_many(tuple(SecretDeclaration(env_var_name=site.secret_name, source=None) for site in sites.sites)))
 
     def resolve(site: AdmittedSecretSite, _held: object) -> str | None:
-        from elspeth.contracts.audit import SecretDeclaration
-
-        attempt = recorder.begin(SecretDeclaration(env_var_name=site.secret_name, source=None))
+        attempt = next(attempts)
         try:
             resolved = _resolve_marker(resolver, user_id, site.secret_name, site.requested_scope)
         except Exception:

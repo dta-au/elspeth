@@ -65,6 +65,9 @@ class _SecretRecorderDouble:
         self.begun += 1
         return _SecretAttemptDouble(self)
 
+    def begin_many(self, declarations: tuple[object, ...]) -> tuple[_SecretAttemptDouble, ...]:
+        return tuple(self.begin(declaration) for declaration in declarations)
+
 
 @pytest.fixture(autouse=True)
 def _record_resolver_accesses(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:

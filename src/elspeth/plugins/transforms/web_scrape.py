@@ -909,8 +909,9 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:dd164d674b4212c3"
+    source_file_hash: str | None = "sha256:dd3cd815d6a22435"
     config_model = WebScrapeConfig
+    secret_config_paths = frozenset({("auth", "credential")})
     passes_through_input = True
     fetches_http = True
     content_trust = ContentTrust.UNTRUSTED

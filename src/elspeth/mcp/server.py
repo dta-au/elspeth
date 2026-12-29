@@ -921,6 +921,23 @@ def _prompt_for_database(databases: list[str], search_dir: str) -> str | None:
             sys.stderr.write("Please enter a number\n")
 
 
+def _resolve_passphrase_from_environment(name: str) -> str | None:
+    """Read one declared MCP passphrase and log its value-free outcome."""
+    import os
+
+    from elspeth.contracts.audit import SecretDeclaration
+    from elspeth.core.security.secret_audit import SecretLogOutcome, record_secret_access_without_landscape
+
+    value = os.environ.get(name)
+    outcome = SecretLogOutcome.SUCCESS if value is not None and value.strip() else SecretLogOutcome.FAILURE
+    record_secret_access_without_landscape(
+        SecretDeclaration(env_var_name=name, source="env"),
+        occurrence_kind="mcp",
+        outcome=outcome,
+    )
+    return value
+
+
 def main() -> None:
     """CLI entry point."""
     parser = argparse.ArgumentParser(
@@ -1015,7 +1032,7 @@ Environment Variables:
     # SQLite database causes "file is not a database".
     passphrase: str | None = None
     if args.passphrase_env is not None:
-        passphrase = os.environ.get(args.passphrase_env)
+        passphrase = _resolve_passphrase_from_environment(args.passphrase_env)
         if passphrase is None or not passphrase.strip():
             sys.stderr.write(
                 "Error: required SQLCipher environment variable is not set or is empty.\nSet that environment variable before retrying.\n"

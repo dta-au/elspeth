@@ -57,7 +57,7 @@ class TestCLISecretsLoading:
         # Create a settings file that references a secret
         # NOTE: vault_url must be literal per P1-6
         settings_file = tmp_path / "settings.yaml"
-        settings_file.write_text("""
+        settings_file.write_text(f"""
 secrets:
   source: keyvault
   vault_url: https://test-vault.vault.azure.net
@@ -73,6 +73,9 @@ sources:
 sinks:
   output:
     plugin: null
+
+landscape:
+  url: sqlite:///{tmp_path / "audit.db"}
 
 """)
 
@@ -102,7 +105,7 @@ sinks:
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
 
         settings_file = tmp_path / "settings.yaml"
-        settings_file.write_text("""
+        settings_file.write_text(f"""
 secrets:
   source: keyvault
   vault_url: https://test-vault.vault.azure.net
@@ -118,6 +121,9 @@ sources:
 sinks:
   output:
     plugin: null
+
+landscape:
+  url: sqlite:///{tmp_path / "audit.db"}
 
 """)
 

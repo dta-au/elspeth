@@ -78,8 +78,9 @@ class PowerAutomateSource(BaseSource, CanonicalJSONSourceReadCapability):
     name = "power_automate"
     plugin_version = "1.0.0"
     determinism = Determinism.EXTERNAL_CALL
-    source_file_hash: str | None = "sha256:22438b746f5dab36"
+    source_file_hash: str | None = "sha256:e58e7bc5ec2b3fc7"
     config_model = PowerAutomateSourceConfig
+    secret_config_paths = frozenset({("auth", "trigger_url_secret"), ("auth", "client_secret")})
     _normalizes_external_names = True
     observed_value_type: ClassVar[str | None] = None
     audit_characteristics: frozenset[AuditCharacteristic] = frozenset({AuditCharacteristic.CREDENTIALS, AuditCharacteristic.QUARANTINE})

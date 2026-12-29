@@ -245,16 +245,19 @@ def load_secrets_from_config(
     # This ensures that a failure partway through does not leave partial state.
     pending_env: list[tuple[str, str]] = []  # (env_var_name, secret_value)
 
-    for env_var_name, keyvault_secret_name in ordered_mapping:
-        value_received = False
-        attempt = recorder.begin(
-            SecretDeclaration(
-                env_var_name=env_var_name,
-                source="keyvault",
-                vault_url=config.vault_url,
-                secret_name=keyvault_secret_name,
-            )
+    declarations = tuple(
+        SecretDeclaration(
+            env_var_name=env_var_name,
+            source="keyvault",
+            vault_url=config.vault_url,
+            secret_name=keyvault_secret_name,
         )
+        for env_var_name, keyvault_secret_name in ordered_mapping
+    )
+    attempts = recorder.begin_many(declarations)
+
+    for (env_var_name, keyvault_secret_name), attempt in zip(ordered_mapping, attempts, strict=True):
+        value_received = False
         try:
             secret_value, _ref = loader.get_secret(keyvault_secret_name)
             value_received = True

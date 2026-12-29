@@ -36,6 +36,25 @@ def test_begin_is_visible_before_settlement_and_crash_stays_pending() -> None:
     assert [row.resolution_id for row in rows] == [resolution_id]
     assert rows[0].outcome == "pending"
     assert rows[0].settled_at is None
+
+
+def test_begin_many_commits_every_pending_access_before_any_settlement() -> None:
+    db = make_landscape_db()
+    repo = SecretUseRepository(db)
+    declarations = (
+        _declaration(),
+        SecretDeclaration(env_var_name="SECOND_MODEL_KEY", source="env"),
+    )
+
+    resolution_ids = repo.begin_many(_activity(), declarations)
+
+    assert len(resolution_ids) == 2
+    assert len(set(resolution_ids)) == 2
+    rows = repo.get_for_occurrence("occ-1")
+    assert [(row.env_var_name, row.outcome, row.settled_at) for row in rows] == [
+        ("MODEL_KEY", "pending", None),
+        ("SECOND_MODEL_KEY", "pending", None),
+    ]
     assert rows[0].failure_class is None
     assert rows[0].fingerprint is None
 

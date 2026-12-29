@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import pytest
 from pydantic import ValidationError
+from tests.helpers.secret_audit import recorded_secret_accesses
 from tests.unit.web.plugin_policy.test_compiler import _isolated_manager_with_llm_source, _settings
 
 from elspeth.contracts.secrets import AdmittedSecretSites
@@ -331,16 +332,18 @@ def test_policy_change_invalidates_old_execution_admission_before_secrets() -> N
     changed_policy = compile_web_plugin_policy(registry=manager, settings=replace(runtime, power_automate_allowed_origins=()))
     original = _snapshot(policy.power_automate_allowed_origins, policy_hash=policy.policy_hash)
     current = _snapshot(changed_policy.power_automate_allowed_origins, policy_hash=changed_policy.policy_hash)
-    envelope = capture_execution_envelope(
-        FrozenRunSettings(original, {}, {}, AdmittedSecretSites(())),
-        user_id="test",
-        auth_provider_type="local",
-        resolver=None,
-        implementation_fingerprint="c" * 64,
-        deployment_generation="test",
-        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
-    )
-    with pytest.raises(ExecutionEnvelopeRefused) as caught:
+    with recorded_secret_accesses("web_launch") as capture_recorder:
+        envelope = capture_execution_envelope(
+            FrozenRunSettings(original, {}, {}, AdmittedSecretSites(())),
+            user_id="test",
+            auth_provider_type="local",
+            resolver=None,
+            implementation_fingerprint="c" * 64,
+            deployment_generation="test",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+            secret_recorder=capture_recorder,
+        )
+    with recorded_secret_accesses("web_worker") as restore_recorder, pytest.raises(ExecutionEnvelopeRefused) as caught:
         restore_execution_envelope(
             envelope.to_json(),
             current_snapshot=current,
@@ -350,6 +353,7 @@ def test_policy_change_invalidates_old_execution_admission_before_secrets() -> N
             implementation_fingerprint="c" * 64,
             deployment_generation="test",
             secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+            secret_recorder=restore_recorder,
         )
     assert caught.value.reason is EnvelopeRecoveryReason.POLICY_CHANGED
 

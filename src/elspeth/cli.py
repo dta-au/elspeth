@@ -1095,61 +1095,72 @@ def _load_settings_with_secrets(
     from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration
     from elspeth.core.landscape import LandscapeDB
     from elspeth.core.landscape.secret_use_repository import SecretUseRepository
-    from elspeth.core.security.secret_audit import SecretAccessRecorder
+    from elspeth.core.security.secret_audit import SecretAccessRecorder, SecretLogOutcome, record_secret_access_without_landscape
 
     bootstrap_accesses: list[BootstrapSecretAccess] = []
+    logged_bootstrap_accesses = 0
+
+    def record_unpersisted_bootstrap_accesses() -> None:
+        nonlocal logged_bootstrap_accesses
+        for access in bootstrap_accesses[logged_bootstrap_accesses:]:
+            record_secret_access_without_landscape(
+                access.declaration,
+                occurrence_kind=occurrence_kind,
+                outcome=SecretLogOutcome.SUCCESS if access.value is not None else SecretLogOutcome.FAILURE,
+            )
+        logged_bootstrap_accesses = len(bootstrap_accesses)
 
     def bootstrap_reader(name: str) -> str | None:
         try:
             access = load_bootstrap_secret(secrets_config, name)
         except Exception:
-            import structlog
-
-            structlog.get_logger(__name__).error(
-                "landscape_secret_access",
-                secret_name=name,
-                outcome="failure",
+            record_secret_access_without_landscape(
+                SecretDeclaration(env_var_name=name, source=None),
+                occurrence_kind=occurrence_kind,
+                outcome=SecretLogOutcome.FAILURE,
             )
             raise
         bootstrap_accesses.append(access)
         return access.value
 
-    landscape, payload_store = load_store_settings(settings_path, landscape_secret_reader=bootstrap_reader)
+    try:
+        landscape, payload_store = load_store_settings(settings_path, landscape_secret_reader=bootstrap_reader)
+    except Exception:
+        record_unpersisted_bootstrap_accesses()
+        raise
     configured_database_url = landscape.url
     database_url = configured_database_url if landscape_url_override is None else landscape_url_override
     passphrase: str | None = None
     if landscape_url_override is None and landscape.backend == "sqlcipher":
         passphrase = bootstrap_reader(landscape.encryption_key_env)
         if passphrase is None or not passphrase.strip():
-            import structlog
-
-            structlog.get_logger(__name__).error(
-                "landscape_secret_access",
-                secret_name=landscape.encryption_key_env,
-                outcome="failure",
-            )
+            record_unpersisted_bootstrap_accesses()
             raise RuntimeError(f"SQLCipher backend requires environment secret {landscape.encryption_key_env!r}")
 
-    declared_secret_paths = declared_cli_secret_env_paths(settings_path)
-    if secrets_config.source == "env" and not bootstrap_accesses:
+    try:
+        declared_secret_paths = declared_cli_secret_env_paths(settings_path)
+        if secrets_config.source == "env" and not bootstrap_accesses:
 
-        def require_recorder(_name: str) -> str | None:
-            raise _DeclaredSecretAccessRequired
+            def require_recorder(_name: str) -> str | None:
+                raise _DeclaredSecretAccessRequired
 
-        try:
-            config_without_secret_access = load_settings(
-                settings_path,
-                source_settings=source_settings,
-                secret_env_paths=declared_secret_paths,
-                secret_env_reader=require_recorder,
-            )
-        except _DeclaredSecretAccessRequired:
-            pass
-        else:
-            if config_without_secret_access.landscape.url != configured_database_url:
-                raise ValueError("Landscape address changed after declared secret expansion")
-            admit_pipeline_settings(config_without_secret_access, passphrase=passphrase)
-            return LoadedCLISettings(config_without_secret_access, None, passphrase)
+            try:
+                config_without_secret_access = load_settings(
+                    settings_path,
+                    source_settings=source_settings,
+                    secret_env_paths=declared_secret_paths,
+                    secret_env_reader=require_recorder,
+                )
+            except _DeclaredSecretAccessRequired:
+                pass
+            else:
+                if config_without_secret_access.landscape.url != configured_database_url:
+                    raise ValueError("Landscape address changed after declared secret expansion")
+                admit_pipeline_settings(config_without_secret_access, passphrase=passphrase)
+                return LoadedCLISettings(config_without_secret_access, None, passphrase)
+    except Exception:
+        record_unpersisted_bootstrap_accesses()
+        raise
 
     try:
         db = LandscapeDB.from_url(
@@ -1167,16 +1178,7 @@ def _load_settings_with_secrets(
             ),
         )
     except Exception:
-        if bootstrap_accesses:
-            import structlog
-
-            log = structlog.get_logger(__name__)
-            for access in bootstrap_accesses:
-                log.error(
-                    "landscape_secret_access",
-                    secret_name=access.declaration.env_var_name,
-                    outcome="success" if access.value is not None else "failure",
-                )
+        record_unpersisted_bootstrap_accesses()
         raise
 
     occurrence_id = generate_id()
@@ -1185,8 +1187,12 @@ def _load_settings_with_secrets(
             SecretUseRepository(db),
             SecretAuditActivity(occurrence_id=occurrence_id, occurrence_kind=occurrence_kind, run_id=None),
         )
-        for access in bootstrap_accesses:
-            attempt = recorder.begin(access.declaration)
+        try:
+            bootstrap_attempts = recorder.begin_many(tuple(access.declaration for access in bootstrap_accesses))
+        except Exception:
+            record_unpersisted_bootstrap_accesses()
+            raise
+        for access, attempt in zip(bootstrap_accesses, bootstrap_attempts, strict=True):
             if access.value is None:
                 attempt.failure("not_found", source=access.declaration.source)
             else:

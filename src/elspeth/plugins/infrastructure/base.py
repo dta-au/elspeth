@@ -421,6 +421,13 @@ class BaseTransform(ABC):
     additionally rejects bare-string members that pass mypy under
     StrEnum/str inference."""
 
+    secret_config_paths: frozenset[tuple[str, ...]] = frozenset()
+    """Exact option paths whose values are secret material by owned contract.
+
+    CLI environment expansion and Web secret-reference admission read this
+    declaration. It is independent of browser discovery availability.
+    """
+
     discovery_secret_requirements: Mapping[str, tuple[str, ...]] = {}
     """Credential-bearing config fields that must have a configured secret ref
     before composer discovery advertises the plugin.
@@ -2255,6 +2262,9 @@ class BaseSink(ABC, SinkEffectContract):
     declaration site rather than disappearing silently from the rendered
     catalog card."""
 
+    secret_config_paths: frozenset[tuple[str, ...]] = frozenset()
+    """Exact option paths whose values are secret material. See BaseTransform."""
+
     discovery_secret_requirements: Mapping[str, tuple[str, ...]] = {}
     """Credential-bearing config fields that must have a configured secret ref
     before composer discovery advertises the plugin. See BaseTransform."""
@@ -2775,6 +2785,9 @@ class BaseSource(ABC):
     the enum itself is the closed vocabulary; typos fail mypy at the
     declaration site rather than disappearing silently from the rendered
     catalog card."""
+
+    secret_config_paths: frozenset[tuple[str, ...]] = frozenset()
+    """Exact option paths whose values are secret material. See BaseTransform."""
 
     discovery_secret_requirements: Mapping[str, tuple[str, ...]] = {}
     """Credential-bearing config fields that must have a configured secret ref

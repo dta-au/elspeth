@@ -26,6 +26,7 @@ from typing import IO, BinaryIO, Final, Literal, Protocol, cast
 
 from rfc8785 import CanonicalizationError
 
+from elspeth.contracts.audit import SecretDeclaration
 from elspeth.contracts.audit_export import (
     AUDIT_EXPORT_DELIVERED_MANIFEST_NAME,
     AUDIT_EXPORT_DERIVATION_VERSION,
@@ -49,6 +50,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.core.landscape.formatters import CSVFormatter
+from elspeth.core.security.secret_audit import SecretLogOutcome, record_secret_access_without_landscape
 
 _ENVIRONMENT_REFERENCE = re.compile(r"[A-Z_][A-Z0-9_]*\Z")
 _RECORD_TYPE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*\Z")
@@ -153,15 +155,30 @@ class EnvironmentAuditExportVerificationKeyResolver:
         try:
             value = os.environ[reference]
         except KeyError as exc:
+            record_secret_access_without_landscape(
+                SecretDeclaration(env_var_name=reference, source="env"),
+                occurrence_kind="audit_export_verify",
+                outcome=SecretLogOutcome.FAILURE,
+            )
             raise AuditExportVerificationError(
                 "verification_key_unavailable",
                 f"verification key material is unavailable for signer {signer_key_id!r}",
             ) from exc
         if not value:
+            record_secret_access_without_landscape(
+                SecretDeclaration(env_var_name=reference, source="env"),
+                occurrence_kind="audit_export_verify",
+                outcome=SecretLogOutcome.FAILURE,
+            )
             raise AuditExportVerificationError(
                 "verification_key_unavailable",
                 f"verification key material is unavailable for signer {signer_key_id!r}",
             )
+        record_secret_access_without_landscape(
+            SecretDeclaration(env_var_name=reference, source="env"),
+            occurrence_kind="audit_export_verify",
+            outcome=SecretLogOutcome.SUCCESS,
+        )
         return value.encode("utf-8")
 
 

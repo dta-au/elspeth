@@ -30,7 +30,7 @@ from elspeth.core.landscape.secret_use_repository import SecretUseRepository
 from elspeth.core.payload_ledger.activation import ActivationError, ActivationTarget
 from elspeth.core.payload_ledger.provisioning import _sync_ancestors, provision_payload_root
 from elspeth.core.security.config_secrets import load_bootstrap_secret, load_secrets_from_config
-from elspeth.core.security.secret_audit import SecretAccessRecorder
+from elspeth.core.security.secret_audit import SecretAccessRecorder, SecretLogOutcome, record_secret_access_without_landscape
 from elspeth.managed import activation_target
 
 
@@ -51,14 +51,27 @@ def enroll(settings: Path, target: ActivationTarget) -> None:
     else:
         raise ValueError("'secrets' must be a mapping/object")
     bootstrap_accesses: list[BootstrapSecretAccess] = []
+    logged_bootstrap_accesses = 0
+
+    def record_unpersisted_bootstrap_accesses() -> None:
+        nonlocal logged_bootstrap_accesses
+        for access in bootstrap_accesses[logged_bootstrap_accesses:]:
+            record_secret_access_without_landscape(
+                access.declaration,
+                occurrence_kind="enroll",
+                outcome=SecretLogOutcome.SUCCESS if access.value is not None else SecretLogOutcome.FAILURE,
+            )
+        logged_bootstrap_accesses = len(bootstrap_accesses)
 
     def bootstrap_reader(name: str) -> str | None:
         try:
             access = load_bootstrap_secret(secrets_config, name)
         except Exception:
-            import structlog
-
-            structlog.get_logger(__name__).error("landscape_secret_access", secret_name=name, outcome="failure")
+            record_secret_access_without_landscape(
+                SecretDeclaration(env_var_name=name, source=None),
+                occurrence_kind="enroll",
+                outcome=SecretLogOutcome.FAILURE,
+            )
             raise
         bootstrap_accesses.append(access)
         return access.value
@@ -66,15 +79,7 @@ def enroll(settings: Path, target: ActivationTarget) -> None:
     try:
         landscape, store = load_store_settings(settings, landscape_secret_reader=bootstrap_reader)
     except Exception:
-        import structlog
-
-        log = structlog.get_logger(__name__)
-        for access in bootstrap_accesses:
-            log.error(
-                "landscape_secret_access",
-                secret_name=access.declaration.env_var_name,
-                outcome="success" if access.value is not None else "failure",
-            )
+        record_unpersisted_bootstrap_accesses()
         raise
     if store.shared or store.backend != "filesystem":
         raise ActivationError("Managed enrollment requires local filesystem storage")
@@ -84,13 +89,7 @@ def enroll(settings: Path, target: ActivationTarget) -> None:
     if landscape.backend == "sqlcipher":
         passphrase = bootstrap_reader(landscape.encryption_key_env)
         if passphrase is None or not passphrase.strip():
-            import structlog
-
-            structlog.get_logger(__name__).error(
-                "landscape_secret_access",
-                secret_name=landscape.encryption_key_env,
-                outcome="failure",
-            )
+            record_unpersisted_bootstrap_accesses()
             raise RuntimeError(f"SQLCipher backend requires environment secret {landscape.encryption_key_env!r}")
     parsed = parse_database_url(url)
     database = None
@@ -113,15 +112,7 @@ def enroll(settings: Path, target: ActivationTarget) -> None:
             yield
         except Exception:
             if not bootstrap_persisted:
-                import structlog
-
-                log = structlog.get_logger(__name__)
-                for access in bootstrap_accesses:
-                    log.error(
-                        "landscape_secret_access",
-                        secret_name=access.declaration.env_var_name,
-                        outcome="success" if access.value is not None else "failure",
-                    )
+                record_unpersisted_bootstrap_accesses()
             raise
 
     with report_unpersisted_bootstrap_accesses(), target.provision(url, root, fresh_only=True) as cold:
@@ -133,8 +124,8 @@ def enroll(settings: Path, target: ActivationTarget) -> None:
                 SecretUseRepository(db),
                 SecretAuditActivity(occurrence_id=generate_id(), occurrence_kind="enroll", run_id=None),
             )
-            for access in bootstrap_accesses:
-                attempt = recorder.begin(access.declaration)
+            bootstrap_attempts = recorder.begin_many(tuple(access.declaration for access in bootstrap_accesses))
+            for access, attempt in zip(bootstrap_accesses, bootstrap_attempts, strict=True):
                 if access.value is None:
                     attempt.failure("not_found", source=access.declaration.source)
                 else:

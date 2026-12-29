@@ -307,8 +307,9 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:48d214212eedaa79"
+    source_file_hash: str | None = "sha256:af303de408536912"
     config_model = DatabaseSinkConfig
+    secret_config_paths = frozenset({("url",)})
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
     supported_effect_modes = frozenset({"append"})

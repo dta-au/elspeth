@@ -277,8 +277,9 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:d82421c77026270b"
+    source_file_hash: str | None = "sha256:f26d98d2df785a8f"
     config_model = AWSTextractInlineAnalysisConfig
+    secret_config_paths = frozenset({("aws_access_key_id",), ("aws_secret_access_key",), ("aws_session_token",)})
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
     creates_tokens = False

@@ -105,9 +105,10 @@ class AzureAISearchTransform(RetrievalTransformBase, TimeBoundedCall):
     name = "azure_ai_search"
     declares_all_new_fields = True
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:20ddf57b29ed9a6d"
+    source_file_hash: str | None = "sha256:ced451b49e15c550"
     determinism: Determinism = Determinism.EXTERNAL_CALL
     config_model = AzureAISearchConfig
+    secret_config_paths = frozenset({("api_key",)})
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
     # A web author never chooses where a server credential is sent: the web

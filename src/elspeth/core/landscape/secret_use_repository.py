@@ -43,29 +43,45 @@ class SecretUseRepository:
             raise RuntimeError("secret access writes require a writable Landscape handle")
 
     def begin(self, activity: SecretAuditActivity, declaration: SecretDeclaration) -> str:
+        """Commit one pending access before its lookup starts."""
+        return self.begin_many(activity, (declaration,))[0]
+
+    def begin_many(
+        self,
+        activity: SecretAuditActivity,
+        declarations: tuple[SecretDeclaration, ...],
+    ) -> tuple[str, ...]:
+        """Commit a known group of pending accesses in one local transaction."""
         self._require_writable()
-        if type(activity) is not SecretAuditActivity or type(declaration) is not SecretDeclaration:
+        if type(activity) is not SecretAuditActivity or type(declarations) is not tuple:
             raise TypeError("secret access begin requires exact owned activity and declaration types")
-        resolution_id = generate_id()
-        values = {
-            "resolution_id": resolution_id,
-            "occurrence_id": activity.occurrence_id,
-            "occurrence_kind": activity.occurrence_kind,
-            "run_id": activity.run_id,
-            "timestamp": time.time(),
-            "settled_at": None,
-            "env_var_name": declaration.env_var_name,
-            "source": declaration.source,
-            "vault_url": declaration.vault_url,
-            "secret_name": declaration.secret_name,
-            "outcome": "pending",
-            "failure_class": None,
-            "fingerprint": None,
-            "resolution_latency_ms": None,
-        }
+        if any(type(declaration) is not SecretDeclaration for declaration in declarations):
+            raise TypeError("secret access begin requires exact owned activity and declaration types")
+        if not declarations:
+            return ()
+        resolution_ids = tuple(generate_id() for _declaration in declarations)
+        values = [
+            {
+                "resolution_id": resolution_id,
+                "occurrence_id": activity.occurrence_id,
+                "occurrence_kind": activity.occurrence_kind,
+                "run_id": activity.run_id,
+                "timestamp": time.time(),
+                "settled_at": None,
+                "env_var_name": declaration.env_var_name,
+                "source": declaration.source,
+                "vault_url": declaration.vault_url,
+                "secret_name": declaration.secret_name,
+                "outcome": "pending",
+                "failure_class": None,
+                "fingerprint": None,
+                "resolution_latency_ms": None,
+            }
+            for resolution_id, declaration in zip(resolution_ids, declarations, strict=True)
+        ]
         try:
             with self._db.write_connection(sqlite_busy_timeout_ms=sqlite_standing_wait(self._db.engine)) as connection:
-                connection.execute(secret_resolutions_table.insert().values(**values))
+                connection.execute(secret_resolutions_table.insert(), values)
         except (SQLAlchemyError, SQLiteBeginBusy) as exc:
             raise LandscapeRecordError(
                 _safe_database_error_message(
@@ -75,7 +91,7 @@ class SecretUseRepository:
                     context=f"occurrence_kind={activity.occurrence_kind}",
                 )
             ) from exc
-        return resolution_id
+        return resolution_ids
 
     def settle_success(
         self,

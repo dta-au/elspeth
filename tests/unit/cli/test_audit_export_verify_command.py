@@ -153,7 +153,8 @@ def test_verify_command_reports_wrong_key_and_input_io_as_stable_failures(tmp_pa
     assert wrong_key.exit_code == 1
     assert json.loads(wrong_key.stdout)["code"] == "invalid_export"
     assert "wrong-secret" not in wrong_key.output
-    assert "RETAINED_KEY" not in wrong_key.output
+    assert "RETAINED_KEY" not in wrong_key.stdout
+    assert "secret_name=RETAINED_KEY" in wrong_key.stderr
 
     console_wrong_key = runner.invoke(
         app,
@@ -163,7 +164,7 @@ def test_verify_command_reports_wrong_key_and_input_io_as_stable_failures(tmp_pa
     assert console_wrong_key.exit_code == 1
     assert "FAILED [invalid_export]" in console_wrong_key.output
     assert "wrong-secret" not in console_wrong_key.output
-    assert "RETAINED_KEY" not in console_wrong_key.output
+    assert "secret_name=RETAINED_KEY" in console_wrong_key.output
 
     missing = runner.invoke(app, ["audit-export", "verify", str(tmp_path / "missing.jsonl"), "--json"])
     assert missing.exit_code == 1

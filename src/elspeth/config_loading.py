@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from elspeth.contracts.emitted_option import emitted_option_fields, emitted_option_values, env_placeholders_in
 from elspeth.contracts.enums import RunMode
@@ -49,6 +49,46 @@ if TYPE_CHECKING:
 class LoadedNonliveSettings:
     settings: ElspethSettings
     power_automate_nonlive: PowerAutomateNonliveConstruction
+
+
+class _StoreSettingsDocument(BaseModel):
+    """Owned projection of the two settings needed before the full load."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    landscape: JsonValue = Field(default_factory=dict)
+    payload_store: JsonValue = Field(default_factory=dict)
+
+
+class _DeclaredPluginEntry(BaseModel):
+    """Owned projection of one plugin-bearing settings entry."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    plugin: JsonValue = None
+
+
+_DeclaredPluginEntries = dict[str, _DeclaredPluginEntry] | list[_DeclaredPluginEntry]
+
+
+class _DeclaredSecretSettingsDocument(BaseModel):
+    """Owned plugin registry inputs used only to locate declared secret paths."""
+
+    model_config = ConfigDict(extra="ignore", strict=True)
+
+    sources: _DeclaredPluginEntries | None = None
+    transforms: _DeclaredPluginEntries | None = None
+    aggregations: _DeclaredPluginEntries | None = None
+    collectors: _DeclaredPluginEntries | None = None
+    sinks: _DeclaredPluginEntries | None = None
+
+
+def _positioned_plugin_entries(entries: _DeclaredPluginEntries | None) -> tuple[tuple[str | int, _DeclaredPluginEntry], ...]:
+    if type(entries) is dict:
+        return tuple(entries.items())
+    if type(entries) is list:
+        return tuple(enumerate(entries))
+    return ()
 
 
 def _admit_power_automate_effective_settings(settings: ElspethSettings, archive: PowerAutomateArchive) -> None:
@@ -491,16 +531,15 @@ def load_store_settings(
 
     A ``${VAR}`` in a value is still text here.
     """
-    merged = _merge_file_and_variables(config_path)
-    landscape_value = merged.get("landscape", {})
-    if landscape_secret_reader is not None and isinstance(landscape_value, Mapping):
-        landscape_value = dict(landscape_value)
-        raw_url = landscape_value.get("url")
-        if isinstance(raw_url, str):
+    document = _StoreSettingsDocument.model_validate(_merge_file_and_variables(config_path))
+    landscape_value = document.landscape
+    if type(landscape_value) is dict and landscape_secret_reader is not None and "url" in landscape_value:
+        raw_url = landscape_value["url"]
+        if type(raw_url) is str:
             landscape_value["url"] = _expand_env_string(raw_url, secret_reader=landscape_secret_reader)
     return (
         LandscapeSettings.model_validate(landscape_value),
-        PayloadStoreSettings.model_validate(merged.get("payload_store", {})),
+        PayloadStoreSettings.model_validate(document.payload_store),
     )
 
 
@@ -512,45 +551,25 @@ def declared_cli_secret_env_paths(config_path: Path) -> frozenset[tuple[str | in
     """
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 
-    normalized = _lowercase_schema_keys(_merge_file_and_variables(config_path))
+    document = _DeclaredSecretSettingsDocument.model_validate(_lowercase_schema_keys(_merge_file_and_variables(config_path)))
     manager = get_shared_plugin_manager()
     paths: set[tuple[str | int, ...]] = {("landscape", "url")}
-    profiles_obj = normalized.get("llm_profiles")
-    profiles = profiles_obj if isinstance(profiles_obj, Mapping) else {}
-    default_profile = normalized.get("default_llm_profile")
+    from elspeth.plugins.infrastructure.secret_declarations import declared_plugin_secret_config_paths
 
-    lookups = {
-        "sources": manager.get_source_by_name,
-        "transforms": manager.get_transform_by_name,
-        "aggregations": manager.get_transform_by_name,
-        "collectors": manager.get_transform_by_name,
-        "sinks": manager.get_sink_by_name,
-    }
-    for section, lookup in lookups.items():
-        entries = normalized.get(section)
-        positioned: tuple[tuple[str | int, object], ...]
-        if isinstance(entries, Mapping):
-            positioned = tuple((str(name), entry) for name, entry in entries.items())
-        elif isinstance(entries, list):
-            positioned = tuple((index, entry) for index, entry in enumerate(entries))
-        else:
-            continue
-        for entry_position, entry in positioned:
-            if not isinstance(entry, Mapping):
+    sections = (
+        ("sources", document.sources, manager.get_source_by_name),
+        ("transforms", document.transforms, manager.get_transform_by_name),
+        ("aggregations", document.aggregations, manager.get_transform_by_name),
+        ("collectors", document.collectors, manager.get_transform_by_name),
+        ("sinks", document.sinks, manager.get_sink_by_name),
+    )
+    for section, entries, lookup in sections:
+        for entry_position, entry in _positioned_plugin_entries(entries):
+            if type(entry.plugin) is not str:
                 continue
-            plugin_name = entry.get("plugin")
-            options = entry.get("options")
-            if not isinstance(plugin_name, str) or not isinstance(options, Mapping):
-                continue
-            plugin_class = lookup(plugin_name)
-            for field_name in plugin_class.discovery_secret_requirements:
-                paths.add((section, entry_position, "options", field_name))
-            if plugin_name != "llm":
-                continue
-            profile_name = options.get("profile", default_profile)
-            profile = profiles.get(profile_name) if isinstance(profile_name, str) else None
-            if isinstance(profile, Mapping) and profile.get("credential_ref") is not None:
-                paths.add((section, entry_position, "options", "api_key"))
+            plugin_class = lookup(entry.plugin)
+            for secret_path in declared_plugin_secret_config_paths(plugin_class):
+                paths.add((section, entry_position, "options", *secret_path))
     return frozenset(paths)
 
 

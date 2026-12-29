@@ -420,9 +420,10 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1b85bf17615a10ab"
+    source_file_hash: str | None = "sha256:2e0f493b1b6abf27"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
+    secret_config_paths = frozenset({("auth", "client_secret")})
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
     supports_resume = True  # Each row is recorded and looked up by itself, so a resume sends only what is missing
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION

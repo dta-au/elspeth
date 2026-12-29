@@ -414,8 +414,9 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:69fea13612406c7a"
+    source_file_hash: str | None = "sha256:cf26020a8aa2462c"
     config_model = AzureBlobSourceConfig
+    secret_config_paths = frozenset({("connection_string",), ("sas_token",), ("client_secret",)})
 
     usage_when_to_use: str = (
         "Use for one real, operator-approved Azure blob containing CSV, JSON-array, or JSONL data with an approved "

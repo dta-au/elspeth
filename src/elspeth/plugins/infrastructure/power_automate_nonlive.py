@@ -16,6 +16,7 @@ from typing import Annotated, ClassVar, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, StrictStr, field_validator, model_validator
 
 from elspeth.contracts import hashing
+from elspeth.contracts.audit import SecretDeclaration
 from elspeth.contracts.enums import NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
@@ -24,6 +25,7 @@ from elspeth.contracts.security import secret_fingerprint
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.factory import LandscapeReadRepositories
 from elspeth.core.landscape.schema import SOURCE_DELIVERS_NO_MORE_STATES
+from elspeth.core.security.secret_audit import SecretLogOutcome, record_secret_access_without_landscape
 from elspeth.plugins.infrastructure.power_automate import (
     SAMPLE_CONNECTION_VALUES,
     PowerAutomateManagedIdentityAuth,
@@ -144,7 +146,17 @@ class DeferredPowerAutomateCredential:
         except (KeyError, ValueError):
             refused = True
         if refused or not value or not hmac.compare_digest(actual, self.expected_fingerprint):
+            record_secret_access_without_landscape(
+                SecretDeclaration(env_var_name=self.env_name, source="env"),
+                occurrence_kind="power_automate_verify",
+                outcome=SecretLogOutcome.FAILURE,
+            )
             raise ValueError("power_automate_credential_refused") from None
+        record_secret_access_without_landscape(
+            SecretDeclaration(env_var_name=self.env_name, source="env"),
+            occurrence_kind="power_automate_verify",
+            outcome=SecretLogOutcome.SUCCESS,
+        )
         return SecretStr(value)
 
 

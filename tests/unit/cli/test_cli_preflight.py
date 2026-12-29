@@ -19,7 +19,7 @@ import typer
 from typer.testing import CliRunner
 
 import elspeth.cli as cli_module
-from elspeth.cli import _preflight_follower_sink_effects, _preflight_raw_settings_sink_effects, app
+from elspeth.cli import LoadedCLISettings, _preflight_follower_sink_effects, _preflight_raw_settings_sink_effects, app
 from elspeth.contracts import CallType, RunMode
 from elspeth.contracts.preflight import DependencyRunResult, PreflightResult
 from elspeth.contracts.sink_effects import SINK_EFFECT_PROTOCOL_VERSION, SinkEffectContract, SinkEffectInputKind
@@ -60,7 +60,11 @@ def test_follower_join_refuses_non_live_before_plugin_construction(
         raise RuntimeError("stop after live guard")
 
     monkeypatch.setattr(cli_module, "_preflight_raw_settings_sink_effects", lambda *args, **kwargs: None)
-    monkeypatch.setattr(cli_module, "_load_settings_with_secrets", lambda path: (SimpleNamespace(run_mode=run_mode), ()))
+    monkeypatch.setattr(
+        cli_module,
+        "_load_settings_with_secrets",
+        lambda path, **kwargs: LoadedCLISettings(SimpleNamespace(run_mode=run_mode), None, None),
+    )
     monkeypatch.setattr(cli_module, "_instantiate_plugins_for_runtime_preflight", fake_instantiate)
 
     with pytest.raises(typer.Exit) as exc:
@@ -515,7 +519,7 @@ class TestCLIRunCallsResolvePreflight:
             patch("elspeth.plugins.infrastructure.probe_factory.build_collection_probes", return_value=[]),
         ):
             mock_config = _fake_config(tmp_path, with_depends_on=True)
-            mock_load.return_value = (mock_config, [])
+            mock_load.return_value = LoadedCLISettings(mock_config, None, None)
 
             mock_plugins.return_value = _FakePluginBundle()
             mock_graph_cls.from_plugin_instances.return_value = _FakeGraph()
@@ -569,7 +573,7 @@ class TestCLIRunCallsResolvePreflight:
             patch("elspeth.plugins.infrastructure.probe_factory.build_collection_probes", return_value=[]),
         ):
             mock_config = _fake_config(tmp_path, with_depends_on=False)
-            mock_load.return_value = (mock_config, [])
+            mock_load.return_value = LoadedCLISettings(mock_config, None, None)
 
             mock_plugins.return_value = _FakePluginBundle()
             mock_graph_cls.from_plugin_instances.return_value = _FakeGraph()
@@ -605,7 +609,7 @@ class TestCLIRunCallsResolvePreflight:
             patch("elspeth.plugins.infrastructure.probe_factory.build_collection_probes", return_value=[]),
         ):
             mock_config = _fake_config(tmp_path, with_depends_on=True)
-            mock_load.return_value = (mock_config, [])
+            mock_load.return_value = LoadedCLISettings(mock_config, None, None)
 
             mock_plugins.return_value = _FakePluginBundle()
             mock_graph_cls.from_plugin_instances.return_value = _FakeGraph()
@@ -624,7 +628,10 @@ class TestCLIRunCallsResolvePreflight:
         legacy_bundle = _FakePluginBundle(sinks={"output": object()}, sink_effect_modes={})
 
         with (
-            patch("elspeth.cli._load_settings_with_secrets", return_value=(_fake_config(tmp_path, with_depends_on=False), [])),
+            patch(
+                "elspeth.cli._load_settings_with_secrets",
+                return_value=LoadedCLISettings(_fake_config(tmp_path, with_depends_on=False), None, None),
+            ),
             patch("elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config", return_value=legacy_bundle),
             patch("elspeth.cli.ExecutionGraph") as graph_cls,
             patch("elspeth.cli._ensure_output_directories") as ensure_directories,
@@ -769,7 +776,7 @@ def test_cli_run_exit_code_reflects_terminal_status(
         patch("elspeth.cli._execute_pipeline_with_instances") as mock_execute,
         patch("elspeth.plugins.infrastructure.probe_factory.build_collection_probes", return_value=[]),
     ):
-        mock_load.return_value = (_fake_config(tmp_path, with_depends_on=False), [])
+        mock_load.return_value = LoadedCLISettings(_fake_config(tmp_path, with_depends_on=False), None, None)
         mock_plugins.return_value = _FakePluginBundle()
         mock_graph_cls.from_plugin_instances.return_value = _FakeGraph()
         mock_execute.return_value = {
