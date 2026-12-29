@@ -15,7 +15,7 @@ from elspeth.contracts.plugin_capabilities import ControlMode, ControlRole, Plug
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.planner_authoring_aids import build_planner_authoring_aids
 from elspeth.web.composer.prompts import CATALOG_CONTEXT_PREFIX
-from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionState, MissingRequiredControl, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.plugin_policy.coverage import ControlCoverageFinding, control_coverage_findings
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.unit.web.composer.test_planner_authoring_aids import _guardrail_profile_view
@@ -233,6 +233,79 @@ def test_new_finding_kind_is_distinct_from_existing_finding(tmp_path: Path) -> N
     assert {(gap.finding.capability, gap.finding.reason, gap.finding.component_id) for gap in distinct} == {
         (PluginCapability.PROMPT_SHIELD, "input_fields_unprovable", authored.id),
     }
+
+
+def test_required_shield_refuses_images_once_and_does_not_block_an_unrelated_edit(tmp_path: Path) -> None:
+    from elspeth.web.composer.required_controls import added_required_control_findings, required_control_refusal
+
+    selected_view, selected_snapshot = _guardrail_profile_view(tmp_path)
+    snapshot = PluginAvailabilitySnapshot.create(
+        policy_hash=selected_snapshot.policy_hash,
+        principal_scope=selected_snapshot.principal_scope,
+        available=selected_snapshot.available,
+        unavailable=selected_snapshot.unavailable,
+        selected=selected_snapshot.selected,
+        usable_profile_aliases=selected_snapshot.usable_profile_aliases,
+        selected_profile_aliases=selected_snapshot.selected_profile_aliases,
+        binding_generation_fingerprint=selected_snapshot.binding_generation_fingerprint,
+        control_modes=((PluginCapability.PROMPT_SHIELD, ControlMode.REQUIRED),),
+    )
+    view = PolicyCatalogView(selected_view._full, snapshot, selected_view._profiles)
+    before = _guarded_llm_with_error_sink(response_control=True)
+    shield, model, safety = before.nodes
+    model = replace(model, options={**model.options, "image_inputs": [{"field": "page", "format": "png"}]})
+    stored = replace(before, nodes=(shield, model, safety), version=before.version + 1)
+
+    [gap] = added_required_control_findings(before, stored, snapshot, view)
+    refusal = required_control_refusal(before, stored, snapshot, view)
+    validation = view.validate_authored_state(stored)
+
+    assert gap.finding.reason == "input_media_unsupported"
+    assert refusal is not None
+    assert refusal.message == (
+        'Nothing was changed. The step "assess_ticket" sends images to the model, and no prompt shield can read images. '
+        "Read the text out of the document first, check it with the prompt shield, then give the text to the model."
+    )
+    assert refusal.missing_controls == (
+        MissingRequiredControl(PluginCapability.PROMPT_SHIELD, ControlRole.INPUT, "aws_bedrock_prompt_shield", 1),
+    )
+    assert any(
+        "Nothing was changed. " + finding.message == refusal.message for finding in validation.findings_for("required_control_coverage")
+    )
+
+    unrelated = replace(stored, metadata=replace(stored.metadata, description="Unrelated description edit"), version=stored.version + 1)
+    assert required_control_refusal(stored, unrelated, snapshot, view) is None
+
+
+def test_planner_shield_insertion_keeps_the_image_finding_without_repeating_the_refusal(tmp_path: Path) -> None:
+    from elspeth.web.composer.required_controls import added_required_control_findings, required_control_refusal
+
+    selected_view, selected_snapshot = _guardrail_profile_view(tmp_path)
+    snapshot = PluginAvailabilitySnapshot.create(
+        policy_hash=selected_snapshot.policy_hash,
+        principal_scope=selected_snapshot.principal_scope,
+        available=selected_snapshot.available,
+        unavailable=selected_snapshot.unavailable,
+        selected=selected_snapshot.selected,
+        usable_profile_aliases=selected_snapshot.usable_profile_aliases,
+        selected_profile_aliases=selected_snapshot.selected_profile_aliases,
+        binding_generation_fingerprint=selected_snapshot.binding_generation_fingerprint,
+        control_modes=((PluginCapability.PROMPT_SHIELD, ControlMode.REQUIRED),),
+    )
+    view = PolicyCatalogView(selected_view._full, snapshot, selected_view._profiles)
+    shielded = _guarded_llm_with_error_sink(response_control=True)
+    shield, model, safety = shielded.nodes
+    model = replace(model, options={**model.options, "image_inputs": [{"field": "page", "format": "png"}]})
+    before = replace(shielded, nodes=(replace(model, input="rows"), safety), version=1)
+    after = replace(shielded, nodes=(shield, model, safety), version=2)
+
+    assert [finding.reason for finding in control_coverage_findings(before, PluginCapability.PROMPT_SHIELD)] == ["input_media_unsupported"]
+    assert [finding.reason for finding in control_coverage_findings(after, PluginCapability.PROMPT_SHIELD)] == ["input_media_unsupported"]
+    assert added_required_control_findings(before, after, snapshot, view) == ()
+    assert required_control_refusal(before, after, snapshot, view) is None
+    assert [finding.error_code for finding in view.validate_authored_state(after).findings_for("required_control_coverage")] == [
+        "required_control_coverage"
+    ]
 
 
 def _guarded_llm_with_error_sink(*, response_control: bool) -> CompositionState:

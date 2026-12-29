@@ -15,7 +15,12 @@ from elspeth.web.composer.planner_authoring_aids import (
 )
 from elspeth.web.composer.state import CompositionState, MissingRequiredControl
 from elspeth.web.composer.tools._common import ToolResult, _candidate_rejection_result
-from elspeth.web.plugin_policy.coverage import ControlCoverageFinding, control_coverage_findings, direct_queue_sources_text
+from elspeth.web.plugin_policy.coverage import (
+    ControlCoverageFinding,
+    control_coverage_findings,
+    direct_queue_sources_text,
+    image_input_refusal_message,
+)
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
 # Severity of each coverage diagnosis, compared only within one site (one
@@ -32,6 +37,7 @@ GAP_REASON_RANK: Final[Mapping[str, int]] = MappingProxyType(
         "output_not_post_dominated": 2,
         "input_not_dominated": 1,
         "input_fields_unprovable": 2,
+        "input_media_unsupported": 3,
     }
 )
 
@@ -163,15 +169,24 @@ def required_control_refusal(
         missing.append(MissingRequiredControl(capability=capability, role=role, plugin=plugin.name, uncovered_llm_steps=count))
     aids = ", ".join(f"authoring_aids.{control.capability.value}" for control in missing)
     repair = f"Add each control as {aids} describes, in this edit or before it, then try again."
+    image_findings = [gap.finding for gap in gaps if gap.finding.reason == "input_media_unsupported"]
+    other_findings = [gap.finding for gap in gaps if gap.finding.reason != "input_media_unsupported"]
     # An output finding names fields only when its path already meets a control.
     present = [gap.finding for gap in gaps if gap.finding.role is ControlRole.OUTPUT and gap.finding.protected_fields]
     if present:
         fields = ", ".join(sorted({field for finding in present for field in finding.protected_fields}))
         extend = f"An output control already in the draft does not scan [{fields}]. Use fields: 'all' there, or add the named fields if they still exist at the control"
         repair = f"{extend}, then try again." if len(present) == len(gaps) else f"{extend}. {repair}"
-    message = (
-        "Nothing was changed. This edit would leave LLM steps without controls this deployment requires; "
-        "missing_controls lists each control, its role, its plugin and how many LLM steps are uncovered where this edit opens or widens a gap. "
-        f"{repair}"
-    ) + direct_queue_sources_text([pair for gap in gaps for pair in gap.finding.direct_queue_sources])
+    if image_findings:
+        parts = ["Nothing was changed.", *(image_input_refusal_message(finding.component_id) for finding in image_findings)]
+        if other_findings:
+            parts.append(repair)
+        message = " ".join(parts)
+    else:
+        message = (
+            "Nothing was changed. This edit would leave LLM steps without controls this deployment requires; "
+            "missing_controls lists each control, its role, its plugin and how many LLM steps are uncovered where this edit opens or widens a gap. "
+            f"{repair}"
+        )
+    message += direct_queue_sources_text([pair for gap in gaps for pair in gap.finding.direct_queue_sources])
     return RequiredControlRefusal(message, tuple(missing))

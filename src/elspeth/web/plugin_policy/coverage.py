@@ -18,6 +18,7 @@ from elspeth.web.composer.state import CompositionState, NodeSpec, SourceSpec, _
 
 _DISCARD = "discard"
 _FORK = "fork"
+IMAGE_INPUT_REPAIR = "Read the text out of the document first, check it with the prompt shield, then give the text to the model."
 
 
 class _ControlEffectEvaluator(Protocol):
@@ -108,6 +109,7 @@ class ControlCoverageFinding:
     reason: Literal[
         "input_not_dominated",
         "input_fields_unprovable",
+        "input_media_unsupported",
         "output_not_post_dominated",
         "output_error_route_not_post_dominated",
         "output_validation_failure_route_not_post_dominated",
@@ -294,6 +296,12 @@ def _llm_input_fields(node: NodeSpec) -> _ProtectedFields:
     return _ProtectedFields(frozenset(fields), True)
 
 
+def llm_sends_images(node: NodeSpec) -> bool:
+    """Return whether image_inputs is present and not null or an empty list."""
+    configured = node.options.get("image_inputs")
+    return configured is not None and not (type(configured) in (list, tuple) and len(configured) == 0)
+
+
 def _llm_output_fields(node: NodeSpec) -> frozenset[str]:
     """Return the raw model-response fields emitted by this LLM config."""
     return _llm_output_fields_from_options(node.options)
@@ -387,6 +395,11 @@ def source_has_capability(source: SourceSpec, capability: PluginCapability) -> b
     return any(declaration.capability is capability for declaration in plugin_cls.policy_capabilities)
 
 
+def image_input_refusal_message(component_id: str) -> str:
+    """Render the shared required-control refusal for a model step that sends images."""
+    return f'The step "{component_id}" sends images to the model, and no prompt shield can read images. {IMAGE_INPUT_REPAIR}'
+
+
 def _source_component_id(source_name: str) -> str:
     """Return the stable component id for one source name."""
     return source_producer_id(source_name)
@@ -456,6 +469,17 @@ def control_coverage_findings(
         if not node_has_capability(node, PluginCapability.LLM):
             continue
         if capability is PluginCapability.PROMPT_SHIELD:
+            if llm_sends_images(node):
+                findings.append(
+                    ControlCoverageFinding(
+                        component_id=node.id,
+                        component_type="transform",
+                        capability=capability,
+                        role=ControlRole.INPUT,
+                        reason="input_media_unsupported",
+                    )
+                )
+                continue
             input_fields = _llm_input_fields(node)
             if _input_control_gap(node, graph, protected_fields=input_fields, enforce_field_scope=True) is not None:
                 # Only the diagnosis probe ignores the control's field scope.

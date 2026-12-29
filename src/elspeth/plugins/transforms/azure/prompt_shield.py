@@ -141,7 +141,7 @@ class AzurePromptShield(BaseAzureSafetyTransform):
 
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:971965c02d6008fc"
+    source_file_hash: str | None = "sha256:fcb814353ccfcbd7"
     config_model = AzurePromptShieldConfig
     passes_through_input = True
     capability_tags: tuple[str, ...] = ("azure", "prompt-shield", "security")
@@ -151,8 +151,8 @@ class AzurePromptShield(BaseAzureSafetyTransform):
         "text, document for retrieved context, or both when the same fields need both analyses."
     )
     usage_when_not_to_use = (
-        "Not for harmful-content moderation after generation; use azure_content_safety for category "
-        "threshold enforcement. Avoid both when one analysis type is sufficient: it requests two analyses "
+        "Not for image bytes or harmful-content moderation after generation. Extract document text first and shield that text "
+        "before a model step; use azure_content_safety for category threshold enforcement. Avoid both when one analysis type is sufficient: it requests two analyses "
         "and may incur both analysis costs, but sends one audited HTTP call."
     )
     example_use = (
@@ -185,6 +185,10 @@ class AzurePromptShield(BaseAzureSafetyTransform):
                     ComposerHint(
                         "Set fields to the string fields to inspect, or 'all' to inspect all text in the row, including "
                         "keys and text inside objects and lists. A text over 10,000 characters fails its row.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "This control reads text fields only, not image bytes. Extract document text first and shield that text before the model step.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(

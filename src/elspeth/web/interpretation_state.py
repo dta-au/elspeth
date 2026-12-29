@@ -78,6 +78,7 @@ from elspeth.web.plugin_policy.coverage import (
     InputControlGap,
     _connection_name,
     declared_control_scan_scopes,
+    llm_sends_images,
     node_has_blocking_control,
     node_has_capability,
     producers_into,
@@ -203,6 +204,7 @@ PROMPT_SHIELD_AVAILABLE_DRAFT: Final[str] = (
     "shield is configured and ready to use. Wiring it in is strongly recommended, "
     "but you may proceed without it. "
 )
+PROMPT_SHIELD_IMAGE_WARNING: Final[str] = "The images of this step are not checked by the prompt shield. "
 # Provenance-honest siblings for an LLM with no declared untrusted-content
 # producer upstream. The constants above describe a declared producer; staged
 # verbatim onto an operator-supplied-data pipeline that claim would be false
@@ -1141,10 +1143,11 @@ def _prompt_shield_findings(
     for node in state.nodes:
         if not node_has_capability(node, PluginCapability.LLM):
             continue
+        sends_images = llm_sends_images(node)
         if _llm_has_shield_recommendation(node):
             continue  # review already staged on this node
         walk = _shield_upstream(node, graph)
-        if walk.shielded:
+        if walk.shielded and not sends_images:
             continue  # State A — already shielded, silent
         producer_names = tuple(sorted(walk.untrusted_plugins))
         detail = _shield_scope_detail(walk)
@@ -1163,6 +1166,8 @@ def _prompt_shield_findings(
             # and the staged review card carries the DRAFT alone, discarding
             # the computed lead, so the draft itself must tell the truth.
             draft = PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT if shield_available is True else PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT
+        if sends_images:
+            draft += PROMPT_SHIELD_IMAGE_WARNING
         findings.append(_PromptShieldFinding(node_id=node.id, producer_names=producer_names, draft=draft))
     return tuple(findings)
 
