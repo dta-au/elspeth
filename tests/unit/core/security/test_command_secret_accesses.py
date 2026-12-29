@@ -187,7 +187,7 @@ def test_refused_midcommand_write_stays_waiting_until_finish(
     with _open_existing(path) as db, capture_logs() as early_logs:
         accesses.write(db, no_wait=True)
 
-    assert early_logs == []
+    assert early_logs == [{"event": "secret_access_not_stored", "error_type": "RuntimeError", "log_level": "info"}]
     assert [item.declaration.env_var_name for item in accesses.waiting_accesses] == ["FIRST", "SECOND"]
 
     accesses.set_store_opener(lambda: _open_existing(path))
@@ -195,7 +195,7 @@ def test_refused_midcommand_write_stays_waiting_until_finish(
         accesses.finish()
 
     assert writes == 2
-    assert [(entry["secret_name"], entry["outcome"]) for entry in final_logs] == [
+    assert [(entry["secret_name"], entry["outcome"]) for entry in final_logs if entry["event"] == "secret_access"] == [
         ("FIRST", "success"),
         ("SECOND", "success"),
     ]
@@ -323,7 +323,7 @@ def test_audit_write_failure_falls_back_to_logs(monkeypatch: pytest.MonkeyPatch)
     with LandscapeDB.from_url("sqlite:///:memory:") as db, capture_logs() as early_logs:
         accesses.write(db)
 
-    assert early_logs == []
+    assert early_logs == [{"event": "secret_access_not_stored", "error_type": "RuntimeError", "log_level": "info"}]
     assert len(accesses.waiting_accesses) == 1
 
     with capture_logs() as logs:

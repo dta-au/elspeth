@@ -49,7 +49,10 @@ class SecretUseRepository:
         if type(no_wait) is not bool:
             raise TypeError("secret access write wait control must be an exact bool")
         self._db = db
-        self._sqlite_busy_timeout_ms: Callable[[], int] | None = _minimal_sqlite_write_wait if no_wait else sqlite_standing_wait(db.engine)
+        standing = sqlite_standing_wait(db.engine)  # None on PostgreSQL, where the connection carries its own lock limit
+        self._sqlite_busy_timeout_ms: Callable[[], int] | None = (
+            _minimal_sqlite_write_wait if no_wait and standing is not None else standing
+        )
 
     def _require_writable(self) -> None:
         if self._db.is_read_only:

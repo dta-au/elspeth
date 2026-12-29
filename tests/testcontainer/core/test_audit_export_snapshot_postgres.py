@@ -300,13 +300,15 @@ def test_postgres_public_signed_export_uses_one_repeatable_read_snapshot(postgre
                 occurrence_kind="run",
                 run_id="pg-export",
                 timestamp=1234.5,
-                settled_at=1234.6,
                 env_var_name="LATER_SECRET",
                 source="env",
-                outcome="success",
-                fingerprint="f" * 64,
-                resolution_latency_ms=0.1,
+                outcome="pending",
             )
+        )
+        writer.execute(
+            secret_resolutions_table.update()
+            .where(secret_resolutions_table.c.resolution_id == "later-secret")
+            .values(outcome="success", settled_at=1234.6, fingerprint="f" * 64, resolution_latency_ms=0.1)
         )
 
     remaining = list(records)

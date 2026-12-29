@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 import yaml
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import create_engine, delete, insert, inspect, select, text, update
 from sqlalchemy.exc import IntegrityError
 from tests.helpers.postgres_target import postgres_test_target
 from typer.testing import CliRunner
@@ -29,7 +31,7 @@ def test_postgres_validate_records_the_declared_landscape_access(tmp_path, monke
         settings.write_text(
             yaml.safe_dump(
                 {
-                    "landscape": {"url": "${LANDSCAPE_ADDRESS}"},
+                    "landscape": {"backend": "postgresql", "url": "${LANDSCAPE_ADDRESS}"},
                     "sources": {
                         "input": {
                             "plugin": "csv",
@@ -54,6 +56,14 @@ def test_postgres_validate_records_the_declared_landscape_access(tmp_path, monke
         )
         monkeypatch.setenv("LANDSCAPE_ADDRESS", url)
 
+        without_store = CliRunner().invoke(app, ["validate", "--settings", str(settings)])
+        assert without_store.exit_code == 0, without_store.output
+        engine = create_engine(url)
+        assert inspect(engine).get_table_names() == []
+        engine.dispose()
+
+        with LandscapeDB.from_url(url):
+            pass
         result = CliRunner().invoke(app, ["validate", "--settings", str(settings)])
 
         assert result.exit_code == 0, result.output
@@ -67,6 +77,17 @@ def test_postgres_validate_records_the_declared_landscape_access(tmp_path, monke
                 )
             ).all()
         assert rows == [("validate", None, "LANDSCAPE_ADDRESS", "success")]
+
+        blocker = create_engine(url)
+        with blocker.begin() as connection:
+            connection.execute(text("LOCK TABLE secret_resolutions IN ACCESS EXCLUSIVE MODE"))
+            started = time.monotonic()
+            held = CliRunner().invoke(app, ["validate", "--settings", str(settings)])
+            waited = time.monotonic() - started
+        blocker.dispose()
+        assert held.exit_code == 0, held.output
+        assert waited < 30
+        assert "secret_name=LANDSCAPE_ADDRESS" in held.output
 
 
 def test_postgres_command_accesses_commit_finished_outcomes_together() -> None:

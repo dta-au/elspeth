@@ -239,6 +239,9 @@ def test_cli_run_rejects_raw_legacy_sink_before_key_vault_resolution(tmp_path: P
 
     real_manager = get_shared_plugin_manager()
     manager = SimpleNamespace(
+        get_sources=real_manager.get_sources,
+        get_transforms=real_manager.get_transforms,
+        get_sinks=real_manager.get_sinks,
         get_source_by_name=real_manager.get_source_by_name,
         get_transform_by_name=real_manager.get_transform_by_name,
         get_sink_by_name=lambda _name: _LegacyResumeSink,

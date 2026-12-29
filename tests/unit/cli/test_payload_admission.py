@@ -269,13 +269,15 @@ def test_the_early_check_of_a_resume_leaves_a_database_that_a_secret_names_to_th
     monkeypatch.setenv("ELSPETH_LANDSCAPE__URL", "")
     monkeypatch.delenv("ELSPETH_LANDSCAPE__URL")
 
-    def load(_config: object) -> list[object]:
+    def load(_config: object, *, recorder: object) -> list[object]:
+        assert recorder is not None
         monkeypatch.setenv("ELSPETH_LANDSCAPE__URL", url)
         return []
 
     with patch("elspeth.cli.load_secrets_from_config", side_effect=load) as secrets:
         result = CliRunner().invoke(app, ["resume", run_id, "-s", str(settings), "--format", "json"])
     secrets.assert_called_once()
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
     assert result.exit_code == 1, result.output
     assert "mode-aware resume" not in result.stderr
 
@@ -298,7 +300,8 @@ def test_the_early_check_of_a_resume_leaves_a_payload_folder_that_a_secret_names
     monkeypatch.setenv("ELSPETH_PAYLOAD_STORE__BASE_PATH", "")
     monkeypatch.delenv("ELSPETH_PAYLOAD_STORE__BASE_PATH")
 
-    def load(_config: object) -> list[object]:
+    def load(_config: object, *, recorder: object) -> list[object]:
+        assert recorder is not None
         monkeypatch.setenv("ELSPETH_PAYLOAD_STORE__BASE_PATH", folder)
         return []
 
@@ -312,6 +315,7 @@ def test_the_early_check_of_a_resume_leaves_a_payload_folder_that_a_secret_names
     with patch("elspeth.cli.load_secrets_from_config", side_effect=load) as secrets:
         result = CliRunner().invoke(app, ["resume", run_id, "-s", str(settings), "--format", "json"])
     secrets.assert_called_once()
+    assert isinstance(result.exception, SystemExit), repr(result.exception)
     assert result.exit_code == 1, result.output
     assert set(admitted) == {folder}
 

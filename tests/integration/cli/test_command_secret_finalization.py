@@ -104,6 +104,7 @@ def test_sigint_during_final_open_logs_then_keeps_exit_130(
                 process.kill()
                 process.wait()
 
-    assert process.returncode == 130, output
+    # A second Ctrl-C can reach the interpreter after the command has ended. A shell reports 130 for both.
+    assert process.returncode in ({130} if signals == 1 else {130, -signal.SIGINT}), output
     assert "secret_access" in output
     assert "LANDSCAPE_ADDRESS" in output

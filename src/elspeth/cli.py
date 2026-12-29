@@ -1148,15 +1148,6 @@ class LoadedCLISettings:
     power_automate_nonlive: PowerAutomateNonliveConstruction | None = None
 
 
-def _load_runtime_settings_with_secrets(
-    settings_path: Path,
-    *,
-    source_settings: object | None = None,
-) -> LoadedCLISettings:
-    """Carry explicit offline construction authority beside ordinary settings."""
-    return _load_settings_with_secrets(settings_path, source_settings=source_settings)
-
-
 def _record_secret_accesses(
     kind: SecretResolutionOccurrenceKind,
     settings: str | Path | None,
@@ -1404,7 +1395,7 @@ def run(
                 purpose=SinkEffectExecutionPurpose.FRESH,
                 source_settings=source_settings,
             )
-        loaded_settings = _load_runtime_settings_with_secrets(
+        loaded_settings = _load_settings_with_secrets(
             settings_path,
             source_settings=source_settings,
         )
@@ -2532,7 +2523,7 @@ def _bootstrap_and_run_impl(
 
     run_id = generate_id()
     _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.FRESH, source_settings=source_settings)
-    loaded_settings = _load_runtime_settings_with_secrets(
+    loaded_settings = _load_settings_with_secrets(
         settings_path,
         source_settings=source_settings,
     )
@@ -2680,7 +2671,7 @@ def validate(
     try:
         mode, requested_plugins, source_settings = _admit_raw_cli_nonlive_run(settings_path)
         _install_nonlive_plugin_scope(mode, requested_plugins)
-        loaded_settings = _load_runtime_settings_with_secrets(
+        loaded_settings = _load_settings_with_secrets(
             settings_path,
             source_settings=source_settings,
         )

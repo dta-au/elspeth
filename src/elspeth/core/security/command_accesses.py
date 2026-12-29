@@ -10,6 +10,8 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+import structlog
+
 from elspeth.contracts.audit import (
     SecretAuditActivity,
     SecretDeclaration,
@@ -147,7 +149,8 @@ class CommandSecretAccesses:
         repository = SecretUseRepository(db, no_wait=no_wait)
         try:
             repository.record_command(self.activity, self._waiting, existing_run_id=self.run_id)
-        except Exception:
+        except Exception as exc:
+            structlog.get_logger(__name__).info("secret_access_not_stored", error_type=type(exc).__name__)
             return
         except BaseException:
             self._clear_committed_occurrence(repository)

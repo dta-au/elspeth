@@ -124,20 +124,24 @@ def _compile_postgres_sha256_content_ref(element: _Sha256ContentRefCheck, _compi
     return f"{element.reference_column}::text = ('sha256:'::text || {element.hash_column}::text)"
 
 
-class _LimiterWaitCheck(ColumnElement[bool]):
+class _NonnegativeFloatCheck(ColumnElement[bool]):
     """PostgreSQL reflects the zero bound in the column's comparison type."""
 
-    inherit_cache = True
+    inherit_cache = False
+
+    def __init__(self, column: str) -> None:
+        super().__init__()
+        self.column = column
 
 
-@compiles(_LimiterWaitCheck, "sqlite")
-def _compile_sqlite_limiter_wait(_element: _LimiterWaitCheck, _compiler: SQLCompiler, **_kw: object) -> str:
-    return "limiter_wait_ms IS NULL OR limiter_wait_ms >= 0"
+@compiles(_NonnegativeFloatCheck, "sqlite")
+def _compile_sqlite_nonnegative_float(element: _NonnegativeFloatCheck, _compiler: SQLCompiler, **_kw: object) -> str:
+    return f"{element.column} IS NULL OR {element.column} >= 0"
 
 
-@compiles(_LimiterWaitCheck, "postgresql")
-def _compile_postgres_limiter_wait(_element: _LimiterWaitCheck, _compiler: SQLCompiler, **_kw: object) -> str:
-    return "limiter_wait_ms IS NULL OR limiter_wait_ms >= 0::double precision"
+@compiles(_NonnegativeFloatCheck, "postgresql")
+def _compile_postgres_nonnegative_float(element: _NonnegativeFloatCheck, _compiler: SQLCompiler, **_kw: object) -> str:
+    return f"{element.column} IS NULL OR {element.column} >= 0::double precision"
 
 
 class _SignedManifestSizeCheck(ColumnElement[bool]):
@@ -3005,7 +3009,7 @@ calls_table = Table(
     Column("error_json", Text),
     Column("latency_ms", Float),
     Column("limiter_wait_ms", Float, nullable=True),
-    CheckConstraint(_LimiterWaitCheck(), name="calls_limiter_wait_nonnegative"),
+    CheckConstraint(_NonnegativeFloatCheck("limiter_wait_ms"), name="calls_limiter_wait_nonnegative"),
     Column("created_at", DateTime(timezone=True), nullable=False),
     # XOR constraint: exactly one parent (state OR operation)
     CheckConstraint(
@@ -3518,7 +3522,7 @@ secret_resolutions_table = Table(
         "OR (outcome = 'failure' AND settled_at IS NOT NULL AND failure_class IS NOT NULL AND fingerprint IS NULL)",
         name="ck_secret_resolutions_lifecycle",
     ),
-    CheckConstraint("resolution_latency_ms IS NULL OR resolution_latency_ms >= 0", name="ck_secret_resolutions_latency"),
+    CheckConstraint(_NonnegativeFloatCheck("resolution_latency_ms"), name="ck_secret_resolutions_latency"),
     CheckConstraint(_LowerHex64Check("fingerprint"), name="ck_secret_resolutions_fingerprint_hex"),
 )
 

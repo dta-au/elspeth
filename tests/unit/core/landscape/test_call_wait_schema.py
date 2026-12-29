@@ -1,27 +1,33 @@
 """Landscape admission and SQL invariants for separately measured limiter waits."""
 
+import re
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
-from sqlalchemy import CheckConstraint, create_engine
+from sqlalchemy import CheckConstraint, Float, create_engine
 from sqlalchemy.dialects import postgresql, sqlite
 from sqlalchemy.exc import IntegrityError
 
 from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
-from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, calls_table
+from elspeth.core.landscape.schema import SQLITE_SCHEMA_EPOCH, calls_table, metadata
 from tests.fixtures.landscape import make_recorder_with_run
 
 
-def test_wait_check_declares_the_numeric_type_reflected_by_each_store() -> None:
-    (wait_check,) = (
-        constraint
-        for constraint in calls_table.constraints
-        if isinstance(constraint, CheckConstraint) and constraint.name == "calls_limiter_wait_nonnegative"
-    )
-    condition = "limiter_wait_ms IS NULL OR limiter_wait_ms >= 0"
-    assert str(wait_check.sqltext.compile(dialect=sqlite.dialect())) == condition
-    assert str(wait_check.sqltext.compile(dialect=postgresql.dialect())) == condition + "::double precision"
+def test_every_bound_on_a_float_column_names_the_type_postgresql_reflects() -> None:
+    """PostgreSQL stores ``>= 0`` on a float column with a cast. Without it a new store counts as outdated."""
+    checked = []
+    for table in metadata.tables.values():
+        for column in (column for column in table.columns if isinstance(column.type, Float)):
+            for constraint in table.constraints:
+                if not isinstance(constraint, CheckConstraint):
+                    continue
+                condition = str(constraint.sqltext.compile(dialect=postgresql.dialect()))
+                for bound in re.findall(rf"\b{column.name}\s*(?:<=|>=|<>|=|<|>)\s*(-?[\d.]+\S*)", condition):
+                    checked.append(constraint.name)
+                    assert bound.endswith("::double"), f"{constraint.name}: {condition}"
+                    assert "::" not in str(constraint.sqltext.compile(dialect=sqlite.dialect()))
+    assert {"calls_limiter_wait_nonnegative", "ck_secret_resolutions_latency"} <= set(checked)
 
 
 @pytest.mark.parametrize("missing", ["column", "check", "policy"])

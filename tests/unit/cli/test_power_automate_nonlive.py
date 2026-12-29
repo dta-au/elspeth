@@ -8,7 +8,7 @@ import yaml
 from sqlalchemy import update
 from typer.testing import CliRunner
 
-from elspeth.cli import _admit_raw_cli_nonlive_run, _load_runtime_settings_with_secrets, app, bootstrap_and_run
+from elspeth.cli import _admit_raw_cli_nonlive_run, _load_settings_with_secrets, app, bootstrap_and_run
 from elspeth.contracts.enums import Determinism, NodeType, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import CANONICAL_VERSION
@@ -119,7 +119,7 @@ def _admitted_archive(path: Path) -> object | None:
 
 def _load_archive(path: Path, archive: object | None):
     with command_accesses("run"):
-        return _load_runtime_settings_with_secrets(path, source_settings=archive)
+        return _load_settings_with_secrets(path, source_settings=archive)
 
 
 def test_cli_loading_never_resolves_unused_source_secret(archived_pipeline, monkeypatch):
