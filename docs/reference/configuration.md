@@ -99,7 +99,7 @@ Nested environment variables use double underscore: `ELSPETH_LANDSCAPE__URL`.
 |------|----------|
 | `live` | Execute normally, make real external calls |
 | `replay` | Reconstruct audited source rows and external responses from `replay_from`; execute the pipeline without contacting those providers or publishing configured sinks |
-| `verify` | Read current sources and call providers, compare source rows and stable call response fields with `replay_from`, and publish no configured sinks |
+| `verify` | Read current sources and call providers, compare source rows, stable call response fields and deterministic step results with `replay_from`, and publish no configured sinks |
 
 Replay and verify require a completed, compatible source run with retained
 payloads and call evidence. The source run may have been interrupted and

@@ -36,9 +36,8 @@ Compatibility is checked against the source graph, plugin implementation
 identity, canonical version, source field contract, and execution-affecting
 settings. Invocation-only fields (`run_mode` and `replay_from`) are excluded
 from config equivalence. A plugin that cannot declare and satisfy an exact
-mode contract is refused before construction or `on_start`; unknown third
-party plugins are refused. This is a capability refusal, not a quiet downgrade
-to `live`.
+mode contract is refused before construction or `on_start`. Only registered
+system plugins are admitted. A refusal never switches the run to `live`.
 
 An HTTP response whose exact request URL contains a sensitive query value
 cannot be reconstructed from the redacted audit URL. Live execution still
@@ -52,11 +51,9 @@ Each recorded call is bound to the source run, source node or operation,
 call type, canonical request hash, and occurrence within that parent. Source
 request and response payloads needed by transforms are checked before plugin
 lifecycle starts. Repeated source and runtime-preflight operations carry a
-durable occurrence index; old records with indistinguishable parents fail
-closed. The
-global request-hash sequence of the former `CallReplayer` (removed) was insufficient:
-two nodes may issue identical requests, and timestamp order alone does not
-identify the intended response. Replay consumes each matched occurrence once,
+durable occurrence index. Ambiguous parents fail closed. Two nodes may issue
+identical requests, and timestamp order alone does not identify the intended
+response. Replay consumes each matched occurrence once,
 reconstructs the same runtime return type from retained response data, and
 records a new audit call with the source-call relationship. It refuses an
 original error unless the adapter can reconstruct the same classified error.
@@ -77,8 +74,20 @@ A recorded failure must also agree with the calls of its row. A paginated row
 records the pages it delivered, and must have one call for each. If a call is
 missing or there is one too many, the evidence is incomplete and the run stops.
 
-Verify compares calls and the failures described here. It does not compare the
-status of each row.
+Verify compares calls and the failures described here. At the end of the run
+it also compares the status and ordered output of each deterministic step
+for each source row and branch. It pairs retries by position within the last
+claim, excluding work superseded on resume. Steps with any other determinism
+class are excluded from this step comparison.
+
+When a changed route skips a recorded call and sink evidence agrees, verify
+reports “unconsumed source calls” before comparing steps. This incomplete
+call history has no step verdict. For settled calls, verify reports any
+call and row differences first, followed by sink and step differences.
+At merges and collector releases the comparison uses the canonical row
+data. A different field order or contract alone leaves that value unchanged.
+If differing references require a payload that is unavailable, verify
+reports that it cannot compare the step.
 
 A row can also fail while it follows a redirect. The first request then has a
 call, which keeps the redirect answer, each later request and the failure which
@@ -132,9 +141,7 @@ actual result, compares it with the corresponding source call, and durably
 records match, mismatch, missing-recording, or unverifiable evidence. A
 mismatch, missing recording, missing payload, or unconsumed source call makes
 the verify run fail and produces a nonzero CLI result. `CallModeSession.verify_call`
-is the single verify authority; the former in-memory `CallVerifier` /
-`VerificationReport` comparator was removed because it never ran in production
-and applied looser rules.
+is the single authority for call comparisons.
 Comparisons are exact by default. Narrow adapter-specific identities, such as
 Azure managed-identity Authorization rotation, compare all execution-relevant
 non-authentication fields and record the current credential fingerprint
@@ -159,9 +166,9 @@ The source comparison includes empty and quarantined streams.
 Replay reads only retained payloads named by the source-run audit. A computed
 transform output may be stored in the new audit run only when its hash is an
 explicitly audited source-run output reference and its retained bytes match.
-Future live PDF runs record renderer identity and a typed render receipt so
-replay can restore pages without launching a worker; legacy PDF runs without
-that evidence are refused. Verify pre-admits a source's retained call before
+Live PDF runs record renderer identity and a typed render receipt so
+replay can restore pages without launching a worker. Missing evidence
+causes refusal. Verify pre-admits a source's retained call before
 credential acquisition, SDK construction, DNS, or transport where the source
 has such effects, then records a durable comparison for the actual call.
 
@@ -190,8 +197,8 @@ for both non-live modes. Both require `concurrency.max_workers: 1`. An LLM
 transform with two or more queries must also use an effective `pool_size` of
 one. Concurrent query transports and completions share the same row's call
 indices and can interleave differently on each run. Admission rejects these
-configurations before provider preflight. An admitted built-in adapter
-may still refuse an older source run whose audit lacks the transport bytes,
+configurations before provider preflight. An admitted adapter
+refuses a source run whose audit lacks the transport bytes,
 error category, renderer receipt, or unambiguous parent identity it needs.
 
 ## Acceptance evidence
