@@ -76,7 +76,7 @@ def test_postgres_secret_access_insert_guard_refuses_replacement_and_terminal_in
             SecretDeclaration(env_var_name="MODEL_KEY", source="env"),
         )
         repository.settle_success(resolution_id, source="env", fingerprint=None, resolution_latency_ms=1.0)
-        with db.read_connection() as connection:
+        with db.read_only_connection() as connection:
             stored = dict(
                 connection.execute(select(secret_resolutions_table).where(secret_resolutions_table.c.resolution_id == resolution_id))
                 .mappings()
