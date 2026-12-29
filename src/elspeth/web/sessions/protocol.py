@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import threading
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import InitVar, dataclass
+from dataclasses import InitVar, dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
@@ -52,11 +52,18 @@ from elspeth.contracts.composer_interpretation import (
     validate_surface_provenance,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall, LLMCallAuditEnvelope
-from elspeth.contracts.composer_state import CompositionSourcesColumn
+from elspeth.contracts.composer_state import (
+    CompositionEdgePayload,
+    CompositionNodePayload,
+    CompositionOutputPayload,
+    CompositionSourcePayload,
+    StoredCompositionMetadataPayload,
+)
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields, require_int
 from elspeth.contracts.hashing import canonical_json, is_lower_sha256_hex
 from elspeth.contracts.literal_values import literal_values
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.approval_authority import ApprovalGateInputs
 from elspeth.web.coordination.contracts import (
     ArchiveDeleteReconciliation,
@@ -94,6 +101,7 @@ if TYPE_CHECKING:
     from elspeth.web.composer.withheld_replies import WithheldReplyEnvelope
     from elspeth.web.coordination.quota_authority import ProviderAttempt, TokenUsageEntry, TokenUsageSource
     from elspeth.web.execution.envelope import RunExecutionInput
+    from elspeth.web.interpretation_state import StoredDecisionReviewRef
     from elspeth.web.required_work import RequiredWorkCoordinator, RequiredWorkTicket
     from elspeth.web.sessions._persist_payload import AuditMessageDraft
     from elspeth.web.sessions.composer_operations import (
@@ -1133,17 +1141,17 @@ class CompositionStateData:
     """
 
     source: InitVar[Mapping[str, Any] | None] = None
-    sources: CompositionSourcesColumn | None = None
-    nodes: Sequence[Mapping[str, Any]] | None = None
-    edges: Sequence[Mapping[str, Any]] | None = None
-    outputs: Sequence[Mapping[str, Any]] | None = None
-    metadata_: Mapping[str, Any] | None = None
+    sources: Mapping[str, CompositionSourcePayload] | None = None
+    nodes: Sequence[CompositionNodePayload] | None = None
+    edges: Sequence[CompositionEdgePayload] | None = None
+    outputs: Sequence[CompositionOutputPayload] | None = None
+    metadata_: StoredCompositionMetadataPayload | None = None
     is_valid: bool = False
     validation_errors: Sequence[CompositionValidationError] | None = None
     # Operational/audit meta describing how this state was reached. Distinct
     # from ``metadata_`` which carries user-facing PipelineMetadata. ``None``
     # is honest for revert/fork paths and for non-compose write paths.
-    composer_meta: Mapping[str, Any] | None = None
+    composer_meta: ComposerMetadata | None = None
 
     def __post_init__(self, source: Mapping[str, Any] | None) -> None:
         serialize_composition_validation_errors(self.validation_errors)
@@ -1234,10 +1242,10 @@ class CompositionStateRecord:
     id: UUID
     session_id: UUID
     version: int
-    nodes: Sequence[Mapping[str, Any]] | None
-    edges: Sequence[Mapping[str, Any]] | None
-    outputs: Sequence[Mapping[str, Any]] | None
-    metadata_: Mapping[str, Any] | None
+    nodes: Sequence[CompositionNodePayload] | None
+    edges: Sequence[CompositionEdgePayload] | None
+    outputs: Sequence[CompositionOutputPayload] | None
+    metadata_: StoredCompositionMetadataPayload | None
     is_valid: bool
     validation_errors: Sequence[CompositionValidationError] | None
     created_at: datetime
@@ -1245,8 +1253,8 @@ class CompositionStateRecord:
     # Operational/audit meta describing how this state was reached. Distinct
     # from ``metadata_`` which carries user-facing PipelineMetadata. ``None``
     # is honest for revert/fork paths and for non-compose write paths.
-    composer_meta: Mapping[str, Any] | None = None
-    sources: CompositionSourcesColumn | None = None
+    composer_meta: ComposerMetadata | None = None
+    sources: Mapping[str, CompositionSourcePayload] | None = None
     # Validate the reserved SQL column before any envelope decoding.
     source: InitVar[object] = None
     # Effective reads retain the actual immutable row separately. Historical
@@ -1255,6 +1263,17 @@ class CompositionStateRecord:
     is_unfinished: bool = False
     # Transient outcome of the import transaction, never a stored property.
     import_warning: str | None = None
+    # A derived value of this immutable row only. replace() drops it even
+    # when the caller changes a graph column without changing the row id.
+    _decision_refs: tuple[StoredDecisionReviewRef, ...] = field(init=False, default=(), repr=False, compare=False)
+    _restored: CompositionState | None = field(init=False, default=None, repr=False, compare=False)
+
+    def admitted(self) -> CompositionStateRecord:
+        """Finish SQL hydration before exposing any graph field to a reader."""
+        from elspeth.web.sessions.converters import state_from_committed_record
+
+        state_from_committed_record(self)
+        return self
 
     def __post_init__(self, source: object) -> None:
         require_empty_source_column(source)
@@ -3062,7 +3081,7 @@ class SessionServiceProtocol(Protocol):
         state: CompositionStateData,
         candidate_content_hash: str,
         executor_content_hash: str,
-        final_composer_metadata: Mapping[str, Any] | None,
+        final_composer_metadata: ComposerMetadata | None,
         dispatch: PipelineDispatchAuditBinding,
         actor: str,
         transition_assistant: TransitionAssistantDraft | None = None,
@@ -3082,7 +3101,7 @@ class SessionServiceProtocol(Protocol):
         state: CompositionStateData,
         candidate_content_hash: str,
         executor_content_hash: str,
-        final_composer_metadata: Mapping[str, Any] | None,
+        final_composer_metadata: ComposerMetadata | None,
         dispatch: PipelineDispatchAuditBinding,
         actor: str,
         session_operation_context: SessionOperationContext,
@@ -3693,7 +3712,7 @@ class SessionServiceProtocol(Protocol):
         session_id: UUID,
         limit: int = 50,
         offset: int = 0,
-    ) -> list[CompositionStateRecord]: ...
+    ) -> list[CompositionStateRecord | UnavailableCompositionStateVersion]: ...
 
     async def get_state_history_page(
         self, session_id: UUID, *, limit: int, offset: int, newest: bool = False

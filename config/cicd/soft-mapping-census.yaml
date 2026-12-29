@@ -776,8 +776,7 @@ files:
   src/elspeth/web/auth/session_token.py:
     dict[str, object]: 3
   src/elspeth/web/blobs/prompt_editor.py:
-    Mapping[str, Any]: 2
-    dict[str, Any]: 1
+    Mapping[str, Any]: 1
   src/elspeth/web/catalog/knob_schema.py:
     Mapping[str, Any]: 1
   src/elspeth/web/catalog/policy_view.py:
@@ -848,8 +847,7 @@ files:
   src/elspeth/web/composer/hint_projection.py:
     mapping[str, JsonValue]: 6
   src/elspeth/web/composer/implicit_decisions.py:
-    Mapping[str, Any]: 3
-    dict[str, object]: 2
+    Mapping[str, Any]: 2
   src/elspeth/web/composer/interpretation_surfacing.py:
     Mapping[str, Any]: 2
   src/elspeth/web/composer/inventory_response_contracts.py:
@@ -954,7 +952,7 @@ files:
   src/elspeth/web/composer/tools/blobs.py:
     boundary: 4
     dict[str, Any]: 1
-    mapping[str, JsonValue]: 22
+    mapping[str, JsonValue]: 17
   src/elspeth/web/composer/tools/declarations.py:
     Mapping[str, Any]: 1
   src/elspeth/web/composer/tools/generation.py:
@@ -1065,13 +1063,13 @@ files:
   src/elspeth/web/execution/secret_guard.py:
     Mapping[str, object]: 1
   src/elspeth/web/execution/service.py:
-    Mapping[str, Any]: 5
+    Mapping[str, Any]: 4
     dict[str, Any]: 5
   src/elspeth/web/interpretation_state.py:
-    Mapping[str, Any]: 19
+    Mapping[str, Any]: 16
     PluginOptions: 1
     boundary: 10
-    dict[str, Any]: 6
+    dict[str, Any]: 5
     mapping[str, JsonValue]: 1
   src/elspeth/web/plugin_policy/coverage.py:
     Mapping[str, object]: 3
@@ -1109,7 +1107,7 @@ files:
   src/elspeth/web/sessions/converters.py:
     mapping[str, JsonValue]: 1
   src/elspeth/web/sessions/fork_custody.py:
-    Mapping[str, Any]: 3
+    Mapping[str, Any]: 2
   src/elspeth/web/sessions/inline_blob_preflight.py:
     PluginOptions: 2
   src/elspeth/web/sessions/interpretation_validation.py:
@@ -1119,10 +1117,8 @@ files:
   src/elspeth/web/sessions/operation_receipts.py:
     dict[str, Any]: 1
   src/elspeth/web/sessions/pending_interpretation.py:
-    Mapping[str, Any]: 22
-    Mapping[str, object]: 8
+    Mapping[str, Any]: 4
     boundary: 1
-    dict[str, Any]: 3
     dict[str, object]: 1
   src/elspeth/web/sessions/pipeline_review_evidence.py:
     Mapping[str, Any]: 1
@@ -1134,7 +1130,7 @@ files:
     MutableMapping[str, Any]: 1
     PluginOptions: 1
   src/elspeth/web/sessions/proposal_authority.py:
-    Mapping[str, Any]: 4
+    Mapping[str, Any]: 2
   src/elspeth/web/sessions/proposal_blob_refs.py:
     Mapping[str, Any]: 2
   src/elspeth/web/sessions/proposal_decoder.py:
@@ -1143,14 +1139,9 @@ files:
   src/elspeth/web/sessions/proposal_projection.py:
     mapping[str, JsonValue]: 1
   src/elspeth/web/sessions/protocol.py:
-    Mapping[str, Any]: 31
-    Mapping[str, object]: 2
+    Mapping[str, Any]: 19
   src/elspeth/web/sessions/routes/_helpers.py:
-    Mapping[str, Any]: 2
-    dict[str, object]: 2
     mapping[str, JsonValue]: 1
-  src/elspeth/web/sessions/routes/composer/pipeline_settlement.py:
-    Mapping[str, object]: 3
   src/elspeth/web/sessions/routes/composer/proposals.py:
     Mapping[str, Any]: 2
   src/elspeth/web/sessions/routes/composer/state.py:
@@ -1163,11 +1154,9 @@ files:
     Mapping[str, Any]: 1
     dict[str, Any]: 2
   src/elspeth/web/sessions/schemas.py:
-    mapping[str, JsonValue]: 10
+    mapping[str, JsonValue]: 9
   src/elspeth/web/sessions/service.py:
-    Mapping[str, Any]: 16
-    Mapping[str, object]: 1
-    dict[str, Any]: 1
+    Mapping[str, Any]: 12
     mapping[str, wider Any]: 1
   src/elspeth/web/shareable_reviews/models.py:
     mapping[str, JsonValue]: 4
@@ -1175,14 +1164,14 @@ files:
     mapping[str, JsonValue]: 1
 totals:
   JsonSchemaNode: 5
-  Mapping[str, Any]: 622
-  Mapping[str, object]: 359
+  Mapping[str, Any]: 577
+  Mapping[str, object]: 345
   MutableMapping[str, Any]: 9
   PluginOptions: 12
   UnparsedObject: 10
   boundary: 69
-  dict[str, Any]: 788
-  dict[str, object]: 385
-  mapping[str, JsonValue]: 207
+  dict[str, Any]: 782
+  dict[str, object]: 381
+  mapping[str, JsonValue]: 201
   mapping[str, wider Any]: 17
-  soft: 2207
+  soft: 2138

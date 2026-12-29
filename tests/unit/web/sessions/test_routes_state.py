@@ -2327,6 +2327,10 @@ transforms:
       user_term: recent
       status: pending
       draft: {draft_yaml}
+      event_id: null
+      accepted_value: null
+      accepted_artifact_hash: null
+      resolved_prompt_template_hash: null
 """
 
         response = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": yaml_text})
@@ -2357,6 +2361,10 @@ transforms:
       user_term: recent
       status: pending
       draft: last 30 days
+      event_id: null
+      accepted_value: null
+      accepted_artifact_hash: null
+      resolved_prompt_template_hash: null
 """
 
         response = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": yaml_text})
@@ -2388,6 +2396,10 @@ transforms:
       user_term: recent
       status: pending
       draft: last 30 days
+      event_id: null
+      accepted_value: null
+      accepted_artifact_hash: null
+      resolved_prompt_template_hash: null
 """
 
         response = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": yaml_text})
@@ -2398,12 +2410,11 @@ transforms:
         assert await service.list_interpretation_events(session.id, status="all") == []
 
     @pytest.mark.asyncio
-    async def test_post_state_yaml_accepts_wired_kindless_legacy_vague_term(self, tmp_path: Path) -> None:
-        """The canonical parser defaults an absent kind to vague_term; the
-        surfacer must not falsely reject that writer-valid legacy shape."""
+    async def test_post_state_yaml_refuses_wired_kindless_vague_term(self, tmp_path: Path) -> None:
+        """Wiring cannot supply a missing review identity."""
         app, service = _make_app(tmp_path)
         client = TestClient(app)
-        session = await service.create_session("alice", "Legacy vague term", "local")
+        session = await service.create_session("alice", "Kindless vague term", "local")
         yaml_text = """
 transforms:
 - name: score
@@ -2424,13 +2435,18 @@ transforms:
       user_term: recent
       status: pending
       draft: last 30 days
+      event_id: null
+      accepted_value: null
+      accepted_artifact_hash: null
+      resolved_prompt_template_hash: null
 """
 
         response = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": yaml_text})
 
-        assert response.status_code == 200, response.text
-        events = await service.list_interpretation_events(session.id, status="pending")
-        assert InterpretationKind.VAGUE_TERM in {event.kind for event in events}
+        assert response.status_code == 400, response.text
+        assert "interpretation_requirements" in response.json()["detail"]
+        assert await service.get_current_state(session.id) is None
+        assert await service.list_interpretation_events(session.id, status="pending") == []
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2452,6 +2468,10 @@ transforms:
       user_term: llm_prompt_template:score
       status: pending
       draft: a draft
+      event_id: null
+      accepted_value: null
+      accepted_artifact_hash: null
+      resolved_prompt_template_hash: null
 """,
                 "Imported YAML contains pending interpretation review site(s) that cannot be surfaced: score:llm_prompt_template. "
                 "Every prompt of such a step must be text, and a hand-written interpretation_requirements entry must fit its step. "

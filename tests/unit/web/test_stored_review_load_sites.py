@@ -326,7 +326,7 @@ def _reviewed_modules(src: Path) -> Iterator[tuple[str, ast.Module]]:
     # The per-function targets below are sets. Also catch an extra raw read
     # in an already-reviewed function or a raw import behind a route alias.
     expected = {
-        "web/sessions/converters.py": 4,  # definition, committed adapter, copy check, import preview
+        "web/sessions/converters.py": 3,  # definition, shared admission, import preview
         "web/composer/turn_effects.py": 2,  # import and guarded comparison
         "web/coordination/repository.py": 2,  # import and verification of the proposed source settlement
         "web/sessions/pending_interpretation.py": 3,  # import, unsaved candidate and source settlement report
@@ -567,16 +567,16 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"state_from_record"}),
         ReadOnlyRender("previews the unsaved graph for import admission without writing it or acting on reviews"),
     ),
-    "web/sessions/converters.py:require_copyable_state": (
+    "web/sessions/converters.py:_admit_stored_composition": (
         frozenset({"state_from_record"}),
-        Refuses(),
+        Producer("shared hydration helper for copy and committed reads"),
     ),
     "web/sessions/converters.py:require_readable_stored_state": (
         frozenset({"state_from_committed_record"}),
         Refuses(),
     ),
-    "web/sessions/converters.py:state_from_committed_record": (
-        frozenset({"state_from_record"}),
+    "web/sessions/protocol.py:CompositionStateRecord.admitted": (
+        frozenset({"state_from_committed_record"}),
         Producer("record hydration helper; its caller is the site"),
     ),
     "web/sessions/converters.py:stored_metadata_after_decision": (
@@ -592,7 +592,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         Refuses(),
     ),
     "web/sessions/graph_recovery.py:read_editable_checkpoint": (
-        frozenset({"composition_payload_from_record"}),
+        frozenset({"composition_payload_from_record", "state_from_committed_record"}),
         Behind((_TURN,), "graph recovery runs only inside a compose turn, after its admission"),
     ),
     "web/sessions/graph_recovery.py:require_editable_stored_graph": (
@@ -771,11 +771,11 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         Producer("returns a stored record to its caller"),
     ),
     "web/sessions/service.py:SessionServiceImpl.fork_term_answers._sync": (
-        frozenset({_EVENT_TARGET}),
+        frozenset({_EVENT_TARGET, "_row_to_state_record"}),
         OtherEvents("reads only this owner's accepted or amended vague terms at the parent checkpoint"),
     ),
     "web/sessions/service.py:SessionServiceImpl.get_prompt_review_snapshot._sync": (
-        frozenset({_EVENT_TARGET}),
+        frozenset({_EVENT_TARGET, "_row_to_state_record"}),
         OtherEvents("reads prompt-template review events only"),
     ),
     "web/sessions/service.py:SessionServiceImpl.get_state_in_session": (
@@ -787,7 +787,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         Producer("returns a stored record to its caller"),
     ),
     "web/sessions/service.py:SessionServiceImpl.get_state_versions": (
-        frozenset({"_row_to_state_record"}),
+        frozenset({"get_state_history_page"}),
         Producer("returns stored records to its caller"),
     ),
     "web/sessions/service.py:SessionServiceImpl.get_state_history_page._sync": (
@@ -931,7 +931,10 @@ _RECEIPT_OBLIGATIONS = {
 # would be unrelated code, so the walk follows these pinned callers instead.
 # The gate proves each pinned caller references the name; a new ambiguous hop
 # stops the walk and fails the gate until its callers are pinned here.
+_VERSION_LIST = "web/sessions/service.py:SessionServiceImpl.get_state_versions"
 _PINNED_CALLERS: dict[str, frozenset[str]] = {
+    # The public route of the same name calls get_state_history_page directly.
+    _VERSION_LIST: frozenset(),
     "web/composer/service.py:ComposerServiceImpl.compose": frozenset({_TURN_RUNNER}),
     "web/coordination/composer_operation_authority.py:ComposerAsyncOperationAuthority._settle_recovery": frozenset(
         {
@@ -1162,7 +1165,11 @@ def test_choke_points_exist_and_refuse(functions: dict[str, FunctionFacts], refu
 
 
 def test_producers_are_record_producing_helpers(functions: dict[str, FunctionFacts]) -> None:
-    producer_names = _HYDRATE_TARGETS | _RECORD_TARGETS | {"read_current_composition_graph", "_graph_review_on_connection"}
+    producer_names = (
+        _HYDRATE_TARGETS
+        | _RECORD_TARGETS
+        | {"admitted", "_admit_stored_composition", "read_current_composition_graph", "_graph_review_on_connection"}
+    )
     wrong = sorted(
         key
         for key, (_targets, disposition) in _LOAD_SITES.items()
@@ -1310,6 +1317,7 @@ def test_the_walk_never_stops_on_an_unpinned_ambiguous_name(functions: dict[str,
 
 def test_pinned_callers_reference_their_hop(functions: dict[str, FunctionFacts]) -> None:
     index = _reference_index(functions)
+    assert _referrers(functions, index, _VERSION_LIST) == {}
     unreferenced = {
         key: sorted(callers - set(_referrers(functions, index, key))) if key in functions else ["<hop not found>"]
         for key, callers in _PINNED_CALLERS.items()

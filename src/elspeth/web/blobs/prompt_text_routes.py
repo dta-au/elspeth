@@ -30,6 +30,7 @@ from elspeth.web.blobs.protocol import (
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
 from elspeth.web.blobs.routes import _get_owned_blob, _verify_session_and_get_blob_service
 from elspeth.web.blobs.service import content_hash
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import require_no_credential_material
@@ -319,6 +320,8 @@ def create_prompt_text_router() -> APIRouter:
                     raise AuditIntegrityError("stored prompt bytes differ from replacement metadata")
                 now = datetime.now(UTC)
                 # Neither the file edit nor its review revalidates the pipeline.
+                composer_meta: ComposerMetadata = state.composer_meta.copy() if state.composer_meta is not None else {}
+                composer_meta["validation_lane"] = "authoring_only"
                 edited = CompositionStateData(
                     sources=state.sources,
                     nodes=repin_prompt_bindings(state, bindings, stored_hash),
@@ -327,7 +330,7 @@ def create_prompt_text_router() -> APIRouter:
                     metadata_=state.metadata_,
                     is_valid=state.is_valid,
                     validation_errors=state.validation_errors,
-                    composer_meta={**(state.composer_meta or {}), "validation_lane": "authoring_only"},
+                    composer_meta=composer_meta,
                 )
                 transaction.composition_states.append_state(
                     SessionCompositionStateCreation(

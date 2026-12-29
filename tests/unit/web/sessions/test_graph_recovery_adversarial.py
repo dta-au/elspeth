@@ -11,13 +11,12 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
 from elspeth.web.composer.protocol import ComposerResult
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionRestoreError, CompositionState
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.sessions._persist_payload import AuditMessageDraft
 from elspeth.web.sessions.composer_app_services import composer_app_services
 from elspeth.web.sessions.composer_operations import ComposerOperationCancelledDuringTurn
 from elspeth.web.sessions.composer_turn import persist_cancelled_turn_audit
-from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.graph_recovery import empty_recovery_state
 from elspeth.web.sessions.models import chat_messages_table, composition_graph_parks_table, composition_states_table, sessions_table
 from elspeth.web.sessions.protocol import StoredGraphIntegrityError
@@ -65,24 +64,15 @@ def _insert_unreadable_head(engine, session_id, *, corruption: str):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("corruption", "decode_failure"),
-    [
-        ("invalid-envelope", AuditIntegrityError),
-        ("invalid-json", AuditIntegrityError),
-        # The column decodes lazily inside row hydration, which reports an unreadable row as integrity.
-        ("excessive-json-depth", AuditIntegrityError),
-        ("wrong-sources-shape", ValueError),
-    ],
-)
-async def test_malformed_head_refuses_recovery_under_exact_fence(operation_store, corruption, decode_failure):
+@pytest.mark.parametrize("corruption", ["invalid-envelope", "invalid-json", "excessive-json-depth", "wrong-sources-shape"])
+async def test_malformed_head_refuses_recovery_under_exact_fence(operation_store, corruption):
     engine, repository, authority, service, session_id = operation_store
     state_id = _insert_unreadable_head(engine, session_id, corruption=corruption)
     # Positive control: this fixture actually defeats ordinary head hydration.
-    with pytest.raises(decode_failure):
-        broken_record = await service.get_current_state(session_id)
-        assert broken_record is not None
-        state_from_record(broken_record)
+    with pytest.raises(AuditIntegrityError) as damage:
+        await service.get_current_state(session_id)
+    if corruption == "wrong-sources-shape":
+        assert isinstance(damage.value.__cause__, CompositionRestoreError)
     request = SendMessageRequest(operation_id=str(uuid4()), content="Stop and recover the draft", state_id=state_id)
     record, fresh = admit(authority, session_id, request)
     assert fresh and record.base_state_id == state_id

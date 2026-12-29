@@ -19,7 +19,7 @@ from dataclasses import replace as _replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Never, NotRequired, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast, overload
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
@@ -127,6 +127,7 @@ from elspeth.web.composer.telemetry_phase8 import (
 from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.yaml_generator import generate_public_yaml
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.composer_progress_authority import ComposerRequestLeaseLost, DatabaseComposerProgressRegistry
 from elspeth.web.execution.accounting import load_run_accounting_for_settings
 from elspeth.web.execution.completion_gates import (
@@ -1028,7 +1029,7 @@ def _state_response(
         redacted = redact_source_storage_path({"sources": sources_data})
         sources_data = redacted["sources"]
 
-    composer_meta_data = deep_thaw(state.composer_meta) if state.composer_meta is not None else None
+    composer_meta_data: ComposerMetadata | None = deep_thaw(state.composer_meta) if state.composer_meta is not None else None
     # The page shows what an author writes; the note of owed decisions stays with the stored draft.
     metadata = deep_thaw(state.metadata_)
     if type(metadata) is dict and "owed_decisions" in metadata:
@@ -1168,22 +1169,21 @@ class _ChatUpdate(TypedDict):
     chat_ingress_inputs: list[ChatIngressInput]
 
 
-class _GateUpdate(TypedDict):
+class _GateUpdate(TypedDict, total=False):
     completion_gates: CompletionGatesDict
 
 
 def merge_composer_meta_updates(
-    existing_meta: Mapping[str, Any] | None,
-    updates: ComposerPostComposeUpdates | _ChatUpdate | _GateUpdate | SeedIngressUpdate | dict[str, Never],
-) -> dict[str, object]:
+    existing_meta: ComposerMetadata | None,
+    updates: ComposerPostComposeUpdates | _ChatUpdate | _GateUpdate | SeedIngressUpdate,
+) -> ComposerMetadata:
     """Merge route-owned updates without dropping opaque lifecycle metadata.
 
     ``composer_meta`` is a shared persistence envelope. Version-changing
     writes retain keys owned by other subsystems.
     """
-    merged: dict[str, object] = dict(deep_thaw(existing_meta)) if existing_meta is not None else {}
-    merged.update(updates)
-    return merged
+    merged: ComposerMetadata = deep_thaw(existing_meta) if existing_meta is not None else {}
+    return {**merged, **updates}
 
 
 def _recovery_partial_state_response(state: CompositionStateRecord) -> CompositionStateResponse:
@@ -2930,7 +2930,7 @@ async def _state_data_from_composer_state(
     preflight_exception_policy: _PreflightExceptionPolicy,
     initial_version: int | None,
     telemetry_source: _ComposerPreflightTelemetrySource,
-    composer_meta: Mapping[str, Any] | None = None,
+    composer_meta: ComposerMetadata | None = None,
     prior_completion_gates: CompletionGatesDict | None = None,
     advisor_gate_decision: AdvisorGateDecision | None = None,
 ) -> tuple[CompositionStateData, ValidationSummary]:
@@ -3011,7 +3011,7 @@ async def _state_data_from_composer_state(
         runtime,
     )
     columns = composition_save_columns(state)
-    surface_meta = dict(deep_thaw(composer_meta)) if composer_meta is not None else {}
+    surface_meta: ComposerMetadata = deep_thaw(composer_meta) if composer_meta is not None else {}
     # Which predicate produced this row's ``is_valid``: this writer always
     # derives it through the strict authoring+runtime pipeline above
     # (``_composer_persisted_validation``), so the lane marker is

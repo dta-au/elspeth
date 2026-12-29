@@ -23,7 +23,11 @@ from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.web.blobs.service import _inline_custody_directory_fds
-from elspeth.web.interpretation_state import multi_query_prompt_surface_from_options, prompt_request_items_from_options
+from elspeth.web.interpretation_state import (
+    multi_query_prompt_surface_from_options,
+    parse_interpretation_requirements,
+    prompt_request_items_from_options,
+)
 from elspeth.web.sessions.current_state import current_state_id as selected_state_id
 from elspeth.web.sessions.models import (
     blobs_table,
@@ -578,7 +582,7 @@ def assert_latest_prompt_file_approvals_attest_surface(
     except (KeyError, TypeError, ValueError) as exc:
         raise PromptFileUnreadable() from exc
     if snapshot is None or not _latest_approvals_attest(conn, snapshot):
-        requirements = options["interpretation_requirements"] if "interpretation_requirements" in options else ()
+        requirements = parse_interpretation_requirements(options) or ()
         if any(requirement["kind"] == "llm_prompt_template" and requirement["status"] == "pending" for requirement in requirements):
             raise PromptFileReviewCardOwed()
         raise PromptFileApprovalStale()

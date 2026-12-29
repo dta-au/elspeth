@@ -359,16 +359,15 @@ def test_interpretation_sites_reports_legacy_and_structured_pending_sites() -> N
     assert structured_sites[1].kind is InterpretationKind.LLM_PROMPT_TEMPLATE
 
 
-def test_legacy_interpretation_requirement_missing_kind_defaults_to_vague_term() -> None:
+def test_interpretation_requirement_missing_kind_is_refused() -> None:
     options = _pending_options()
     requirement = dict(options[INTERPRETATION_REQUIREMENTS_KEY][0])  # type: ignore[index]
     del requirement["kind"]
     options[INTERPRETATION_REQUIREMENTS_KEY] = [requirement]
     state = _state_with_llm(options)
 
-    sites = interpretation_sites(state)
-
-    assert sites[0].kind is InterpretationKind.VAGUE_TERM
+    with pytest.raises(KeyError, match="kind"):
+        interpretation_sites(state)
 
 
 def test_interpretation_requirement_non_string_kind_still_fails_closed() -> None:
@@ -2201,6 +2200,7 @@ def _vague_requirement(*, term: str = "cool", status: str = "pending") -> dict[s
         "draft": "visually appealing",
         "event_id": None,
         "accepted_value": None,
+        "accepted_artifact_hash": None,
         "resolved_prompt_template_hash": None,
     }
 
@@ -2782,14 +2782,14 @@ def test_coerce_requirement_rejects_non_string_draft() -> None:
     from elspeth.web.interpretation_state import _coerce_requirement
 
     with pytest.raises(TypeError, match="interpretation requirement draft must be a string or None"):
-        _coerce_requirement(value={"id": "req-1", "user_term": "x", "status": "pending", "draft": 123})
+        _coerce_requirement(value={**_vague_requirement(), "id": "req-1", "user_term": "x", "status": "pending", "draft": 123})
 
 
 def test_coerce_requirement_rejects_non_string_event_id() -> None:
     from elspeth.web.interpretation_state import _coerce_requirement
 
     with pytest.raises(TypeError, match="interpretation requirement event_id must be a string or None"):
-        _coerce_requirement(value={"id": "req-1", "user_term": "x", "status": "pending", "event_id": 123})
+        _coerce_requirement(value={**_vague_requirement(), "id": "req-1", "user_term": "x", "status": "pending", "event_id": 123})
 
 
 @pytest.mark.parametrize("accepted_value", [5, True, ["yes"], {"value": "yes"}])
@@ -2813,7 +2813,7 @@ def test_coerce_requirement_rejects_resolved_without_string_accepted_value() -> 
     from elspeth.web.interpretation_state import _coerce_requirement
 
     with pytest.raises(TypeError, match="resolved interpretation requirement must carry accepted_value"):
-        _coerce_requirement(value={"id": "req-1", "user_term": "x", "status": "resolved", "accepted_value": 123})
+        _coerce_requirement(value={**_vague_requirement(), "id": "req-1", "user_term": "x", "status": "resolved", "accepted_value": 123})
 
 
 def test_render_prompt_parts_substitutes_resolved_accepted_value() -> None:

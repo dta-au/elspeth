@@ -411,6 +411,12 @@ def test_facts_of_a_shield_decision_are_the_llm_step_and_the_steps_before_it() -
             "allowed hosts for its web requests",
             id="unreadable_hosts",
         ),
+        pytest.param(
+            _node("g", "web_scrape", {"http": {**IDENTITY, "allowed_hosts": ["a.example", 17]}}),
+            WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
+            "allowed hosts for its web requests",
+            id="unreadable_host_entry",
+        ),
     ],
 )
 def test_facts_that_the_step_does_not_state_are_named(node: NodeSpec, user_term: str, missing: str) -> None:

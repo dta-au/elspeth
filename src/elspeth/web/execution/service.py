@@ -145,7 +145,7 @@ from elspeth.web.blobs.protocol import (
 from elspeth.web.blobs.service import open_source_content
 from elspeth.web.composer._semantic_validator import validate_semantic_contracts
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import COMPOSER_NODE_TYPES, CompositionState
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.approval_authority import (
     ApprovalBinding,
@@ -290,6 +290,7 @@ from elspeth.web.sessions.telemetry import _Counter, _SessionsTelemetry
 if TYPE_CHECKING:
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.web.catalog.protocol import CatalogService
+    from elspeth.web.composer.tools._generation_responses import ProofDiagnosticPayload
     from elspeth.web.composer.tools.generation import (
         ProofEvaluated,
         ProofNotApplicable,
@@ -500,32 +501,45 @@ def _bounded_proof_text(value: object, *, field_name: str) -> str:
     return value[:_MAX_AUTHORITATIVE_PROOF_TEXT_CHARS]
 
 
-def _proof_component_type(code: str, evidence: Mapping[str, Any]) -> str:
-    """Label a proof blocker with the node kind the DETECTOR recorded.
+def _proof_target(diagnostic: ProofDiagnosticPayload) -> tuple[str, str | None]:
+    """Read the component the detector saw, independent of the current graph.
 
-    A diagnostic that names a node carries that node's ``node_type`` in its
-    evidence_locator, so the kind is read from the detector's own record rather
-    than guessed back out of the diagnostic code. The code-keyed fallbacks below
-    survive only for detectors that do not (yet) record it; guessing was how a
-    collector-hosted batch plugin got labelled "aggregation" on a user-facing
-    blocker (archived issue elspeth-1016a47e8f).
-
-    NOT the same question as the node-kind reads in the path-allowlist and
-    managed-identity loops further down this file (elspeth-df8082552d), which
-    take ``node.node_type`` off the NodeSpec. That asks "what IS this node",
-    against live composition state. This asks "what did the DETECTOR see",
-    against a recorded diagnostic that may predate the current state — which is
-    why it must read the evidence and cannot substitute a NodeSpec lookup. Two
-    derived answers to two questions; do not unify them.
+    Only the numeric detector has a variable node kind. The declared-input
+    detector writes exactly one of a transform ID and an output name.
     """
-    recorded_kind = evidence["node_type"] if "node_type" in evidence else None
-    if type(recorded_kind) is str and recorded_kind:
-        return recorded_kind
-    if code == "gate_expression_type_mismatch_against_source_schema":
-        return "gate"
-    if code == "aggregation_numeric_value_field_type_mismatch_against_source_schema":
-        return "aggregation"
-    return "source"
+    evidence = diagnostic["evidence_locator"]
+    if not isinstance(evidence, Mapping):
+        raise AuditIntegrityError("Invalid proof evidence")
+    code = diagnostic["code"]
+    has_node = "node_id" in evidence
+    has_output = "output_name" in evidence
+    has_kind = "node_type" in evidence
+    if code in (
+        "gate_expression_type_mismatch_against_source_schema",
+        "gate_expression_unbounded_string_amplification",
+        "gate_expression_preview_memory_exhaustion",
+    ):
+        if not has_node or has_output or has_kind:
+            raise AuditIntegrityError("Invalid gate proof target")
+        kind = "gate"
+    elif code == "declared_input_type_mismatch_against_source_schema":
+        if has_node == has_output or has_kind:
+            raise AuditIntegrityError("Invalid declared input proof target")
+        kind = "transform" if has_node else "sink"
+    elif code == "aggregation_numeric_value_field_type_mismatch_against_source_schema":
+        if not has_node or has_output or not has_kind:
+            raise AuditIntegrityError("Invalid numeric field proof target")
+        kind = evidence["node_type"]
+        if type(kind) is not str or kind not in COMPOSER_NODE_TYPES:
+            raise AuditIntegrityError("Invalid numeric field proof node kind")
+    else:
+        if has_node or has_output or has_kind:
+            raise AuditIntegrityError("Unexpected component on source proof")
+        return "source", None
+    identifier = evidence["node_id"] if has_node else evidence["output_name"]
+    if type(identifier) is not str or not identifier or evidence["source"] != "blob":
+        raise AuditIntegrityError("Invalid component proof identifier")
+    return kind, identifier
 
 
 def _insert_proof_check(
@@ -578,20 +592,16 @@ def _merge_authoritative_proof_diagnostics(
         message = _bounded_proof_text(diagnostic["message"], field_name="message")
         repair = diagnostic["suggested_repair"]
         suggestion = None if repair is None else _bounded_proof_text(repair, field_name="suggested_repair")
-        evidence = diagnostic["evidence_locator"]
-        if not isinstance(evidence, Mapping):
-            raise RuntimeError("proof diagnostic evidence_locator must be a mapping")
-        raw_node_id = evidence["node_id"] if "node_id" in evidence else None
-        node_id = raw_node_id if type(raw_node_id) is str and raw_node_id else None
-        component_type = _proof_component_type(code, evidence)
+        component_type, component_id = _proof_target(diagnostic)
         if diagnostic["severity"] == "warning":
             original = diagnostic["message"]
+            evidence = diagnostic["evidence_locator"]
             source = evidence["source_name"] if "source_name" in evidence else None
-            key = (code, node_id, component_type, original)
+            key = (code, component_id, component_type, original)
             if key in existing or (*key, source) in seen:
                 continue
             seen.add((*key, source))
-            component = (component_type, node_id)
+            component = (component_type, component_id)
             # Reserve one place per component before filling the remaining places.
             target = additional if component in components else first
             components.add(component)
@@ -600,7 +610,7 @@ def _merge_authoritative_proof_diagnostics(
                     message = _bounded_proof_text(f"Source '{source}': {message}", field_name="message")
                 target.append(
                     ValidationWarning(
-                        component_id=node_id,
+                        component_id=component_id,
                         component_type=component_type,
                         message=message,
                         suggestion=suggestion,
@@ -608,11 +618,11 @@ def _merge_authoritative_proof_diagnostics(
                     )
                 )
             continue
-        if node_id is not None and node_id not in affected_nodes:
-            affected_nodes.append(node_id)
+        if component_id is not None and component_id not in affected_nodes:
+            affected_nodes.append(component_id)
         errors.append(
             ValidationError(
-                component_id=node_id,
+                component_id=component_id,
                 component_type=component_type,
                 message=message,
                 suggestion=suggestion,
@@ -624,7 +634,7 @@ def _merge_authoritative_proof_diagnostics(
                 code=code,
                 suggestion=None,
                 note=None,
-                component_id=node_id,
+                component_id=component_id,
                 component_type=component_type,
                 detail=f"Bounded source proof blocked execution: {code}.",
             )
@@ -3305,7 +3315,7 @@ class ExecutionServiceImpl:
             #
             # ``node.node_type`` here is the node's OWN kind, read off live
             # composition state — a different question from
-            # ``_proof_component_type``'s evidence-recorded kind near the top
+            # ``_proof_target``'s evidence-recorded kind near the top
             # of this file (elspeth-1016a47e8f). Both derive rather than guess;
             # they are not competing vocabularies and must not be merged.
             for node in composition_state.nodes:

@@ -17,7 +17,8 @@ from uuid import uuid4
 import pytest
 
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, SOURCE_AUTHORING_KEY
+from elspeth.web.composer.tools._common import _pending_interpretation_requirement
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, SOURCE_AUTHORING_KEY, parse_interpretation_requirements
 from elspeth.web.sessions.pending_interpretation import (
     StoredDraft,
     _has_matching_vague_term_requirement,
@@ -70,9 +71,11 @@ def test_require_mapping_rejects_non_mapping() -> None:
 def test_invented_source_splice_leaves_unchecked_sibling_key_untouched() -> None:
     source = {
         "options": {
-            SOURCE_AUTHORING_KEY: {"content_hash": "a" * 64},
+            SOURCE_AUTHORING_KEY: {"content_hash": "a" * 64, "modality": "llm_generated", "resolved_kind": None, "review_event_id": None},
             INTERPRETATION_REQUIREMENTS_KEY: [
-                {"kind": "invented_source", "user_term": "websites", "status": "pending", "draft": "example.org"},
+                _pending_interpretation_requirement(
+                    requirement_id="src", kind=InterpretationKind.INVENTED_SOURCE, user_term="websites", draft="example.org"
+                ),
             ],
         }
     }
@@ -95,63 +98,49 @@ def test_invented_source_splice_leaves_unchecked_sibling_key_untouched() -> None
     assert prompt_hash is None
 
 
-def test_matching_pending_requirement_index_rejects_non_list() -> None:
+@pytest.mark.parametrize("value", ["not-a-list", ["not-a-mapping"], None])
+def test_matching_pending_requirement_index_rejects_malformed_value(value: object) -> None:
     with pytest.raises(InterpretationPlaceholderConsumedError):
         _matching_pending_requirement_index(
-            "not-a-list",
+            list(
+                parse_interpretation_requirements({INTERPRETATION_REQUIREMENTS_KEY: value}, refusal=InterpretationPlaceholderConsumedError)
+                or ()
+            ),
             kind=InterpretationKind.VAGUE_TERM,
             user_term="recent",
             context="ctx",
         )
-
-
-def test_matching_pending_requirement_index_rejects_non_mapping_entry() -> None:
-    with pytest.raises(InterpretationPlaceholderConsumedError):
-        _matching_pending_requirement_index(
-            ["not-a-mapping"],
-            kind=InterpretationKind.VAGUE_TERM,
-            user_term="recent",
-            context="ctx",
-        )
-
-
-def test_has_matching_vague_term_requirement_rejects_malformed_value() -> None:
-    # A PRESENT non-list value must raise — it may never read as "legacy node".
     with pytest.raises(InterpretationPlaceholderConsumedError):
         _has_matching_vague_term_requirement(
-            "not-a-list",
+            list(
+                parse_interpretation_requirements({INTERPRETATION_REQUIREMENTS_KEY: value}, refusal=InterpretationPlaceholderConsumedError)
+                or ()
+            ),
             user_term="recent",
-            context="ctx",
             require_pending=True,
         )
-    # A non-mapping row inside a present list must raise too.
-    with pytest.raises(InterpretationPlaceholderConsumedError):
+
+
+def test_has_matching_vague_term_requirement_absent_is_false() -> None:
+    assert (
         _has_matching_vague_term_requirement(
-            ["not-a-mapping"],
+            list(parse_interpretation_requirements({}, refusal=InterpretationPlaceholderConsumedError) or ()),
             user_term="recent",
-            context="ctx",
-            require_pending=False,
+            require_pending=True,
         )
-
-
-def test_has_matching_vague_term_requirement_absent_is_legacy_false() -> None:
-    assert _has_matching_vague_term_requirement(None, user_term="recent", context="ctx", require_pending=True) is False
+        is False
+    )
 
 
 def test_has_matching_vague_term_requirement_matches_pending_row() -> None:
-    rows = [
-        {
-            "id": "req-1",
-            "kind": InterpretationKind.VAGUE_TERM.value,
-            "user_term": "recent",
-            "status": "pending",
-            "draft": "last 30 days",
-        }
-    ]
-    assert _has_matching_vague_term_requirement(rows, user_term="recent", context="ctx", require_pending=True) is True
-    resolved = [dict(rows[0], status="resolved")]
-    assert _has_matching_vague_term_requirement(resolved, user_term="recent", context="ctx", require_pending=True) is False
-    assert _has_matching_vague_term_requirement(resolved, user_term="recent", context="ctx", require_pending=False) is True
+    row = _pending_interpretation_requirement(
+        requirement_id="req-1", kind=InterpretationKind.VAGUE_TERM, user_term="recent", draft="last 30 days"
+    )
+    assert _has_matching_vague_term_requirement([row], user_term="recent", require_pending=True) is True
+    row["status"] = "resolved"
+    row["accepted_value"] = "last month"
+    assert _has_matching_vague_term_requirement([row], user_term="recent", require_pending=True) is False
+    assert _has_matching_vague_term_requirement([row], user_term="recent", require_pending=False) is True
 
 
 def test_patch_structured_interpretation_prompt_rejects_non_list_requirements() -> None:
@@ -219,7 +208,7 @@ def test_reviewed_content_identity_rejects_malformed_requirements() -> None:
     ],
 )
 def test_reviewed_content_identity_changes_with_the_reviewed_row(kind: InterpretationKind, content: dict[str, object], known: str) -> None:
-    row = {"id": "row-one", "kind": kind.value, "user_term": "recent", "status": "pending", "draft": "last 30 days"}
+    row = _pending_interpretation_requirement(requirement_id="row-one", kind=kind, user_term="recent", draft="last 30 days")
 
     def identity(changed: dict[str, str]) -> str:
         return _reviewed_content_identity(

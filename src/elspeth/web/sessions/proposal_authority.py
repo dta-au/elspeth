@@ -26,6 +26,7 @@ from elspeth.web.composer.pipeline_proposal import (
     composition_content_hash,
 )
 from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, indexed_invocation_call_id
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.repository import (
     _ForkCreationTransaction,
 )
@@ -278,7 +279,7 @@ def _valid_chat_ingress_inputs_metadata(value: object) -> bool:
     return True
 
 
-def _final_composer_metadata_hash(metadata: Mapping[str, Any] | None) -> str:
+def _final_composer_metadata_hash(metadata: ComposerMetadata | None) -> str:
     return stable_hash(
         {
             "schema": "composer.pipeline-final-metadata.v1",
@@ -292,7 +293,7 @@ def _pipeline_accepted_payload(
     authority: AuthoritativePipelineProposal,
     state_id: str,
     state_content_hash: str,
-    final_composer_metadata: Mapping[str, Any] | None,
+    final_composer_metadata: ComposerMetadata | None,
     dispatch: PipelineDispatchAuditBinding,
 ) -> _PipelineAcceptedEventPayload:
     return {

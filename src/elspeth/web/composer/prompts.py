@@ -17,6 +17,7 @@ from typing import Any, Final
 
 from elspeth.contracts.composer_messages import AssistantMessage, ComposerMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_state import CompositionNodePayload, CompositionStatePayload
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardTrust
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -30,7 +31,9 @@ from elspeth.web.composer.skills import load_deployment_skill, load_skill_with_h
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
+    PLANNER_CONTEXT_INTERPRETATION_REQUIREMENT_FIELDS,
     PROMPT_TEMPLATE_PARTS_KEY,
+    parse_interpretation_requirements,
     project_planner_context_interpretation_requirement,
     structured_prompt_segments,
 )
@@ -288,7 +291,7 @@ _SERVER_OWNED_DROPPED_OPTION_KEYS: Final[frozenset[str]] = _PROFILE_LOWERING_MET
     invariant="returns the projected copy, or the input unchanged when it is not a mapping; a malformed "
     "interpretation_requirements row is passed through rather than reduced — never raises",
 )
-def _project_component_options(options: Any) -> Any:
+def _project_component_options(options: Any, *, sink: bool = False) -> Any:
     """Project one serialized component's options for planner consumption."""
     if not isinstance(options, Mapping):
         return options
@@ -296,8 +299,30 @@ def _project_component_options(options: Any) -> Any:
     for key, value in options.items():
         if key in _SERVER_OWNED_DROPPED_OPTION_KEYS:
             continue
-        if key == INTERPRETATION_REQUIREMENTS_KEY and isinstance(value, list):
-            projected[key] = [project_planner_context_interpretation_requirement(row) if isinstance(row, Mapping) else row for row in value]
+        if key == INTERPRETATION_REQUIREMENTS_KEY and sink:
+            # Sinks have no review writer. YAML can carry arbitrary plugin
+            # JSON here, even in an unfinished draft. Keep the planner field
+            # filter without interpreting sink options as review evidence.
+            if isinstance(value, list):
+                projected[key] = [
+                    {
+                        "historical_draft" if field == "draft" and "status" in item and item["status"] == "resolved" else field: deep_thaw(
+                            item[field]
+                        )
+                        for field in PLANNER_CONTEXT_INTERPRETATION_REQUIREMENT_FIELDS
+                        if field in item
+                    }
+                    if isinstance(item, Mapping)
+                    else item
+                    for item in value
+                ]
+            else:
+                projected[key] = value
+            continue
+        if key == INTERPRETATION_REQUIREMENTS_KEY:
+            projected[key] = [
+                project_planner_context_interpretation_requirement(row) for row in parse_interpretation_requirements(options) or ()
+            ]
             continue
         projected[key] = value
     return projected
@@ -353,7 +378,7 @@ def project_server_owned_option_metadata(serialized: CompositionStatePayload) ->
     if isinstance(outputs, list):
         projected["outputs"] = [
             (
-                {**output, "options": _project_component_options(output["options"])}
+                {**output, "options": _project_component_options(output["options"], sink=True)}
                 if isinstance(output, Mapping) and "options" in output
                 else output
             )

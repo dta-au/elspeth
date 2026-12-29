@@ -21,9 +21,9 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Final, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Final
 
-from elspeth.contracts.provider_rejection import SafeRequestRejection, SafeRequestRejectionData
+from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.core.canonical import stable_hash
 from elspeth.web.composer.advisor_decision import (
     AdvisorBlockCause,
@@ -34,6 +34,9 @@ from elspeth.web.composer.advisor_decision import (
 )
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer_metadata import AdvisorSignoffGateDict as AdvisorSignoffGateDict
+from elspeth.web.composer_metadata import CompletionGatesDict as CompletionGatesDict
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.execution.schemas import (
     ADVISOR_SIGNOFF_BLOCKED_CODE,
     CHECK_ADVISOR_SIGNOFF,
@@ -50,8 +53,8 @@ if TYPE_CHECKING:
     from elspeth.web.composer.advisor_audit import AdvisorGraphReviewFact
     from elspeth.web.sessions.protocol import CompositionStateRecord
 
-COMPLETION_GATES_META_KEY: Final[str] = "completion_gates"
-_ADVISOR_SIGNOFF_GATE_KEY: Final[str] = "advisor_signoff"
+COMPLETION_GATES_META_KEY: Final = "completion_gates"
+_ADVISOR_SIGNOFF_GATE_KEY: Final = "advisor_signoff"
 _GATE_STATUS_BLOCKED: Final[str] = "blocked"
 # Versioned preimage domain so a future envelope change cannot collide with
 # fingerprints already persisted under this schema.
@@ -65,33 +68,6 @@ ADVISOR_SIGNOFF_PENDING_DETAIL: Final[str] = (
     "The evidence-scoped completion advisory review has not covered this pipeline version. "
     "Composer completion remains withheld. Re-run the composer to obtain a current review."
 )
-
-
-class AdvisorSignoffGateDict(TypedDict):
-    """Wire/persistence shape of one advisor sign-off gate fact."""
-
-    status: str
-    detail: str
-    suggestion: str | None
-    for_graph: str
-    # elspeth-032ec69c41 (ruling 2026-09-22): the reviewer's own words, bounded
-    # and sanitised at the parser (``ADVISOR_NOTE_MAX_CHARS``). REQUIRED and
-    # nullable: null is the honest value for every blocker that has no
-    # reviewer behind it, and an ABSENT key is writer drift the strict parser
-    # refuses rather than defaults.
-    note: str | None
-    cause: str
-    request_rejection: NotRequired[SafeRequestRejectionData]
-
-
-class CompletionGatesDict(TypedDict):
-    """Wire/persistence shape of the ``completion_gates`` envelope.
-
-    A version-only mapping is the explicit "no gates withheld" value.
-    """
-
-    schema_version: int
-    advisor_signoff: NotRequired[AdvisorSignoffGateDict]
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,7 +90,7 @@ def project_committed_graph_review(
     # forward. Never let dict() reinterpret stored arrays as key/value pairs.
     if stored.composer_meta is not None and type(stored.composer_meta) not in (dict, MappingProxyType):
         raise ValueError("Tier 1: composer_meta must be a dict or frozen dict")
-    metadata = dict(stored.composer_meta) if stored.composer_meta is not None else {}
+    metadata: ComposerMetadata = {**stored.composer_meta} if stored.composer_meta is not None else {}
     metadata[COMPLETION_GATES_META_KEY] = completion_gates_meta_from_facts(review.gates)
     return replace(
         stored,
@@ -297,7 +273,7 @@ def completion_gate_decision_changes(
     return effective != previous
 
 
-def parse_completion_gates(composer_meta: object) -> CompletionGateFacts | None:
+def parse_completion_gates(composer_meta: ComposerMetadata | None) -> CompletionGateFacts | None:
     """Parse the persisted envelope off a ``composition_states`` row.
 
     Returns ``None`` when no envelope was written (for example, fork/revert

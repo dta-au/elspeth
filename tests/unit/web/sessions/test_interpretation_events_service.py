@@ -64,6 +64,7 @@ from elspeth.web.composer.state import (
     ValidationEntry,
     ValidationSummary,
 )
+from elspeth.web.composer.tools._common import _pending_interpretation_requirement
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
@@ -290,15 +291,9 @@ def _structured_llm_node(
                         {"kind": "text", "text": " this is."},
                     ],
                     INTERPRETATION_REQUIREMENTS_KEY: [
-                        {
-                            "id": user_term,
-                            "user_term": user_term,
-                            "status": "pending",
-                            "draft": draft,
-                            "event_id": None,
-                            "accepted_value": None,
-                            "resolved_prompt_template_hash": None,
-                        }
+                        _pending_interpretation_requirement(
+                            requirement_id=user_term, kind=InterpretationKind.VAGUE_TERM, user_term=user_term, draft=draft
+                        )
                     ],
                 },
                 condition=None,
@@ -352,15 +347,9 @@ def _vague_term_and_prompt_template_node(
                         {"kind": "text", "text": " this is."},
                     ],
                     INTERPRETATION_REQUIREMENTS_KEY: [
-                        {
-                            "id": vague_term,
-                            "user_term": vague_term,
-                            "status": "pending",
-                            "draft": vague_draft,
-                            "event_id": None,
-                            "accepted_value": None,
-                            "resolved_prompt_template_hash": None,
-                        },
+                        _pending_interpretation_requirement(
+                            requirement_id=vague_term, kind=InterpretationKind.VAGUE_TERM, user_term=vague_term, draft=vague_draft
+                        ),
                         {
                             "id": "prompt_template_review",
                             "kind": InterpretationKind.LLM_PROMPT_TEMPLATE.value,
@@ -2179,7 +2168,7 @@ async def test_resolve_invented_source_updates_authoring_metadata_without_mutati
 
 
 @pytest.mark.asyncio
-async def test_invented_source_splice_preserves_unchecked_stored_siblings(service: SessionServiceImpl) -> None:
+async def test_invented_source_splice_preserves_siblings_and_refuses_damage_before_resolution(service: SessionServiceImpl) -> None:
     session_id = uuid4()
     with service._engine.begin() as conn:
         _insert_session(conn, str(session_id))
@@ -2195,7 +2184,7 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
             sources={
                 "z_sibling": _llm_generated_source(content_hash=stable_hash({"other": "source"})),
                 "primary": _llm_generated_source(content_hash=content_hash),
-                "legacy": 17,
+                "other": _llm_generated_source(),
             },
             nodes=[],
             metadata_={"name": "Stored siblings", "description": ""},
@@ -2205,7 +2194,7 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
     (restored,) = await service.get_state_versions(session_id)
     assert restored == written
     assert restored.sources is not None
-    assert list(restored.sources) == ["z_sibling", "primary", "legacy"]
+    assert list(restored.sources) == ["z_sibling", "primary", "other"]
 
     event = (
         await service.create_pending_interpretation_event(
@@ -2233,8 +2222,7 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
     )
 
     assert list(patched_sources) == list(restored.sources)
-    assert patched_sources["legacy"] == 17
-    assert patched_sources["legacy"] is restored.sources["legacy"]
+    assert patched_sources["other"] is restored.sources["other"]
     assert patched_sources["z_sibling"] is restored.sources["z_sibling"]
     assert patched_sources["primary"] is not restored.sources["primary"]
     assert deep_thaw(restored.sources["primary"]) == _llm_generated_source(content_hash=content_hash)
@@ -2244,8 +2232,17 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
     assert nodes is restored.nodes
     assert prompt_hash is None
 
+    broken = {**restored.sources, "other": 17}
     with pytest.raises(CompositionRestoreError, match="source must be an object with text keys"):
-        state_from_record(replace(restored, sources=patched_sources))
+        state_from_record(replace(restored, sources=broken))
+    with service._engine.begin() as conn:
+        conn.execute(
+            update(composition_states_table)
+            .where(composition_states_table.c.id == str(restored.id))
+            .values(sources=envelope_state_column(broken))
+        )
+    expected_versions = await service.get_state_versions(session_id)
+    assert expected_versions[0].id == restored.id
     async with _compose_operation(service, session_id) as context:
         with pytest.raises(AuditIntegrityError) as refused:
             await service.resolve_interpretation_event(
@@ -2258,7 +2255,7 @@ async def test_invented_source_splice_preserves_unchecked_stored_siblings(servic
             )
     assert isinstance(refused.value.__cause__, CompositionRestoreError)
     assert "source must be an object with text keys" in str(refused.value.__cause__)
-    assert await service.get_state_versions(session_id) == [restored]
+    assert await service.get_state_versions(session_id) == expected_versions
     assert await service.list_interpretation_events(session_id) == [event]
 
 
@@ -2279,7 +2276,6 @@ async def test_invented_source_resolution_does_not_republish_malformed_nodes(ser
         if auto_resolve:
             conn.execute(update(sessions_table).where(sessions_table.c.id == str(session_id)).values(interpretation_review_disabled=True))
     expected_versions = await service.get_state_versions(session_id)
-    event = None
     async with _compose_operation(service, session_id) as context:
         kwargs = {
             "session_id": session_id,
@@ -2295,25 +2291,12 @@ async def test_invented_source_resolution_does_not_republish_malformed_nodes(ser
             "composer_skill_hash": "a" * 64,
             "session_operation_context": context,
         }
-        match = "Composition state nodes must be a list"
-        if auto_resolve:
-            with pytest.raises(ValueError, match=match):
-                await service.create_pending_interpretation_event(**kwargs)
-        else:
-            event = (await service.create_pending_interpretation_event(**kwargs)).event
-            with pytest.raises(AuditIntegrityError) as refused:
-                await service.resolve_interpretation_event(
-                    session_id=session_id,
-                    event_id=event.id,
-                    choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
-                    amended_value=None,
-                    actor="user:alice",
-                    session_operation_context=context,
-                )
-            assert isinstance(refused.value.__cause__, CompositionRestoreError)
-            assert match in str(refused.value.__cause__)
+        with pytest.raises(AuditIntegrityError) as refused:
+            await service.create_pending_interpretation_event(**kwargs)
+        assert isinstance(refused.value.__cause__, CompositionRestoreError)
+        assert "Composition state nodes must be a list" in str(refused.value.__cause__)
     assert await service.get_state_versions(session_id) == expected_versions
-    assert await service.list_interpretation_events(session_id) == ([] if event is None else [event])
+    assert await service.list_interpretation_events(session_id) == []
 
 
 @pytest.mark.asyncio
@@ -4180,18 +4163,18 @@ def test_15_patch_helper_legacy_placeholder_resolves_with_autostaged_nonvague_re
     """
     node = _llm_node(prompt_template="Rate how {{interpretation:cool}} this is.")
     node["options"]["interpretation_requirements"] = [
-        {
-            "id": "prompt_template_review:llm_transform_1",
-            "kind": "llm_prompt_template",
-            "user_term": "llm_prompt_template:llm_transform_1",
-            "status": "pending",
-        },
-        {
-            "id": "model_choice_review:llm_transform_1",
-            "kind": "llm_model_choice",
-            "user_term": "llm_model_choice:llm_transform_1",
-            "status": "pending",
-        },
+        _pending_interpretation_requirement(
+            requirement_id="prompt_template_review:llm_transform_1",
+            kind=InterpretationKind("llm_prompt_template"),
+            user_term="llm_prompt_template:llm_transform_1",
+            draft="Review",
+        ),
+        _pending_interpretation_requirement(
+            requirement_id="model_choice_review:llm_transform_1",
+            kind=InterpretationKind("llm_model_choice"),
+            user_term="llm_model_choice:llm_transform_1",
+            draft="Review",
+        ),
     ]
     state = _state_with_node(node)
 
@@ -4215,16 +4198,9 @@ def test_16_patch_helper_structured_requirement_without_ref_part_raises() -> Non
     node = _llm_node(prompt_template="Rate this row.")
     node["options"]["prompt_template_parts"] = [{"kind": "text", "text": "Rate this row."}]
     node["options"]["interpretation_requirements"] = [
-        {
-            "id": "cool",
-            "kind": "vague_term",
-            "user_term": "cool",
-            "status": "pending",
-            "draft": "well-designed",
-            "event_id": None,
-            "accepted_value": None,
-            "resolved_prompt_template_hash": None,
-        }
+        _pending_interpretation_requirement(
+            requirement_id="cool", kind=InterpretationKind.VAGUE_TERM, user_term="cool", draft="well-designed"
+        )
     ]
     state = _state_with_node(node)
 
@@ -4278,16 +4254,9 @@ def test_patch_helper_sequential_vague_resolutions_keep_per_requirement_value_ha
         {"kind": "text", "text": " this is."},
     ]
     node["options"][INTERPRETATION_REQUIREMENTS_KEY].append(
-        {
-            "id": "fast",
-            "kind": "vague_term",
-            "user_term": "fast",
-            "status": "pending",
-            "draft": "A draft of fast",
-            "event_id": None,
-            "accepted_value": None,
-            "resolved_prompt_template_hash": None,
-        }
+        _pending_interpretation_requirement(
+            requirement_id="fast", kind=InterpretationKind.VAGUE_TERM, user_term="fast", draft="A draft of fast"
+        )
     )
 
     first_pass = _patch_llm_transform_prompt(

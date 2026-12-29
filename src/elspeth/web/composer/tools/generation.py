@@ -3962,7 +3962,7 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
                     # The detector knows the node's kind; carrying it here is what
                     # lets the preflight label the blocker correctly instead of
                     # guessing the kind back out of the diagnostic code
-                    # (_proof_component_type, web/execution/service.py).
+                    # (_proof_target, web/execution/service.py).
                     "node_type": node_kind,
                     "plugin": node.plugin,
                     "field": value_field,

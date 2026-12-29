@@ -28,6 +28,7 @@
 # The generated census pin remains separate.
 scope:
   - src/elspeth/web/composer/
+  - src/elspeth/web/composer_metadata.py
   - src/elspeth/web/sessions/
   - src/elspeth/web/execution/
   - src/elspeth/composer_mcp/
@@ -135,31 +136,11 @@ owed:
     closes_with: 'The tool contracts: every handler returns its own response model.'
     sites:
       - {file: src/elspeth/web/composer/tools/mutation_responses.py, context: 'MutationResponseContract.admit', position: 'param:data', form: 'Mapping[str, object]', boundary: false, count: 1}
-  - data: 'Stored composition state: the sources column holds CompositionSourcePayload records that ELSPETH wrote.'
-    closes_with: The session record that parses its columns on reading.
-    sites:
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_invented_source', position: 'annassign:sources_map', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_invented_source', position: 'return', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_model_choice_review', position: 'return', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_pipeline_decision_review', position: 'return', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_prompt_template_review', position: 'return', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_source_data_contract', position: 'annassign:sources_map', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_source_data_contract', position: 'return', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_vague_term', position: 'return', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateData', position: 'annassign:sources', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateRecord', position: 'annassign:sources', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.resolve_interpretation_event._sync', position: 'annassign:final_sources', form: 'Mapping[str, object]', boundary: false, count: 1}
   - data: The payload of a proposal rejection event.
     closes_with: The typing of the session, preference and review records.
     sites:
       - {file: src/elspeth/web/sessions/mutation_capabilities.py, context: 'ordinary_rejection_outcome', position: 'param:payload', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/mutation_capabilities.py, context: 'ordinary_rejection_outcome', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
-  - data: One interpretation review row that ELSPETH wrote.
-    closes_with: The typing of the session, preference and review records.
-    sites:
-      - {file: src/elspeth/web/composer/interpretation_surfacing.py, context: '_has_pending_prompt_template_requirement', position: 'cast', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/interpretation_state.py, context: 'project_planner_context_interpretation_requirement', position: 'param:requirement', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/interpretation_state.py, context: 'project_planner_context_interpretation_requirement', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
   - data: The audit envelopes of a turn's tool calls.
     closes_with: The typing of the session, preference and review records.
     sites:
@@ -267,8 +248,6 @@ owed:
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_normalize_echoed_interpretation_requirements', position: 'annassign:normalized_rows', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_options_with_pending_requirement', position: 'annassign:next_requirements', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/_common.py, context: '_options_with_pending_requirement', position: 'annassign:requirements', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/interpretation_state.py, context: '_reconcile_node_options', position: 'annassign:reconciled', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/interpretation_state.py, context: '_reconcile_source_options', position: 'annassign:reconciled', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - data: The plugin schemas ELSPETH adds to a refusal.
     closes_with: The typing of source, output and node edits.
     sites:
@@ -306,10 +285,6 @@ owed:
     sites:
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_execute_get_pipeline_state', position: 'annassign:data', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/sessions.py, context: '_is_full_state_component_alias', position: 'param:component', form: 'erasure:Any', boundary: false, count: 1}
-  - data: Interpretation review rows that ELSPETH wrote.
-    closes_with: The typing of file reads and file changes.
-    sites:
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_is_vague_term_requirement', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
   - data: The arguments of a composer tool call, passed on after they were received.
     closes_with: 'The tool contracts: each tool gets its own argument and result model.'
     sites:
@@ -360,65 +335,18 @@ owed:
     closes_with: The typing of the audit records.
     sites:
       - {file: src/elspeth/web/composer/provider_telemetry.py, context: 'record_settled_composer_audit_message', position: 'cast', form: 'Mapping[str, object]', boundary: false, count: 3}
-  - data: The composer metadata column, written by ELSPETH.
-    closes_with: The typing of the session, preference and review records.
-    sites:
-      - {file: src/elspeth/web/sessions/fork_custody.py, context: '_refuse_unrewritable_fork_custody', position: 'param:composer_meta', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/proposal_authority.py, context: '_final_composer_metadata_hash', position: 'param:metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/proposal_authority.py, context: '_pipeline_accepted_payload', position: 'param:final_composer_metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateData', position: 'annassign:composer_meta', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateRecord', position: 'annassign:composer_meta', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionServiceProtocol.settle_pipeline_composition_proposal', position: 'param:final_composer_metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'SessionServiceProtocol.settle_pipeline_composition_proposal_finish_once', position: 'param:final_composer_metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_state_data_from_composer_state', position: 'param:composer_meta', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: 'merge_composer_meta_updates', position: 'param:existing_meta', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: 'merge_composer_meta_updates', position: 'annassign:merged', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/_helpers.py, context: 'merge_composer_meta_updates', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/composer/pipeline_settlement.py, context: '_settle_pipeline_proposal_under_compose_lock', position: 'param:composer_meta', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/composer/pipeline_settlement.py, context: 'settle_auto_commit_intent', position: 'param:composer_meta', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/routes/composer/pipeline_settlement.py, context: 'settle_pipeline_proposal_under_compose_lock', position: 'param:composer_meta', form: 'Mapping[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/schemas.py, context: 'CompositionStateResponse', position: 'annassign:composer_meta', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl._settle_pipeline_composition_proposal', position: 'param:final_composer_metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.fork_session._sync', position: 'annassign:forked_composer_meta', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.settle_pipeline_composition_proposal', position: 'param:final_composer_metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.settle_pipeline_composition_proposal_finish_once', position: 'param:final_composer_metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - data: 'Stored composition state: the columns hold the records that ELSPETH wrote.'
     closes_with: The typing of the session, preference and review records.
     sites:
       - {file: src/elspeth/web/composer/tools/state_inspection.py, context: '_structure.component', position: 'param:item', form: 'erasure:JsonValue', boundary: false, count: 1}
-      - {file: src/elspeth/web/interpretation_state.py, context: '_stored_pipeline_decision_review_refs', position: 'annassign:components', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/interpretation_state.py, context: '_stored_pipeline_decision_review_refs', position: 'param:pipeline', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/interpretation_state.py, context: 'refuse_unregistered_stored_decision_pipeline', position: 'param:pipeline', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/fork_custody.py, context: '_refuse_unrewritable_fork_custody', position: 'param:metadata', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/fork_custody.py, context: '_verify_fork_settlement_blob_custody', position: 'param:state_payload', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'InlinePreflightState', position: 'annassign:nodes', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'InlinePreflightState', position: 'annassign:outputs', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: 'InlinePreflightState', position: 'annassign:sources', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/inline_blob_preflight.py, context: '_DiscoveryConfig', position: 'annassign:sources', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_invented_source', position: 'annassign:sources_map', form: 'erasure:nested Any', boundary: false, count: 2}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_invented_source', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_invented_source', position: 'return', form: 'erasure:nested Any', boundary: false, count: 2}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_model_choice_review', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_model_choice_review', position: 'return', form: 'erasure:nested Any', boundary: false, count: 2}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_pipeline_decision_review', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_pipeline_decision_review', position: 'return', form: 'erasure:nested Any', boundary: false, count: 2}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_prompt_template_review', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_prompt_template_review', position: 'return', form: 'erasure:nested Any', boundary: false, count: 2}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_source_data_contract', position: 'annassign:sources_map', form: 'erasure:nested Any', boundary: false, count: 2}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_source_data_contract', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_source_data_contract', position: 'return', form: 'erasure:nested Any', boundary: false, count: 2}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_vague_term', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_vague_term', position: 'return', form: 'erasure:nested Any', boundary: false, count: 2}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateData', position: 'annassign:edges', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateData', position: 'annassign:metadata_', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateData', position: 'annassign:nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateData', position: 'annassign:outputs', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateData', position: 'annassign:source', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateData', position: 'annassign:sources', form: 'erasure:nested Any', boundary: false, count: 2}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateData.__post_init__', position: 'param:source', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateRecord', position: 'annassign:edges', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateRecord', position: 'annassign:metadata_', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateRecord', position: 'annassign:outputs', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/schemas.py, context: 'CompositionStateResponse', position: 'annassign:edges', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/schemas.py, context: 'CompositionStateResponse', position: 'annassign:metadata', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/schemas.py, context: 'CompositionStateResponse', position: 'annassign:nodes', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
@@ -456,45 +384,14 @@ owed:
   - data: 'Stored composition state: the sources column holds CompositionSourcePayload records that ELSPETH wrote.'
     closes_with: The typing of the session, preference and review records.
     sites:
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_SessionPendingInterpretationPlanner.plan', position: 'cast', form: 'Mapping[str, Any]', boundary: false, count: 3}
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_require_mapping', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_invented_source', position: 'annassign:patched_sources', form: 'erasure:nested Any', boundary: false, count: 2}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_source_data_contract', position: 'annassign:patched_sources', form: 'erasure:nested Any', boundary: false, count: 2}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateRecord', position: 'annassign:sources', form: 'erasure:nested Any', boundary: false, count: 2}
       - {file: src/elspeth/web/sessions/routes/_helpers.py, context: '_plugin_policy_findings', position: 'annassign:source_plugin_name', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.resolve_interpretation_event._sync', position: 'annassign:final_sources', form: 'erasure:nested Any', boundary: false, count: 2}
   - data: 'Stored composition state: the nodes column holds the node records that ELSPETH wrote.'
     closes_with: The typing of the session, preference and review records.
     sites:
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_SessionPendingInterpretationPlanner.plan', position: 'annassign:final_nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_find_interpretation_review_node', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_find_llm_transform_node', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_patch_llm_transform_prompt', position: 'annassign:patched_nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_patch_llm_transform_prompt', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_refresh_resolved_prompt_template_review', position: 'annassign:nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_refresh_resolved_prompt_template_review', position: 'return', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_model_choice_review', position: 'annassign:final_nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_pipeline_decision_review', position: 'annassign:final_nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_prompt_template_review', position: 'annassign:final_nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_resolve_vague_term', position: 'annassign:final_nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_surfacing_prompt_structure_hash', position: 'annassign:unshaped_nodes', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/pipeline_review_evidence.py, context: 'verify_opt_out_transformation', position: 'annassign:nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/protocol.py, context: 'CompositionStateRecord', position: 'annassign:nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/routes/sessions.py, context: '_reopen_fork_prompt_reviews', position: 'param:nodes', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.resolve_interpretation_event._sync', position: 'annassign:final_nodes', form: 'Mapping[str, Any]', boundary: false, count: 1}
-  - data: Interpretation review rows that ELSPETH wrote.
-    closes_with: The typing of the session, preference and review records.
-    sites:
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_is_vague_term_requirement', position: 'param:row', form: 'erasure:object', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_has_matching_vague_term_requirement', position: 'param:requirements_value', form: 'erasure:object', boundary: true, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_matching_pending_requirement_index', position: 'annassign:requirements', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_matching_pending_requirement_index', position: 'param:requirements_value', form: 'erasure:object', boundary: true, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_matching_pending_requirement_index', position: 'return', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_patch_structured_interpretation_prompt', position: 'annassign:requirements', form: 'dict[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_patch_structured_interpretation_prompt', position: 'annassign:requirements_by_id', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_repended_file_prompt_requirements', position: 'annassign:repended', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_repended_file_prompt_requirements', position: 'param:raw_requirements', form: 'erasure:nested Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/pending_interpretation.py, context: '_repended_file_prompt_requirements', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
   - data: The prompt review snapshot, written by ELSPETH.
     closes_with: The typing of the session, preference and review records.
     sites:
@@ -585,9 +482,6 @@ owed:
       - {file: src/elspeth/web/composer/authority_hashing.py, context: 'composer_authority_hash', position: 'param:payload', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/authority_hashing.py, context: 'project_composer_authority_payload', position: 'param:payload', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/authority_hashing.py, context: 'restore_composer_authority_payload', position: 'param:payload', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/implicit_decisions.py, context: 'merge_implicit_decisions_meta', position: 'annassign:merged', form: 'dict[str, object]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/implicit_decisions.py, context: 'merge_implicit_decisions_meta', position: 'param:composer_meta', form: 'Mapping[str, Any]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/implicit_decisions.py, context: 'merge_implicit_decisions_meta', position: 'return', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_planner.py, context: '_PlannerTerminalPayload', position: 'annassign:pipeline', form: 'dict[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_proposal.py, context: 'PipelineProposal', position: 'annassign:pipeline', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/pipeline_proposal.py, context: 'PipelineProposal.create', position: 'param:pipeline', form: 'Mapping[str, Any]', boundary: false, count: 1}
@@ -904,10 +798,6 @@ owed:
     closes_with: The typing of the web services outside the Composer.
     sites:
       - {file: src/elspeth/web/execution/routes.py, context: '_run_integrity_http', position: 'annassign:detail', form: 'dict[str, Any]', boundary: false, count: 1}
-  - data: The evidence of a proof diagnostic, a ProofEvidencePayload.
-    closes_with: The typing of the web services outside the Composer.
-    sites:
-      - {file: src/elspeth/web/execution/service.py, context: '_proof_component_type', position: 'param:evidence', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - data: The named arguments that a call for a trained operator passes on.
     closes_with: A protocol that names the arguments.
     sites:
@@ -996,10 +886,6 @@ owed:
     sites:
       - {file: src/elspeth/web/execution/preflight.py, context: 'bind_profiled_s3_source_audit_identities', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/execution/preflight.py, context: 'bind_profiled_textract_audit_identities', position: 'cast', form: 'dict[str, object]', boundary: false, count: 1}
-  - data: The allowed hosts of a web request step, read from its stored options for the review of its identity.
-    closes_with: Parsing the option where the review reads it, into the two named modes or a list of text.
-    sites:
-      - {file: src/elspeth/web/interpretation_state.py, context: '_WebRequestIdentityMatter', position: 'annassign:allowed_hosts', form: 'erasure:JsonValue', boundary: false, count: 1}
   - data: A part of a stored share snapshot, held as found and passed on to a later reader.
     closes_with: Parsing it into an owned record in parse_snapshot.
     sites:
@@ -1007,12 +893,19 @@ owed:
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:composition_snapshot', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/shareable_reviews/service.py, context: '_ParsedBlob', position: 'annassign:pipeline_metadata', form: 'erasure:Any', boundary: false, count: 1}
 reasons:
+  - reason: One disclosed plugin setting. Its value is JSON under the schema of the selected plugin.
+    sites:
+      - {file: src/elspeth/web/composer_metadata.py, context: 'ImplicitDecisionEntry', position: 'annassign:value', form: 'erasure:JsonValue', boundary: false, count: 1}
+  - reason: The SQL driver supplies the column envelope and its raw payload. Only the checked metadata record leaves this boundary.
+    sites:
+      - {file: src/elspeth/web/composer_metadata.py, context: 'read_composer_metadata', position: 'annassign:raw', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer_metadata.py, context: 'read_composer_metadata', position: 'param:column', form: 'erasure:object', boundary: false, count: 1}
+  - reason: The strict metadata validator admits the original SQL value without changing the order of its keys.
+    sites:
+      - {file: src/elspeth/web/composer_metadata.py, context: '_is_composer_metadata', position: 'param:raw', form: 'erasure:object', boundary: false, count: 1}
   - reason: The detached chat column is raw JSON. The storage reader verifies the invocation or supplies the admitted visible event before replacing that object with the typed listing.
     sites:
       - {file: src/elspeth/web/composer/hint_projection.py, context: 'project_listed_tool_result', position: 'param:envelope', form: 'erasure:object', boundary: false, count: 1}
-  - reason: Stored metadata arrives as an unparsed value. The gate reader requires a JSON object or SQL absence before key lookup.
-    sites:
-      - {file: src/elspeth/web/execution/completion_gates.py, context: 'parse_completion_gates', position: 'param:composer_meta', form: 'erasure:object', boundary: false, count: 1}
   - reason: At the storage boundary the paired public record and gap must be objects before their status and binding can be read.
     sites:
       - {file: src/elspeth/web/composer/visible_tool_event.py, context: 'validate_visible_response_gap', position: 'param:gap', form: 'erasure:object', boundary: false, count: 1}
@@ -1873,7 +1766,6 @@ reasons:
       - {file: src/elspeth/web/composer/stored_tool_invocation.py, context: 'read_recorded_variant', position: 'param:tool_name', form: 'erasure:JsonValue', boundary: false, count: 1}
   - reason: The disclosed value of one decision, for the most part any plugin option; it is only shown.
     sites:
-      - {file: src/elspeth/web/composer/implicit_decisions.py, context: 'ImplicitDecisionEntry', position: 'annassign:value', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/implicit_decisions.py, context: '_entry', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
   - reason: Pairs of path and option value from any plugin's options.
     sites:
@@ -2619,14 +2511,10 @@ reasons:
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_PromptReplacement', position: 'annassign:base_options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_count_pending_terms_stranded_by_query_file', position: 'param:after', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_count_pending_terms_stranded_by_query_file', position: 'param:before', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_options_for_prompt_replacement', position: 'annassign:remaining', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_options_for_prompt_replacement', position: 'param:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_options_for_prompt_replacement', position: 'return', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_prompt_replacement', position: 'param:stored_options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_structured_prompt_template_refusal', position: 'param:current_options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_structured_prompt_template_refusal', position: 'param:patch', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_texts_of_the_stored_prompt', position: 'param:stored_options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/tools/blobs.py, context: '_vague_term_requirement_ids', position: 'param:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_whole_prompt_text_replacement', position: 'param:stored_options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_whole_prompt_text_replacement', position: 'param:written', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/tools/blobs.py, context: '_written_options_for_prompt_replacement', position: 'annassign:remaining', form: 'mapping[str, JsonValue]', boundary: false, count: 1}
@@ -3088,9 +2976,6 @@ reasons:
     sites:
       - {file: src/elspeth/web/interpretation_state.py, context: 'is_server_staged_review', position: 'param:kind', form: 'erasure:object', boundary: false, count: 1}
       - {file: src/elspeth/web/interpretation_state.py, context: 'is_server_staged_review', position: 'param:user_term', form: 'erasure:object', boundary: false, count: 1}
-  - reason: Stored options of any component, looked at for the review key without restoring the state.
-    sites:
-      - {file: src/elspeth/web/interpretation_state.py, context: 'stored_decision_review_refs', position: 'param:options', form: 'erasure:object', boundary: false, count: 1}
   - reason: The value of the llm plugin's queries option, list, mapping or malformed.
     sites:
       - {file: src/elspeth/web/interpretation_state.py, context: 'vague_term_query_override_error', position: 'param:queries', form: 'erasure:Any', boundary: false, count: 1}
@@ -3427,7 +3312,6 @@ reasons:
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.add_message_with_transcript._sync', position: 'return', form: 'erasure:nested Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.get_active_run._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.get_session._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.get_state_versions._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.list_composition_rejection_events._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.list_run_events._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.list_runs_for_session._sync', position: 'return', form: 'erasure:Any', boundary: false, count: 1}

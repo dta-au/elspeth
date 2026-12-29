@@ -66,6 +66,8 @@ from elspeth.web.composer.yaml_importer import (
     RuntimeYamlImportError,
     composition_state_from_runtime_yaml,
 )
+from elspeth.web.composer_metadata import LibraryForkFacts, SharedImportFacts
+from elspeth.web.composer_metadata import SharedImportFile as SharedImportFile
 from elspeth.web.coordination.composer_progress_authority import (
     ComposerProgressIdentityInactive,
     ComposerProgressSessionUnavailable,
@@ -85,6 +87,7 @@ from elspeth.web.interpretation_state import (
     InterpretationReviewIntegrityError,
     InterpretationReviewSite,
     _is_inline_prompt_blob,
+    _source_authoring_metadata,
     composer_pipeline_decision_user_term_error,
     parse_interpretation_requirements,
     refuse_unregistered_stored_decision_reviews,
@@ -193,30 +196,8 @@ from .._helpers import (
 router = APIRouter()
 
 
-class LibraryForkFacts(TypedDict):
-    entry_id: str
-    payload_digest: str
-    published_from_session_id: str | None
-    compartment_id: str
-    version: int
-
-
 class LibraryForkMetaUpdates(TypedDict):
     library_fork: LibraryForkFacts
-
-
-class SharedImportFile(TypedDict):
-    sha256: str
-    blob_id: str
-
-
-class SharedImportFacts(TypedDict):
-    payload_digest: str
-    shared_by_user_id: str
-    shared_by_username: str
-    shared_from_session_id: str
-    shared_from_state_id: str
-    files: list[SharedImportFile]
 
 
 class SharedImportMetaUpdates(TypedDict):
@@ -2340,6 +2321,10 @@ def _reject_malformed_interpretation_requirements(state: CompositionState) -> No
     ]
     for component, options in components:
         try:
+            _source_authoring_metadata(options)
+        except (KeyError, TypeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail="Imported YAML contains malformed interpretation review metadata.") from exc
+        try:
             parse_interpretation_requirements(options)
         except (KeyError, TypeError, ValueError) as exc:
             raise HTTPException(
@@ -2368,12 +2353,12 @@ def _reject_unusable_interpretation_requirements(state: CompositionState) -> Non
                 detail=f"Sink '{output.name}' carries interpretation_requirements, which only sources and nodes hold. "
                 "Remove the block and re-import.",
             )
-    components = [
-        *((f"Source '{source_name}'", source.options) for source_name, source in state.sources.items()),
-        *((f"Node '{node.id}'", node.options) for node in state.nodes),
+    components: list[tuple[str, SourceSpec | NodeSpec]] = [
+        *((f"Source '{source_name}'", source) for source_name, source in state.sources.items()),
+        *((f"Node '{node.id}'", node) for node in state.nodes),
     ]
-    for component, options in components:
-        for ref in stored_decision_review_refs(options, component_id=component):
+    for component, spec in components:
+        for ref in stored_decision_review_refs(spec, component_id=component):
             error = composer_pipeline_decision_user_term_error(user_term=ref.user_term, context=component)
             if error is not None:
                 raise HTTPException(status_code=400, detail=error)

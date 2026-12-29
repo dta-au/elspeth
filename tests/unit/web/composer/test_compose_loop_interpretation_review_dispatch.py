@@ -3094,6 +3094,10 @@ def test_has_pending_prompt_template_requirement_false_on_duplicate() -> None:
                 "user_term": "llm_prompt_template:rate_node",
                 "status": "pending",
                 "draft": "Rate {{ row.html }}.",
+                "event_id": None,
+                "accepted_value": None,
+                "accepted_artifact_hash": None,
+                "resolved_prompt_template_hash": None,
             },
             {
                 "id": "prompt_template_review_2",
@@ -3101,6 +3105,10 @@ def test_has_pending_prompt_template_requirement_false_on_duplicate() -> None:
                 "user_term": "llm_prompt_template:rate_node",
                 "status": "pending",
                 "draft": "Rate {{ row.html }}.",
+                "event_id": None,
+                "accepted_value": None,
+                "accepted_artifact_hash": None,
+                "resolved_prompt_template_hash": None,
             },
         ],
     }
@@ -3119,7 +3127,19 @@ def test_has_pending_prompt_template_requirement_rejects_malformed_present_requi
 
     options = {
         "prompt_template": "Rate {{ row.html }}.",
-        INTERPRETATION_REQUIREMENTS_KEY: [{"kind": InterpretationKind.LLM_PROMPT_TEMPLATE.value, "status": "pending", "user_term": 123}],
+        INTERPRETATION_REQUIREMENTS_KEY: [
+            {
+                "id": "r",
+                "kind": InterpretationKind.LLM_PROMPT_TEMPLATE.value,
+                "status": "pending",
+                "user_term": 123,
+                "draft": "Rate",
+                "event_id": None,
+                "accepted_value": None,
+                "accepted_artifact_hash": None,
+                "resolved_prompt_template_hash": None,
+            }
+        ],
     }
 
     with pytest.raises(InvariantError, match="user_term"):

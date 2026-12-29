@@ -29,7 +29,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, Literal, NotRequired, TypedDict, TypeGuard, cast
+from typing import Any, Final, Literal, NotRequired, TypedDict, cast
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -143,6 +143,7 @@ from elspeth.web.interpretation_state import (
     PromptPart,
     _prompt_parts,
     _requirements_by_id,
+    parse_interpretation_requirements,
     prompt_review_anchor_hash_from_options,
     reconcile_authoritative_reviews,
     serialize_authoring_review_options,
@@ -1308,42 +1309,6 @@ def _file_inject_wired_marker_error(state: CompositionState, field_path: str) ->
     return None
 
 
-def _is_vague_term_requirement(row: object) -> TypeGuard[Mapping[str, JsonValue]]:
-    return isinstance(row, Mapping) and row.get("kind", InterpretationKind.VAGUE_TERM.value) == InterpretationKind.VAGUE_TERM.value
-
-
-def _vague_term_requirement_ids(options: Mapping[str, JsonValue]) -> tuple[str, ...]:
-    """Ids of the vague-term requirements a replacement of the prompt supersedes."""
-    requirements = options.get(INTERPRETATION_REQUIREMENTS_KEY)
-    if not isinstance(requirements, (list, tuple)):
-        return ()
-    return tuple(str(row["id"]) for row in requirements if isinstance(row, Mapping) and _is_vague_term_requirement(row) and "id" in row)
-
-
-def _options_for_prompt_replacement(options: Mapping[str, JsonValue]) -> Mapping[str, JsonValue]:
-    """Options with the prompt_template's own review state removed, ready for a new prompt.
-
-    The one strip every whole-prompt replacement uses, whether the new prompt
-    is a file (``wire_blob_inline_ref``) or new text (``patch_node_options``,
-    ``upsert_node``, ``set_pipeline``). Replacing the prompt takes everything
-    that reviewed the old text with it: ``prompt_template_parts`` and every
-    vague-term requirement (pending or resolved, slotted or not), because each
-    one defines a term of the text being replaced. The single card left is the
-    new prompt's own, re-derived by ``_options_with_default_prompt_template_review``.
-    Other kinds (model choice, pipeline decisions) are not about the prompt
-    text and are kept.
-    """
-    remaining: dict[str, JsonValue] = {key: value for key, value in options.items() if key != PROMPT_TEMPLATE_PARTS_KEY}
-    requirements = options.get(INTERPRETATION_REQUIREMENTS_KEY)
-    if isinstance(requirements, (list, tuple)):
-        kept = [row for row in requirements if not _is_vague_term_requirement(row)]
-        if kept:
-            remaining[INTERPRETATION_REQUIREMENTS_KEY] = kept
-        else:
-            remaining.pop(INTERPRETATION_REQUIREMENTS_KEY, None)
-    return remaining
-
-
 @dataclass(frozen=True, slots=True)
 class _PromptReplacement:
     """One llm node's stored options with the replaced prompt's review state removed."""
@@ -1357,10 +1322,19 @@ class _PromptReplacement:
 
 def _prompt_replacement(stored_options: Mapping[str, JsonValue]) -> _PromptReplacement:
     """The replacement every whole-prompt writer applies to the node it names."""
-    return _PromptReplacement(
-        base_options=_options_for_prompt_replacement(stored_options),
-        superseded_review_ids=_vague_term_requirement_ids(stored_options),
-    )
+    remaining = {
+        key: value for key, value in stored_options.items() if key not in (PROMPT_TEMPLATE_PARTS_KEY, INTERPRETATION_REQUIREMENTS_KEY)
+    }
+    superseded: list[str] = []
+    kept: list[InterpretationRequirement] = []
+    for row in parse_interpretation_requirements(stored_options) or ():
+        if row["kind"] == InterpretationKind.VAGUE_TERM.value:
+            superseded.append(row["id"])
+        else:
+            kept.append(row)
+    if kept:
+        remaining[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(kept)
+    return _PromptReplacement(base_options=remaining, superseded_review_ids=tuple(superseded))
 
 
 def _whole_prompt_text_replacement(
@@ -1405,8 +1379,10 @@ def _written_options_for_prompt_replacement(
     requirements = written[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in written else None
     if isinstance(requirements, (list, tuple)):
         stored = _requirements_by_id(stored_options)
+        kept = []
         for row in requirements:
-            if not _is_vague_term_requirement(row):
+            if not isinstance(row, Mapping) or "kind" not in row or row["kind"] != InterpretationKind.VAGUE_TERM.value:
+                kept.append(row)
                 continue
             identity = row["id"] if "id" in row else None
             if type(identity) is str and identity in stored:
@@ -1425,7 +1401,7 @@ def _written_options_for_prompt_replacement(
                 "Send the new prompt_template_parts with an interpretation_ref for the definition, "
                 "or omit the term row to replace the whole prompt with plain text."
             )
-        remaining[INTERPRETATION_REQUIREMENTS_KEY] = [row for row in requirements if not _is_vague_term_requirement(row)]
+        remaining[INTERPRETATION_REQUIREMENTS_KEY] = kept
     return remaining, None
 
 
@@ -1549,14 +1525,11 @@ def _count_pending_terms_stranded_by_query_file(
     Comparing before with after keeps a node that was already stranded from
     refusing a wire that did not strand it.
     """
-    requirements = after.get(INTERPRETATION_REQUIREMENTS_KEY)
-    if not isinstance(requirements, (list, tuple)):
-        return 0
     stranded = 0
-    for row in requirements:
-        if not isinstance(row, Mapping) or not _is_vague_term_requirement(row) or row["status"] != "pending":
+    for row in parse_interpretation_requirements(after) or ():
+        if row["kind"] != InterpretationKind.VAGUE_TERM.value or row["status"] != "pending":
             continue
-        user_term = str(row["user_term"])
+        user_term = row["user_term"]
         if vague_term_wiring_count(before, user_term=user_term) == 1 and vague_term_wiring_count(after, user_term=user_term) != 1:
             stranded += 1
     return stranded

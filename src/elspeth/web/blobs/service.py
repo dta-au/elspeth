@@ -75,6 +75,7 @@ from elspeth.web.blobs.protocol import (
     names_same_blob,
 )
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument
+from elspeth.web.composer_metadata import read_composer_metadata
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.coordination.lifecycle import SessionStoreWaitEnded
@@ -311,7 +312,7 @@ def _active_run_pipeline_dict(active_run: Any) -> LoweredPipelineDocument:
             validation_errors=decode_stored_composition_validation_errors(active_run.validation_errors),
             created_at=active_run.created_at,
             derived_from_state_id=_uuid_from_db(active_run.derived_from_state_id) if active_run.derived_from_state_id is not None else None,
-            composer_meta=unwrap_state_column(active_run.composer_meta),
+            composer_meta=read_composer_metadata(active_run.composer_meta),
         )
     )
 

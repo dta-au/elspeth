@@ -51,7 +51,7 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSurfaceOrigin,
 )
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
-from elspeth.contracts.composer_state import CompositionSourcesColumn
+from elspeth.contracts.composer_state import CompositionNodePayload, CompositionSourcePayload
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, declared_json, stable_hash
@@ -94,6 +94,7 @@ from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 # the audit-primacy rule (a broken OTel exporter must not 500 a POST
 # whose audit row already wrote).
 from elspeth.web.composer.telemetry_phase8 import record_interpretation_opt_out
+from elspeth.web.composer_metadata import ComposerMetadata, read_composer_metadata
 from elspeth.web.coordination.approval_authority import (
     ApprovalGateInputs,
     ApprovalSupersession,
@@ -205,8 +206,8 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationRunning,
 )
 from elspeth.web.sessions.converters import (
-    refuse_unregistered_stored_decision_record,
     require_copyable_state,
+    require_readable_reviews,
     state_from_committed_record,
     state_from_record,
     stored_metadata_after_decision,
@@ -480,7 +481,7 @@ from elspeth.web.sessions.skill_markdown_history import (
     RepositorySkillMarkdownHistoryAuthority,
     SkillMarkdownHistoryAuthority,
 )
-from elspeth.web.sessions.state_envelope import envelope_state_column, require_empty_source_column, unwrap_state_column
+from elspeth.web.sessions.state_envelope import envelope_state_column, unwrap_state_column
 from elspeth.web.sessions.telemetry import _SessionsTelemetry
 from elspeth.web.sessions.time_normalization import restore_utc
 from elspeth.web.sessions.transcript_reads import non_private_message_predicate, validate_transcript_private_custody
@@ -491,7 +492,6 @@ if TYPE_CHECKING:
     from elspeth.web.composer.audit_storage import ComposerOperationFailureFacts
     from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
     from elspeth.web.composer.state import CompositionState, ValidationSummary
-    from elspeth.web.execution.completion_gates import CompletionGatesDict
     from elspeth.web.execution.envelope import RunExecutionInput
     from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 
@@ -2327,7 +2327,7 @@ class SessionServiceImpl:
                     )
 
                     inserted_state_ids: list[UUID] = []
-                    head_gates_meta = (
+                    head_gates_meta: ComposerMetadata = (
                         self._effective_gates_meta_of_head(conn, session_id=session_id, head_id=current_state_id)
                         if current_state_id is not None and any(row.composition_state_payload is not None for row in redacted_tool_rows)
                         else {}
@@ -3771,7 +3771,7 @@ class SessionServiceImpl:
         state: CompositionStateData,
         candidate_content_hash: str,
         executor_content_hash: str,
-        final_composer_metadata: Mapping[str, Any] | None,
+        final_composer_metadata: ComposerMetadata | None,
         dispatch: PipelineDispatchAuditBinding,
         actor: str,
         session_operation_context: SessionOperationContext,
@@ -3811,7 +3811,7 @@ class SessionServiceImpl:
         state: CompositionStateData,
         candidate_content_hash: str,
         executor_content_hash: str,
-        final_composer_metadata: Mapping[str, Any] | None,
+        final_composer_metadata: ComposerMetadata | None,
         dispatch: PipelineDispatchAuditBinding,
         actor: str,
         session_operation_context: SessionOperationContext,
@@ -3903,7 +3903,7 @@ class SessionServiceImpl:
         state: CompositionStateData,
         candidate_content_hash: str,
         executor_content_hash: str,
-        final_composer_metadata: Mapping[str, Any] | None,
+        final_composer_metadata: ComposerMetadata | None,
         dispatch: PipelineDispatchAuditBinding,
         actor: str,
         transition_assistant: TransitionAssistantDraft | None = None,
@@ -5816,8 +5816,7 @@ class SessionServiceImpl:
                 if live_state_row is None:
                     raise AuditIntegrityError(f"resolve_interpretation_event: session {sid!r} has no composition state to patch")
                 state_record = self._effective_state_record_on_connection(conn, live_state_row)
-                # Refuse unregistered reviews before patching the stored head.
-                refuse_unregistered_stored_decision_record(state_record)
+                require_readable_reviews(state_record)
                 surfacing_state_record: CompositionStateRecord | None = None
                 if event_row.composition_state_id is not None:
                     surfacing_state_row = conn.execute(
@@ -5887,8 +5886,8 @@ class SessionServiceImpl:
                         raise InterpretationPlaceholderConsumedError(
                             "resolve_interpretation_event: reviewed content no longer matches the event's surfacing state"
                         )
-                final_sources: CompositionSourcesColumn | None
-                final_nodes: Sequence[Mapping[str, Any]] | None
+                final_sources: Mapping[str, CompositionSourcePayload] | None
+                final_nodes: Sequence[CompositionNodePayload] | None
                 approved_prompt_artifact_hash: str | None
                 if kind is InterpretationKind.VAGUE_TERM:
                     final_sources, final_nodes, approved_prompt_artifact_hash = _resolve_vague_term(
@@ -6157,7 +6156,7 @@ class SessionServiceImpl:
             owners = sessions_table.c
             with self._engine.connect() as conn:
                 row = conn.execute(
-                    select(states.nodes).where(
+                    select(composition_states_table).where(
                         owners.id == parent,
                         owners.user_id == child.user_id,
                         owners.auth_provider_type == child.auth_provider_type,
@@ -6168,10 +6167,10 @@ class SessionServiceImpl:
                         states.session_id == owners.id,
                     )
                 ).one_or_none()
-                if row is None or row.nodes is None:
+                if row is None:
                     return {}
                 candidates: dict[str, tuple[str, str, str]] = {}
-                for node in self._unwrap_envelope(row.nodes):
+                for node in self._row_to_state_record(row).nodes or ():
                     if node["plugin"] != "llm":
                         continue
                     for term in parse_interpretation_requirements(node["options"]) or ():
@@ -6300,27 +6299,31 @@ class SessionServiceImpl:
                 if snapshot.session_id != session_id or snapshot.node_id != event.affected_node_id or snapshot.anchor != stored.anchor:
                     raise AuditIntegrityError("prompt review snapshot escaped its event identity")
                 anchor_state = conn.execute(
-                    select(composition_states_table.c.source, composition_states_table.c.nodes).where(
+                    select(composition_states_table).where(
                         composition_states_table.c.id == event.composition_state_id,
                         composition_states_table.c.session_id == str(session_id),
                     )
                 ).one_or_none()
                 if anchor_state is None:
                     raise AuditIntegrityError("prompt review event has no matching LLM node")
-                require_empty_source_column(anchor_state.source)
-                if not any(node["id"] == snapshot.node_id and node["plugin"] == "llm" for node in unwrap_state_column(anchor_state.nodes)):
+                anchor = self._row_to_state_record(anchor_state)
+                if not any(node["id"] == snapshot.node_id and node["plugin"] == "llm" for node in anchor.nodes or ()):
                     raise AuditIntegrityError("prompt review event has no matching LLM node")
                 current = conn.execute(
-                    select(composition_states_table.c.source, composition_states_table.c.nodes)
+                    select(composition_states_table)
                     .where(composition_states_table.c.session_id == str(session_id))
                     .where(composition_states_table.c.id == selected_state_id(str(session_id)))
                     .limit(1)
                 ).one()
-                require_empty_source_column(current.source)
-                current_node = next((node for node in unwrap_state_column(current.nodes) if node["id"] == snapshot.node_id), None)
+                live = anchor if current.id == str(anchor.id) else self._row_to_state_record(current)
+                current_node = next((node for node in live.nodes or () if node["id"] == snapshot.node_id), None)
                 current_surface = (
                     {
-                        **{key: current_node["options"][key] for key in PROMPT_SURFACE_OPTION_KEYS if key in current_node["options"]},
+                        **{
+                            key: deep_thaw(current_node["options"][key])
+                            for key in PROMPT_SURFACE_OPTION_KEYS
+                            if key in current_node["options"]
+                        },
                         **prompt_request_surface(current_node["options"]),
                     }
                     if current_node is not None
@@ -7786,7 +7789,7 @@ class SessionServiceImpl:
                         )
                     ).scalar_one()
                     try:
-                        prior = parse_completion_gates(self._unwrap_envelope(checkpoint_meta))
+                        prior = parse_completion_gates(read_composer_metadata(checkpoint_meta))
                     except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
                         prior = None
                 # Authoritative review facts must validate independently of the checkpoint.
@@ -7859,58 +7862,52 @@ class SessionServiceImpl:
 
         def _sync(page_before_version: int) -> Any:
             with self._engine.begin() as conn:
-                return conn.execute(
-                    select(composition_states_table)
-                    .where(
-                        composition_states_table.c.session_id == str(session_id),
-                        composition_states_table.c.is_valid.is_(True),
-                        composition_states_table.c.version < page_before_version,
-                        composition_states_table.c.version != exclude_version,
-                        ~unfinished_state(),
+                return list(
+                    self._state_history_rows_on_connection(
+                        conn,
+                        session_id,
+                        limit=page_size,
+                        offset=0,
+                        newest=True,
+                        validated_before=(page_before_version, exclude_version),
                     )
-                    .order_by(composition_states_table.c.version.desc())
-                    .limit(page_size)
-                ).fetchall()
+                )
 
         while True:
             rows = await self._run_sync(lambda page_before_version=before_version: _sync(page_before_version))
-            for row in rows:
-                record = self._row_to_state_record(row)
+            for _, row in rows:
+                if row is None:
+                    continue
+                try:
+                    record = self._row_to_state_record(row)
+                except (AuditIntegrityError, InconsistentSessionDataError):
+                    # A damaged checkpoint is never a validation baseline.
+                    continue
                 meta = record.composer_meta
                 if meta is None or "validation_lane" not in meta or meta["validation_lane"] == "strict":
                     return record
             if len(rows) < page_size:
                 return None
-            before_version = rows[-1].version
+            before_version = rows[-1][0].version
 
     async def get_state_versions(
         self,
         session_id: UUID,
         limit: int = 50,
         offset: int = 0,
-    ) -> list[CompositionStateRecord]:
-        """Return state versions for a session, ascending order."""
-
-        def _sync() -> Any:
-            with self._engine.begin() as conn:
-                return conn.execute(
-                    select(composition_states_table)
-                    .where(composition_states_table.c.session_id == str(session_id))
-                    .order_by(composition_states_table.c.version)
-                    .limit(limit)
-                    .offset(offset)
-                ).fetchall()
-
-        rows = await self._run_sync(_sync)
-
-        return [self._row_to_state_record(row) for row in rows]
+    ) -> list[CompositionStateRecord | UnavailableCompositionStateVersion]:
+        """Return state versions in ascending order, isolating unreadable revisions."""
+        return await self.get_state_history_page(session_id, limit=limit, offset=offset)
 
     def _state_history_rows_on_connection(
-        self, conn: Connection, session_id: UUID, *, limit: int, offset: int, newest: bool
+        self, conn: Connection, session_id: UUID, *, limit: int, offset: int, newest: bool, validated_before: tuple[int, int] | None = None
     ) -> Iterator[tuple[Row[Any], Row[Any] | None]]:
         """Read the page together, isolating individual revisions only on JSON decode failure."""
         table = composition_states_table
         owned = table.c.session_id == str(session_id)
+        if validated_before is not None:
+            before, excluded = validated_before
+            owned = owned & table.c.is_valid.is_(True) & (table.c.version < before) & (table.c.version != excluded) & ~unfinished_state()
         order = table.c.version.desc() if newest else table.c.version.asc()
         unfinished = unfinished_state().label("is_unfinished")
         page = select(table, unfinished).where(owned).order_by(order).limit(limit).offset(offset)
@@ -7949,13 +7946,13 @@ class SessionServiceImpl:
                         try:
                             if row.derived_from_state_id is not None:
                                 recovery_identity(row.derived_from_state_id)
-                            record = self._row_to_state_record(row)
+                            record = self._row_to_state_record(row, is_unfinished=identity.is_unfinished)
                             require_editable_stored_graph(record)
                         except (InconsistentSessionDataError, AuditIntegrityError, GraphRecoveryTargetUnavailable, RecursionError):
                             # Use the same unavailable entry as for an undecodable row.
                             row = None
                         else:
-                            result.append(replace(record, is_unfinished=identity.is_unfinished))
+                            result.append(record)
                             continue
                     result.append(
                         UnavailableCompositionStateVersion(
@@ -7973,7 +7970,7 @@ class SessionServiceImpl:
         """Unwrap one composition_states JSON column through the single envelope rule."""
         return unwrap_state_column(val)
 
-    def _row_to_state_record(self, row: Any) -> CompositionStateRecord:
+    def _row_to_state_record(self, row: Any, *, is_unfinished: bool = False) -> CompositionStateRecord:
         """Convert a SQLAlchemy row to a CompositionStateRecord.
 
         Seam contract A: metadata_ maps DB column metadata_ back to the
@@ -7993,8 +7990,9 @@ class SessionServiceImpl:
             validation_errors=decode_stored_composition_validation_errors(row.validation_errors),
             created_at=restore_utc(row.created_at),
             derived_from_state_id=(UUID(row.derived_from_state_id) if row.derived_from_state_id is not None else None),
-            composer_meta=self._unwrap_envelope(row.composer_meta),
-        )
+            composer_meta=read_composer_metadata(row.composer_meta),
+            is_unfinished=is_unfinished,
+        ).admitted()
 
     def _graph_review_on_connection(
         self,
@@ -8119,7 +8117,7 @@ class SessionServiceImpl:
             raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
         return self._apply_graph_review_on_connection(conn, stored)
 
-    def _effective_gates_meta_of_head(self, conn: Connection, *, session_id: str, head_id: str) -> dict[str, CompletionGatesDict]:
+    def _effective_gates_meta_of_head(self, conn: Connection, *, session_id: str, head_id: str) -> ComposerMetadata:
         """Return the head's completion gates as metadata; empty where no review was ever recorded."""
         from elspeth.web.execution.completion_gates import (
             COMPLETION_GATES_META_KEY,
@@ -9731,7 +9729,7 @@ class SessionServiceImpl:
                 raise AuditIntegrityError("Fork message changed before staging")
 
             locked_source_state: CompositionStateRecord | None = None
-            forked_composer_meta: dict[str, Any] | None = None
+            forked_composer_meta: ComposerMetadata | None = None
             if source_state_record is not None:
                 locked_source_row = transaction.read_parent_state(source_state_record.id)
                 if locked_source_row is None:

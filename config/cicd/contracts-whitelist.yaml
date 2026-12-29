@@ -831,7 +831,6 @@ allowed_dict_patterns:
   # Wave 4 tool handlers — same pattern as above, LLM-provided arguments
   - "src/elspeth/web/composer/redaction.py:redact_source_storage_path:state_dict"
   - "src/elspeth/web/composer/redaction.py:redact_source_storage_path:return"
-  - "src/elspeth/web/interpretation_state.py:project_planner_context_interpretation_requirement:return"
   # Serialization helpers — produce JSON dicts for LLM tool responses.
   # ``_serialize_node`` left this list at elspeth-e405ad7cd2 (RED5-2): its return is now the
   # ``_SetPipelineNodePayload`` TypedDict the envelope census reads, so there is no bare dict

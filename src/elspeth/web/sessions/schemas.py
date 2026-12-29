@@ -38,6 +38,7 @@ from elspeth.web.composer.advisor_checkpoint_telemetry import (
     AdvisorPublicationVerdict,
 )
 from elspeth.web.composer.authority_hashing import ORDERED_BRANCH_NODE_TYPES
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.execution.schemas import (
     DiscardSummary,
     RunAccounting,
@@ -460,7 +461,7 @@ class CompositionStateResponse(_StrictResponse):
     # Operational/audit metadata produced by the composer pipeline.
     # Known keys include ``repair_turns_used`` and ``implicit_decisions``.
     # Copies carry the source metadata; historical states may have none.
-    composer_meta: CompositionObject | None = None
+    composer_meta: ComposerMetadata | None = None
     plugin_policy_findings: list[PluginPolicyFindingResponse] = pydantic.Field(default_factory=list)
 
 

@@ -72,6 +72,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.core.landscape.database import sqlite_result_code
+from elspeth.web.composer_metadata import read_composer_metadata
 from elspeth.web.coordination import mutation_connection_registry as _mutation_connection_registry
 from elspeth.web.coordination.approval_authority import (
     ApprovalGateInputs,
@@ -584,8 +585,8 @@ def _active_run_state_record(active_run: Any) -> CompositionStateRecord:
         validation_errors=decode_stored_composition_validation_errors(active_run.validation_errors),
         created_at=active_run.created_at,
         derived_from_state_id=(UUID(str(active_run.derived_from_state_id)) if active_run.derived_from_state_id is not None else None),
-        composer_meta=unwrap_state_column(active_run.composer_meta),
-    )
+        composer_meta=read_composer_metadata(active_run.composer_meta),
+    ).admitted()
 
 
 def _option_value_references_blob(value: Any, blob_id: str, storage_path: str) -> bool:
@@ -1217,8 +1218,8 @@ class _RepositoryInterpretationMutations:
             validation_errors=decode_stored_composition_validation_errors(row.validation_errors),
             created_at=_ensure_utc(row.created_at),
             derived_from_state_id=(UUID(row.derived_from_state_id) if row.derived_from_state_id is not None else None),
-            composer_meta=cls._state_column(row.composer_meta),
-        )
+            composer_meta=read_composer_metadata(row.composer_meta),
+        ).admitted()
 
     def _verified_state(self, state_id: str, *, lock: bool) -> CompositionStateRecord | None:
         """Read one same-session state row once per transaction, decoded once.

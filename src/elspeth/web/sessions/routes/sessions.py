@@ -25,6 +25,7 @@ from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_met
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.stored_tool_invocation import require_readable_stored_tool_invocations
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.composer_progress_authority import ComposerProgressIdentityInactive
 from elspeth.web.coordination.contracts import (
     FenceLossReason,
@@ -506,7 +507,7 @@ def _rewrite_fork_state_blob_custody(
     edges = deep_thaw(state.edges)
     outputs = deep_thaw(state.outputs)
     metadata = deep_thaw(state.metadata_)
-    composer_meta = deep_thaw(state.composer_meta) if state.composer_meta is not None else None
+    composer_meta: ComposerMetadata | None = deep_thaw(state.composer_meta) if state.composer_meta is not None else None
     rewritten = False
     # ``options`` presence is asserted rather than defaulted past: every
     # persisted source and output dict is written from
@@ -573,8 +574,7 @@ def _rewrite_fork_state_blob_custody(
     if composer_meta is not None and "implicit_decisions" in composer_meta:
         # Shape and Tier-1 posture both mirror ``sessions/converters.py::state_from_record``,
         # the canonical persisted-record -> CompositionState reconstruction: a row with
-        # no ``metadata_`` is corruption or a migration gap there, and is corruption
-        # here for the same reason. Such a row already fails every ordinary state read,
+        # no ``metadata_`` is corrupt. Such a row already fails every ordinary state read,
         # so refusing to fork it reports an existing defect rather than creating one --
         # and fabricating metadata to proceed would hide it.
         #
@@ -594,8 +594,7 @@ def _rewrite_fork_state_blob_custody(
         )
         composer_meta = merge_implicit_decisions_meta(composer_meta, rederived_state)
         rewritten = True
-    # Fail-closed backstop over the OPEN ``composer_meta`` envelope. That envelope
-    # has no schema (``Column("composer_meta", JSON)``, ``Mapping[str, Any]``) and
+    # Fail-closed backstop over the shared ``composer_meta`` envelope.
     # ``merge_composer_meta_updates`` is contractually REQUIRED to carry forward
     # keys owned by other subsystems -- so a field-targeted rewriter over it can
     # never be complete, while the settlement verifier walks it exhaustively. Any

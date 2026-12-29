@@ -126,7 +126,7 @@ def test_owner_save_records_its_binding_inside_metadata_transaction(tmp_path) ->
 
 @pytest.mark.parametrize("damage", ["malformed_source", "null_metadata", "null_metadata_unchanged"])
 def test_prompt_save_refuses_to_publish_an_unreadable_checkpoint(tmp_path: Path, damage: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A byte-identical save copies no graph. Changing bytes requires a readable checkpoint."""
+    """Even a byte-identical save first reads the checkpoint that owns the binding."""
     client, service, blob_service, session_id, blob, _second, _events = _live_prompt_setup(tmp_path, production_handlers=True)
     before_bytes = client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content
     head = asyncio.run(service.get_current_state(UUID(session_id)))
@@ -134,20 +134,15 @@ def test_prompt_save_refuses_to_publish_an_unreadable_checkpoint(tmp_path: Path,
     damaged = {"sources": envelope_state_column({"primary": {"plugin": "csv"}})} if damage == "malformed_source" else {"metadata_": null()}
     with blob_service._engine.begin() as conn:
         conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(**damaged))
-    before = _save_side_effects(service, blob_service, session_id, blob["id"])
+    before = _save_side_effects(service, blob_service, session_id, blob["id"], damaged=True)
     copy_check = Mock(wraps=prompt_text_routes.require_copyable_state)
     monkeypatch.setattr(prompt_text_routes, "require_copyable_state", copy_check)
-    if damage == "null_metadata_unchanged":
-        response = _save(client, session_id, blob["id"], before_bytes.decode("utf-8"), blob["content_hash"])
-        assert response.status_code == 200, response.text
-        assert response.json() == {"changed": False, "content_sha256": blob["content_hash"]}
-        copy_check.assert_not_called()
-    else:
-        response = _save(client, session_id, blob["id"], "after\n", blob["content_hash"])
-        assert response.status_code == 500, response.text
-        assert_checkpoint_integrity_body(response.json())
-        copy_check.assert_called_once()
-    assert _save_side_effects(service, blob_service, session_id, blob["id"]) == before
+    content = before_bytes.decode("utf-8") if damage == "null_metadata_unchanged" else "after\n"
+    response = _save(client, session_id, blob["id"], content, blob["content_hash"])
+    assert response.status_code == 500, response.text
+    assert_checkpoint_integrity_body(response.json())
+    copy_check.assert_not_called()
+    assert _save_side_effects(service, blob_service, session_id, blob["id"], damaged=True) == before
     assert client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content == before_bytes
 
 
@@ -1383,13 +1378,23 @@ def _save_editor_state(service: Any, blob_service: Any, session_id: str, data: d
         )
 
 
-def _save_side_effects(service: Any, blob_service: Any, session_id: str, blob_id: str) -> tuple[Any, ...]:
+def _save_side_effects(service: Any, blob_service: Any, session_id: str, blob_id: str, *, damaged: bool = False) -> tuple[Any, ...]:
     """Everything a refused save must leave untouched: head, approvals, blob metadata, card choices."""
-    head = asyncio.run(service.get_current_state(UUID(session_id)))
-    assert head is not None
     with blob_service._engine.connect() as conn:
+        if damaged:
+            # Read the actual persisted row, including the unreadable column.
+            version = conn.execute(
+                select(composition_states_table)
+                .where(composition_states_table.c.session_id == session_id)
+                .order_by(composition_states_table.c.version.desc())
+                .limit(1)
+            ).one()
+        else:
+            head = asyncio.run(service.get_current_state(UUID(session_id)))
+            assert head is not None
+            version = (head.id, head.version)
         return (
-            (head.id, head.version),
+            version,
             conn.execute(select(prompt_file_approvals_table).order_by(prompt_file_approvals_table.c.id)).all(),
             conn.execute(select(blobs_table.c.content_hash, blobs_table.c.size_bytes).where(blobs_table.c.id == blob_id)).one(),
             conn.execute(

@@ -6,7 +6,7 @@ invokes this coordinator, never the prepare/audit/atomic-settlement sequence.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Literal
 from uuid import UUID, uuid4
@@ -27,6 +27,7 @@ from elspeth.web.composer.pipeline_commit import (
 )
 from elspeth.web.composer.protocol import PipelineCommitIntent
 from elspeth.web.composer.state import ValidationSummary
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.execution.completion_gates import completion_gates_meta_from_facts
 from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_reviews
 from elspeth.web.required_work import (
@@ -289,7 +290,7 @@ async def _settle_pipeline_proposal_under_compose_lock(
     user_id: str,
     authority: AuthoritativePipelineProposal,
     draft_hash: str,
-    composer_meta: Mapping[str, object] | None = None,
+    composer_meta: ComposerMetadata | None = None,
     telemetry_source: Literal["compose", "recompose"] = "compose",
     required_trust_mode: ComposerTrustMode | None = None,
     session_operation_context: SessionOperationContext,
@@ -701,7 +702,7 @@ async def settle_pipeline_proposal_under_compose_lock(
     user_id: str,
     authority: AuthoritativePipelineProposal,
     draft_hash: str,
-    composer_meta: Mapping[str, object] | None = None,
+    composer_meta: ComposerMetadata | None = None,
     telemetry_source: Literal["compose", "recompose"] = "compose",
     required_trust_mode: ComposerTrustMode | None = None,
     session_operation_context: SessionOperationContext,
@@ -796,7 +797,7 @@ async def settle_auto_commit_intent(
     service: SessionServiceProtocol,
     session_id: UUID,
     intent: PipelineCommitIntent,
-    composer_meta: Mapping[str, object] | None,
+    composer_meta: ComposerMetadata | None,
     telemetry_source: Literal["compose", "recompose"],
     session_operation_context: SessionOperationContext,
     commit_timeout_seconds: float,
