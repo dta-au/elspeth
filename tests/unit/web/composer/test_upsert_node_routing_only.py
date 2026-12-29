@@ -57,6 +57,7 @@ from elspeth.web.interpretation_state import (
     pending_execution_interpretation_sites,
     pipeline_decision_artifact_hash,
     prompt_review_draft_from_options,
+    with_prompt_shield_reviews,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_record
@@ -805,7 +806,9 @@ async def test_a_staged_rewire_accepted_through_the_route_commits_the_previewed_
     app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
     session = await service.create_session("alice", "Routing-only approval", "local")
     await service.update_composer_preferences(session.id, trust_mode="explicit_approve", density_default="high", actor="user:alice")
-    document = _with_sinks(_approved_state(), "errors").to_dict()
+    # The Web save that added the model step already opened its shield review.
+    seed = with_prompt_shield_reviews(_with_sinks(_approved_state(), "errors"), snapshot)
+    document = seed.to_dict()
     saved = await _save_composition_state(
         service,
         session.id,
@@ -820,6 +823,7 @@ async def test_a_staged_rewire_accepted_through_the_route_commits_the_previewed_
         provenance="session_seed",
     )
     base = state_from_record(saved)
+    assert _shield_status(base, "code_themes") == "pending"
     stored = _node(base, "code_themes")
     arguments = {"id": "code_themes", "node_type": "transform", "input": stored.input, "on_error": "errors", "routing_only": True}
     preview = production_execute_tool("upsert_node", arguments, base, policy_catalog, plugin_snapshot=snapshot)
