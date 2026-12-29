@@ -12,13 +12,14 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from structlog.testing import capture_logs
 
-from elspeth.contracts import Determinism, TransformResult
+from elspeth.contracts import Determinism, ExceptionResult, TransformResult
 from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.contexts import TransformContext
@@ -868,7 +869,9 @@ class TestBatchTransformMixinEviction:
         evicted = transform.evict_submission("nonexistent-token", "nonexistent-state")
         assert evicted is False
 
-    def test_evict_submission_allows_retry_to_proceed(self, transform: SimpleBatchTransform, collector: CollectorOutputPort) -> None:
+    def test_evict_submission_allows_retry_to_proceed(
+        self, blocking_transform: BlockingBatchTransform, collector: CollectorOutputPort
+    ) -> None:
         """After eviction, retry submission can complete and be released.
 
         This test verifies the full retry scenario:
@@ -877,26 +880,29 @@ class TestBatchTransformMixinEviction:
         3. Retry submission (seq 1)
         4. Retry completes and can be released (not blocked by seq 0)
         """
+        transform = blocking_transform
         token = make_token("row-1")
 
         # Original attempt
         ctx1 = make_context(landscape=_make_factory(), token=token, state_id="state-attempt-1")
         transform.accept({"attempt": 1}, ctx1)
+        assert transform.wait_for_processing_started(timeout=30)
 
         # Evict original (simulating timeout)
         assert ctx1.state_id is not None
-        transform.evict_submission(token.token_id, ctx1.state_id)
+        assert transform.evict_submission(token.token_id, ctx1.state_id) is True
 
         # Retry attempt with new state_id
         ctx2 = make_context(landscape=_make_factory(), token=token, state_id="state-attempt-2")
         transform.accept({"attempt": 2}, ctx2)
+        transform.release_processing()
 
         # Flush and verify retry result is released
         transform.flush_batch_processing(timeout=10.0)
 
         # Should have result from retry (attempt 2)
         # Note: original (attempt 1) was evicted, so its result is lost
-        assert len(collector.results) >= 1
+        assert len(collector.results) == 1
         # The retry should complete successfully
         _, result, state_id = collector.results[-1]
         assert isinstance(result, TransformResult)
@@ -1326,6 +1332,57 @@ class TestBatchTransformMixinShutdownGuard:
 
         # Clean up: do full shutdown so threads stop
         transform.shutdown_batch_processing()
+
+
+@pytest.fixture
+def blocked_emit(monkeypatch: pytest.MonkeyPatch) -> Generator[tuple[SimpleBatchTransform, CollectorOutputPort, threading.Event]]:
+    collector = CollectorOutputPort()
+    entered = threading.Event()
+    release = threading.Event()
+    emit = collector.emit
+
+    def slow_emit(token: TokenInfo, result: TransformResult | ExceptionResult, state_id: str | None) -> None:
+        entered.set()
+        assert release.wait(timeout=60)
+        emit(token, result, state_id)
+
+    monkeypatch.setattr(collector, "emit", slow_emit)
+    transform = SimpleBatchTransform()
+    transform.connect_output(collector)
+    try:
+        transform.accept({}, make_context(landscape=_make_factory(), token=make_token("slow"), state_id="state-slow"))
+        assert entered.wait(timeout=30)
+        assert transform.batch_pending_count == 0
+        yield transform, collector, release
+    finally:
+        release.set()
+        transform.close()
+
+
+def test_flush_waits_for_emit_to_finish(blocked_emit: tuple[SimpleBatchTransform, CollectorOutputPort, threading.Event]) -> None:
+    transform, collector, release = blocked_emit
+    started = threading.Event()
+
+    def flush() -> int:
+        started.set()
+        transform.flush_batch_processing(timeout=30)
+        return len(collector.results)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        flushed = pool.submit(flush)
+        try:
+            assert started.wait(timeout=30)
+            with pytest.raises(TimeoutError):
+                flushed.result(timeout=0.2)
+        finally:
+            release.set()
+        assert flushed.result(timeout=30) == 1
+
+
+def test_flush_times_out_during_emit(blocked_emit: tuple[SimpleBatchTransform, CollectorOutputPort, threading.Event]) -> None:
+    transform, _, _ = blocked_emit
+    with pytest.raises(TimeoutError, match="0 rows still pending, unfinished emits: 1"):
+        transform.flush_batch_processing(timeout=0.1)
 
 
 class TestFlushTimeoutRaisesTimeoutError:

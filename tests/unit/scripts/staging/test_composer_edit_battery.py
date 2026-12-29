@@ -259,6 +259,7 @@ class FakeComposer:
         self.tool_override: dict[int, tuple[str, str]] = {}
         self.earlier_calls: dict[int, list[tuple[str, str]]] = {}
         self.status: dict[int, str] = {}
+        self.error_type: dict[int, str] = {}
         self.review_surface: dict[int, Change] = {}
         self.audit_after_reads: dict[int, int] = {}
         self.created_files: dict[int, dict[str, bytes]] = {}
@@ -324,6 +325,7 @@ class FakeComposer:
             assistant_tool_calls=calls,
             reviews=reviews,
             status=status,
+            error_type=self.error_type[number] if number in self.error_type else None,
             audit_after_reads=late,
             created_files=self.created_files[number] if number in self.created_files else {},
             deleted_files=deleted,
@@ -802,6 +804,21 @@ def test_unfinished_rename_fails_its_edit_and_leaves_the_next_edit_on_the_same_b
     assert checkpoint["last_state"]["metadata"]["name"] == checkpoint["baseline"]["metadata"]["name"]
     assert following["passed"] is True
     assert summary["first_failure"] == 1
+
+
+@pytest.mark.parametrize(
+    ("error_type", "suffix"),
+    [("database_unavailable", ":database_unavailable"), (None, ""), ("unlisted_word", ""), ("private refusal text", "")],
+)
+def test_failed_turn_finding_names_only_operation_codes(tmp_path: Path, error_type: str | None, suffix: str) -> None:
+    composer = FakeComposer()
+    composer.status = {1: "failed"}
+    if error_type is not None:
+        composer.error_type = {1: error_type}
+    run, _, _ = make(tmp_path, composer)
+    summary = run.run()
+    assert summary["first_failure"] == 1
+    assert saved(run)["results"][0]["findings"][0] == "turn_not_completed:failed:http_error:503" + suffix
 
 
 @pytest.mark.parametrize("stamp", ["applied", "failed", "cancelled", "completed"])

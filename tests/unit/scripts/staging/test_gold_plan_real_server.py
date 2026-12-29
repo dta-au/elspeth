@@ -162,6 +162,8 @@ def server_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugins: tu
     # Composer checks its own provider setting before dispatching to the scripted model.
     monkeypatch.setenv("OPENROUTER_API_KEY", "invented-composer-key")
     monkeypatch.setenv(PROVIDER_KEY, "invented-provider-key")
+    # Without a key for its model the server refuses every turn.
+    monkeypatch.setenv("OPENROUTER_API_KEY", "invented-composer-key")
     for name in (FIRST_SECRET, SECOND_SECRET):
         monkeypatch.setenv(name, f"postgresql+psycopg://writer:invented@database.invalid/{name.lower()}")
     data_dir = tmp_path / "data"

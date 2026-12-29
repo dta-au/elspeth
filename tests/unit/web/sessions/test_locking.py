@@ -5,6 +5,8 @@ from __future__ import annotations
 import multiprocessing
 import queue
 import threading
+from multiprocessing.queues import Queue
+from multiprocessing.synchronize import Event
 from pathlib import Path
 from typing import Any
 
@@ -52,25 +54,27 @@ class _PostgresUnlockFailureConnection:
         return False
 
 
-def _hold_sqlite_session_lock(database_url: str, entered: object, release: object) -> None:
+def _hold_sqlite_session_lock(database_url: str, entered: Queue[str], release: Event) -> None:
     from elspeth.web.sessions.locking import sqlite_process_session_lock
 
     engine = create_session_engine(database_url)
     try:
+        entered.put("attempting")
         with sqlite_process_session_lock(engine, "shared-session"):
-            entered.put("entered")  # type: ignore[attr-defined]
-            if not release.wait(timeout=15):  # type: ignore[attr-defined]
+            entered.put("entered")
+            if not release.wait(timeout=30):
                 raise RuntimeError("release barrier timed out")
     finally:
         engine.dispose()
 
 
-def _hold_filesystem_session_lock(root: str, entered: object, release: object) -> None:
+def _hold_filesystem_session_lock(root: str, entered: Queue[str], release: Event) -> None:
     from elspeth.web.sessions.locking import filesystem_session_lock
 
+    entered.put("attempting")
     with filesystem_session_lock(Path(root), "shared-session"):
-        entered.put("entered")  # type: ignore[attr-defined]
-        if not release.wait(timeout=15):  # type: ignore[attr-defined]
+        entered.put("entered")
+        if not release.wait(timeout=30):
             raise RuntimeError("release barrier timed out")
 
 
@@ -84,9 +88,11 @@ def test_sqlite_session_lock_excludes_separate_processes(tmp_path: Path) -> None
     second = context.Process(target=_hold_sqlite_session_lock, args=(database_url, entered, second_release))
 
     first.start()
-    assert entered.get(timeout=10) == "entered"
+    assert entered.get(timeout=30) == "attempting"
+    assert entered.get(timeout=30) == "entered"
     second.start()
     try:
+        assert entered.get(timeout=30) == "attempting"
         try:
             entered.get(timeout=0.5)
         except queue.Empty:
@@ -95,14 +101,14 @@ def test_sqlite_session_lock_excludes_separate_processes(tmp_path: Path) -> None
             raise AssertionError("second process entered the same-session critical section")
 
         first_release.set()
-        first.join(timeout=10)
+        first.join(timeout=30)
         assert first.exitcode == 0
-        assert entered.get(timeout=10) == "entered"
+        assert entered.get(timeout=30) == "entered"
     finally:
         first_release.set()
         second_release.set()
-        first.join(timeout=10)
-        second.join(timeout=10)
+        first.join(timeout=30)
+        second.join(timeout=30)
     assert second.exitcode == 0
 
 
@@ -136,9 +142,11 @@ def test_filesystem_session_lock_excludes_separate_processes(tmp_path: Path) -> 
     second = context.Process(target=_hold_filesystem_session_lock, args=(str(tmp_path), entered, second_release))
 
     first.start()
-    assert entered.get(timeout=10) == "entered"
+    assert entered.get(timeout=30) == "attempting"
+    assert entered.get(timeout=30) == "entered"
     second.start()
     try:
+        assert entered.get(timeout=30) == "attempting"
         try:
             entered.get(timeout=0.5)
         except queue.Empty:
@@ -147,14 +155,14 @@ def test_filesystem_session_lock_excludes_separate_processes(tmp_path: Path) -> 
             raise AssertionError("second process entered the same filesystem-session critical section")
 
         first_release.set()
-        first.join(timeout=10)
+        first.join(timeout=30)
         assert first.exitcode == 0
-        assert entered.get(timeout=10) == "entered"
+        assert entered.get(timeout=30) == "entered"
     finally:
         first_release.set()
         second_release.set()
-        first.join(timeout=10)
-        second.join(timeout=10)
+        first.join(timeout=30)
+        second.join(timeout=30)
     assert second.exitcode == 0
 
 

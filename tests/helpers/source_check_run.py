@@ -7,16 +7,13 @@ the run then does.
 
 from __future__ import annotations
 
-import asyncio
 import csv
-import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-import pytest
 from asgi_lifespan import LifespanManager
 from httpx import ASGITransport, AsyncClient
 
@@ -29,9 +26,9 @@ from elspeth.web.config import WebSettings
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.helpers.session_fences import acquire_compose_context, acquire_operation_context
+from tests.helpers.standstill import follow_run, hold_session_leases
 
 _RUN_ENDED = ("completed", "completed_with_failures", "failed", "cancelled", "empty")
-_RUN_BOUND_SECONDS = 60.0
 
 
 @dataclass
@@ -108,6 +105,7 @@ async def validate_and_run(
     With ``upload`` the file goes through the upload route, which must store it as ``mime_type``.
     """
     app = create_app(settings=_settings(tmp_path))
+    hold_session_leases(app.state.session_service)
     app.state.auth_provider.create_user("check-user", "check-pass-123", display_name="Check User")
     wire_test_pipeline_user_authority(app, identity_id="check-user", engine=app.state.session_engine)
     async with (
@@ -192,16 +190,14 @@ async def validate_and_run(
             assert await app.state.session_service.list_runs_for_session(session_id) == []
             return outcome
         run_id = execution.json()["run_id"]
-        deadline = time.monotonic() + _RUN_BOUND_SECONDS
-        while time.monotonic() < deadline:
+
+        async def look() -> dict[str, Any]:
             polled = await client.get(f"/api/runs/{run_id}", headers=headers)
             assert polled.status_code == 200, polled.text
-            outcome.run = polled.json()
-            if outcome.run["status"] in _RUN_ENDED:
-                break
-            await asyncio.sleep(0.1)
-        else:
-            pytest.fail(f"the run did not end within {_RUN_BOUND_SECONDS:.0f} s: {outcome.run}")
+            run: dict[str, Any] = polled.json()
+            return run
+
+        outcome.run = await follow_run(app, run_id, look, lambda run: run["status"] in _RUN_ENDED)
         for name in output_names:
             written = output_dir / f"{name}.csv"
             if written.exists():

@@ -6789,7 +6789,8 @@ _reserve_CANCEL_CONSUMERS = {
     # cancellation or history step changed.
     # The stored-data error the turn re-raises has a new class name.
     "src/elspeth/web/sessions/composer_turn.py": "a3e68985c49357e24b3043ea0a015433457bc28af6cc6315ef90179747f2372a",
-    "src/elspeth/web/sessions/composer_async_worker.py": "7bd9c6e16f130f0d7e3f03316a02816248d24350b4af68ee14c337421f10113a",
+    # The settled log line also names the HTTP status and a listed error type.
+    "src/elspeth/web/sessions/composer_async_worker.py": "01eb506c988ff1c8d51f2b6582865cca7ca1dd3c994dbc1d21777bd65eb8f215",
 }
 
 

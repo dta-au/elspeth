@@ -7,7 +7,6 @@ the lost server is replaced, by one that ends before its first step.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sqlite3
 import threading
@@ -42,13 +41,14 @@ from elspeth.web.sessions.protocol import CompositionStateData, RunRecord
 from tests.fixtures.identities import grant_test_pipeline_user
 from tests.fixtures.landscape import expire_leader_seat
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+from tests.helpers.standstill import follow_run, hold_session_leases
 
 _USER = "recovery-user"
 _PASSWORD = "recovery local test password"
 
 
 def recovery_app(data_dir: Path, **settings: Any) -> FastAPI:
-    return create_app(
+    app = create_app(
         settings=WebSettings(
             data_dir=data_dir,
             composer_boot_probe_enabled=False,
@@ -62,6 +62,8 @@ def recovery_app(data_dir: Path, **settings: Any) -> FastAPI:
         ),
         process_watchdog_factory=OwnedTestProcessWatchdog,
     )
+    hold_session_leases(app.state.session_service)
+    return app
 
 
 async def _token(app: FastAPI) -> str:
@@ -283,7 +285,9 @@ async def retained_path(app: FastAPI, run: RunRecord) -> Path:
 
 async def ended(app: FastAPI, run: RunRecord) -> RunRecord:
     """The run once it has a final status."""
-    async with asyncio.timeout(60):
-        while (current := await app.state.session_service.get_run(run.id)).status in {"pending", "running"}:
-            await asyncio.sleep(0.05)
-    return current
+
+    async def look() -> RunRecord:
+        current: RunRecord = await app.state.session_service.get_run(run.id)
+        return current
+
+    return await follow_run(app, str(run.id), look, lambda current: current.status not in {"pending", "running"}, poll_seconds=0.05)

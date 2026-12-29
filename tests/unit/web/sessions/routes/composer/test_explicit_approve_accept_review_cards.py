@@ -40,6 +40,7 @@ from tests.helpers.composer_graphs import state_of
 from tests.helpers.composer_lease import install_fenced_compose_adapter
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.stage_entry import require_stage_entry
+from tests.helpers.standstill import hold_session_leases
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import _clean_advisor_checkpoint
 from tests.unit.web.composer._helpers import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
@@ -370,6 +371,7 @@ TOOL_ROWS = [
 
 async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: str, seed: Seed = _seed_resolved) -> _Harness:
     app, service = _make_app(tmp_path)
+    hold_session_leases(service)
     # Bind a fresh provider owner to each turn's existing COMPOSE context.
     install_fenced_compose_adapter(monkeypatch)
     # One blob service behind both readers, as ``create_app`` wires it: the

@@ -13,6 +13,7 @@ import asyncio
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 
 from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.errors import AuditIntegrityError
@@ -111,6 +112,23 @@ async def test_integrity_failure_text_over_the_bound_is_omitted(tmp_path, monkey
     assert fields["leaf_class"] == "AuditIntegrityError"
     assert fields["leaf_message"] is None
     assert all(long_text not in repr(call) for call in log.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("error_type", "expected"),
+    [("database_unavailable", "database_unavailable"), ("unlisted_word", None), ("private refusal text", None)],
+)
+async def test_settled_log_names_refusal_without_its_text(tmp_path, monkeypatch, error_type: str, expected: str | None) -> None:
+    refusal = HTTPException(status_code=503, detail={"error_type": error_type, "detail": "private refusal body"})
+    _, terminal, log = await _fail_one_operation(tmp_path, monkeypatch, refusal)
+    assert terminal is not None and terminal.status == "failed"
+    ((_level, fields),) = log.named("composer_operation.settled")
+    assert fields["failure_code"] == "http_error"
+    assert fields["error_type"] == expected
+    assert fields["http_status"] == 503
+    assert "private refusal" not in repr(fields)
+    assert "body" not in fields
 
 
 @pytest.mark.asyncio

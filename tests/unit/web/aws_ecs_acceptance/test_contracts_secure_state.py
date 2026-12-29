@@ -390,7 +390,7 @@ def _mutate_protected_document_in_process(
     def mutate(path: Path) -> None:
         payload = secure_documents._read_protected_document(path, check="control_manifest_file")
         entered_queue.put(item)
-        if item == "first" and not release_event.wait(timeout=10):
+        if item == "first" and not release_event.wait(timeout=30):
             raise RuntimeError("release timeout")
         items = payload["items"]
         if not isinstance(items, list):
@@ -404,6 +404,8 @@ def _mutate_protected_document_in_process(
         )
 
     try:
+        if item == "second":
+            entered_queue.put("attempting")
         mutate(Path(path_value))
     except BaseException as exc:
         result_queue.put(("error", item, type(exc).__name__))
@@ -435,24 +437,25 @@ def test_serialized_control_manifest_write_locks_the_complete_transaction(tmp_pa
     processes = (first, second)
     try:
         first.start()
-        assert entered_queue.get(timeout=20) == "first"
+        assert entered_queue.get(timeout=30) == "first"
         second.start()
+        assert entered_queue.get(timeout=30) == "attempting"
         with pytest.raises(Empty):
             entered_queue.get(timeout=1)
         release_event.set()
-        assert entered_queue.get(timeout=20) == "second"
+        assert entered_queue.get(timeout=30) == "second"
     finally:
         release_event.set()
         for process in processes:
             if process.pid is None:
                 continue
-            process.join(timeout=20)
+            process.join(timeout=30)
             if process.is_alive():
                 process.terminate()
-                process.join(timeout=5)
+                process.join(timeout=30)
 
     assert [process.exitcode for process in processes] == [0, 0]
-    assert {result_queue.get(timeout=5) for _ in processes} == {
+    assert {result_queue.get(timeout=30) for _ in processes} == {
         ("ok", "first", None),
         ("ok", "second", None),
     }

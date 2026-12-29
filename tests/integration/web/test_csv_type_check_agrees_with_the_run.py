@@ -20,7 +20,8 @@ from tests.helpers.source_check_run import validate_and_run
 _BATCH = "aggregation_numeric_value_field_type_mismatch_against_source_schema"
 _DECLARED = "declared_input_type_mismatch_against_source_schema"
 _FILE = b"id,status\n1,ok\n2,ok\n3,late\n"
-_LONG = b"id,status\n" + b"".join(b"%d,ok\n" % number for number in range(120))
+# One row more than the 100 the check samples.
+_LONG = b"id,status\n" + b"".join(b"%d,ok\n" % number for number in range(101))
 _NUMBER = {"mode": "flexible", "fields": ["id: int"]}
 
 
