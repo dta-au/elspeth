@@ -11228,7 +11228,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Reservation, authority and renewal calls are unchanged.
     # Reviewed: reconciliation distinguishes a current record lookup from a delivery status.
     # The uncertainty report reads the durable members. Reservation and write authority are unchanged.
-    "SinkEffectCoordinator": "b53f7c6f3a33481569c9411aa45c490a7db1d50fbed4fd44cf96dfc867e768bd",
+    # An error that ends a member pass carries the uncertain writes as a note. Reservation and write authority are unchanged.
+    "SinkEffectCoordinator": "c351bd38635f993601f450c0a0629711eb9eb2733acc5dfb6c7a2f064909d3ee",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
