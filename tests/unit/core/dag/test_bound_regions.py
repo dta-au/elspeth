@@ -10,6 +10,7 @@ import pytest
 
 from elspeth.contracts.enums import FrameKind, NodeType, RoutingMode
 from elspeth.contracts.field_spelling import NO_SOURCE_RENAMES, SourceFieldRenames
+from elspeth.contracts.plugin_capabilities import CapabilityDeclaration
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import OutputFieldDeclaration
 from elspeth.contracts.types import GateName, NodeID, SinkName
@@ -100,6 +101,7 @@ class _BoundRegionTransform:
     on_error: str | None = None
     on_success: str | None = "output"
     creates_tokens = False
+    policy_capabilities: ClassVar[frozenset[CapabilityDeclaration]] = frozenset()
     declared_output_fields: ClassVar[frozenset[str]] = frozenset()
     declared_input_fields: ClassVar[frozenset[str]] = frozenset()
     declared_string_input_fields: ClassVar[frozenset[str]] = frozenset()

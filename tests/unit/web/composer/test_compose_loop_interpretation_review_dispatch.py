@@ -91,6 +91,7 @@ from elspeth.web.composer.turn_effects import AdvisorPublicationReview, TurnEvid
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
+    PROMPT_SHIELD_USER_TERM,
     PROMPT_TEMPLATE_PARTS_KEY,
     SOURCE_AUTHORING_KEY,
     InterpretationReviewPending,
@@ -3194,6 +3195,7 @@ def test_pending_interpretation_repair_message_requires_one_call_per_site() -> N
     assert "checking their staging prerequisites" in message
     assert "author exactly the public shell fields kind, user_term, and draft" in message
     assert "status is 'pending'" not in message
+    assert PROMPT_SHIELD_USER_TERM not in message
 
 
 def test_pending_vague_term_repair_message_requires_structured_wiring() -> None:

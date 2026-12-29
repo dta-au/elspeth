@@ -2561,6 +2561,8 @@ model source or transform. A gate, queue, row union or another pass-through
 prompt/content check may stand between the model and its required control;
 ordinary processing may not. Every fork branch, gate route and queue input
 must satisfy the same rule.
+Every intervening step uses `on_error: discard`, except that a content-safety
+check may route its own rejected rows separately.
 
 The prompt shield scans every declared model input. If the model has no
 provably complete declaration, only `fields: all` covers it. The shield reads

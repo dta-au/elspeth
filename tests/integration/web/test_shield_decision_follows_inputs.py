@@ -21,6 +21,47 @@ from tests.unit.web.composer.test_shield_decision_counts_every_branch import _fo
 SHIELD_REF = "AZURE_CONTENT_SAFETY_KEY"
 
 
+@pytest.mark.asyncio
+async def test_shield_risk_stands_beside_the_models_draft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = tmp_path / "work"
+    draft = "None. All text is checked for hidden instructions before this step."
+    async with _app(work, monkeypatch) as (app, client, headers):
+        session = await _session(app, client, headers)
+        await session.store(work, PLAIN)
+        row = {"kind": "pipeline_decision", "user_term": PROMPT_SHIELD_USER_TERM, "draft": draft}
+        await session.edit(work, "patch_node_options", {"node_id": NODE, "patch": {INTERPRETATION_REQUIREMENTS_KEY: [row]}})
+        [shield] = [card for card in (await session.load_page())[1] if card["user_term"] == PROMPT_SHIELD_USER_TERM]
+        assert shield["llm_draft"] == draft
+        assert ("shield_risk", None, "Whoever writes the text could steer the model toward a decision that benefits them.") in _facts(
+            shield
+        )
+
+
+@pytest.mark.asyncio
+async def test_execute_names_the_edit_that_stages_a_missing_shield_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = tmp_path / "work"
+    async with _app(work, monkeypatch) as (app, client, headers):
+        session = await _session(app, client, headers)
+        await session.store(work, PLAIN)
+        _, [prompt] = await session.load_page()
+        await session.approve(prompt)
+        status, blocked = await session.request("POST", "/execute")
+        assert status == 422, blocked
+        assert blocked["detail"]["error_type"] == "interpretation_placeholder_unresolved"
+        assert (
+            blocked["detail"]["message"]
+            == "The safety settings changed after this pipeline was saved. Ask Composer to update the pipeline description, "
+            "then acknowledge the prompt shield card before running."
+        )
+        assert await session.open_cards() == []
+        await session.edit(work, "set_metadata", {"patch": {"description": "Updated description"}})
+        _, [shield] = await session.load_page()
+        assert shield["user_term"] == PROMPT_SHIELD_USER_TERM
+        await session.approve(shield)
+        status, started = await session.request("POST", "/execute")
+        assert status == 202, started
+
+
 async def _current(session: _Session) -> CompositionState:
     return state_from_record(await session.app.state.session_service.get_current_state(UUID(session.session_id)))
 
@@ -79,6 +120,27 @@ def _facts(card: dict[str, Any]) -> set[tuple[str, str | None, str]]:
 async def _revert(session: _Session, target: UUID) -> None:
     status, response = await session.request("POST", "/state/revert", json={"operation_id": str(uuid4()), "state_id": str(target)})
     assert status == 200, response
+
+
+@pytest.mark.asyncio
+async def test_revert_to_the_same_pending_inputs_keeps_the_human_decision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    work = tmp_path / "work"
+    settings = _settings(work).model_copy(update={"plugin_allowlist": ("transform:passthrough",)})
+    async with _app(work, monkeypatch, settings=settings) as (app, client, headers):
+        session = await _session(app, client, headers)
+        await session.store(work, PLAIN)
+        for card in (await session.load_page())[1]:
+            await session.approve(card)
+        pending_id = await session.save(_with_inputs(await _current(session), "rename"))
+        _, [shield] = await session.load_page()
+        assert shield["user_term"] == PROMPT_SHIELD_USER_TERM
+        await session.approve(shield)
+        accepted = await _current(session)
+        assert await session.open_cards() == []
+        await _revert(session, pending_id)
+        restored = await _current(session)
+        assert restored.nodes == accepted.nodes
+        assert (await session.load_page())[1] == []
 
 
 @pytest.mark.asyncio

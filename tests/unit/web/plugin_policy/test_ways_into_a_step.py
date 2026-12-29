@@ -406,12 +406,12 @@ def test_an_output_needs_the_control(way: str, name: str) -> None:
     state = _answers_sent_to(name, way, name)
 
     assert name in _run_settings(state).sinks
-    assert [finding.component_id for finding in control_coverage_findings(state, SAFETY)] == ["model"]
+    expected = [] if way == "gate_route" and name == "discard" else ["model"]
+    assert [finding.component_id for finding in control_coverage_findings(state, SAFETY)] == expected
 
 
 @pytest.mark.parametrize("producer", ["step", "source"])
-def test_an_output_written_in_capitals_counts_under_the_name_a_run_gives_it(producer: str) -> None:
-    """A run writes the name in lower case, so the gate route ``discard`` leads to this output."""
+def test_a_gate_discard_route_reaches_no_output_even_when_one_normalizes_to_that_name(producer: str) -> None:
     state = _answers_sent_to("discard", "gate_route", "DISCARD")
     if producer == "source":
         asks_a_model = SourceSpec(
@@ -423,11 +423,8 @@ def test_an_output_written_in_capitals_counts_under_the_name_a_run_gives_it(prod
         state = replace(state, sources={"source": asks_a_model}, nodes=state.nodes[1:])
 
     assert set(_run_settings(state).sinks) == {"main", "discard"}
-    [finding] = control_coverage_findings(state, SAFETY)
-    assert finding.component_type == ("source" if producer == "source" else "transform")
-    assert [item.component_id for item in control_coverage_findings(replace(state, outputs=state.outputs[:1]), SAFETY)] == [
-        finding.component_id
-    ]
+    assert control_coverage_findings(state, SAFETY) == ()
+    assert control_coverage_findings(replace(state, outputs=state.outputs[:1]), SAFETY) == ()
 
 
 def test_an_output_written_in_capitals_counts_as_written_too() -> None:
@@ -453,7 +450,7 @@ def test_the_loader_and_the_check_give_an_output_the_same_name(written: str) -> 
 @pytest.mark.parametrize("name", ["stop", "discard", "fork", "nowhere"])
 @pytest.mark.parametrize("way", ["on_success", "on_error", "gate_route", "fork_branch"])
 def test_rows_count_as_dropped_only_where_a_run_drops_them(way: str, name: str) -> None:
-    dropped = name == "discard" and way == "on_error"
+    dropped = name == "discard" and way in ("on_error", "gate_route")
 
     assert (control_coverage_findings(_answers_sent_to(name, way), SAFETY) == ()) is dropped
 
@@ -489,10 +486,10 @@ def test_an_error_route_discard_drops_the_rows_beside_any_output(written: str, o
     assert control_coverage_findings(state, SAFETY) == ()
 
 
-def test_every_gate_route_counts_even_when_it_drops_the_row() -> None:
+def test_gate_routes_that_all_discard_reach_nobody() -> None:
     state = _draft({"source": "rows"}, _llm("rows", "answers"), _gate("answers", routes={"true": "discard", "false": "discard"}))
 
-    assert [finding.component_id for finding in control_coverage_findings(state, SAFETY)] == ["model"]
+    assert control_coverage_findings(state, SAFETY) == ()
 
 
 def test_an_entry_routes_at_the_llm_step_itself_sends_no_rows_where_it_names_discard() -> None:
@@ -510,8 +507,9 @@ def test_a_step_behind_a_gate_route_gets_the_rows(name: str) -> None:
     safety = replace(state, nodes=(*state.nodes, replace(_safety(name, "main"), id="safety2")))
     queue = replace(state, nodes=(*state.nodes, _queue(name), _plain("plain", name, "main")))
 
-    assert [finding.component_id for finding in control_coverage_findings(plain, SAFETY)] == ["model"]
-    assert [finding.component_id for finding in control_coverage_findings(queue, SAFETY)] == ["model"]
+    expected = [] if name == "discard" else ["model"]
+    assert [finding.component_id for finding in control_coverage_findings(plain, SAFETY)] == expected
+    assert [finding.component_id for finding in control_coverage_findings(queue, SAFETY)] == expected
     assert control_coverage_findings(safety, SAFETY) == ()
 
 
@@ -535,9 +533,12 @@ def test_an_error_route_to_an_output_is_named(name: str) -> None:
 
 
 def test_an_error_route_that_is_the_success_route_too_is_not_named_alone() -> None:
-    [finding] = control_coverage_findings(_draft({"source": "rows"}, replace(_llm("rows"), on_error="main")), SAFETY)
+    findings = control_coverage_findings(_draft({"source": "rows"}, replace(_llm("rows"), on_error="main")), SAFETY)
 
-    assert (finding.reason, finding.uncovered_stream) == ("output_not_post_dominated", None)
+    assert [(finding.reason, finding.uncovered_stream) for finding in findings] == [
+        ("output_not_post_dominated", None),
+        ("output_error_route_not_post_dominated", "main"),
+    ]
 
 
 def test_the_id_of_a_queue_is_taken_as_written() -> None:
@@ -575,7 +576,7 @@ def test_the_check_before_a_run_refuses_the_uncovered_route(name: str, tmp_path:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-fingerprint-key")
 
     assert _errors_before_a_run(_answers_sent_to(name, "gate_route", name), tmp_path) == ["model"]
-    assert _errors_before_a_run(_answers_sent_to("discard", "gate_route"), tmp_path) == ["model"]
+    assert _errors_before_a_run(_answers_sent_to("discard", "gate_route"), tmp_path) == []
 
 
 @pytest.mark.parametrize("name", ["stop", "discard"])
@@ -583,13 +584,14 @@ def test_the_check_before_a_run_refuses_the_uncovered_route(name: str, tmp_path:
 def test_the_check_before_a_run_refuses_an_uncovered_output(way: str, name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-fingerprint-key")
 
-    assert _errors_before_a_run(_answers_sent_to(name, way, name), tmp_path) == ["model"]
+    expected = [] if way == "gate_route" and name == "discard" else ["model"]
+    assert _errors_before_a_run(_answers_sent_to(name, way, name), tmp_path) == expected
 
 
 def test_the_check_before_a_run_counts_an_output_written_in_capitals(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-fingerprint-key")
 
-    assert _errors_before_a_run(_answers_sent_to("discard", "gate_route", "DISCARD"), tmp_path) == ["model"]
+    assert _errors_before_a_run(_answers_sent_to("discard", "gate_route", "DISCARD"), tmp_path) == []
 
 
 type FailsAt = Literal["llm", "step", "gate"]
@@ -653,7 +655,7 @@ def test_failed_rows_that_end_at_the_closer_of_their_branch_need_no_control(
 ) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-fingerprint-key")
     state = _failed_rows_to_the_closer(kind, closer, at=at)
-    covered = kind == "row_union" and at == "llm"
+    covered = kind == "row_union" and at in ("llm", "gate")
 
     assert (control_coverage_findings(state, SAFETY) == ()) is covered
     assert (_errors_of_a_ready_draft(state, tmp_path) == []) is covered

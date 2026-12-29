@@ -453,15 +453,50 @@ def test_renaming_the_faulty_step_and_output_does_not_add_a_route_fault() -> Non
     )
     snapshot, view = _view()
 
-    assert (
-        added_content_protection_shared_outputs(
-            before,
-            after,
-            snapshot=snapshot,
-            catalog=view,
-        )
-        == ()
+    assert added_content_protection_shared_outputs(before, after, snapshot=snapshot, catalog=view) == ()
+
+
+def test_removing_earlier_nodes_and_outputs_does_not_reclassify_an_existing_fault() -> None:
+    before = _state(
+        _node("earlier", plugin="passthrough", input_name="rows", on_success="unused", on_error="discard"),
+        _node("protect", plugin="azure_content_safety", input_name="rows", on_success="main", on_error="main"),
     )
+    before = replace(
+        before,
+        outputs=(
+            OutputSpec(
+                name="unused",
+                plugin="csv",
+                options={"path": "unused.csv", "schema": {"mode": "observed"}},
+                on_write_failure="discard",
+            ),
+            *before.outputs,
+        ),
+    )
+    after = replace(before, nodes=before.nodes[1:], outputs=before.outputs[1:])
+    snapshot, view = _view()
+
+    assert added_content_protection_shared_outputs(before, after, snapshot=snapshot, catalog=view) == ()
+
+
+def test_output_names_are_compared_as_the_run_normalizes_them() -> None:
+    state = _state(
+        _node("protect", plugin="azure_content_safety", input_name="rows", on_success="main", on_error="main"),
+        include_main=False,
+    )
+    state = replace(
+        state,
+        outputs=(
+            OutputSpec(
+                name="MAIN",
+                plugin="csv",
+                options={"path": "main.csv", "schema": {"mode": "observed"}},
+                on_write_failure="discard",
+            ),
+        ),
+    )
+
+    assert _protection_error(state) is not None
 
 
 def test_incremental_tool_refuses_the_route_and_preserves_the_pipeline() -> None:

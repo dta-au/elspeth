@@ -94,7 +94,7 @@ def test_shield_advisory_is_one_entry_naming_every_node_of_a_group() -> None:
     assert first.component == "node:llm_001"
     assert group.component == "pipeline"
     assert group.message.startswith(f"LLM nodes {_named(['llm_002', 'llm_003', 'llm_004'])} consume ")
-    assert "produced by llm without an authorized prompt-injection shield between them. " in group.message
+    assert "produced by llm without an authorized prompt-injection shield between them — " in group.message
     assert group.message.endswith(PROMPT_SHIELD_WARNING_DRAFT)
     assert group.severity == "medium"
 
@@ -104,7 +104,7 @@ def test_local_content_group_names_every_node() -> None:
     (entry,) = _shield_warnings(state)
     assert entry.component == "pipeline"
     assert entry.message == (
-        f"LLM nodes {_named(['rate_0', 'rate_1', 'rate_2'])} have no authorized prompt-injection shield in front of them. "
+        f"LLM nodes {_named(['rate_0', 'rate_1', 'rate_2'])} have no authorized prompt-injection shield in front of them — "
         f"{PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT}"
     )
 
@@ -200,10 +200,9 @@ def test_delta_after_adding_one_unshielded_llm_is_one_new_and_one_resolved() -> 
 
 # --- Controls: green on base -------------------------------------------------
 
-# sha256 of json.dumps(entry.to_dict(), sort_keys=True), measured on the base
-# tree 69ad78343 before the change.
-_BASE_SINGLE_LOCAL_SHA256 = "fc051569319a9ef78b7ae8cbda1a3218d4d03b8ddecf481a87e98e1d842fd313"
-_BASE_SINGLE_UNTRUSTED_SHA256 = "e745128a2c096173d22eb418907c6ec075372fe19a55ee01dc071e0a7e040bd5"
+# Measured from the complete serialized one-sentence validation entries.
+_BASE_SINGLE_LOCAL_SHA256 = "1f641a33b4ee0b5000ffc73106bef614e72b973f93620c586ab7a8945041ba59"
+_BASE_SINGLE_UNTRUSTED_SHA256 = "346c41d73a013a2dec6918ec0e54e607f1dee862229f6b987332f804f3dee2b0"
 
 
 def _entry_sha256(entry: ValidationEntry) -> str:

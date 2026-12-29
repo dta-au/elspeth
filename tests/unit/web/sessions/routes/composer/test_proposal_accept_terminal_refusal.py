@@ -509,7 +509,9 @@ def test_per_tool_proposal_accept_checks_new_required_control_gaps(tmp_path: Pat
 
     # The new step reads the first answer, which no prompt shield scans; the upsert
     # reroutes the step's errors past its output control.
-    expected = [CONTENT_SAFETY_ENTRY, PROMPT_SHIELD_ENTRY] if case == "added-llm-step" else [CONTENT_SAFETY_ENTRY]
+    expected = (
+        [{**CONTENT_SAFETY_ENTRY, "uncovered_llm_steps": 2}, PROMPT_SHIELD_ENTRY] if case == "added-llm-step" else [CONTENT_SAFETY_ENTRY]
+    )
     assert detail["missing_controls"] == expected
     assert after.id == before.id
     with service._engine.connect() as conn:

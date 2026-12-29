@@ -674,8 +674,18 @@ async def test_open_shield_cards_use_the_graph_of_each_draft(tmp_path, sessions_
     cards = [by_draft[first_id], by_draft[second_id]]
     matters = await _open_decision_matters(sessions_service, session_id, cards)
     assert [[(fact.name, fact.value, fact.label) for fact in matters[card.id].facts] for card in cards] == [
-        [("llm_step", "summarise", None), ("step_before", "prepare", "passthrough"), ("source_before", "tickets", "prepare")],
-        [("llm_step", "classify", None), ("step_before", "clean", "passthrough"), ("source_before", "reviews", "clean")],
+        [
+            ("llm_step", "summarise", None),
+            ("shield_risk", "Whoever writes the text could steer the model toward a decision that benefits them.", None),
+            ("step_before", "prepare", "passthrough"),
+            ("source_before", "tickets", "prepare"),
+        ],
+        [
+            ("llm_step", "classify", None),
+            ("shield_risk", "Whoever writes the text could steer the model toward a decision that benefits them.", None),
+            ("step_before", "clean", "passthrough"),
+            ("source_before", "reviews", "clean"),
+        ],
     ]
 
 

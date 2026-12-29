@@ -2714,12 +2714,22 @@ def validate(
         )
         raise typer.Exit(1) from None
 
+    for message in _prompt_shield_advice(config):
+        typer.echo(f"Advice: {message}")
     typer.echo("✅ Pipeline configuration valid!")
     typer.echo(f"  Sources: {', '.join(f'{name}={s.plugin}' for name, s in config.sources.items())}")
     typer.echo(f"  Transforms: {len(config.transforms)}")
     typer.echo(f"  Aggregations: {len(config.aggregations)}")
     typer.echo(f"  Sinks: {', '.join(config.sinks.keys())}")
     typer.echo(f"  Graph: {graph.node_count} nodes, {graph.edge_count} edges")
+
+
+def _prompt_shield_advice(config: ElspethSettings) -> tuple[str, ...]:
+    """Project only the validated input routes for the shared advisory, without importing YAML into a session."""
+    from elspeth.web.interpretation_state import prompt_shield_advice_state, prompt_shield_recommendation_warning_groups
+
+    state = prompt_shield_advice_state(config)
+    return tuple(message for _, message in prompt_shield_recommendation_warning_groups(state, has_card=None))
 
 
 # Plugins subcommand group

@@ -10,7 +10,7 @@ from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode
 from elspeth.plugins.transforms.azure.content_safety import AzureContentSafety, AzureContentSafetyConfig
 from elspeth.web.plugin_policy.coverage import control_coverage_findings
-from tests.unit.web.plugin_policy.test_coverage import _llm, _safety, _state
+from tests.unit.web.plugin_policy.test_coverage import _model, _safety, _state
 
 
 @pytest.mark.parametrize("threshold", [6, 6.0, "6", "6.0"], ids=["integer", "float", "string", "decimal-string"])
@@ -31,7 +31,7 @@ def test_no_op_thresholds_never_receive_required_control_credit(threshold: objec
         finally:
             transform.close()
     node = replace(_safety("safety", "safe_in", "main"), options=options)
-    state = _state(_llm(on_success="safe_in"), node)
+    state = _state(_model(on_success="safe_in"), node)
     findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
     assert len(findings) == 1
     assert findings[0].component_id == "judge"

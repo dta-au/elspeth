@@ -6752,6 +6752,13 @@ class TestExecuteUnresolvedInterpretationPlaceholderGate:
             }
         ]
 
+        from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
+        from elspeth.web.sessions.converters import state_from_committed_record
+        from tests.unit.web.composer.test_decision_rows_stay_owed import _decided, _rows
+
+        accepted = _decided(state_from_committed_record(state), "rate_node", PROMPT_SHIELD_USER_TERM, accepted=True)
+        state.nodes[0]["options"][INTERPRETATION_REQUIREMENTS_KEY].extend(_rows(accepted, "rate_node"))
+
         # The mock csv source resolves to no real file, so its cardinality is
         # statically unknown — which now (correctly) trips the conservative
         # fanout guard (elspeth-6421ffa028). This test covers the interpretation

@@ -12,7 +12,7 @@ from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.dynaconf_normalization import output_name_in_a_run
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError, get_shared_plugin_manager
-from elspeth.plugins.transforms.llm import generated_text_output_fields
+from elspeth.plugins.transforms.llm import external_query_input_fields, generated_text_output_fields
 from elspeth.web.composer._producer_resolver import published_success_connection, source_producer_id
 from elspeth.web.composer.state import CompositionState, NodeSpec, SourceSpec, _coalesce_branch_connections
 
@@ -69,7 +69,6 @@ class InputControlGap:
 
     step_id: str | None
     unchecked_fields: tuple[str, ...] = ()
-    written_fields: tuple[str, ...] = ()
     neighbor_steps: tuple[str, ...] = ()
     neighbor_streams: tuple[str, ...] = ()
 
@@ -196,22 +195,10 @@ def _llm_input_fields(node: NodeSpec) -> _ProtectedFields:
     if any(not isinstance(field, str) or not field.strip() for field in declared):
         return _ProtectedFields(frozenset(), False)
     fields = set(cast("Sequence[str]", declared))
-    queries = node.options.get("queries")
-    if queries is None:
-        return _ProtectedFields(frozenset(fields), True)
-    if not isinstance(queries, (Mapping, Sequence)) or isinstance(queries, (str, bytes)):
+    query_fields = external_query_input_fields(node.options)
+    if query_fields is None:
         return _ProtectedFields(frozenset(fields), False)
-    definitions = tuple(queries.values()) if isinstance(queries, Mapping) else tuple(queries)
-    for definition in definitions:
-        if not isinstance(definition, Mapping):
-            return _ProtectedFields(frozenset(fields), False)
-        input_fields = definition.get("input_fields")
-        if not isinstance(input_fields, Mapping):
-            return _ProtectedFields(frozenset(fields), False)
-        row_fields = tuple(input_fields.values())
-        if any(not isinstance(field, str) or not field.strip() for field in row_fields):
-            return _ProtectedFields(frozenset(fields), False)
-        fields.update(cast("tuple[str, ...]", row_fields))
+    fields.update(query_fields)
     return _ProtectedFields(frozenset(fields), True)
 
 
@@ -347,36 +334,37 @@ def control_coverage_findings(state: CompositionState, capability: PluginCapabil
     for site in sites:
         shared = (site.component_type, site.component_id) in shared_conflicts
         success_covered = site.coverage.covered and not shared
-        if success_covered and site.validation_failure_stream is None and site.error_stream is None:
-            continue
-        reason: Literal[
-            "output_not_post_dominated",
-            "output_error_route_not_post_dominated",
-            "output_validation_failure_route_not_post_dominated",
-        ]
-        if success_covered and site.validation_failure_stream is not None:
-            reason = "output_validation_failure_route_not_post_dominated"
-            uncovered_stream = site.validation_failure_stream
-        elif success_covered and site.error_stream is not None:
-            reason = "output_error_route_not_post_dominated"
-            uncovered_stream = site.error_stream
-        else:
-            reason = "output_not_post_dominated"
-            uncovered_stream = None
         queue_neighbors = site.coverage.queue_steps if shared else frozenset()
-        findings.append(
-            ControlCoverageFinding(
-                component_id=site.component_id,
-                component_type=site.component_type,
-                capability=capability,
-                role=ControlRole.OUTPUT,
-                reason=reason,
-                uncovered_stream=uncovered_stream,
-                protected_fields=tuple(sorted(site.protected_fields or ())),
-                neighbor_steps=tuple(sorted(site.coverage.neighbor_steps | queue_neighbors)),
-                neighbor_streams=tuple(sorted(site.coverage.neighbor_streams)),
+        reasons: list[
+            tuple[
+                Literal[
+                    "output_not_post_dominated",
+                    "output_error_route_not_post_dominated",
+                    "output_validation_failure_route_not_post_dominated",
+                ],
+                str | None,
+            ]
+        ] = []
+        if not success_covered:
+            reasons.append(("output_not_post_dominated", None))
+        if site.error_stream is not None:
+            reasons.append(("output_error_route_not_post_dominated", site.error_stream))
+        if site.validation_failure_stream is not None:
+            reasons.append(("output_validation_failure_route_not_post_dominated", site.validation_failure_stream))
+        for reason, uncovered_stream in reasons:
+            findings.append(
+                ControlCoverageFinding(
+                    component_id=site.component_id,
+                    component_type=site.component_type,
+                    capability=capability,
+                    role=ControlRole.OUTPUT,
+                    reason=reason,
+                    uncovered_stream=uncovered_stream,
+                    protected_fields=tuple(sorted(site.protected_fields or ())),
+                    neighbor_steps=tuple(sorted(site.coverage.neighbor_steps | queue_neighbors)),
+                    neighbor_streams=tuple(sorted(site.coverage.neighbor_streams)),
+                )
             )
-        )
     return tuple(findings)
 
 
@@ -413,8 +401,7 @@ def control_coverage_repair(finding: ControlCoverageFinding) -> str:
         else:
             relation = "after" if finding.role is ControlRole.INPUT else "before"
             parts.append(f"place it {relation} {neighbors}")
-    if finding.role in (ControlRole.INPUT, ControlRole.OUTPUT):
-        parts.append("use consecutive controls if the selected control cannot name every field at once")
+    parts.append("use consecutive controls if the selected control cannot name every field at once")
     return "; ".join(parts) + "."
 
 
@@ -437,6 +424,7 @@ def _output_coverage(
     steps: set[str] = set()
     streams: set[str] = set()
     queues: set[str] = set()
+    terminal = False
     for field in sorted(fields) if fields else (None,):
         frontier = list(starts)
         seen: set[tuple[str, str | None]] = set()
@@ -446,7 +434,6 @@ def _output_coverage(
             stream = frontier.pop()
             key = (stream, field)
             if key in seen:
-                streams.add(stream)
                 continue
             seen.add(key)
             if stream in graph.queue_predecessors:
@@ -466,11 +453,21 @@ def _output_coverage(
                     steps.add(consumer.id)
                     continue
                 outputs = _node_success_output_streams(consumer)
+                if not node_has_capability(consumer, PluginCapability.CONTENT_SAFETY):
+                    outputs = _node_output_streams(consumer, graph.joins - sink_streams)
                 if outputs:
                     frontier.extend(outputs)
+                elif consumer.node_type == "gate" and consumer.routes and _DISCARD in consumer.routes.values():
+                    terminal = True
                 else:
                     steps.add(consumer.id)
-    return _OutputCoverage(not steps and not streams, frozenset(controls), frozenset(steps), frozenset(streams), frozenset(queues))
+    return _OutputCoverage(
+        (bool(controls) or terminal) and not steps and not streams,
+        frozenset(controls),
+        frozenset(steps),
+        frozenset(streams),
+        frozenset(queues),
+    )
 
 
 def prompt_shield_input_gap(node: NodeSpec, graph: OutputStreamGraph) -> InputControlGap | None:
@@ -510,8 +507,9 @@ def prompt_shield_input_gap(node: NodeSpec, graph: OutputStreamGraph) -> InputCo
                 proven.add(key)
                 continue
             if node_has_blocking_control(producer, PluginCapability.PROMPT_SHIELD, ControlRole.INPUT):
-                missing = "every field" if field is None else field
-                incomplete_controls.setdefault(producer.id, set()).add(missing)
+                missing = incomplete_controls.setdefault(producer.id, set())
+                if field is not None:
+                    missing.add(field)
             if not _is_adjacent_passthrough(producer):
                 neighbor_steps.add(producer.id)
                 continue
@@ -562,16 +560,6 @@ def declared_control_scan_scopes(node: NodeSpec) -> Literal["all"] | tuple[str, 
     return tuple(sorted(scope)) if isinstance(scope, frozenset) else ()
 
 
-def _declared_scan_scopes(options: Mapping[str, object]) -> frozenset[str]:
-    """Diagnosis-only literal field names for legacy display callers."""
-    configured = options["fields"] if "fields" in options else None
-    if isinstance(configured, str):
-        return frozenset({configured})
-    if isinstance(configured, Sequence) and not isinstance(configured, (str, bytes)):
-        return frozenset(field for field in configured if isinstance(field, str))
-    return frozenset()
-
-
 def _connection_name(authored: object) -> str:
     return authored.strip() if type(authored) is str else ""
 
@@ -587,7 +575,9 @@ def _node_success_output_streams(node: NodeSpec) -> tuple[str, ...]:
     if (published := _published_name(node)) is not None:
         streams.append(published)
     if node.node_type == "gate" and node.routes:
-        streams.extend(destination for destination in node.routes.values() if destination != _FORK or not node.fork_to)
+        streams.extend(
+            destination for destination in node.routes.values() if destination != _DISCARD and (destination != _FORK or not node.fork_to)
+        )
     if node.node_type == "gate" and node.fork_to:
         streams.extend(_connection_name(branch) for branch in node.fork_to)
     return tuple(dict.fromkeys(stream for stream in streams if stream))

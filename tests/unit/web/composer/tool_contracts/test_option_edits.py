@@ -99,7 +99,7 @@ OK = ("same", "edit", "repeat")
 NO_CHANGE = "The pipeline is unchanged; no proposal was submitted for approval."
 
 
-def draft(start: str, *, edited: bool = False, profiled: bool = False) -> CompositionState:
+def draft(start: str, *, web: bool = False, edited: bool = False, profiled: bool = False) -> CompositionState:
     version = 2 if edited else 1
     if start in REVIEWS:
         state = prompts._approved_state() if start == "inline" else drafts.complete()
@@ -123,6 +123,8 @@ def draft(start: str, *, edited: bool = False, profiled: bool = False) -> Compos
             text = FINAL if start == "inline" else REPLACEMENT
             prompt.update(status="pending", draft=DISPLAY + text, event_id=None, accepted_value=None, resolved_prompt_template_hash=None)
             options.update(prompt_template=text, interpretation_requirements=[prompt, model])
+            if web:
+                options["interpretation_requirements"].append(drafts.shield_review(STEP, available=False))
             del options["approved_prompt_artifact_hash"]
             if start != "inline":
                 del options["prompt_template_parts"]
@@ -230,19 +232,21 @@ def errors(start: str, key: str) -> list[Row]:
     return findings
 
 
-def answer(n: str, start: str, key: str, wire: Row, *, stage: bool = False) -> None:
+def answer(n: str, start: str, key: str, wire: Row, *, web: bool = False, stage: bool = False) -> None:
     assert wire["success"] is (key in OK)
     if key == "extra":
         message = f"Tool '{n}' arguments do not match the declared schema."
         assert wire == replace(metadata_cases.REFUSALS["extra"], error=message, repair=None).body()
         return
     applied = key in ("edit", "repeat") and not stage
-    state = draft(start, edited=applied, profiled=stage)
+    state = draft(start, edited=applied, web=web, profiled=stage)
     assert wire["version"] == state.version
     found = errors(start, key)
     assert wire["validation"]["errors"] == found and wire["validation"]["is_valid"] is (not found)
     warnings = drafts.findings(state.to_dict()).warnings if start in REVIEWS else ()
-    assert wire["validation"]["warnings"] == [edit.finding(c, msg) for c, msg, _, _ in warnings]
+    advisory = [edit.finding(c, msg) for c, msg, _, _ in warnings]
+    card = web and applied and start in REVIEWS
+    assert wire["validation"]["warnings"] == ([] if card else advisory)
     ids = {SOURCE: ["source:orders"], NODE: ["before" if start == "step" else STEP], OUTPUT: ["result"], TEXT: [STEP]}
     affected = ids.get(n, ["before", "inserted", "after"]) if applied else []
     assert wire["affected_nodes"] == affected
@@ -254,7 +258,12 @@ def answer(n: str, start: str, key: str, wire: Row, *, stage: bool = False) -> N
             return
         assert wire["post_call_hints"] == [NO_CHANGE]
     else:
-        assert wire["validation_delta"] == {"new_errors": [], "resolved_errors": [], "new_warnings": [], "resolved_warnings": []}
+        assert wire["validation_delta"] == {
+            "new_errors": [],
+            "resolved_errors": [],
+            "new_warnings": [],
+            "resolved_warnings": advisory if card else [],
+        }
     if n == TEXT:
         assert "applied_component" not in wire
         assert wire["data"] == dict(measure(FINAL if applied else ORIGINAL), changed=applied, replacement_count=2 if applied else 1)
@@ -332,7 +341,7 @@ async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id:
     writes["sessions.current_state_id"] = 0
     edit.assert_published_edit(s, before, after)
     if start in REVIEWS:
-        writes.update(interpretation_events=1, prompt_review_snapshots=1)
+        writes.update(interpretation_events=2, prompt_review_snapshots=1)
     assert edit.changes(before, after) == writes and before[2] == after[2]
     with s.sessions._engine.connect() as c:
         final = c.execute(select(models.composition_proposals_table)).one()
@@ -348,7 +357,7 @@ async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id:
         "updated_at": final.updated_at,
     }
     assert final._asdict() == row._asdict() | changes
-    edit.same_draft(after[0], draft(start, edited=True, profiled=True))
+    edit.same_draft(after[0], draft(start, edited=True, web=True, profiled=True))
     assert row.summary.splitlines() == ([summary, *detail] if n == SPLICE else [summary])
     assert wire["data"] == {"status": "APPROVAL_REQUIRED", "proposal_id": row.id, "tool_name": n, "summary": summary, "message": message}
     return after
@@ -399,7 +408,7 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
         with obs.made(_DispatchOutcome) as batches:
             result = await s.composer.compose(msg.content, [], s.draft, session_operation_context=ctx, **origin)
         final = await edit.picture(s)
-    edit.same_draft(result.state, draft(start, edited=not stage, profiled=stage))
+    edit.same_draft(result.state, draft(start, edited=not stage, web=True, profiled=stage))
     edit.same_draft(final[0], result.state)
     counts = edit.changes(snapshots[0], final)
     assert (
@@ -422,8 +431,8 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
         assert isinstance(batch, _DispatchOutcome)
         (inv,) = batch.private_invocations
         waiting = stage and key == "edit"
-        prior = draft(start, edited=key == "repeat", profiled=stage)
-        wanted = draft(start, edited=key in ("edit", "repeat") and not stage, profiled=stage)
+        prior = draft(start, edited=key == "repeat", web=True, profiled=stage)
+        wanted = draft(start, edited=key in ("edit", "repeat") and not stage, web=True, profiled=stage)
         edit.same_draft(before[0], prior)
         edit.same_draft(after[0], wanted)
         edit.same_draft(batch.state, wanted)
@@ -470,7 +479,7 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
                 assert (rejection.error_code, rejection.message) == (error["error_code"], error["message"])
                 answers.append(payload)
         for value in answers:
-            answer(n, start, key, value, stage=stage)
+            answer(n, start, key, value, web=True, stage=stage)
         assert all(value == wire for value in answers)
         if waiting:
             writes.update(composition_proposals=1, proposal_events=1)
@@ -490,7 +499,7 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
         "quota_provider_attempts.reserved_or_settled": 2 if start == "incomplete" else 0,
     }
     if start in REVIEWS and not stage:
-        tail.update(interpretation_events=1, prompt_review_snapshots=1)
+        tail.update(interpretation_events=2, prompt_review_snapshots=1)
     assert edit.changes(snapshots[len(keys)], final) == tail
     if stage:
         final = await approve(s, n, start, sends["edit"], wire, str(inv.staged_proposal_id), final)
@@ -501,7 +510,10 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
     with s.sessions._engine.connect() as c:
         assert c.execute(select(models.approvals_table.c.decision)).scalar_one() == "superseded"
         if start in REVIEWS:
-            review = c.execute(select(reviews).where(reviews.c.choice == "pending")).one()
+            review, shield = c.execute(select(reviews).where(reviews.c.choice == "pending").order_by(reviews.c.kind)).all()
+            assert (shield.kind, shield.affected_node_id, shield.composition_state_id) == ("pipeline_decision", STEP, str(head.id))
+            assert shield.user_term == "prompt_injection_shield_recommendation"
+            assert shield.llm_draft == drafts.shield_review(STEP, available=False)["draft"]
             assert review.choice == "pending" and review.affected_node_id == STEP and review.kind == "llm_prompt_template"
             assert review.composition_state_id == str(head.id) and review.llm_draft == DISPLAY + (FINAL if n == TEXT else REPLACEMENT)
     if n == TEXT:
@@ -730,7 +742,17 @@ async def test_option(n: str, path: str, tmp_path: Path, monkeypatch: pytest.Mon
         recorded = base[index]["steps"]
         assert tuple(step["case"] for step in recorded) == keys and tuple(replies) == selected
         for key, wire in replies.items():
-            answer(n, start, key, wire)
+            answer(n, start, key, wire, web=path in edit.PROVIDERS)
+        if path not in edit.PROVIDERS and start in REVIEWS:
+            # Standalone calls have no card surface. Only the warning, delta and echoed decision differ.
+            expected = next(step["answer"] for step in recorded if step["case"] == "edit")
+            assert expected["validation"]["warnings"] == []
+            expected["validation"]["warnings"] = expected["validation_delta"]["resolved_warnings"]
+            expected["validation_delta"]["resolved_warnings"] = []
+            if n == NODE:
+                rows = expected["applied_component"]["nodes"][0]["options"]["interpretation_requirements"]
+                decision = drafts.shield_review(STEP, available=False)
+                assert rows.pop() == {k: decision[k] for k in ("kind", "user_term", "draft")}
         assert obs._json(list(replies.values())) == obs._json([step["answer"] for step in recorded if step["case"] in selected])
     if path == "web":
         if n == NODE:

@@ -17,7 +17,7 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import count
 from pathlib import Path
@@ -102,6 +102,7 @@ from elspeth.web.execution.runtime_preflight import (
 )
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.execution.validation import validate_pipeline
+from elspeth.web.interpretation_state import with_card_advisories
 from elspeth.web.paths import require_mcp_root_context
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
@@ -398,6 +399,10 @@ def _dispatch_tool(
                 tool_name, state, session_scope="composer-mcp", plugin_snapshot=plugin_snapshot, baseline=baseline
             ),
         )
+        if tool_name == "preview_pipeline" and result.success:
+            validation = with_card_advisories(state, result.validation)
+            if validation is not result.validation:
+                result = replace(result, validation=validation)
         if result_sink is not None:
             result_sink.append(ToolResultVariant.COMPLETED)
         # Inventory contracts omit catalog hints. Detail contracts retain

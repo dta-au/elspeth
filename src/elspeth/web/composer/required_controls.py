@@ -141,18 +141,18 @@ def required_control_refusal(
     gaps = added_required_control_findings(before, after, snapshot, catalog)
     if not gaps:
         return None
-    # The authority reports at most one finding per capability and protected
-    # LLM step (several uncovered output routes of one step are one finding),
-    # so the count is of steps, never of edges.
-    counts: dict[PluginCapability, tuple[ControlRole, int]] = {}
+    # One model step can have several independently repairable reasons. The
+    # public count is of distinct steps, never findings or edges.
+    roles: dict[PluginCapability, ControlRole] = {}
+    sites: dict[PluginCapability, set[tuple[str, str]]] = {}
     for gap in gaps:
         capability = gap.finding.capability
-        prior = counts[capability][1] if capability in counts else 0
-        counts[capability] = (gap.finding.role, prior + 1)
+        roles[capability] = gap.finding.role
+        sites.setdefault(capability, set()).add((gap.finding.component_type, gap.finding.component_id))
     selected = dict(snapshot.selected)
     missing: list[MissingRequiredControl] = []
     # Capability order, so every surface carries the same list for the same gaps.
-    for capability, (role, count) in sorted(counts.items(), key=lambda item: item[0].value):
+    for capability, covered_sites in sorted(sites.items(), key=lambda item: item[0].value):
         # The message sends the planner to authoring_aids.<capability>, which
         # carries this same instruction; no instruction means no aid to name.
         if required_control_authoring_instruction(catalog, capability) is None:
@@ -160,7 +160,11 @@ def required_control_refusal(
         plugin = selected[capability]
         if plugin is None:
             raise ValueError("Required-control coverage finding lacks a selected plugin")
-        missing.append(MissingRequiredControl(capability=capability, role=role, plugin=plugin.name, uncovered_llm_steps=count))
+        missing.append(
+            MissingRequiredControl(
+                capability=capability, role=roles[capability], plugin=plugin.name, uncovered_llm_steps=len(covered_sites)
+            )
+        )
     gaps_by_reason: dict[tuple[PluginCapability, str], list[RequiredControlGap]] = {}
     for gap in gaps:
         key = gap.finding.capability, gap.finding.reason
@@ -175,5 +179,5 @@ def required_control_refusal(
         instructions.append(
             f"Follow authoring_aids.{capability.value}. {count} {subject} {reason}; first {first.component_id!r}: {repair}{repeated}"
         )
-    message = "Nothing changed; missing_controls counts every new or widened gap. " + " ".join(instructions)
+    message = "Nothing changed; missing_controls counts every new or widened model step. " + " ".join(instructions)
     return RequiredControlRefusal(message, tuple(missing))

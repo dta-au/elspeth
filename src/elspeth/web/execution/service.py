@@ -255,7 +255,9 @@ from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, 
 from elspeth.web.interpretation_state import (
     InterpretationReviewPending,
     materialize_state_for_execution,
+    pending_execution_interpretation_sites,
     refuse_unregistered_stored_decision_reviews,
+    with_prompt_shield_reviews,
 )
 from elspeth.web.landscape_access import audit_store_did_not_answer, open_landscape_db, read_audit_run_status
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, WebPluginPolicy
@@ -3353,6 +3355,9 @@ class ExecutionServiceImpl:
                 errors=tuple(preflight_result.errors),
                 readiness=preflight_result.readiness,
             )
+        reviewed = with_prompt_shield_reviews(authored_state, plugin_snapshot)
+        if reviewed is not authored_state and (sites := pending_execution_interpretation_sites(reviewed)):
+            raise UnresolvedInterpretationPlaceholderError(sites=sites, needs_shield_edit=True)
         if not preflight_result.readiness.execution_ready:
             raise ExecutionReadinessError(blockers=tuple(preflight_result.readiness.blockers))
 

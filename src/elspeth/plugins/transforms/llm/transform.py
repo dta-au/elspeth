@@ -1465,7 +1465,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4291d73791e0420f"
+    source_file_hash: str | None = "sha256:cc2d08cff00609e6"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -2578,27 +2578,11 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "The prompt-injection shield advisory covers LLM nodes consuming externally-fetched remote content (a web_scrape-family producer upstream) without an authorized shield between them; it is always advisory (never blocking).",
+                        "Whenever you add or feed an LLM, put the selected prompt shield directly before it without asking, even for uploads. Use azure_prompt_shield only when discovery lists it.",
                         frozenset(),
                     ),
                     ComposerHint(
-                        "Recommend an available authorized prompt-injection shield before the LLM.",
-                        frozenset(),
-                    ),
-                    ComposerHint(
-                        "Use azure_prompt_shield only when discovery lists it.",
-                        frozenset({"list_transforms"}),
-                    ),
-                    ComposerHint(
-                        "Use the deployment's equivalent when available; recommendation is not permission to add a node, so do not insert it automatically unless requested, policy-required, or explicitly high-risk.",
-                        frozenset(),
-                    ),
-                    ComposerHint(
-                        "Stage a pipeline_decision review on the LLM node with user_term prompt_injection_shield_recommendation whenever no authorized shield is upstream (State B/C). Skip it only when an authorized shield is already wired upstream (State A).",
-                        frozenset(),
-                    ),
-                    ComposerHint(
-                        "Pick the state-appropriate draft: State B (an authorized shield is available in this deployment) recommends wiring it in; State C (no shield available) is the high-risk reconsider advisory. Default to the State-C draft when availability is unknown.",
+                        "Respect an optional shield refusal or removal. Without coverage or with images, stage one pipeline_decision with user_term prompt_injection_shield_recommendation on the LLM. Say who could steer the model, why and how the answer is used. A person must acknowledge the risk before running.",
                         frozenset(),
                     ),
                     ComposerHint(

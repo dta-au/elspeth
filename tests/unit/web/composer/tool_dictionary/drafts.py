@@ -42,11 +42,8 @@ _LEADS_NOWHERE: Finding = (
 )
 _NO_SHIELD: Finding = (
     f"node:{STEP}",
-    f"LLM node '{STEP}' has no authorized prompt-injection shield in front of it. This pipeline has no declared "
-    "untrusted-content producer upstream. Operator-supplied or uploaded data is not necessarily trusted. If this LLM "
-    "consumes untrusted or externally controlled text, stage the required prompt-injection-shield recommendation decision "
-    "card. Shield installation is optional and may be declined by the user. Trusted internal-only values do not require this "
-    "recommendation. Continue authoring while review is pending; pending review does not approve or execute the pipeline. ",
+    f"LLM node '{STEP}' has no authorized prompt-injection shield in front of it — "
+    "whoever wrote the text, even in an upload, could steer the model, but you can go on.",
     "medium",
     None,
 )
@@ -56,6 +53,22 @@ _NO_RETENTION: Finding = (
     "low",
     None,
 )
+
+
+def shield_review(step: str, *, available: bool) -> dict[str, Any]:
+    term = "prompt_injection_shield_recommendation"
+    advice = "You can add a prompt shield before this step or go on." if available else "You can go on."
+    return {
+        "id": f"{term}:{step}",
+        "kind": "pipeline_decision",
+        "user_term": term,
+        "status": "pending",
+        "draft": f"Whoever writes the text could steer the model toward a decision that benefits them. {advice}",
+        "event_id": None,
+        "accepted_value": None,
+        "accepted_artifact_hash": None,
+        "resolved_prompt_template_hash": None,
+    }
 
 
 def complete() -> CompositionState:

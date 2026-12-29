@@ -478,7 +478,12 @@ async def test_shield_card_carries_the_llm_step_and_what_stands_before_it(tmp_pa
     await _write(harness, ("patch_node_options", {"node_id": NODE, "patch": {"interpretation_requirements": [*authored, row]}}))
 
     [card] = [card for card in await _open_cards(harness) if card["user_term"] == PROMPT_SHIELD_USER_TERM]
-    assert _facts(card) == [("llm_step", None, NODE), ("source_before", NODE, "source")]
+    assert _facts(card) == [
+        ("llm_step", None, NODE),
+        ("shield_risk", None, "Whoever writes the text could steer the model toward a decision that benefits them."),
+        ("whole_row", None, "All columns"),
+        ("source_before", NODE, "source"),
+    ]
     assert (await _decide(harness, UUID(card["id"]))).status_code == 200
 
 

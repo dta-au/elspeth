@@ -139,7 +139,6 @@ from elspeth.web.execution.schemas import (
 )
 from elspeth.web.interpretation_state import (
     PROMPT_SHIELD_USER_TERM,
-    PROMPT_SHIELD_WARNING_DRAFT,
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
     interpretation_sites,
@@ -353,6 +352,13 @@ def _source_proof_unavailable_validation(
     )
 
 
+def _auto_surfaceable(site: tuple[str, str, InterpretationKind]) -> bool:
+    _, term, kind = site
+    return kind in _FINALIZATION_AUTO_SURFACEABLE_KINDS or (
+        kind is InterpretationKind.PIPELINE_DECISION and term == PROMPT_SHIELD_USER_TERM
+    )
+
+
 def _pending_interpretation_review_repair_message(
     missing_sites: tuple[tuple[str, str, InterpretationKind], ...],
     *,
@@ -395,14 +401,7 @@ def _pending_interpretation_review_repair_message(
         "the target field_mapper node first with an interpretation_requirements "
         "entry whose kind is 'pipeline_decision', user_term is "
         f"{RAW_HTML_CLEANUP_USER_TERM!r}, and draft is "
-        f"{RAW_HTML_CLEANUP_REVIEW_DRAFT!r}. "
-        # The repair turn cannot observe true shield availability
-        # (available_plugins is a superset of resolvable secrets), so it
-        # stages the fail-safe C-draft unconditionally.
-        f"If user_term is {PROMPT_SHIELD_USER_TERM!r}, patch the target LLM node first "
-        "with an interpretation_requirements entry whose kind is 'pipeline_decision', "
-        f"user_term is {PROMPT_SHIELD_USER_TERM!r}, and draft is {PROMPT_SHIELD_WARNING_DRAFT!r}; if the "
-        "workflow cannot add the shield, keep going with the warning instead of blocking. "
+        f"{RAW_HTML_CLEANUP_REVIEW_DRAFT!r}."
     )
 
 
@@ -1780,16 +1779,14 @@ class CompositionCompletion:
                 session_id=session_id,
             )
             if missing_interpretation_sites:
-                # Prompt-template and source-data-contract reviews are surfaced
+                # Prompt-template, shield and source-data-contract reviews are surfaced
                 # by the backend at finalization (immediately before the orphan
                 # gate), not authored by the model. Exclude them from the repair
                 # ask so a server-computable card does not spend the finite model
                 # repair budget. The site tuple is (component_id, user_term, kind),
                 # so site[2] is the kind. The orphan gate below stays UNFILTERED:
                 # any site still missing after backend surfacing fails closed.
-                model_repairable = tuple(
-                    site for site in missing_interpretation_sites if site[2] not in _FINALIZATION_AUTO_SURFACEABLE_KINDS
-                )
+                model_repairable = tuple(site for site in missing_interpretation_sites if not _auto_surfaceable(site))
                 if model_repairable:
                     # A vague_term site whose review request a rate cap refuses
                     # would be refused again, so it gets the documented
@@ -2497,7 +2494,7 @@ class CompositionCompletion:
         # Backend-auto-surfaceable sites are pseudo-orphans: the
         # surface+unfiltered-gate pair runs on EVERY terminal no-tool return, so
         # they must not suppress the advisor. Genuine model-authored orphans do.
-        genuine_orphans = tuple(s for s in orphaned_precheck if s[2] not in _FINALIZATION_AUTO_SURFACEABLE_KINDS)
+        genuine_orphans = tuple(s for s in orphaned_precheck if not _auto_surfaceable(s))
 
         # R2-F14 (elspeth-5403f346c0): a checkpoint that could not render a
         # verdict (unavailable/malformed) used to terminal-block on the FIRST

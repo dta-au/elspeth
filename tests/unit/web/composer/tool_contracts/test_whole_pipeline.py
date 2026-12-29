@@ -38,7 +38,7 @@ from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _empty_s
 from tests.unit.web.composer.conftest import _make_settings
 from tests.unit.web.composer.tool_contracts import test_contracts as read
 from tests.unit.web.composer.tool_contracts.test_contracts import Row
-from tests.unit.web.composer.tool_dictionary import blocks, session_store, snapshot
+from tests.unit.web.composer.tool_dictionary import blocks, drafts, session_store, snapshot
 from tests.unit.web.composer.tool_dictionary.reference_sentences import sentences
 from tests.unit.web.composer.tool_dictionary.surfaces import _unique_json_object
 from tests.unit.web.composer.tool_dictionary.web_cases import _feedback
@@ -56,8 +56,8 @@ SCHEMA_ERRORS = {"extra": ([], "unexpected"), "type": (["nodes"], "invalid_type"
 BAD = (*SCHEMA_ERRORS, "plugin", "edge")
 # Provider requests, states (including seed), proposals, proposal events, files, reviews, prompt snapshots.
 CASES = {
-    EDIT: {"auto": (4, 2, 0, 0, 0, 0, 0), "accept": (7, 2, 1, 2, 1, 2, 1), "reject": (2, 1, 1, 2, 1, 0, 0), "stale": (2, 2, 1, 2, 1, 0, 0)},
-    PLAN: {"accept": (6, 1, 1, 2, 1, 2, 1), "reject": (1, 0, 1, 2, 1, 0, 0), "stale": (1, 1, 1, 2, 1, 0, 0)},
+    EDIT: {"auto": (4, 2, 0, 0, 0, 0, 0), "accept": (7, 2, 1, 2, 1, 3, 1), "reject": (2, 1, 1, 2, 1, 0, 0), "stale": (2, 2, 1, 2, 1, 0, 0)},
+    PLAN: {"accept": (6, 1, 1, 2, 1, 3, 1), "reject": (1, 0, 1, 2, 1, 0, 0), "stale": (1, 1, 1, 2, 1, 0, 0)},
 }
 PROSE = "I have submitted the edit."
 SUMMARY = "Replace the pipeline with 2 inputs, 4 processing nodes, and 2 outputs."
@@ -260,6 +260,7 @@ def reviews(marker: Row) -> list[Row]:
     for field, draft in (("prompt_template", label), ("model_choice", MODEL)):
         identity = {"id": f"{field}_review:describe", "kind": f"llm_{field}", "user_term": f"llm_{field}:describe"}
         rows.append({**identity, "status": "pending", "draft": draft, **empty})
+    rows.append(drafts.shield_review("describe", available=True))
     return rows
 
 

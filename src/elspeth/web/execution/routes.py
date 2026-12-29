@@ -1318,6 +1318,11 @@ def create_execution_router() -> APIRouter:
         except UnresolvedInterpretationPlaceholderError as exc:
             # The banner lists every open site without parsing the message.
             pending_detail = interpretation_review_http_detail(exc.sites, retry="execute")
+            if exc.needs_shield_edit:
+                pending_detail["detail"] = (
+                    "The safety settings changed after this pipeline was saved. Ask Composer to update the pipeline description, "
+                    "then acknowledge the prompt shield card before running."
+                )
             raise HTTPException(
                 status_code=422,
                 detail={

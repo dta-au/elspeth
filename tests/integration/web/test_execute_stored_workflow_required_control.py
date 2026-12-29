@@ -81,7 +81,7 @@ def _workflow(data_dir: Path, session_id: str) -> CompositionState:
         "model": MODEL,
         "system_prompt": "Rate the text.",
         "prompt_template": PROMPT,
-        "required_input_fields": [],
+        "required_input_fields": ["text"],
         "schema": {"mode": "observed"},
     }
     prompt_hash = prompt_review_anchor_hash_from_options(options)
@@ -116,36 +116,24 @@ def _workflow(data_dir: Path, session_id: str) -> CompositionState:
 
 
 def _workflow_with_an_output_in_capitals(data_dir: Path, session_id: str) -> CompositionState:
-    """The gate route ``discard`` leads to an output the draft writes in capitals; a run writes its name in lower case."""
+    """Passing and rejected rows name one output in the run's spelling."""
     base = _workflow(data_dir, session_id)
     shield, _, model = base.nodes
     source = replace(base.sources["checked"], on_success="rows")
-    gate = replace(
-        shield,
-        id="gate",
-        node_type="gate",
-        plugin=None,
-        input="answers",
-        on_success=None,
-        options={},
-        condition="row['text'] == 'checked'",
-        routes={"true": "safe_in", "false": "discard"},
-    )
     safety = replace(
         shield,
         id="safety",
         plugin="azure_content_safety",
-        input="safe_in",
+        input="answers",
         on_success="main",
+        on_error="main",
         options={**shield.options, "thresholds": {"hate": 2, "violence": 2, "sexual": 2, "self_harm": 0}},
     )
-    main = base.outputs[0]
-    second = replace(main, name="DISCARD", options={**main.options, "path": str(data_dir / "outputs" / session_id / "second.jsonl")})
     return replace(
         base,
         sources={"source": source},
-        nodes=(replace(model, input="rows", on_success="answers"), gate, safety),
-        outputs=(main, second),
+        nodes=(replace(model, input="rows", on_success="answers"), safety),
+        outputs=(replace(base.outputs[0], name="MAIN"),),
     )
 
 
@@ -235,15 +223,31 @@ async def _start(
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("workflow", "required", "text"),
+    ("workflow", "required", "error_code", "component_id", "text"),
     [
-        pytest.param(_workflow, PluginCapability.PROMPT_SHIELD, "source 'direct' into queue 'q'", id="source_into_a_queue"),
-        pytest.param(_workflow_with_an_output_in_capitals, PluginCapability.CONTENT_SAFETY, "", id="output_in_capitals"),
+        pytest.param(
+            _workflow,
+            PluginCapability.PROMPT_SHIELD,
+            "required_control_coverage",
+            "model",
+            "move 'q' before it; cover the ways from 'source:direct'",
+            id="source_into_a_queue",
+        ),
+        pytest.param(
+            _workflow_with_an_output_in_capitals,
+            PluginCapability.CONTENT_SAFETY,
+            "content_protection_error_route_shares_output",
+            "safety",
+            "",
+            id="output_in_capitals",
+        ),
     ],
 )
 async def test_a_stored_workflow_with_an_uncovered_way_is_refused_at_its_start(
     workflow: Callable[[Path, str], CompositionState],
     required: PluginCapability,
+    error_code: str,
+    component_id: str,
     text: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -253,7 +257,7 @@ async def test_a_stored_workflow_with_an_uncovered_way_is_refused_at_its_start(
     assert response.status_code == 422, response.text
     detail = response.json()["detail"]
     assert detail["kind"] == "pipeline_validation_failure"
-    [error] = [error for error in detail["errors"] if error["error_code"] == "required_control_coverage"]
-    assert error["component_id"] == "model"
+    [error] = [error for error in detail["errors"] if error["error_code"] == error_code]
+    assert error["component_id"] == component_id
     assert text in error["message"]
     assert runs == 0

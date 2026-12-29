@@ -268,7 +268,8 @@ def test_partial_repair_of_a_gap_the_graph_already_had_is_not_a_new_gap(tmp_path
     before = _guarded_llm_with_error_sink(response_control=False)
     after = _guarded_llm_with_error_sink(response_control=True)
     assert [(f.reason, f.component_id) for f in control_coverage_findings(before, PluginCapability.CONTENT_SAFETY)] == [
-        ("output_not_post_dominated", "assess_ticket")
+        ("output_not_post_dominated", "assess_ticket"),
+        ("output_error_route_not_post_dominated", "assess_ticket"),
     ]
     assert [(f.reason, f.uncovered_stream) for f in control_coverage_findings(after, PluginCapability.CONTENT_SAFETY)] == [
         ("output_error_route_not_post_dominated", "errors")
@@ -288,7 +289,8 @@ def test_widening_a_gap_the_graph_already_had_is_a_new_gap(tmp_path: Path) -> No
     wide = replace(_guarded_llm_with_error_sink(response_control=False), version=3)
     worse = added_required_control_findings(narrow, wide, snapshot, view)
     assert [(gap.finding.capability, gap.finding.reason, gap.finding.component_id) for gap in worse] == [
-        (PluginCapability.CONTENT_SAFETY, "output_not_post_dominated", "assess_ticket")
+        (PluginCapability.CONTENT_SAFETY, "output_not_post_dominated", "assess_ticket"),
+        (PluginCapability.CONTENT_SAFETY, "output_error_route_not_post_dominated", "assess_ticket"),
     ]
 
 
@@ -305,11 +307,13 @@ def test_a_second_uncovered_step_under_an_existing_id_is_a_new_gap(tmp_path: Pat
     after = replace(before, nodes=(shield, llm, replace(llm, on_success="assessed", on_error=None)), version=5)
     assert [(f.reason, f.component_id) for f in control_coverage_findings(after, PluginCapability.CONTENT_SAFETY)] == [
         ("output_not_post_dominated", "assess_ticket"),
+        ("output_error_route_not_post_dominated", "assess_ticket"),
         ("output_not_post_dominated", "assess_ticket"),
     ]
 
     added = added_required_control_findings(before, after, snapshot, view)
     assert [(gap.finding.capability, gap.finding.component_id) for gap in added] == [
+        (PluginCapability.CONTENT_SAFETY, "assess_ticket"),
         (PluginCapability.CONTENT_SAFETY, "assess_ticket"),
         (PluginCapability.CONTENT_SAFETY, "assess_ticket"),
     ]

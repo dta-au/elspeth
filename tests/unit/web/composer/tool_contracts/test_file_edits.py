@@ -29,14 +29,14 @@ from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.web import interpretation_state
 from elspeth.web.blobs.service import BlobServiceImpl, _row_to_blob_record
 from elspeth.web.catalog.policy_view import PolicyCatalogView
-from elspeth.web.composer import audit, provider_gateway, tool_error_payloads
+from elspeth.web.composer import audit, provider_gateway, tool_batch, tool_error_payloads
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, SourceSpec
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools import _dispatch, wire_projection
-from elspeth.web.composer.tools._common import ToolContext
+from elspeth.web.composer.tools._common import ToolContext, _serialize_set_pipeline_node
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.blobs import WireBlobInlineRefArgumentsModel, _execute_wire_blob_inline_ref
 from elspeth.web.execution import protocol, retained_inputs
@@ -57,7 +57,7 @@ from tests.unit.web.composer.test_source_rebind_keeps_description import _execut
 from tests.unit.web.composer.tool_contracts import test_contracts as read
 from tests.unit.web.composer.tool_contracts import test_edits as edits
 from tests.unit.web.composer.tool_contracts.test_contracts import Row
-from tests.unit.web.composer.tool_dictionary import blocks, reference_sentences, snapshot
+from tests.unit.web.composer.tool_dictionary import blocks, drafts, reference_sentences, snapshot
 from tests.unit.web.composer.tool_dictionary import session_store as store
 from tests.unit.web.composer.tool_dictionary import web_cases as web
 from tests.unit.web.sessions import test_routes as routes
@@ -215,6 +215,7 @@ def expected(s: Any, n: str) -> CompositionState:
         empty = dict.fromkeys(("event_id", "accepted_value", "accepted_artifact_hash", "resolved_prompt_template_hash"))
         model = options["interpretation_requirements"][1]
         options["interpretation_requirements"] = [model, dict(review, draft=label, status="pending", **empty)]
+    options["interpretation_requirements"].append(drafts.shield_review("classify", available=True))
     return replace(state, version=2, nodes=(first, replace(node, options=options)))
 
 
@@ -317,6 +318,34 @@ async def session(root: Path, n: str, path: str) -> AsyncIterator[Any]:
         s.retired = store.record_retired_approvals(ss)
         seed(s, n)
         yield s
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name", [PROMPT, SECRET])
+@pytest.mark.parametrize("existing", [False, True])
+async def test_reviewed_file_echo(tmp_path: Path, name: str, existing: bool) -> None:
+    async with session(tmp_path, name, "default") as s:
+        state = interpretation_state.with_prompt_shield_reviews(s.draft, s.catalog.snapshot) if existing else s.draft
+        args = calls(name)["edit"]
+        async with acquire_compose_context(s.sessions, s.sid) as ctx:
+            msg = await s.sessions.add_message(s.sid, "user", "Edit.", writer_principal="route_user_message", session_operation_context=ctx)
+            result = execute_tool(
+                name,
+                args,
+                state,
+                s.catalog,
+                admission=AdmissionCapture.for_call(name, state, session_scope=SESSION_SCOPE, plugin_snapshot=s.catalog.snapshot),
+                current_state_id=s.head,
+                user_message_id=str(msg.id),
+                tool_arguments_hash=stable_hash(args),
+                effect_origin=effect_binder(s.engine, ctx, name, str(msg.id)),
+                session_operation_context=ctx,
+                **s.options,
+            )
+        assert result.success
+        node = result.updated_state.nodes[-1]
+        assert sum(row["kind"] == "pipeline_decision" for row in node.options["interpretation_requirements"]) == 1
+        assert result.to_dict()["applied_component"]["nodes"] == [_serialize_set_pipeline_node(node)]
 
 
 async def direct(s: Any, n: str, k: str, args: Row, op: Any) -> tuple[Any, Any]:
@@ -473,19 +502,14 @@ def answer(s: Any, n: str, k: str) -> Row:
     }
     if n in (PROMPT, SECRET):
         warning = (
-            "LLM node 'classify' has no authorized prompt-injection shield in front of it. "
-            "This pipeline has no declared untrusted-content producer upstream. "
-            "Operator-supplied or uploaded data is not necessarily trusted. "
-            "If this LLM consumes untrusted or externally controlled text, stage the required "
-            "prompt-injection-shield recommendation decision card. "
-            "Shield installation is optional and may be declined by the user. "
-            "Trusted internal-only values do not require this recommendation. "
-            "Continue authoring while review is pending; pending review does not approve or execute the pipeline. "
+            "LLM node 'classify' has no authorized prompt-injection shield in front of it — "
+            "whoever wrote the text, even in an upload, could steer the model, but you can go on."
         )
         suggestion = (
             "Consider adding error routing to a retention output — failed rows are currently discarded rather than kept for review."
         )
-        validation["warnings"] = [edits.finding("node:classify", warning)]
+        shield_warning = [edits.finding("node:classify", warning)]
+        validation["warnings"] = [] if applied else shield_warning
         validation["suggestions"] = [edits.finding("pipeline", suggestion) | {"severity": "low"}]
     affected = AFFECTED.get(n, []) if applied else []
     result: Row = {"success": not errors, "affected_nodes": affected, "version": changed.version, "validation": validation}
@@ -504,7 +528,12 @@ def answer(s: Any, n: str, k: str) -> Row:
         return dict(
             result, data={"status": "APPROVAL_REQUIRED", "proposal_id": s.pid, "tool_name": n, "summary": summary, "message": PENDING}
         )
-    result["validation_delta"] = {"new_errors": [], "resolved_errors": [], "new_warnings": [], "resolved_warnings": []}
+    result["validation_delta"] = {
+        "new_errors": [],
+        "resolved_errors": [],
+        "new_warnings": [],
+        "resolved_warnings": shield_warning if n in (PROMPT, SECRET) else [],
+    }
     data = {
         CREATE: dict(identity(NEW), blob_id=s.created if n == CREATE else NEW, originated_in="this_tool_call"),
         DELETE: {"blob_id": ORIGINAL, "deleted": True},
@@ -527,7 +556,7 @@ def answer(s: Any, n: str, k: str) -> Row:
         if n == SECRET:
             del opts["approved_prompt_artifact_hash"]
             opts["prompt_template"] = "Give a pending interpretation"
-            requirements = requirements[:2]
+            requirements = [*requirements[:2], requirements[-1]]
         opts["interpretation_requirements"] = [{key: req[key] for key in ("kind", "user_term", "draft")} for req in requirements]
         result["applied_component"] = echo
     return result
@@ -539,10 +568,22 @@ async def send(s: Any, n: str, op: Any, patch: pytest.MonkeyPatch) -> Row:
     snapshots, records = [], []
     batch = s.composer._dispatch_tool_batch
 
+    if n == SECRET:
+        preflight = tool_batch._pending_review_runtime_findings
+
+        async def check_preflight(*args: Any, **kw: Any) -> Any:
+            # Wiring itself never resolves a reference. The separate review preflight checks the edited draft.
+            s.composer._secret_service.resolve.assert_not_called()
+            findings = await preflight(*args, **kw)
+            s.composer._secret_service.resolve.assert_called_once_with("alice", NAME)
+            return findings
+
+        patch.setattr(tool_batch, "_pending_review_runtime_findings", check_preflight)
+
     async def capture(**kw: Any) -> Any:
         dispatch, used = await batch(**kw)
         if n == SECRET:
-            s.composer._secret_service.resolve.assert_not_called()
+            assert s.composer._secret_service.resolve.call_args_list == ([call("alice", NAME)] if dispatch.state.version == 2 else [])
         records.append(dispatch)
         return dispatch, used
 
@@ -590,7 +631,7 @@ async def send(s: Any, n: str, op: Any, patch: pytest.MonkeyPatch) -> Row:
     )
     final = await edits.picture(s)
     changed = n in AFFECTED and not s.stage
-    pending = changed and n == PROMPT
+    pending = changed and n in (PROMPT, SECRET)
     verdict = result.runtime_preflight
     assert result.repair_turns_used == 0 and result.raw_assistant_content == "Done."
     assert verdict is not None and verdict.readiness.completion_ready and verdict.readiness.authoring_valid
@@ -608,7 +649,7 @@ async def send(s: Any, n: str, op: Any, patch: pytest.MonkeyPatch) -> Row:
     edits.same_draft(result.state, expected(s, n) if changed else s.draft)
     edits.same_draft(final[0], result.state)
     tail = {"chat_messages.added": 2, "sessions.updated_at": 0, ATTEMPTS: 0, LEDGER: 1}
-    assert edits.changes(snapshots[-1], final) == (tail | REVIEW if pending else tail)
+    assert edits.changes(snapshots[-1], final) == (tail | REVIEW[n] if pending else tail)
     messages = await s.sessions.get_messages(s.sid, limit=None)
     controls = [r for r in messages if r.role == "audit" and r.tool_calls and r.tool_calls[0]["_kind"] == "composer_control_message"]
     if COUNTS[n][2] >= 3:
@@ -656,7 +697,7 @@ async def send(s: Any, n: str, op: Any, patch: pytest.MonkeyPatch) -> Row:
 
 ATTEMPTS = "quota_provider_attempts.reserved_or_settled"
 LEDGER = "token_usage_ledger.added"
-REVIEW = {"interpretation_events": 1, "prompt_review_snapshots": 1}
+REVIEW = {PROMPT: {"interpretation_events": 2, "prompt_review_snapshots": 1}, SECRET: {"interpretation_events": 1}}
 GRAPH = {"composition_states": 1, "approvals": 0, "sessions.current_state_id": 0}
 
 
@@ -746,7 +787,7 @@ async def accept(s: Any, n: str, before: Any) -> None:
     wanted = {"id": s.pid, "session_id": sid, "status": "committed", "tool_name": n, "committed_state_id": head, "audit_event_id": event.id}
     writes = {"session_operation_fences": 0, "composition_proposals": 0, "proposal_events": 1}
     writes.update(file_effect(s, n, before, after, event) if n == DELETE else GRAPH)
-    assert edits.changes(before, after) == (writes | REVIEW if n == PROMPT else writes)
+    assert edits.changes(before, after) == (writes | REVIEW.get(n, {}))
     again = await s.client.post(url)
     assert again.status_code == (200 if n == DELETE else 409)
     for response in [first, again] if n == DELETE else [first]:
@@ -775,6 +816,16 @@ async def consume(s: Any, n: str) -> None:
                 "blob_size_bytes": len(data),
             }
             assert store_dir.retrieve(item.row["blob_ref"]) == data
+    if n in REVIEW:
+        events = models.interpretation_events_table
+        with s.engine.connect() as c:
+            pending = c.execute(select(events).where(events.c.choice == "pending").order_by(events.c.kind)).all()
+        assert len(pending) == REVIEW[n]["interpretation_events"]
+        shield = pending[-1]
+        assert (shield.kind, shield.affected_node_id) == ("pipeline_decision", "classify")
+        assert shield.user_term == "prompt_injection_shield_recommendation"
+        assert shield.llm_draft == drafts.shield_review("classify", available=True)["draft"]
+        assert shield.composition_state_id == str((await s.sessions.get_current_state(s.sid)).id)
     if n not in (ONE, PROMPT):
         return
     key = NOTE if n == PROMPT else TABLE
@@ -793,8 +844,7 @@ async def consume(s: Any, n: str) -> None:
         assert [r.row for r in csv.load(make_source_context())] == [{"order": "72", "total": "34.80"}]
         return
     with s.engine.connect() as c:
-        events = models.interpretation_events_table
-        event = c.execute(select(events).where(events.c.choice == "pending")).one()
+        event, _ = pending
         row = c.execute(select(models.prompt_review_snapshots_table)).one()
     assert event.composition_state_id == str((await s.sessions.get_current_state(s.sid)).id)
     assert (event.affected_node_id, event.kind, event.user_term) == ("classify", "llm_prompt_template", "llm_prompt_template:classify")
@@ -917,8 +967,8 @@ async def test_file_edit(n: str, path: str, tmp_path: Path, monkeypatch: pytest.
         assert len(s.retired) == int(s.provider and n in AFFECTED)
         if n == SECRET:
             s.composer._secret_service.has_ref.assert_any_call("alice", NAME)
-            # The final runtime checks resolve the current draft. Staging leaves its old name in place.
-            expected_calls = [call("alice", OLD if s.stage else NAME)] * 3 if s.provider else []
+            # Three final runtime checks, plus one pending-review preflight for an applied edit.
+            expected_calls = [call("alice", OLD)] * 3 if s.stage else [call("alice", NAME)] * 4 if s.provider else []
             assert s.composer._secret_service.resolve.call_args_list == expected_calls
             assert VALUE not in repr((out, s.retired, (await edits.picture(s))[1].contents)) + caplog.text
             assert all(VALUE.encode() not in path.read_bytes() for path in s.folder.iterdir())

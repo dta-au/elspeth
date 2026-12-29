@@ -147,7 +147,7 @@ _APPENDABLE_FILE_FORMATS: Final = frozenset({"csv", "jsonl", "text"})
 def _blocking_capabilities(plugin: TransformProtocol) -> frozenset[PluginCapability]:
     """Read the plugin class's owned blocking-capability declaration."""
 
-    declarations: object = type(plugin).__dict__.get("policy_capabilities", frozenset())
+    declarations: object = type(plugin).policy_capabilities
     if type(declarations) is not frozenset or any(type(item) is not CapabilityDeclaration for item in declarations):
         raise FrameworkBugError(f"Transform plugin '{plugin.name}' has an invalid policy_capabilities declaration")
     return frozenset(item.capability for item in declarations if item.blocks_positive_detection)

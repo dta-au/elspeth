@@ -412,18 +412,15 @@ def test_builder_does_not_follow_a_later_steps_error_route() -> None:
     assert graph.node_count >= 5
 
 
-def test_blocking_capability_reader_preserves_undeclared_and_malformed_cases() -> None:
-    class Undeclared:
-        name = "undeclared"
+def test_blocking_capability_reader_uses_inherited_declarations_and_refuses_malformed_ones() -> None:
+    class DerivedBlockingTransform(_BlockingTransform):
+        name = "derived_blocking_transform"
 
     class Malformed:
         name = "malformed"
         policy_capabilities: ClassVar[list[CapabilityDeclaration]] = []
 
-    undeclared = Undeclared()
-    undeclared.policy_capabilities = _BLOCKING_CONTENT_SAFETY
-
-    assert _blocking_capabilities(undeclared) == frozenset()
+    assert _blocking_capabilities(DerivedBlockingTransform()) == frozenset({PluginCapability.CONTENT_SAFETY})
     with pytest.raises(FrameworkBugError, match="invalid policy_capabilities declaration"):
         _blocking_capabilities(Malformed())
 
@@ -437,6 +434,7 @@ def test_registry_blocking_controls_are_found_from_their_capability_declarations
     ]
 
     assert len(blocking) == 4
+    assert all(not plugin_cls.is_batch_aware for plugin_cls in blocking)
     assert all(
         declaration.control_role is not None
         for plugin_cls in blocking

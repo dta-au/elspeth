@@ -52,7 +52,6 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
-    PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT,
     SOURCE_AUTHORING_KEY,
     prompt_review_anchor_hash_from_options,
     prompt_review_draft_from_options,
@@ -1944,7 +1943,7 @@ _EXPECTED_STATE_HASHES = {
     # Control: the same fixture without the system_prompt, on the tree without
     # the rule, reproduces the previous pin 55dd9ee6… exactly.
     # The pending card shows the query input binding, typed answer fields and provider enforcement.
-    "structured_llm": "4c861637f584b9b3a78c6cafc71acd245f8fb11c7e3845cfe7a9d6099d713c0e",
+    "structured_llm": "30bc371ee3d0490b87582348a22306282166777efcb18b82d8ce53447a3ce589",
     "multi_output": "a8e0698429a06efa22423ebc37033b585f1b6cdc225eb2501b4d69ee6b67ad8a",
 }
 
@@ -1957,21 +1956,8 @@ _EXPECTED_WARNINGS = {
     # W3 now derives the answer from published_success_connection rather than
     # testing `on_success is not None` by hand, so the accusation is gone.
     #
-    # ``_structured_llm_args`` builds ONE llm node and no declared untrusted-
-    # content producer, so a producer-specific draft would be false for this
-    # graph. The advisory is chosen by provenance (interpretation_state.py
-    # ``_llm_untrusted_content_producers``), so the local-content sibling
-    # is the correct one here. Referenced, never re-typed: this table inlining
-    # the prose is what let it drift silently past the constant it mirrors.
-    "structured_llm": (
-        {
-            "component": "node:classify",
-            "message": (
-                "LLM node 'classify' has no authorized prompt-injection shield in front of it. " + PROMPT_SHIELD_LOCAL_CONTENT_WARNING_DRAFT
-            ),
-            "severity": "medium",
-        },
-    ),
+    # The server stages a card, so Validate does not repeat the warning.
+    "structured_llm": (),
 }
 
 # S1 (elspeth-0aace271b4 I5): on_error="discard" no longer counts as error

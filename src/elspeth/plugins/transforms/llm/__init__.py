@@ -47,7 +47,7 @@ from elspeth.contracts.token_usage import TokenUsage
 
 if TYPE_CHECKING:
     from elspeth.contracts import PluginSchema
-    from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig
+    from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig, QueryDefinition
 
 # Metadata field suffixes for contract-stable fields (downstream can depend on these)
 LLM_GUARANTEED_SUFFIXES: tuple[str, ...] = (
@@ -120,6 +120,54 @@ def _llm_created_output_fields(
     )
 
 
+def _query_definitions(options: PluginOptions) -> tuple[QueryDefinition, ...] | None:
+    """Parse either authored query shape with the plugin's typed model."""
+    from elspeth.plugins.transforms.llm.multi_query import QueryDefinition
+
+    queries = options.get("queries")
+    entries = queries.items() if isinstance(queries, Mapping) else enumerate(queries) if isinstance(queries, Sequence) else ()
+    definitions: list[QueryDefinition] = []
+    for name, entry in entries:
+        if not isinstance(entry, Mapping):
+            return None
+        authored = dict(entry)
+        if isinstance(queries, Mapping):
+            authored["name"] = name
+        try:
+            definition = QueryDefinition.model_validate(authored)
+        except ValueError:
+            return None
+        if definition.name is None:
+            return None
+        definitions.append(definition)
+    return tuple(definitions)
+
+
+def external_query_input_fields(options: PluginOptions) -> frozenset[str] | None:
+    """Return query-bound fields present when this model step begins."""
+    from elspeth.plugins.transforms.llm.multi_query import compile_ordered_query_plan, resolve_queries
+
+    queries = options.get("queries")
+    if queries is None:
+        return frozenset()
+    definitions = _query_definitions(options)
+    if definitions is None or not definitions:
+        return None
+    mode = options.get("query_input_mode", "upstream")
+    if mode == "upstream":
+        return frozenset(field for definition in definitions for field in definition.input_fields.values())
+    response_field = options.get("response_field", "llm_response")
+    pool_size = options.get("pool_size", 1)
+    if mode != "ordered" or type(response_field) is not str or type(pool_size) is not int or not isinstance(queries, Sequence):
+        return None
+    try:
+        specs = tuple(resolve_queries(list(definitions), allow_empty_inputs=True))
+        plan = compile_ordered_query_plan(specs, response_field, list_form=True, pool_size=pool_size)
+    except (TypeError, ValueError):
+        return None
+    return frozenset().union(*plan.external_by_query)
+
+
 def generated_text_output_fields(options: PluginOptions) -> frozenset[str] | None:
     """Return every model-authored text field this LLM configuration writes.
 
@@ -130,7 +178,7 @@ def generated_text_output_fields(options: PluginOptions) -> frozenset[str] | Non
     not a current configuration shape, so a field-scoped control cannot be
     credited.
     """
-    from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig, QueryDefinition
+    from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig
 
     response_field = options.get("response_field", "llm_response")
     if type(response_field) is not str or not response_field.strip():
@@ -164,29 +212,8 @@ def generated_text_output_fields(options: PluginOptions) -> frozenset[str] | Non
         output_fields = parse_output_fields(options.get("output_fields"))
         return None if output_fields is None else frozenset(text_names(response_field, "", output_fields))
 
-    definitions: list[QueryDefinition] = []
-    if isinstance(queries, Mapping):
-        for name, entry in queries.items():
-            if type(name) is not str or not name.strip() or not isinstance(entry, Mapping):
-                return None
-            authored = dict(entry)
-            authored["name"] = name
-            try:
-                definitions.append(QueryDefinition.model_validate(authored))
-            except ValueError:
-                return None
-    elif isinstance(queries, Sequence) and not isinstance(queries, (str, bytes)):
-        for entry in queries:
-            if not isinstance(entry, Mapping):
-                return None
-            try:
-                definition = QueryDefinition.model_validate(dict(entry))
-            except ValueError:
-                return None
-            if definition.name is None:
-                return None
-            definitions.append(definition)
-    else:
+    definitions = _query_definitions(options)
+    if definitions is None:
         return None
 
     fields: set[str] = set()

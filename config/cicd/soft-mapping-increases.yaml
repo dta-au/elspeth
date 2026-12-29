@@ -56,9 +56,9 @@ open_types:
     reason: The plugin owns the option schema; this method reads fields through the same field validator as its config model.
   - file: src/elspeth/plugins/transforms/llm/__init__.py
     type: PluginOptions
-    count: 1
-    data: The authored options that declare an LLM plugin's generated fields.
-    reason: The LLM plugin owns the option schema and parses the response, query and output declarations into its owned config types here.
+    count: 3
+    data: The authored options that declare an LLM plugin's text inputs and generated fields.
+    reason: The LLM plugin owns the option schema and parses the response, query, input and output declarations into its owned config types here.
   - file: src/elspeth/web/composer/tools/_common.py
     type: PluginOptions
     count: 1
@@ -3139,7 +3139,6 @@ reasons:
       - {file: src/elspeth/web/interpretation_state.py, context: 'vague_term_query_override_error', position: 'param:queries', form: 'erasure:Any', boundary: false, count: 1}
   - reason: Plugin options before, during or after an operator profile is applied; the plugin and the profile decide the keys.
     sites:
-      - {file: src/elspeth/web/plugin_policy/coverage.py, context: '_declared_scan_scopes', position: 'param:options', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/plugin_policy/profiles.py, context: 'DetachedProfileLowering.lower_options', position: 'param:safe_options', form: 'dict[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/plugin_policy/profiles.py, context: 'LoweredPluginConfig', position: 'annassign:audit_safe_options', form: 'Mapping[str, object]', boundary: false, count: 1}
       - {file: src/elspeth/web/plugin_policy/profiles.py, context: 'LoweredPluginConfig', position: 'annassign:executable_options', form: 'Mapping[str, object]', boundary: false, count: 1}

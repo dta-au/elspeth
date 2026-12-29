@@ -100,16 +100,17 @@
             "tool": "list_transforms",
             "arguments": {},
             "answer": {
-              "affected_nodes": [],
-              "data": {
-                "$block": "003da473de66ca3b"
-              },
               "success": true,
               "validation": {
-                "errors": [],
-                "graph_repair_suggestions": [],
                 "is_valid": true,
-                "semantic_contracts": [],
+                "errors": [],
+                "warnings": [
+                  {
+                    "component": "node:code_themes",
+                    "message": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it — whoever wrote the text, even in an upload, could steer the model, but you can go on.",
+                    "severity": "medium"
+                  }
+                ],
                 "suggestions": [
                   {
                     "component": "pipeline",
@@ -117,15 +118,14 @@
                     "severity": "low"
                   }
                 ],
-                "warnings": [
-                  {
-                    "component": "node:code_themes",
-                    "message": "LLM node 'code_themes' has no authorized prompt-injection shield in front of it. This pipeline has no declared untrusted-content producer upstream. Operator-supplied or uploaded data is not necessarily trusted. If this LLM consumes untrusted or externally controlled text, stage the required prompt-injection-shield recommendation decision card. Shield installation is optional and may be declined by the user. Trusted internal-only values do not require this recommendation. Continue authoring while review is pending; pending review does not approve or execute the pipeline. ",
-                    "severity": "medium"
-                  }
-                ]
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
               },
-              "version": 1
+              "affected_nodes": [],
+              "version": 1,
+              "data": {
+                "$block": "003da473de66ca3b"
+              }
             }
           }
         ]
@@ -146,33 +146,33 @@
             "tool": "list_transforms",
             "arguments": {},
             "answer": {
-              "affected_nodes": [],
-              "data": {
-                "$block": "003da473de66ca3b"
-              },
               "success": true,
               "validation": {
+                "is_valid": false,
                 "errors": [
                   {
                     "component": "source",
-                    "error_code": "no_source_configured",
                     "message": "No source configured.",
-                    "severity": "high"
+                    "severity": "high",
+                    "error_code": "no_source_configured"
                   },
                   {
                     "component": "pipeline",
-                    "error_code": "no_sinks_configured",
                     "message": "No sinks configured.",
-                    "severity": "high"
+                    "severity": "high",
+                    "error_code": "no_sinks_configured"
                   }
                 ],
-                "graph_repair_suggestions": [],
-                "is_valid": false,
-                "semantic_contracts": [],
+                "warnings": [],
                 "suggestions": [],
-                "warnings": []
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
               },
-              "version": 1
+              "affected_nodes": [],
+              "version": 1,
+              "data": {
+                "$block": "003da473de66ca3b"
+              }
             }
           }
         ]
@@ -193,26 +193,26 @@
             "tool": "list_transforms",
             "arguments": {},
             "answer": {
+              "success": true,
+              "validation": {
+                "is_valid": true,
+                "errors": [],
+                "warnings": [],
+                "suggestions": [],
+                "semantic_contracts": [],
+                "graph_repair_suggestions": []
+              },
               "affected_nodes": [],
+              "version": 1,
               "data": {
                 "available": [
                   {
                     "$block": "3b99e3e266a23a92"
                   }
                 ],
-                "details_tool": "get_plugin_schema",
-                "prohibited": []
-              },
-              "success": true,
-              "validation": {
-                "errors": [],
-                "graph_repair_suggestions": [],
-                "is_valid": true,
-                "semantic_contracts": [],
-                "suggestions": [],
-                "warnings": []
-              },
-              "version": 1
+                "prohibited": [],
+                "details_tool": "get_plugin_schema"
+              }
             }
           }
         ]
@@ -220,54 +220,54 @@
     ],
     "blocks": {
       "1a7d144c00b17a4d": {
-        "error": "Tool 'list_transforms' arguments do not match the declared schema.",
-        "error_code": "schema_validation",
-        "repair_instruction": "This tool takes no arguments. Call it with {}.",
         "success": false,
+        "error_code": "schema_validation",
+        "error": "Tool 'list_transforms' arguments do not match the declared schema.",
         "validation_errors": [
           {
             "loc": [],
             "msg": "Unexpected value",
             "type": "unexpected"
           }
-        ]
+        ],
+        "repair_instruction": "This tool takes no arguments. Call it with {}."
       },
       "3b99e3e266a23a92": {
+        "name": "llm",
+        "description": "Unified LLM transform with provider dispatch and strategy selection.",
         "capability_tags": [
           "llm",
           "generation",
           "structured-output"
         ],
-        "description": "Unified LLM transform with provider dispatch and strategy selection.",
-        "name": "llm",
+        "web_config_authority": "operator_profiled",
         "policy_capabilities": [
           {
-            "blocks_positive_detection": false,
             "capability": "llm",
-            "control_role": null
+            "control_role": null,
+            "blocks_positive_detection": false
           }
-        ],
-        "web_config_authority": "operator_profiled"
+        ]
       },
       "003da473de66ca3b": {
         "available": [
           {
+            "name": "passthrough",
+            "description": "Pass rows through unchanged.",
             "capability_tags": [
               "wiring",
               "schema",
               "debugging"
             ],
-            "description": "Pass rows through unchanged.",
-            "name": "passthrough",
-            "policy_capabilities": [],
-            "web_config_authority": "user_configurable"
+            "web_config_authority": "user_configurable",
+            "policy_capabilities": []
           },
           {
             "$block": "3b99e3e266a23a92"
           }
         ],
-        "details_tool": "get_plugin_schema",
-        "prohibited": []
+        "prohibited": [],
+        "details_tool": "get_plugin_schema"
       }
     }
   }

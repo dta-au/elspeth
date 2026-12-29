@@ -85,9 +85,7 @@ from elspeth.web.composer.tools.generation import get_expression_grammar
 # truth. The untrusted-producer vocabulary comes from plugin declarations via
 # the shared manager, so the taught row cannot drift from admission.
 from elspeth.web.interpretation_state import (
-    PROMPT_SHIELD_AVAILABLE_DRAFT,
     PROMPT_SHIELD_USER_TERM,
-    PROMPT_SHIELD_WARNING_DRAFT,
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
     REGISTERED_PIPELINE_DECISION_USER_TERMS,
@@ -541,26 +539,16 @@ _FORK_ROW_UNION_RULES: Final[tuple[str, ...]] = (
 
 def _prompt_shield_rules(*, shield_plugin: str | None, untrusted_producers: tuple[str, ...]) -> list[str]:
     """Teach the advisory shield review when the control is not required."""
-    producers = " or ".join(sorted(untrusted_producers))
-    draft = PROMPT_SHIELD_AVAILABLE_DRAFT if shield_plugin is not None else PROMPT_SHIELD_WARNING_DRAFT
-    availability = (
-        f"The selected deployment implementation is {shield_plugin}. "
-        if shield_plugin is not None
-        else "No deployment implementation is selected. "
-    )
     return [
-        availability,
-        f"When an llm transform consumes untrusted or externally controlled upstream content (any path from a {producers} "
-        "output reaches its input), stage the prompt-injection shield review ON THAT LLM NODE: "
-        "add one pending pipeline_decision entry to its options.interpretation_requirements "
-        "(a sibling of the node's other options).",
-        f'Use exactly: {{"kind": "pipeline_decision", "user_term": "{PROMPT_SHIELD_USER_TERM}", "draft": "{draft}"}} '
-        "— copy the user_term and draft strings verbatim.",
-        "The WARNING is advisory, but a staged row costs a mandatory operator acknowledgement "
-        "before /execute — stage it only when untrusted or externally controlled upstream content actually reaches the llm.",
-        "Never stage this untrusted-content draft on an llm fed only operator-supplied content; the "
-        "validator's warning already carries the correct local-content wording there.",
-        "Skip the row only when an authorized prompt-injection shield transform is already wired between that producer node and the llm node.",
+        f"Put {shield_plugin} directly before each llm you add or feed, without asking. Respect explicit refusal or removal."
+        if shield_plugin is not None
+        else "No prompt shield is selected. Continue without it.",
+        f"Check uploads and untrusted or externally controlled upstream content from {', '.join(untrusted_producers)}. "
+        "Cover every path to each llm. Route rejected rows to a separate output.",
+        "For uncovered llm text, any images or azure_content_understanding except prebuilt-read and prebuilt-layout, stage "
+        f"pipeline_decision {PROMPT_SHIELD_USER_TERM} in options.interpretation_requirements.",
+        "In draft use one or two plain sentences from user facts about who could steer the model, their gain and how the answer is used. "
+        "A person must acknowledge this before running.",
     ]
 
 
@@ -2977,7 +2965,7 @@ def _build_planner_authoring_aids(catalog: PolicyCatalogView) -> _PlannerAuthori
     visible_raw_html_producers = tuple(sorted(_RAW_HTML_CLEANUP_PRODUCER_PLUGINS & visible["transform"]))
     if required_shield is not None:
         aids["prompt_shield"] = required_shield
-    elif visible_untrusted_producers and "llm" in visible["transform"]:
+    elif {"llm", "azure_content_understanding"}.intersection(visible["transform"]):
         modes = dict(catalog.snapshot.control_modes)
         if PluginCapability.PROMPT_SHIELD not in modes or modes[PluginCapability.PROMPT_SHIELD] is not ControlMode.REQUIRED:
             selections = dict(catalog.snapshot.selected)

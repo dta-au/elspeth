@@ -6472,8 +6472,9 @@ class TestPluginPolicySuggestions:
         assert result.errors[0].error_code == "required_control_coverage"
         suggestion = result.errors[0].suggestion
         assert suggestion is not None
-        # The interpose-the-shield-upstream branch, not the on_error branch.
-        assert "upstream" in suggestion
+        # The direct-placement branch, not the on_error branch.
+        assert "directly before 'test_node'" in suggestion
+        assert "after 'source'" in suggestion
         assert "on_error" not in suggestion
         assert "Choose an available plugin" not in suggestion
 

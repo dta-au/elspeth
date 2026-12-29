@@ -881,8 +881,6 @@ class TestForkCoalesceExemplar:
         assert coverage == [], [finding.message for finding in coverage]
 
     def test_recommended_controls_remain_advisory_and_do_not_mutate_the_exemplar(self, tmp_path: Path) -> None:
-        from elspeth.web.interpretation_state import PROMPT_SHIELD_AVAILABLE_DRAFT
-
         view, _snapshot = _guardrail_profile_view(tmp_path, control_mode="recommend")
         args = fork_coalesce_exemplar_args(view)
         assert args is not None
@@ -893,7 +891,8 @@ class TestForkCoalesceExemplar:
 
         aids = build_planner_authoring_aids(view)
         rendered = "\n".join(aids["prompt_shield"]["rules"])
-        assert PROMPT_SHIELD_AVAILABLE_DRAFT in rendered
+        assert "Put aws_bedrock_prompt_shield directly before each llm" in rendered
+        assert "without asking" in rendered
         assert "required, not advisory" not in rendered
         assert "content_safety" not in aids
 
@@ -2162,21 +2161,11 @@ class TestAuthoringAidsPayload:
 
 
 class TestPromptShieldRules:
-    """The aids teach shield-staging with the registered constants verbatim.
-
-    Tutorial finalizer battery (dim_c under-flag): the replan planner
-    non-deterministically omitted the ADVISORY prompt_injection_shield
-    review row on the scrape→summarize llm node. The omission carries no
-    rejection code (the shield review is advisory — warnings only, excluded
-    from the blocking contract), so the authoring aids are the ONLY teaching
-    lever. Following the 52322ebe1 discipline, the rule must quote the
-    registered user_term and the deployment-honest draft constant verbatim —
-    imported constants, so the aids can never drift from the contract.
-    """
+    """A selected shield is attached by the model. A human decides whether to proceed without coverage."""
 
     def test_selected_recommended_shield_stays_an_advisory(self) -> None:
         from elspeth.contracts.plugin_capabilities import PluginCapability
-        from elspeth.web.interpretation_state import PROMPT_SHIELD_AVAILABLE_DRAFT
+        from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
 
         view, snapshot = _trained_view()
         selected = dict(snapshot.selected).get(PluginCapability.PROMPT_SHIELD)
@@ -2184,10 +2173,12 @@ class TestPromptShieldRules:
 
         rendered = "\n".join(build_planner_authoring_aids(view)["prompt_shield"]["rules"])
         assert selected.name in rendered
-        assert PROMPT_SHIELD_AVAILABLE_DRAFT in rendered
+        assert PROMPT_SHIELD_USER_TERM in rendered
+        assert f"Put {selected.name} directly before each llm" in rendered
+        assert "Respect explicit refusal or removal" in rendered
         assert "required, not advisory" not in rendered
 
-    def test_shieldless_view_quotes_the_warning_draft_verbatim(self) -> None:
+    def test_shieldless_view_requires_a_specific_risk_draft(self) -> None:
         from unittest.mock import MagicMock
 
         from elspeth.contracts.plugin_capabilities import PluginCapability
@@ -2220,7 +2211,9 @@ class TestPromptShieldRules:
         rules = aids["prompt_shield"]["rules"]
         rendered = "\n".join(rules)
         assert PROMPT_SHIELD_USER_TERM in rendered
-        assert PROMPT_SHIELD_WARNING_DRAFT in rendered
+        assert PROMPT_SHIELD_WARNING_DRAFT not in rendered
+        assert "No prompt shield is selected" in rendered
+        assert "steer the model" in rendered and "A person must acknowledge" in rendered
         assert PROMPT_SHIELD_AVAILABLE_DRAFT not in rendered
 
     def test_rules_name_the_untrusted_producer_and_the_llm_attachment_point(self) -> None:
@@ -2238,7 +2231,7 @@ class TestPromptShieldRules:
         # Shielded deployment: the attachment point is the wiring, not a card.
         # Producer-neutral wording applies equally to fetched, generated,
         # retrieved, and document-extracted untrusted content.
-        assert "between that producer node and" in rendered
+        assert "directly before each llm you add or feed, without asking" in rendered
 
         from elspeth.web.composer.planner_authoring_aids import _prompt_shield_rules
 

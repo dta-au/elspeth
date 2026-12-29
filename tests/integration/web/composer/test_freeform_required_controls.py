@@ -546,11 +546,12 @@ async def test_set_pipeline_refuses_an_uncovered_copy_before_start(tmp_path: Pat
 
     result, llm = await _compose_seen_by_model(harness, view, before, "set_pipeline", drafted)
 
-    # The stored copy shortens the text. The model has to receive the field name.
+    # The check reads the text as the model wrote it; the copy moves behind it.
     (tool_message,) = [m for m in llm.message_snapshots[1] if m["role"] == "tool" and m["tool_call_id"] == "call_control_admission"]
     message = json.loads(tool_message["content"])["validation"]["errors"][0]["message"]
-    assert "full_summary" in message
-    assert "Use fields: 'all' there" in message
+    assert "fields [summary]" in message
+    assert "move 'shorten_summary' behind it" in message
+    assert "full_summary" not in message
     assert "Add each control" not in message
 
     await _assert_outcome(

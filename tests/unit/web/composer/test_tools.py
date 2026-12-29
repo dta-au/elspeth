@@ -3458,11 +3458,11 @@ class TestGetPluginAssistance:
         assert "not a source" in hints
         assert "url_field" in hints
         assert "Unknown source plugin: web_scrape" in hints
-        assert "surface prompt-injection shielding as an important recommendation" in hints
-        assert "Recommendation is not permission to add a node" in hints
+        assert "Put the selected prompt shield directly before each LLM" in hints
+        assert "Respect an optional shield refusal or removal" in hints
         assert "do not add passthrough, placeholder, no-op, or renamed utility nodes" in hints
-        assert "do not substitute azure_content_safety" in hints
-        assert "do not insert it automatically" in hints
+        assert "Do not substitute azure_content_safety" in hints
+        assert "without asking" in hints
         assert "route through azure_content_safety first" not in hints
 
     def test_web_scrape_discovery_explains_pass_through_url_contract(self) -> None:
@@ -3560,15 +3560,12 @@ class TestGetPluginAssistance:
         payload = result.to_dict()["data"]
         assert payload["issue_code"] is None
         hints = " ".join(hint["text"] for hint in payload["composer_hints"])
-        # run-2 G3 (decided): the advisory covers llms consuming externally-
-        # fetched remote content — not "every unshielded llm"; the old hint
-        # contradicted the skill and the aids' prompt_shield rule.
-        assert "externally-fetched remote content" in hints
-        assert "always advisory (never blocking)" in hints
+        assert "Whenever you add or feed an LLM" in hints
+        assert "directly before it without asking, even for uploads" in hints
         assert "azure_prompt_shield" in hints
         assert "only when discovery lists it" in hints
-        assert "whenever no authorized shield is upstream (State B/C)" in hints
-        assert "recommendation is not permission to add a node" in hints
+        assert "Without coverage or with images, stage one pipeline_decision" in hints
+        assert "A person must acknowledge the risk before running" in hints
         assert "do not add passthrough, placeholder, no-op, or renamed utility nodes" in hints
         assert "backend automatically stages and surfaces llm_prompt_template" in hints
         assert "do not author or request that review" in hints
@@ -3609,7 +3606,8 @@ class TestGetPluginAssistance:
         assert "vague_term" in hints
         assert "good, bad" not in hints
         assert "Subjective user terms" not in hints
-        assert "do not insert it automatically" in hints
+        assert "Respect an optional shield refusal or removal" in hints
+        assert "do not insert it automatically" not in hints
         assert "prompt_injection_shield_recommendation" in hints
         assert "LLM-node reviews stack" in hints
         assert "Interpretation reviews are not transform stages" in hints

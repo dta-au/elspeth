@@ -1537,6 +1537,35 @@ def test_candidate_shape_hash_is_identity_blind_not_structure_preserving(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["omitted", "covered", "image", "combined", "unavailable"])
+async def test_proposal_candidate_surfaces_omitted_shield_without_adding_a_step(
+    tmp_path: Path, tool_context: ToolContext, case: str
+) -> None:
+    from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM, interpretation_sites
+    from tests.unit.web.composer.test_optional_shield_cards import _add_shield_and_picture, _cards
+
+    pipeline = _pipeline_with_short_form_llm_review(tmp_path)
+    del pipeline["nodes"][0]["options"]["interpretation_requirements"]
+    _add_shield_and_picture(pipeline, shield=case in ("covered", "image"), image=case in ("image", "combined"))
+    policy = None
+    if case == "unavailable":
+        catalog = create_catalog_service()
+        snapshot = replace(PluginAvailabilitySnapshot.for_trained_operator(catalog), selected=())
+        policy = (PolicyCatalogView.for_trained_operator(catalog, snapshot), snapshot)
+    completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": pipeline})))
+    proposal = await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, policy_override=policy)
+    state = proposal.candidate_state
+    assert state is not None
+    assert [node.plugin for node in state.nodes] == [node["plugin"] for node in pipeline["nodes"]]
+    expected = [] if case == "covered" else ["summarise"]
+    assert [site.component_id for site in interpretation_sites(state) if site.user_term == PROMPT_SHIELD_USER_TERM] == expected
+    assert len(_cards(state)) == len(expected)
+    if case == "unavailable":
+        assert "You can go on." in _cards(state)[0]
+    assert len(completion.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_authored_short_form_node_review_is_canonicalized_into_the_sealed_proposal(
     tmp_path: Path,
     tool_context: ToolContext,

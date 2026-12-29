@@ -614,7 +614,7 @@ files:
   src/elspeth/plugins/transforms/line_explode.py:
     dict[str, Any]: 3
   src/elspeth/plugins/transforms/llm/__init__.py:
-    PluginOptions: 1
+    PluginOptions: 3
     dict[str, object]: 1
   src/elspeth/plugins/transforms/llm/base.py:
     dict[str, Any]: 1
@@ -1080,8 +1080,6 @@ files:
     boundary: 10
     dict[str, Any]: 6
     mapping[str, JsonValue]: 1
-  src/elspeth/web/plugin_policy/coverage.py:
-    Mapping[str, object]: 1
   src/elspeth/web/plugin_policy/profiles.py:
     Mapping[str, object]: 2
     dict[str, Any]: 16
@@ -1183,13 +1181,13 @@ files:
 totals:
   JsonSchemaNode: 5
   Mapping[str, Any]: 625
-  Mapping[str, object]: 357
+  Mapping[str, object]: 356
   MutableMapping[str, Any]: 9
-  PluginOptions: 16
+  PluginOptions: 18
   UnparsedObject: 10
   boundary: 69
   dict[str, Any]: 788
   dict[str, object]: 387
   mapping[str, JsonValue]: 212
   mapping[str, wider Any]: 17
-  soft: 2214
+  soft: 2215

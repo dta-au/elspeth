@@ -210,6 +210,28 @@ def test_prompt_shield_requires_every_declared_and_query_input_field() -> None:
     assert control_coverage_findings(complete, PluginCapability.PROMPT_SHIELD) == ()
 
 
+def test_ordered_query_internal_outputs_are_not_external_model_inputs() -> None:
+    model = _model(
+        input_fields=("text",),
+        queries=[
+            {"name": "draft", "input_fields": {"text": "text"}, "template": "Draft {{ row.text }}."},
+            {
+                "name": "polish",
+                "input_fields": {"draft": "draft_llm_response", "text": "text"},
+                "template": "Polish {{ row.draft }} using {{ row.text }}.",
+            },
+        ],
+    )
+    model = replace(model, options={**model.options, "query_input_mode": "ordered"})
+    state = _state(
+        _shield("shield", "raw", "model_in", fields=("text",)),
+        model,
+        source_target="raw",
+    )
+
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD) == ()
+
+
 @pytest.mark.parametrize("declared", [None, (), ("", "prompt")])
 def test_only_all_fields_covers_an_unprovable_model_input(declared: tuple[str, ...] | None) -> None:
     model = _model(input_fields=declared)
@@ -367,6 +389,82 @@ def test_content_safety_allows_routing_steps_between_model_and_control(nodes: tu
     assert control_coverage_findings(_state(*nodes), PluginCapability.CONTENT_SAFETY) == ()
 
 
+@pytest.mark.parametrize("intervening", ["gate", "prompt_shield", "content_safety"])
+@pytest.mark.parametrize(("on_error", "covered"), [("errors", False), ("discard", True)])
+def test_intervening_steps_must_discard_their_error_route(intervening: str, on_error: str, covered: bool) -> None:
+    if intervening == "gate":
+        middle = _node(
+            "between",
+            None,
+            "between_in",
+            None,
+            node_type="gate",
+            routes={"true": "safety_in", "false": "safety_in"},
+            on_error=on_error,
+        )
+    elif intervening == "prompt_shield":
+        middle = replace(_shield("between", "between_in", "safety_in"), on_error=on_error)
+    else:
+        middle = replace(_safety("between", "between_in", "safety_in", fields=("other",)), on_error=on_error)
+        covered = True
+    state = _state(
+        _model(on_success="between_in"),
+        middle,
+        _safety("safety", "safety_in", "main"),
+        sinks=("main", "errors"),
+    )
+
+    assert (control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()) is covered
+
+
+def test_gate_discard_route_reaches_nobody_and_does_not_need_a_control() -> None:
+    state = _state(
+        _model(on_success="gate_in"),
+        _node(
+            "gate",
+            None,
+            "gate_in",
+            None,
+            node_type="gate",
+            routes={"keep": "safety_in", "drop": "discard"},
+        ),
+        _safety("safety", "safety_in", "main"),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+@pytest.mark.parametrize("shape", ["gates", "row_union"])
+def test_converging_routes_are_not_treated_as_a_loop(shape: str) -> None:
+    split = _node(
+        "split",
+        None,
+        "split_in",
+        None,
+        node_type="gate",
+        routes={"true": "fork", "false": "discard"},
+        fork_to=("left", "right"),
+    )
+    if shape == "gates":
+        middle = (
+            _node("left_gate", None, "left", None, node_type="gate", routes={"true": "rows", "false": "rows"}),
+            _node("right_gate", None, "right", None, node_type="gate", routes={"true": "rows", "false": "rows"}),
+            _queue("rows"),
+        )
+        safety_input = "rows"
+    else:
+        middle = (_row_union("union", {"left": "left", "right": "right"}, "safety_in"),)
+        safety_input = "safety_in"
+    state = _state(
+        _model(on_success="split_in"),
+        split,
+        *middle,
+        _safety("safety", safety_input, "main"),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
 def test_content_safety_requires_every_gate_branch() -> None:
     gate = _node(
         "fork",
@@ -521,6 +619,29 @@ def test_llm_error_and_source_validation_failure_keep_released_discard_rule() ->
 
     assert _findings(transform, PluginCapability.CONTENT_SAFETY) == (("judge", "output_error_route_not_post_dominated"),)
     assert _findings(source_state, PluginCapability.CONTENT_SAFETY) == (
+        ("source:model_source", "output_validation_failure_route_not_post_dominated"),
+    )
+
+
+def test_each_distinct_output_gap_reason_is_reported_once_per_model_site() -> None:
+    transform = _state(
+        _model(on_error="errors"),
+        sinks=("main", "errors"),
+    )
+    source = SourceSpec(
+        plugin="llm",
+        on_success="main",
+        options={"prompt_template": "Write a short response.", "response_field": "answer"},
+        on_validation_failure="errors",
+    )
+    source_state = _state(sources={"model_source": source}, sinks=("main", "errors"))
+
+    assert _findings(transform, PluginCapability.CONTENT_SAFETY) == (
+        ("judge", "output_not_post_dominated"),
+        ("judge", "output_error_route_not_post_dominated"),
+    )
+    assert _findings(source_state, PluginCapability.CONTENT_SAFETY) == (
+        ("source:model_source", "output_not_post_dominated"),
         ("source:model_source", "output_validation_failure_route_not_post_dominated"),
     )
 

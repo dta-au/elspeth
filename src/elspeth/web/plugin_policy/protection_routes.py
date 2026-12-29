@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections import Counter
 from collections.abc import Iterable
 from typing import Protocol
 
@@ -12,10 +11,10 @@ from elspeth.core.dag.protection_routes import (
     blocking_control_shared_output_message,
     find_blocking_control_shared_outputs,
 )
+from elspeth.core.dynaconf_normalization import output_name_in_a_run
 from elspeth.web.catalog.schemas import PluginKind, PluginSchemaInfo
-from elspeth.web.composer._producer_resolver import published_success_connection
-from elspeth.web.composer.state import CompositionState, NodeSpec
-from elspeth.web.plugin_policy.coverage import build_output_stream_graph
+from elspeth.web.composer.state import CompositionState
+from elspeth.web.plugin_policy.coverage import _node_success_output_streams, build_output_stream_graph
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 
 
@@ -37,18 +36,6 @@ def authored_protection_route_message(
     return blocking_control_shared_output_message(finding, allow_remove=allow_remove)
 
 
-def _success_streams(node: NodeSpec) -> tuple[str, ...]:
-    streams: list[str] = []
-    published = published_success_connection(node)
-    if published:
-        streams.append(published.strip() if node.node_type != "queue" else published)
-    if node.routes:
-        streams.extend(destination for destination in node.routes.values() if destination != "fork" or not node.fork_to)
-    if node.fork_to:
-        streams.extend(branch.strip() for branch in node.fork_to)
-    return tuple(dict.fromkeys(stream for stream in streams if stream))
-
-
 def content_protection_shared_outputs(
     state: CompositionState,
     *,
@@ -57,14 +44,14 @@ def content_protection_shared_outputs(
 ) -> tuple[BlockingControlSharedOutput, ...]:
     """Return shared outputs from one authored-state topology adaptation."""
 
-    output_vertices = {output.name: f"sink:{output.name}" for output in state.outputs}
+    output_vertices = {output_name_in_a_run(output.name): f"sink:{output_name_in_a_run(output.name)}" for output in state.outputs}
     sink_names = {vertex: name for name, vertex in output_vertices.items()}
-    sink_positions = {output_vertices[output.name]: position for position, output in enumerate(state.outputs)}
-    output_by_vertex = {output_vertices[output.name]: output for output in state.outputs}
+    sink_positions = {output_vertices[output_name_in_a_run(output.name)]: position for position, output in enumerate(state.outputs)}
+    output_by_vertex = {output_vertices[output_name_in_a_run(output.name)]: output for output in state.outputs}
     controls: list[BlockingControlRoute] = []
 
     for position, node in enumerate(state.nodes):
-        if node.plugin is None or node.on_error is None or node.on_error.strip() not in output_vertices:
+        if node.plugin is None or node.on_error is None or output_name_in_a_run(node.on_error.strip()) not in output_vertices:
             continue
         plugin_id = PluginId("transform", node.plugin)
         if plugin_id not in snapshot.available:
@@ -73,7 +60,7 @@ def content_protection_shared_outputs(
         capabilities = frozenset(declaration.capability for declaration in declarations if declaration.blocks_positive_detection)
         if not capabilities:
             continue
-        error_name = node.on_error.strip()
+        error_name = output_name_in_a_run(node.on_error.strip())
         controls.append(
             BlockingControlRoute(
                 node_id=f"node:{node.id}",
@@ -94,7 +81,8 @@ def content_protection_shared_outputs(
         if vertex not in nodes_by_vertex:
             return ()
         targets: list[str] = []
-        for stream in _success_streams(nodes_by_vertex[vertex]):
+        for authored_stream in _node_success_output_streams(nodes_by_vertex[vertex]):
+            stream = output_name_in_a_run(authored_stream)
             if stream in output_vertices:
                 targets.append(output_vertices[stream])
             consumers = stream_graph.consumers_by_stream[stream] if stream in stream_graph.consumers_by_stream else ()
@@ -104,7 +92,7 @@ def content_protection_shared_outputs(
     def failure_targets(vertex: str) -> Iterable[str]:
         if vertex not in output_by_vertex:
             return ()
-        destination = output_by_vertex[vertex].on_write_failure
+        destination = output_name_in_a_run(output_by_vertex[vertex].on_write_failure)
         return (output_vertices[destination],) if destination in output_vertices else ()
 
     return find_blocking_control_shared_outputs(
@@ -123,6 +111,12 @@ def _authored_route_identity(
     return finding.node_position, finding.output_position, finding.rejection_positions, frozenset(finding.capabilities)
 
 
+def _named_route_identity(
+    finding: BlockingControlSharedOutput,
+) -> tuple[str, str, tuple[str, ...], frozenset[PluginCapability]]:
+    return finding.node_name, finding.output_name, finding.rejection_path, frozenset(finding.capabilities)
+
+
 def added_content_protection_shared_outputs(
     before: CompositionState,
     after: CompositionState,
@@ -131,14 +125,21 @@ def added_content_protection_shared_outputs(
     catalog: ProtectionRouteCatalog,
 ) -> tuple[BlockingControlSharedOutput, ...]:
     """Return route faults added by an edit, with pure renames treated as old."""
-    existing = Counter(
-        _authored_route_identity(finding) for finding in content_protection_shared_outputs(before, snapshot=snapshot, catalog=catalog)
-    )
-    added: list[BlockingControlSharedOutput] = []
+    existing = list(content_protection_shared_outputs(before, snapshot=snapshot, catalog=catalog))
+    unmatched: list[BlockingControlSharedOutput] = []
     for finding in content_protection_shared_outputs(after, snapshot=snapshot, catalog=catalog):
-        identity = _authored_route_identity(finding)
-        if existing[identity] > 0:
-            existing[identity] -= 1
+        match = next((index for index, old in enumerate(existing) if _named_route_identity(old) == _named_route_identity(finding)), None)
+        if match is None:
+            unmatched.append(finding)
         else:
+            existing.pop(match)
+    added: list[BlockingControlSharedOutput] = []
+    for finding in unmatched:
+        match = next(
+            (index for index, old in enumerate(existing) if _authored_route_identity(old) == _authored_route_identity(finding)), None
+        )
+        if match is None:
             added.append(finding)
+        else:
+            existing.pop(match)
     return tuple(added)

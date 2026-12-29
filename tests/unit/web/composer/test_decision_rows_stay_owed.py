@@ -372,6 +372,7 @@ def test_facts_of_a_request_identity_are_what_is_sent_and_where() -> None:
 def test_facts_of_a_shield_decision_are_the_llm_step_and_the_steps_before_it() -> None:
     assert _facts(_unshielded(upstream="passed"), "model", PROMPT_SHIELD_USER_TERM) == [
         ("llm_step", None, "model"),
+        ("shield_risk", None, "Whoever writes the text could steer the model toward a decision that benefits them."),
         ("step_before", "passthrough", "middle"),
         ("step_before", "web_scrape", "scrape"),
     ]
