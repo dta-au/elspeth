@@ -29,7 +29,9 @@ from elspeth.contracts.types import (
 )
 from elspeth.core.clock import Clock
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.sink_effect_diagnostics import UncertainWrite
 from elspeth.engine.clock import DEFAULT_CLOCK
+from elspeth.engine.executors.sink_effects import SinkEffectUnknownError
 from elspeth.engine.orchestrator.outcomes import (
     reconcile_sink_write_diversions,
 )
@@ -141,10 +143,13 @@ class SinkFlushCoordinator:
         exactly the rows it was reserved for. An open fallback write is
         finished by writing the rows of the output that refused them.
 
-        The caller writes the yielded rows before it asks for the next item,
-        so they leave ``pending_tokens`` only once they are written.
+        The caller consumes the rows it writes. Keep an unresolved group
+        pending, but do not offer it twice in this flush.
         """
-        if any(pending_tokens.values()):
+        deferred: PendingTokenMap = {}
+        if not any(pending_tokens.values()):
+            return
+        try:
             open_effects = factory.execution.sink_effects.get_open_pipeline_effects(run_id)
             if open_effects:
                 sink_name_by_token = {token.token_id: name for name, pairs in pending_tokens.items() for token, _pending in pairs}
@@ -156,9 +161,15 @@ class SinkFlushCoordinator:
                         continue
                     [sink_name] = {sink_name_by_token[token_id] for token_id in token_ids}
                     pairs = pending_tokens[sink_name]
-                    yield sink_name, [pair for pair in pairs if pair[0].token_id in token_ids]
+                    group = [pair for pair in pairs if pair[0].token_id in token_ids]
+                    yield sink_name, group
+                    if group:
+                        deferred.setdefault(sink_name, []).extend(group)
                     pairs[:] = [pair for pair in pairs if pair[0].token_id not in token_ids]
-        yield from pending_tokens.items()
+            yield from pending_tokens.items()
+        finally:
+            for name, waiting in deferred.items():
+                pending_tokens[name][:0] = waiting
 
     def write_pending_to_sinks(
         self,
@@ -234,6 +245,9 @@ class SinkFlushCoordinator:
         if set(effect_modes) != set(config.sinks):
             raise OrchestrationInvariantError("Pipeline sink effect modes must exactly cover the runtime sink names")
 
+        # One ordered stream per output, shared by direct and fallback
+        # writes. Never wait for a predecessor this flush just left open.
+        blocked: dict[str, UncertainWrite] = {}
         sink_executor = SinkExecutor(
             factory.execution,
             factory.data_flow,
@@ -248,11 +262,12 @@ class SinkFlushCoordinator:
             make_shutdown_error=_shutdown_during_sink_effect_wait,
             sink_effect_bindings=config.sink_effect_bindings,
             declared_input_proof=declared_input_proof,
+            blocked_outputs=blocked,
         )
         step = sink_step
 
         for sink_name, token_outcome_pairs in self._open_writes_first(factory, run_id, pending_tokens):
-            if not token_outcome_pairs:
+            if not token_outcome_pairs or sink_name in blocked:
                 continue
             if sink_name not in config.sinks:
                 raise OrchestrationInvariantError(
@@ -308,6 +323,7 @@ class SinkFlushCoordinator:
             sorted_pairs = sorted(token_outcome_pairs, key=pending_sort_key)
 
             consumed_count = 0
+            on_token_written: CheckpointAfterSinkCallback | None = None
             try:
                 for _group_key, group in groupby(sorted_pairs, key=pending_sort_key):
                     group_pairs = list(group)
@@ -337,9 +353,7 @@ class SinkFlushCoordinator:
                         after_sink_callbacks.append(on_token_written_factory(sink_node_id))
                     if terminalize_scheduler and scheduler_terminalizer is not None:
                         after_sink_callbacks.append(_SchedulerTerminalizationCallback(scheduler_terminalizer))
-                    on_token_written: CheckpointAfterSinkCallback | None = (
-                        _CompositeAfterSinkCallback(tuple(after_sink_callbacks)) if after_sink_callbacks else None
-                    )
+                    on_token_written = _CompositeAfterSinkCallback(tuple(after_sink_callbacks)) if after_sink_callbacks else None
                     failsink_effect_mode = None
                     if failsink_config_name is not None:
                         failsink_effect_mode = effect_modes[failsink_config_name]
@@ -379,6 +393,19 @@ class SinkFlushCoordinator:
                     # here, so that the counters agree when a later output ends the run.
                     counters.rows_diverted += diversion_counts.total
                     counters.rows_failed += diversion_counts.discard_mode
+            except SinkEffectUnknownError as uncertain:
+                for write in uncertain.writes:
+                    # Only these two streams can belong to this call. A
+                    # misattributed result would hold the wrong successor.
+                    if write.output != sink_name and write.output != failsink_config_name:
+                        raise OrchestrationInvariantError(
+                            f"Sink {sink_name!r} reported an unrelated output {write.output!r}"
+                        ) from uncertain
+                    blocked[write.output] = write
+                # A fallback can be uncertain after the primary accepted
+                # other rows. Finish only the callbacks already issued.
+                if on_token_written is not None:
+                    on_token_written.flush()
             finally:
                 if consumed_count == len(sorted_pairs):
                     del token_outcome_pairs[:consumed_count]
@@ -386,6 +413,9 @@ class SinkFlushCoordinator:
                     # Preserve intake order among the unwritten groups on failure.
                     consumed_ids = {id(pair) for pair in sorted_pairs[:consumed_count]}
                     token_outcome_pairs[:] = [pair for pair in token_outcome_pairs if id(pair) not in consumed_ids]
+
+        if blocked:
+            raise SinkEffectUnknownError(tuple(blocked.values()))
 
     def flush_and_write_sinks(
         self,

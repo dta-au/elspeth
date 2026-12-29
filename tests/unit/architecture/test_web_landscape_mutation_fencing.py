@@ -11220,7 +11220,9 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Reviewed: the shared shutdown reader starts the file lock grace period. Authority and fenced renewal calls are unchanged.
     # Reviewed: the wait for a local file lock checks the caller's ownership at most once a second. The checks around the
     # lease refresh after the lock is taken are unchanged, and no reserve or publication use changed.
-    "SinkEffectCoordinator": "6a627a2e642d9bf1a1cdcfbc81e4326d3c1a268b2abd7ac0f7921e7df90e92b4",
+    # Reviewed: reconciliation distinguishes a current record lookup from a delivery status.
+    # The uncertainty report reads the durable members. Reservation and write authority are unchanged.
+    "SinkEffectCoordinator": "bade2711164581e70b2facebefc7d5d9c10a9b47c865eecbe6d0c54ec7f8d859",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11257,6 +11259,7 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._plan_and_execute(sink)",
         "self._plan_and_execute(sink)",
     ),
+    "_unknown_write": ("self._effects.get_members()",),
     "_plan_and_execute": (
         "self._effects",
         "self._execute_effect_under_lease(sink)",
@@ -11290,10 +11293,10 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._effects.get_attempts()",
         "self._effects.get_members()",
         "self._effects.get_members()",
-        "self._no_write_was_applied(sink)",
+        "self._member_check(sink)",
         "self._reconcile_member(sink)",
     ),
-    "_no_write_was_applied": ("isinstance(sink)", "sink.write_was_refused()"),
+    "_member_check": ("isinstance(sink)", "sink.write_was_refused()"),
     "_member_dispatch": ("self._effects.mark_response_lost()", "self._effects.record_attempt_result()"),
     "_reconcile_member": (
         "isinstance(sink)",

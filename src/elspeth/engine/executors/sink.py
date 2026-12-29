@@ -83,6 +83,7 @@ from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.sink_effect_attempt_results import decode_sink_effect_returned_result
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_effect_request_hashes, resolve_sink_effect_members
 from elspeth.core.landscape.execution_repository import ExecutionRepository
+from elspeth.core.landscape.sink_effect_diagnostics import UncertainWrite
 from elspeth.core.operations import _render_exception
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.clock import DEFAULT_CLOCK
@@ -94,6 +95,7 @@ from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
     SinkEffectExecutionRequest,
     SinkEffectExecutionSeam,
+    SinkEffectUnknownError,
     _SinkEffectAdapter,
 )
 from elspeth.engine.executors.sink_refusal import refusal_context, schema_refusal, verify_recorded_refusal
@@ -346,6 +348,7 @@ class SinkExecutor:
         make_shutdown_error: Callable[[], BaseException] | None = None,
         sink_effect_bindings: Mapping[str, SinkEffectRuntimeBinding] | None = None,
         declared_input_proof: Mapping[NodeID, frozenset[str]] = MappingProxyType({}),
+        blocked_outputs: Mapping[str, UncertainWrite] = MappingProxyType({}),
     ) -> None:
         """Initialize executor.
 
@@ -380,6 +383,7 @@ class SinkExecutor:
         self._make_shutdown_error = make_shutdown_error
         self._sink_effect_bindings = MappingProxyType(dict(sink_effect_bindings or {}))
         self._declared_input_proof = declared_input_proof
+        self._blocked_outputs = blocked_outputs
 
     def _http_factory_for_sink(self, sink_name: str, sink: SinkProtocol, ctx: PluginContext) -> SinkEffectHTTPPostFactory | None:
         binding = self._sink_effect_bindings.get(sink_name)
@@ -1700,6 +1704,8 @@ class SinkExecutor:
         ctx: PluginContext,
     ) -> tuple[_DurablePartition, list[tuple[TokenInfo, NodeState]]]:
         """Write the refused rows to the failsink as one effect; return what it accepted and the rows' states there."""
+        if failsink_name in self._blocked_outputs:
+            raise SinkEffectUnknownError((self._blocked_outputs[failsink_name],))
         if self._factory is None:
             raise OrchestrationInvariantError("linked failsink effects require an owning factory")
         diverted_tokens = [entry.enriched.token for entry in fallback_rows]

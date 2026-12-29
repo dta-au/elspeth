@@ -456,13 +456,13 @@ def test_a_target_that_could_not_be_asked_is_asked_again(
 
 
 @pytest.mark.parametrize(("plugin", "how"), _CONTRADICTED)
-def test_an_answer_that_contradicts_the_plan_is_kept(
+def test_the_target_can_prove_the_write_after_a_contradiction(
     setup: RecorderSetup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plugin: str, how: str
 ) -> None:
     told = _story(setup, tmp_path, monkeypatch, plugin, how, written=True)
     assert told["during"].startswith("SinkEffectUnknownError")
     assert told["attempt"] == "returned"
-    assert told["after"].startswith("SinkEffectUnknownError")
+    assert told["after"] == SinkEffectState.FINALIZED.value
     assert told["writes"] == 1
 
 

@@ -42,6 +42,7 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     token_work_items_table,
 )
+from elspeth.core.landscape.sink_effect_diagnostics import recover_uncertain_writes
 from elspeth.core.payload_ledger.binding import PayloadBindingError
 from elspeth.core.payload_ledger.files import PayloadUnavailableError
 from elspeth.core.payload_ledger.provisioning import PayloadProvisioningError, PayloadRootUnreadableError
@@ -120,6 +121,7 @@ class RecoveryObservation:
     # Whether the run wrote rows to an output. Asked only of an interrupted run,
     # whose user is told that a new run writes those rows again.
     rows_written: bool = False
+    uncertain_outputs: str | None = None
 
 
 # A run is handed over for continuation while its leader epoch is below this,
@@ -483,7 +485,7 @@ def project_terminal(
     else:
         # What was not read is in no count, so the run says it, as an uninterrupted one does.
         cut_short = " ".join(accounting.sources_cut_short)
-        recovered = "Recovered authoritative failed Landscape run"
+        recovered = observation.uncertain_outputs or "Recovered authoritative failed Landscape run"
         if status == "failed":
             error = f"{recovered}: {cut_short}" if cut_short else recovered
         else:
@@ -1651,6 +1653,11 @@ class RunRecoveryCoordinator:
                         False,
                         load_run_accounting_from_db(db, landscape_run_id=str(run.id)),
                         _run_token_usage_entries(db, landscape_run_id=str(run.id)),
+                        uncertain_outputs=recover_uncertain_writes(
+                            db, repositories.execution.sink_effects.get_open_pipeline_effects(str(run.id))
+                        )
+                        if current.status is RunStatus.FAILED
+                        else None,
                     )
                     lease.guard_external_effect()
                     asyncio.run_coroutine_threadsafe(

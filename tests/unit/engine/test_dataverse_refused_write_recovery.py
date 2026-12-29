@@ -158,14 +158,16 @@ def test_an_update_that_may_have_been_applied_is_not_sent_again(
         _write_fails(setup, sink, request, table, *answers)
     sent = table.sent
 
-    with pytest.raises(SinkEffectUnknownError, match="start a new run"):
+    with pytest.raises(SinkEffectUnknownError, match="person must check") as caught:
         _coordinator(setup).execute(request, sink)
 
+    assert "start a new run" not in str(caught.value)
     assert (table.sent, table.record) == (sent, _EARLIER)
     (effect,) = setup.factory.execution.sink_effects.get_effects_for_run(setup.run_id)
     history = load_sink_effect_recovery_history(setup.db, effect.effect_id)
     assert history is not None
-    assert "start a new run" in history.operator_guidance
+    assert "person must check" in history.operator_guidance
+    assert "start a new run" not in history.operator_guidance
 
 
 _NOT_SENT = '{"cause":"not_sent","classification":"response_lost"}'

@@ -1,4 +1,4 @@
-"""Looking at a target again never writes a row twice, and a contradiction on record stays a refusal."""
+"""Looking at a target again never writes a row twice. Exact proof can settle a contradiction."""
 
 from __future__ import annotations
 
@@ -188,8 +188,7 @@ def test_the_rows_are_written_once_however_often_the_target_is_looked_at(setup: 
 
 
 @pytest.mark.parametrize("output", _KINDS, indirect=True)
-def test_a_written_target_that_contradicted_once_stays_refused(setup: RecorderSetup, output: _Output) -> None:
-    """Also when the target fits again: what it held in between is for a person to judge."""
+def test_a_written_target_needs_exact_proof_after_a_contradiction(setup: RecorderSetup, output: _Output) -> None:
     request = _request(setup, output.sink.name, output.row)
     with pytest.raises(SinkEffectInjectedFault):
         _execute(setup, output, request, cut=SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN)
@@ -198,10 +197,10 @@ def test_a_written_target_that_contradicted_once_stays_refused(setup: RecorderSe
     output.contradict()
     with pytest.raises(SinkEffectUnknownError):
         _execute(setup, output, request)
-    output.restore()
     with pytest.raises(SinkEffectUnknownError):
         _execute(setup, output, request)
-
+    output.restore()
+    assert _execute(setup, output, request).effect.state is SinkEffectState.FINALIZED
     assert output.writes() == 1
 
 
@@ -444,6 +443,7 @@ payload_store:
 
         assert rows() == written
         assert "reconciliation is UNKNOWN" in again
+        assert "deals" in again and "_elspeth_effects" in again and "rows 1-2" in again
         with target.connect() as conn:
             assert conn.execute(select(func.count()).select_from(ledger)).scalar_one() == 0
     finally:

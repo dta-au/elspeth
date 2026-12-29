@@ -541,6 +541,61 @@ def test_writes_that_a_cut_left_open_go_first_and_oldest_first() -> None:
     assert [write.token_ids for write in writes] == [["tok-1", "tok-3"], ["tok-0"], ["tok-2", "tok-4"]]
 
 
+def test_a_write_cannot_put_an_unrelated_output_on_hold() -> None:
+    from elspeth.core.landscape.sink_effect_diagnostics import UncertainWrite
+    from elspeth.engine.executors.sink_effects import SinkEffectUnknownError
+
+    pending = {"out": [(make_token_info(token_id="token"), _completed_pending())]}
+    coordinator = SinkFlushCoordinator(span_factory=SpanFactory(), checkpoints=object())
+    config = _PipelineConfigFake(sinks={"out": _SinkFake()}, sink_effect_modes={"out": "write"})
+    with patch("elspeth.engine.executors.sink.SinkExecutor", autospec=True) as executor:
+        executor.return_value.write.side_effect = SinkEffectUnknownError((UncertainWrite("one", "other", "other.csv", "row 1"),))
+        with pytest.raises(OrchestrationInvariantError, match="unrelated output"):
+            coordinator.write_pending_to_sinks(
+                factory=_recorder_factory_fake(),
+                run_id="test-run",
+                config=config,
+                ctx=SimpleNamespace(shutdown_event=None),
+                counters=ExecutionCounters(),
+                pending_tokens=pending,
+                sink_id_map={"out": "node"},
+                edge_map={},
+                sink_step=5,
+                declared_input_proof={},
+            )
+
+
+def test_one_report_keeps_both_open_writes_pending_and_drains_the_independent_output() -> None:
+    from elspeth.core.landscape.sink_effect_diagnostics import UncertainWrite
+    from elspeth.engine.executors.sink import DiversionCounts
+    from elspeth.engine.executors.sink_effects import SinkEffectUnknownError
+
+    pending = {name: [(make_token_info(token_id=name), _completed_pending())] for name in ("first", "second", "third")}
+    pending["first"].append((make_token_info(token_id="later"), _completed_pending()))
+    config = _PipelineConfigFake(sinks={name: _SinkFake() for name in pending}, sink_effect_modes=dict.fromkeys(pending, "write"))
+    writes = (UncertainWrite("one", "first", "first.csv", "row 1"), UncertainWrite("two", "second", "second.csv", "row 2"))
+    coordinator = SinkFlushCoordinator(span_factory=SpanFactory(), checkpoints=object())
+    with patch("elspeth.engine.executors.sink.SinkExecutor", autospec=True) as executor:
+        executor.return_value.write.side_effect = [SinkEffectUnknownError((write,)) for write in writes] + [(None, DiversionCounts())]
+        with pytest.raises(SinkEffectUnknownError) as caught:
+            coordinator.write_pending_to_sinks(
+                factory=_recorder_factory_fake((("first",), ("second",))),
+                run_id="test-run",
+                config=config,
+                ctx=SimpleNamespace(shutdown_event=None),
+                counters=ExecutionCounters(),
+                pending_tokens=pending,
+                sink_id_map={name: f"node-{name}" for name in pending},
+                edge_map={},
+                sink_step=5,
+                declared_input_proof={},
+            )
+        assert [call.kwargs["sink_name"] for call in executor.return_value.write.call_args_list] == ["first", "second", "third"]
+    assert caught.value.writes == writes
+    assert str(caught.value).count("person must check") == 1
+    assert [token.token_id for pairs in pending.values() for token, _ in pairs] == ["first", "later", "second"]
+
+
 def test_a_stop_between_two_writes_counts_the_rows_that_the_first_one_discarded() -> None:
     """The report of a stop names a discarded row as failed, also when a later output was still to be written."""
     from elspeth.engine.executors.sink import DiversionCounts

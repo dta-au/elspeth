@@ -2,38 +2,15 @@
 
 Use this runbook when a run has durable sink debt, an effect lease expired, or
 an external call may have completed without its response reaching ELSPETH. It
-applies to Landscape schema epoch 57 and the `sink-effect-v1` protocol. A
-Landscape store still at epoch 31 or below predates aggregation result
-receipts, any store below epoch 33 predates the composite token-outcome
-access path, any store below epoch 34 predates the unified-lineage
-groundwork tables, and any store below epoch 35 predates the unified-lineage
-flip (tri-column lineage retirement — `token_lineage_frames`/`lineage_path_json`
-are the sole lineage truth). Any store below epoch 36 also lacks the required
-non-null lineage-group binding on coalesce effects, and any store below epoch
-37 predates the widened auth provider CHECK constraints on `auth_events` and
-`run_attributions`, and any store below epoch 38 predates the
-`scheduler_events.seq` replay key that orders scheduler transitions. Any store
-below epoch 39 also lacks immutable web run-start permit binding and recoverable
-pre-effect admission state. Epoch 40 adds nullable call token measures and
-quota-policy/secret-wiring admission evidence. Epoch 41 replaces the fallback
-prompt digest with the approved prompt artifact anchor. Epoch 50 records durable
-provider-attempt identity on run calls. Epoch 51 records the approved prompt
-file each Web run read. Epoch 52 records the run's rate limit policy and each
-call's wait separately from provider latency. Epoch 53 introduced the payload
-ledger. Keep the payload store with its Landscape database for recovery.
-Epoch 54 records the decision behind each failed row awaiting sink delivery.
+applies to Landscape schema epoch 57 and the `sink-effect-v1` protocol.
+Keep the payload store with its Landscape database for recovery.
 Recovery refuses to retry delivery if the decision and the original
-scheduler event disagree. Epoch 56 records a source that was not read to
-its end as `cut_short`. Epoch 57 records payload uses and refusals.
-The sink-effect protocol is unchanged. A limiter refusal with
+scheduler event disagree. A limiter refusal with
 `request_sent=false` means that particular request never left the client.
 It tells you nothing about an earlier attempt.
 Use the coordinator's reconciliation decision for the effect.
 
-Preserve older stores and use the compatible prior application for recovery,
-including completion of pending `audit-export-v3` exports. This release
-accepts only `audit-export-v4`. Separately provisioned new stores do not
-reconstruct old runs. The current
+This release accepts only `audit-export-v4`. The
 [schema compatibility runbook](staging-session-db-recreation.md) authorizes no
 automatic migration, reset, restamping or downgrade.
 
@@ -75,13 +52,19 @@ one of three closed results:
 - `NOT_APPLIED`: exact absence is proven. The coordinator may commit once.
 - `APPLIED_WITH_EXACT_DESCRIPTOR`: exact application is proven. The
   coordinator finalizes from the returned descriptor without another commit.
-- `UNKNOWN`: neither exact absence nor exact application can be proven. The
-  coordinator stops. This is an operator boundary, not a retry hint.
+- `UNKNOWN` means the target cannot prove whether the write happened.
+  The coordinator leaves that write open and continues independent work.
 
 There is no safe speculative commit after `UNKNOWN`.
 
-An answer that contradicts the plan is recorded as `UNKNOWN` and kept; a resume
-does not ask again. A target that could not be asked gives no verdict: restore
+Dataverse and Power Automate check each row. The other outputs check the
+whole write together. Later writes in the same output chain wait for the
+open write. Independent outputs go ahead. The run ends as failed and
+resumable with one report of the uncertain writes. Web recovery leaves a
+failed run alone. A resume checks the open writes again and can finish them
+when the target proves exact application.
+
+A target that could not be asked gives no verdict. Restore
 access and resume. This covers a refused connection, a timeout, refused access,
 a busy service, a locked database and a missing folder. The attempt is recorded
 as `response_lost`, no commit follows that refusal, and the command ends with exit code 1
@@ -109,8 +92,8 @@ is not written again.
    records without exposing raw target, plan, or evidence JSON.
 4. Check the durable state, lease owner/generation/expiry, predecessor ID, and
    ordered attempts. A commit attempt left at `intent` after process loss is
-   converted to `response_lost` only under recovery authority — since 0.8.0
-   that means **leader-token authority**: `mark_response_lost` is leader-fenced
+   converted to `response_lost` only under **leader-token authority**.
+   `mark_response_lost` is leader-fenced
    like every other sink-effect verb (ADR-048). Read the attempts by
    `generation` first and `started_at` within it: `started_at` is a process
    wall-clock and attempts change hands between workers on takeover, so across
@@ -126,13 +109,13 @@ is not written again.
 | `RESERVED` | Resume normally. The adapter reuses a durable returned inspection or performs inspection, then persists the plan. |
 | `PREPARED`, no live lease | Resume normally. The coordinator acquires the lease and reconciles before any commit. |
 | `IN_FLIGHT`, lease live | Leave it alone. A second worker must not steal a live generation. |
-| `IN_FLIGHT`, lease expired | Resume through the coordinator. Lease takeover increments the generation and gives the new worker recovery authority. Since 0.8.0 the takeover is leader-fenced *before* it reads lease state (`sink_effect_lifecycle.py:708-722`), so "the new worker" is necessarily the run's new **leader**; a follower is refused with `RunLeadershipLostError` whatever the lease says. Sink effects are leader-only work by design — ADR-030 D2 puts the sink-write phase among the roles belonging to a single elected leader — so the fence makes an existing rule enforceable rather than narrowing who may recover. "Expired" is judged on the Landscape database's clock, not the operator's host. |
+| `IN_FLIGHT`, lease expired | Resume through the coordinator. Only the run's leader may take over the lease (ADR-030 D2). Takeover checks expiry on the Landscape database clock and increments the generation. |
 | A commit returned and its result is durable | Resume normally. The coordinator reuses the returned result and finalizes without another commit. |
 | Commit outcome is `response_lost` | Reconcile the exact stored plan. Continue only from the closed result below. |
 | Reconcile says `NOT_APPLIED` | The coordinator may make the one planned commit and finalize its exact result. |
 | Reconcile says `APPLIED_WITH_EXACT_DESCRIPTOR` | Finalize from the exact descriptor; do not commit again. |
 | Reconcile gave no verdict (`response_lost`) | Restore access to the target and resume. The coordinator asks again. |
-| Reconcile says `UNKNOWN` | Keep the effect and its successor blocked; do not commit or manually finalize. A resume does not ask again. [Finish the work with a new run](#finish-the-work-after-unknown). |
+| Reconcile says `UNKNOWN` | Keep the uncertain write and its successors blocked. Do not commit or manually finalize. [Check the target](#finish-the-work-after-unknown). |
 | `FINALIZED` | Reuse the durable finalization. Scheduler repair may close remaining pending-sink work without re-publication. |
 
 Lease takeover is a fencing operation, not permission to guess. The new owner
@@ -148,16 +131,19 @@ lease to expire. Let it wait.
 
 ### Finish the work after `UNKNOWN`
 
-The blocked run cannot be finished. Its audit trail shows confirmed
-deliveries. The outcome of the blocked write is unknown.
-
-1. Compare the output with the run's rows and keep the result with the
-   incident.
-2. Decide what the output must hold. A new run writes all its rows again. An
-   output that appends would then hold the delivered rows twice: remove them
-   from the output first, or give the new run only the rows that are missing.
-   An output that replaces its content or updates by key needs no such step.
-3. Start a new run of the pipeline.
+1. Check the reported rows at each named target. Row numbers count from
+   one in ingestion order across sources. Use the effect ID to match them
+   to the audit trail. A completed member can still belong to an open group.
+   For more than 64 separate row ranges the report identifies the full set
+   in `get_sink_effect_history`. Select members with `member_state` equal to
+   `in_flight` for a row-by-row write. For a whole write take every member
+   except those with `prepared_disposition` equal to `diverted`. Add one to
+   `ingest_sequence` to get the displayed row number.
+2. Preserve the target's own evidence. A missing record after a contradiction
+   cannot on its own prove that the original write never happened.
+3. When evidence becomes available, a resume of the same run checks it.
+   Confirmed rows stay written once. If the evidence is still inconclusive,
+   keep the write open for review.
 
 ## Target-specific checks
 
@@ -253,11 +239,9 @@ refuses changed settings. Two records for one key, and after a write that may
 have arrived a differing record or such an answer, are recorded as `UNKNOWN` and
 kept.
 
-To finish the work after `UNKNOWN`, look at the record in Dataverse. If two
-records share the key, remove one or make their keys different. If another user
-changed the record and that change must stay, take the row out of the new run's
-input. Then start a new run of the pipeline: it updates each record to its row
-again, and records that already hold the planned values are not written.
+After `UNKNOWN`, check the record in Dataverse for duplicate keys or
+another user's changes. A single record with the planned values lets the
+coordinator finish the row without sending another update.
 
 A row whose alternate key is missing, empty or not text, that lacks a mapped
 field, or whose lookup value is not a record reference is refused before any
@@ -274,6 +258,14 @@ the one sent, so a resumed run refuses the same rows. If Dataverse then
 rejects the first row, the later ones stay refused. Rows that share an
 alternate key in two separate writes are written in order, each write is
 recorded, and the last row's values remain.
+
+### Power Automate
+
+The flow checks the same delivery ID again. An applied receipt completes
+the member. The [flow contract](../reference/power-automate.md) also lets
+the flow prove safe absence or a durable rejection. Only those two status
+answers authorize a write with that ID. A durable rejection returns the
+same refusal for routing.
 
 ### Audit exports
 

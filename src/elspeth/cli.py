@@ -62,6 +62,7 @@ from elspeth.core.logging import route_elspeth_logs_to_stderr
 from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
 from elspeth.core.template_materialization import TemplateFileError
+from elspeth.engine.executors.sink_effects import SinkEffectUnknownError
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
 from elspeth.managed import (
     PIPELINE_COMMANDS,
@@ -1534,6 +1535,9 @@ def run(
     except SinkEffectTargetUnavailableError as e:
         _emit_output_unavailable(e, run_id, output_format)
         raise typer.Exit(1) from e
+    except SinkEffectUnknownError as e:
+        _emit_uncertain_writes(e, run_id, output_format)
+        raise typer.Exit(4) from e
     except SchemaCompatibilityError as e:
         _emit_schema_compatibility_error(e, output_format, operation="pipeline execution")
         raise typer.Exit(1) from None
@@ -3570,6 +3574,13 @@ class _WriteLockHeldEvent(TypedDict):
     guidance: str
 
 
+def _emit_uncertain_writes(error: SinkEffectUnknownError, run_id: str, output_format: str) -> None:
+    if output_format == "json":
+        typer.echo(json.dumps({"event": "error", "run_id": run_id, "error_type": type(error).__name__, "error": str(error)}), err=True)
+    else:
+        typer.echo(f"Run {run_id} ({type(error).__name__}): {error}", err=True)
+
+
 def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: str, output_format: str) -> None:
     """Say that an output gave no answer; the run stays resumable."""
     if output_format == "json":
@@ -4083,6 +4094,9 @@ def resume(
         except SinkEffectTargetUnavailableError as e:
             _emit_output_unavailable(e, run_id, output_format)
             raise typer.Exit(1) from e
+        except SinkEffectUnknownError as e:
+            _emit_uncertain_writes(e, run_id, output_format)
+            raise typer.Exit(4) from e
         except contract_errors.TIER_1_ERRORS as e:
             # Tier 1 violations and framework bugs MUST be clearly distinguishable
             # from config errors — same pattern as the `run` command handler.
