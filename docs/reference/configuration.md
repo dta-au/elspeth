@@ -1223,7 +1223,7 @@ sinks:
 | `csv_options.delimiter` | string | No | `,` | Single-character field delimiter (`format: csv`) |
 | `csv_options.encoding` | string | No | `utf-8` | Output encoding (`format: csv`) |
 | `csv_options.include_header` | bool | No | `true` | Write the CSV header record (`format: csv`) |
-| `headers` | string or mapping | No | (normalized) | Output header names: normalized (default), `original`, or an explicit mapping |
+| `headers` | string or mapping | No | (normalized) | Use normalized names (default), `original`, or an explicit mapping. If a row adds an undeclared field without a mapping, the output follows `on_write_failure` for that row. |
 | `region_name` | string | No | (AWS default resolution) | Signing-region override |
 | `endpoint_url` | string | No | (AWS default) | S3-compatible HTTP endpoint. **CLI and batch runs only** — see below |
 | `max_object_bytes` | int | No | `268435456` (256 MiB) | Cap on the serialized object; the ceiling is 1 GiB |

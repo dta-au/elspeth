@@ -979,6 +979,14 @@ requested output to stdout. Read stderr by line. JSON log records have
 
 #### Sources and outputs
 
+- CSV, JSON, Azure Blob and S3 outputs now follow `on_write_failure` when a
+  row has an undeclared field without a custom header. CSV and JSON fallback
+  outputs keep unmapped fields under their own names, adding `__fallback`
+  when a configured header already uses that name.
+- A JSON Lines fallback output with a fixed schema can now append more rows
+  after writing a diverted row.
+- Power Automate now follows `on_write_failure` for a write request larger than
+  `max_request_body_bytes` without sending it, even after a restart.
 - CSV and S3 CSV can reject a record with undecodable bytes and carry on
   at the next known boundary. Local JSON Lines and text sources read pipes
   and standard input. Azure Blob CSV recognises a lone carriage return

@@ -2312,9 +2312,9 @@ class BaseSink(ABC, SinkEffectContract):
 
         The default is the keys of a custom ``headers`` mapping (csv, json,
         aws_s3, azure_blob): ``apply_display_headers`` matches them to row keys
-        as written, and a row field no key matches is a write-time error. A
-        sink whose other options key output by row field names (dataverse
-        ``field_mapping``) extends this.
+        as written. A row with an undeclared field no key matches follows
+        ``on_write_failure``. A sink whose other options key output by row
+        field names (dataverse ``field_mapping``) extends this.
         """
         mapping = self._headers_custom_mapping
         return frozenset() if mapping is None else frozenset(mapping)

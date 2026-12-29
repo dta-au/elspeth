@@ -57,8 +57,10 @@ from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import CSVDelimiter, OutputCollisionPolicy, SinkPathConfig, TextEncoding
 from elspeth.plugins.infrastructure.display_headers import (
     display_name_for,
+    fallback_column_name,
     get_effective_display_headers,
     init_display_headers,
+    missing_header_reason,
     set_resume_field_resolution,
 )
 from elspeth.plugins.infrastructure.output_paths import (
@@ -126,11 +128,6 @@ class _Columns:
 # The csv module's cell size limit is one value for the whole process.
 _CELL_LIMIT_LOCK = threading.Lock()
 _NO_CELL_LIMIT = 2**31 - 1
-
-
-def _unmapped_column_name(field: str, display_map: Mapping[str, str]) -> str:
-    """Header text for a fallback field that ``headers`` does not map: its own name, unless another column shows that text."""
-    return f"{field}__fallback" if field in display_map.values() else field
 
 
 def _header_in_file(target: Path, *, encoding: str, delimiter: str) -> list[str]:
@@ -378,7 +375,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c0fe8a15fca8a127"
+    source_file_hash: str | None = "sha256:aa1924351ef38960"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -789,7 +786,10 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                     current_member = None
                 extra_fields = set(row) - (all_fields if snapshot_member.primary_effect_id is not None else columns.direct_fields)
                 if extra_fields:
-                    reason = "CSV row contains fields outside the established columns: " + ", ".join(
+                    missing = None
+                    if snapshot_member.primary_effect_id is None:
+                        missing = missing_header_reason(self, extra_fields, self._schema_config)
+                    reason = missing or "CSV row contains fields outside the established columns: " + ", ".join(
                         sorted(str(field) for field in extra_fields)
                     )
                     if current_member is None:
@@ -873,10 +873,18 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         del rows, ctx
         raise RuntimeError("CSVSink publication requires the recoverable sink effect coordinator") from None
 
+    def _first_direct(self, members: Sequence[SinkEffectMember]) -> SinkEffectMember | None:
+        for member in members:
+            if member.primary_effect_id is None and missing_header_reason(self, member.row, self._schema_config) is None:
+                return member
+        return None
+
     def _new_file_columns(self, members: Sequence[SinkEffectMember]) -> _Columns:
         """Columns of a file written in full: those of the direct rows, then what fallback rows add."""
-        first_direct = next((member.row for member in members if member.primary_effect_id is None), {})
-        data_fields, display_fields = self._get_field_names_and_display(dict(first_direct))
+        first_direct = self._first_direct(members)
+        data_fields, display_fields = self._get_field_names_and_display(
+            dict(first_direct.row) if first_direct else {}, fallback_only=all(member.primary_effect_id is not None for member in members)
+        )
         columns = _Columns(tuple(data_fields), tuple(display_fields), frozenset(data_fields))
         return self._with_fallback_columns(columns, members)
 
@@ -890,10 +898,10 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         """Columns of a file that is extended: those it has, then what the new rows may add at the right."""
         display_map = get_effective_display_headers(self) or {}
         field_by_display = {value: key for key, value in display_map.items()}
-        field_by_display |= {_unmapped_column_name(name, display_map): name for name in display_map.values()}
+        field_by_display |= {fallback_column_name(name, display_map): name for name in display_map.values()}
         data_fields = tuple(display_name_for(field_by_display, header) for header in existing_headers)
         columns = _Columns(data_fields, tuple(existing_headers), frozenset(data_fields))
-        first_direct = next((member.row for member in emitted_members if member.primary_effect_id is None), None)
+        first_direct = self._first_direct(emitted_members)
         if (
             first_direct is not None
             and self._schema_config.is_observed
@@ -905,7 +913,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             # direct row still decides the direct columns, as in a new file.
             added = [
                 pair
-                for pair in zip(*self._get_field_names_and_display(dict(first_direct)), strict=True)
+                for pair in zip(*self._get_field_names_and_display(dict(first_direct.row)), strict=True)
                 if pair[0] not in columns.data_fields
             ]
             data_fields += tuple(field for field, _display in added)
@@ -930,10 +938,10 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                 continue
             for field in member.row:
                 if field not in known and field not in added:
-                    added[field] = display_map[field] if field in display_map else _unmapped_column_name(field, display_map)
+                    added[field] = display_map[field] if field in display_map else fallback_column_name(field, display_map)
         return replace(columns, data_fields=(*columns.data_fields, *added), display_fields=(*columns.display_fields, *added.values()))
 
-    def _get_field_names_and_display(self, row: dict[str, Any]) -> tuple[list[str], list[str]]:
+    def _get_field_names_and_display(self, row: dict[str, Any], *, fallback_only: bool = False) -> tuple[list[str], list[str]]:
         """Get data field names and display names for CSV output.
 
         Field selection depends on schema mode:
@@ -975,6 +983,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         from elspeth.contracts.header_modes import HeaderMode
 
         if self._headers_mode == HeaderMode.CUSTOM:
+            if fallback_only:
+                return data_fields, [display_map[f] if f in display_map else fallback_column_name(f, display_map) for f in data_fields]
             for field in data_fields:
                 if field not in display_map:
                     raise ValueError(

@@ -92,6 +92,19 @@ class _File:
         return rows
 
 
+def test_fallback_keeps_declared_field_without_a_custom_header(tmp_path: Path) -> None:
+    output = _File(tmp_path / "out.csv", schema=_FLEXIBLE, headers={"id": "ID"})
+    assert output.write(_fallback(id="1", name="Ada")) == []
+    assert output.rows() == [{"ID": "1", "name": "Ada", **_WHY}]
+
+
+def test_append_first_mapped_direct_row_after_fallback_sets_columns(tmp_path: Path) -> None:
+    output = _File(tmp_path / "out.csv", mode="append", headers={"id": "ID", "name": "NAME"})
+    assert output.write(_fallback(id="0")) == []
+    assert output.write({"id": "1", "note": "private"}, {"id": "2", "name": "Ada"}) == [0]
+    assert [(row["ID"], row["NAME"]) for row in output.rows()] == [("0", ""), ("2", "Ada")]
+
+
 def _full(**fields: str) -> dict[str, str]:
     return {"id": "", "name": "", **dict.fromkeys(_WHY, ""), **fields}
 

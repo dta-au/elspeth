@@ -23,6 +23,60 @@ from tests.integration.pipeline.test_database_effect_diversion import _provision
 from tests.integration.pipeline.test_run_mode_end_to_end import _settings
 
 
+@pytest.mark.parametrize(("name_header", "note_header"), [("NAME", "note"), ("note", "note__fallback")])
+def test_cli_custom_headers_keep_diverted_row_and_reason(tmp_path: Path, name_header: str, note_header: str) -> None:
+    source = tmp_path / "input.json"
+    primary = tmp_path / "out.json"
+    fallback = tmp_path / "fallback.jsonl"
+    rows = [{"id": 1, "name": "Ada", "note": "extra"}, {"id": 2, "name": "Bob"}, {"id": 3, "name": "Cam"}]
+    source.write_text(json.dumps(rows))
+    schema = {"mode": "flexible", "fields": ["id: int", "name: str"]}
+    settings = {
+        "sources": {
+            "primary": {
+                "plugin": "json",
+                "on_success": "out",
+                "options": {"path": str(source), "schema": schema, "on_validation_failure": "discard"},
+            },
+        },
+        "sinks": {
+            "out": {
+                "plugin": "json",
+                "on_write_failure": "fallback",
+                "options": {
+                    "path": str(primary),
+                    "schema": {"mode": "flexible", "fields": ["id: int", "name: str", "absent: str?"]},
+                    "format": "json",
+                    "headers": {"id": "ID", "name": "NAME"},
+                },
+            },
+            "fallback": {
+                "plugin": "json",
+                "on_write_failure": "discard",
+                "options": {
+                    "path": str(fallback),
+                    "schema": {"mode": "flexible", "fields": ["id: int", "name: str", "note: str?"]},
+                    "format": "jsonl",
+                    "headers": {"id": "ID", "name": name_header},
+                },
+            },
+        },
+        "landscape": {"url": f"sqlite:///{tmp_path / 'landscape.db'}"},
+        "payload_store": {"base_path": str(tmp_path / "payloads")},
+    }
+    path = tmp_path / "settings.yaml"
+    path.write_text(yaml.safe_dump(settings))
+    live = CliRunner().invoke(app, ["--no-dotenv", "run", "--settings", str(path), "--execute", "--format", "json"])
+    assert live.exit_code == 0, live.output
+    assert json.loads(live.output.strip().splitlines()[-1])["status"] == "completed"
+    assert json.loads(primary.read_text()) == [{"ID": 2, "NAME": "Bob"}, {"ID": 3, "NAME": "Cam"}]
+    diverted = json.loads(fallback.read_text())
+    assert diverted.pop("__diverted_from") == "out"
+    assert diverted.pop("__diversion_reason").startswith("effect-diversion:")
+    assert diverted.pop("__diversion_timestamp")
+    assert diverted == {"ID": 1, name_header: "Ada", note_header: "extra"}
+
+
 @pytest.mark.parametrize("mode", ["replay", "verify"])
 @pytest.mark.parametrize("destination", ["quarantine", "discard"])
 @pytest.mark.parametrize("failure", ["encoding", "extra-column"])

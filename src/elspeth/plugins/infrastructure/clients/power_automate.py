@@ -111,6 +111,11 @@ class _AdmittedPowerAutomateToken:
     value: str
 
 
+def request_body_bytes(request: SinkEffectHTTPPostRequest) -> bytes:
+    """Encode the request body exactly as the HTTPX JSON transport does."""
+    return httpx.Request("POST", "https://serialization.invalid", json=deep_thaw(request.json_body)).content
+
+
 def require_flow_media(status: int, media: str | None) -> str:
     if status != 200:
         raise PowerAutomateClientError("http_status")
@@ -343,7 +348,7 @@ class PowerAutomateOperationClient:
         invalid = False
         try:
             detached = deep_thaw(body)
-            serialized = httpx.Request("POST", "https://serialization.invalid", json=detached).content
+            serialized = request_body_bytes(SinkEffectHTTPPostRequest(detached, parse_response=parse_response))
         except (TypeError, ValueError, RecursionError, UnicodeError):
             invalid = True
         if invalid:
