@@ -21,12 +21,14 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     RAW_HTML_CLEANUP_USER_TERM,
     SOURCE_AUTHORING_KEY,
+    DecisionValuesMissingError,
     InterpretationReviewPending,
     approved_prompt_artifact_hash_from_options,
     interpretation_sites,
     materialize_state_for_authoring,
     materialize_state_for_execution,
     pipeline_decision_artifact_hash,
+    pipeline_decision_facts,
     prompt_shield_recommendation_warning_pairs,
     prompt_structure_hash_from_options,
     raw_html_cleanup_review_contract_error,
@@ -2076,6 +2078,22 @@ def test_web_scrape_http_identity_hash_changes_when_identity_changes() -> None:
     hash_b = pipeline_decision_artifact_hash(state_b.nodes[0], state_b, user_term="web_scrape_http_identity")
 
     assert hash_a != hash_b
+
+
+@pytest.mark.parametrize("hosts", ["10.0.0.0/8", [1], ["10.0.0.0/8", False], {"public_only": True}])
+def test_wrong_allowed_hosts_names_the_accepted_forms(hosts: object) -> None:
+    state = _state_with_web_scrape_identity_node(allowed_hosts=hosts)
+    with pytest.raises(DecisionValuesMissingError, match="invalid allowed_hosts") as error:
+        pipeline_decision_facts(state.nodes[0], state, user_term="web_scrape_http_identity")
+    refusal = error.value.refusal
+    assert refusal and all(part in refusal for part in ("fetch_pages", "public_only", "allow_private", "list", "CIDR"))
+    assert "10.0.0.0" not in refusal
+
+
+def test_empty_allowed_hosts_is_missing() -> None:
+    state = _state_with_web_scrape_identity_node(allowed_hosts=[])
+    with pytest.raises(DecisionValuesMissingError, match="has no allowed hosts"):
+        pipeline_decision_facts(state.nodes[0], state, user_term="web_scrape_http_identity")
 
 
 def test_web_scrape_http_identity_hash_treats_omitted_allowed_hosts_as_public_only() -> None:

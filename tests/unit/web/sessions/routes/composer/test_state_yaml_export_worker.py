@@ -5,7 +5,7 @@ tests pin three properties of that hand-off: the call runs on a worker thread
 while the event loop keeps serving other tasks; a cancelled request surfaces
 ``CancelledError`` to its caller while the worker call runs to completion; and
 a draining instance refuses the call with ``RequiredGenerationUnavailable``,
-the exception the earlier ``get_current_state`` offload raises in drain.
+the exception the earlier ``read_current_composition_graph`` offload raises in drain.
 """
 
 from __future__ import annotations

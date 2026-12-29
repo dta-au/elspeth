@@ -108,6 +108,7 @@ def test_field_mapper_authoring_metadata_preserves_label_domain(status: str, sur
             "event_id": "review-event" if status == "resolved" else None,
             "accepted_value": draft if status == "resolved" else None,
             "accepted_artifact_hash": hashlib.sha256(draft.encode()).hexdigest() if status == "resolved" else None,
+            "resolved_prompt_template_hash": None,
         }
     ]
     assert parse_interpretation_requirements(node["options"])[0]["status"] == status

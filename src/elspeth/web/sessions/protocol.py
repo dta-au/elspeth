@@ -963,6 +963,14 @@ class CompositionProposalRecord:
         freeze_fields(self, "affects", "arguments_json", "arguments_redacted_json")
 
 
+class ProposalListing[T](list[T]):
+    """Rows available to the caller and the ids omitted from a display read."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.omitted_ids: list[str] = []
+
+
 @dataclass(frozen=True, slots=True)
 class ProposalEventRecord:
     """Represents an immutable composer proposal lifecycle event."""
@@ -1104,6 +1112,7 @@ class ChatMessageRecord:
     tool_call_id: str | None = None
     parent_assistant_id: UUID | None = None
     operation_id: UUID | None = None
+    assistant_calls_unavailable: bool = False
 
     def __post_init__(self) -> None:
         if self.role not in CHAT_MESSAGE_ROLE_VALUES:
@@ -3249,7 +3258,7 @@ class SessionServiceProtocol(Protocol):
         *,
         status: ProposalLifecycleStatus | None = None,
         for_display: bool = False,
-    ) -> list[CompositionProposalRecord]: ...
+    ) -> ProposalListing[CompositionProposalRecord]: ...
 
     async def reject_composition_proposal(
         self,
@@ -3288,7 +3297,7 @@ class SessionServiceProtocol(Protocol):
         session_id: UUID,
         *,
         for_display: bool = False,
-    ) -> list[ProposalEventRecord]: ...
+    ) -> ProposalListing[ProposalEventRecord]: ...
 
     async def create_pending_interpretation_event(
         self,

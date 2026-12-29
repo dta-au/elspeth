@@ -1322,9 +1322,8 @@ class _PromptReplacement:
 
 def _prompt_replacement(stored_options: Mapping[str, JsonValue]) -> _PromptReplacement:
     """The replacement every whole-prompt writer applies to the node it names."""
-    remaining = {
-        key: value for key, value in stored_options.items() if key not in (PROMPT_TEMPLATE_PARTS_KEY, INTERPRETATION_REQUIREMENTS_KEY)
-    }
+    # Replace retained rows in place so the serialized options keep their key order.
+    remaining = {key: value for key, value in stored_options.items() if key != PROMPT_TEMPLATE_PARTS_KEY}
     superseded: list[str] = []
     kept: list[InterpretationRequirement] = []
     for row in parse_interpretation_requirements(stored_options) or ():
@@ -1334,6 +1333,8 @@ def _prompt_replacement(stored_options: Mapping[str, JsonValue]) -> _PromptRepla
             kept.append(row)
     if kept:
         remaining[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(kept)
+    elif INTERPRETATION_REQUIREMENTS_KEY in remaining:
+        del remaining[INTERPRETATION_REQUIREMENTS_KEY]
     return _PromptReplacement(base_options=remaining, superseded_review_ids=tuple(superseded))
 
 

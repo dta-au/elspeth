@@ -15,7 +15,7 @@ from elspeth.web.composer.state import EdgeSpec, PipelineMetadata, SourceSpec
 from elspeth.web.sessions.graph_recovery import CompositionStateHead, checkpoint_data, empty_recovery_state, read_editable_checkpoint
 from elspeth.web.sessions.models import composition_states_table, session_operation_receipts_table
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
-from elspeth.web.sessions.protocol import CompositionStateRecord
+from elspeth.web.sessions.protocol import CompositionStateRecord, StoredGraphIntegrityError
 from elspeth.web.sessions.schemas import CompositionStateResponse, RevertStateRequest
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.state_envelope import envelope_state_column
@@ -160,7 +160,7 @@ async def test_revert_appends_once_and_identifies_abandoned_head(tmp_path: Path,
 
 @pytest.mark.parametrize(
     ("case", "status"),
-    [("dangling-edge", 409), ("bad-envelope", 500), ("bad-gates", 500), ("missing", 404), ("empty", 409)],
+    [("dangling-edge", 409), ("bad-envelope", 409), ("bad-gates", 409), ("missing", 404), ("empty", 409)],
 )
 async def test_revert_refuses_unavailable_target_before_reservation(tmp_path: Path, case: str, status: int) -> None:
     client, service, target, head = await _seed(tmp_path)
@@ -179,6 +179,14 @@ async def test_revert_refuses_unavailable_target_before_reservation(tmp_path: Pa
     assert response.status_code == status, response.text
     if case == "dangling-edge":
         assert "edge_unknown_node" in response.text
+    if case in {"bad-envelope", "bad-gates"}:
+        assert response.json()["detail"] == {
+            "error_type": "composition_state_unavailable",
+            "detail": StoredGraphIntegrityError.public_detail,
+            "state_id": str(target.id),
+            "version": target.version,
+            "revert_target": "empty",
+        }
     assert _history(service) == before
     assert not await service.get_messages(head.session_id, limit=None)
     with service._engine.connect() as conn:

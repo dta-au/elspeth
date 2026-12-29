@@ -958,10 +958,44 @@ def test_capture_preserves_json_quoting_in_all_three_retained_strings(name, tail
     )
     payload = json.loads(event.payload_json)
     assert payload["availability_gaps"] == []
-    expected = 'Read "<redacted-sensitive:credential_url>' + ('" first' if tail.endswith("first") else "")
+    expected = 'Read "<redacted-sensitive:credential_url>' + tail
     for slot in ("received_arguments", "effective_arguments", "selected_result"):
         assert json.loads(payload[slot]) == {"options": {"note": expected}, "ordinary": "KEEP"}
     assert "SYNTHETIC_LOGIN_CANARY" not in event.payload_json
+    assert VisibleToolEvent.from_envelope(event.to_envelope()) == event
+
+
+@pytest.mark.parametrize("ending", ["", "\\", "\\\\", '" next', '\\" next'])
+def test_capture_preserves_nested_json_around_both_redacted_addresses(ending: str) -> None:
+    from tests.unit.web.composer.test_turn_effects import CONTEXT
+
+    inner = {
+        "first": "https://alice:FIRST_LOGIN_CANARY@one.test/path" + ending,
+        "second": "http://bob:SECOND_LOGIN_CANARY@two.test/" + ending,
+        "ordinary": "KEEP",
+    }
+    authored = json.dumps({"outer": json.dumps({"inner": json.dumps(inner)})})
+    event = VisibleToolEvent.capture(
+        context=CONTEXT,
+        request_id="request",
+        tool_call_id="call",
+        tool_name="set_pipeline",
+        received_arguments=authored,
+        effective_arguments=authored,
+        selected_result=authored,
+        result_variant=ToolResultVariant.COMPLETED,
+        display_arguments="{}",
+        display_result="{}",
+    )
+    assert "FIRST_LOGIN_CANARY" not in event.payload_json
+    assert "SECOND_LOGIN_CANARY" not in event.payload_json
+    payload = json.loads(event.payload_json)
+    assert payload["availability_gaps"] == []
+    expected = "<redacted-sensitive:credential_url>" + ending
+    for slot in ("received_arguments", "effective_arguments", "selected_result"):
+        outer = json.loads(payload[slot])
+        middle = json.loads(outer["outer"])
+        assert json.loads(middle["inner"]) == {"first": expected, "second": expected, "ordinary": "KEEP"}
     assert VisibleToolEvent.from_envelope(event.to_envelope()) == event
 
 

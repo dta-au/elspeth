@@ -50,6 +50,7 @@ from elspeth.web.sessions.pipeline_finish_once import (
 )
 from elspeth.web.sessions.pipeline_rejection import PipelineRejectionExpected
 from elspeth.web.sessions.pipeline_rejection_custody import original_outcome_group, reject_pipeline_with_required_custody
+from elspeth.web.sessions.proposal_decoder import checked_proposal_display
 from elspeth.web.sessions.protocol import (
     AuthoritativePipelineProposal,
     ChatMessageRecord,
@@ -346,6 +347,7 @@ async def _settle_pipeline_proposal_under_compose_lock(
     cancellation_state = _DeferredCancellationState()
     if draft_hash != authority.proposal.draft_hash:
         raise HTTPException(status_code=409, detail="The pipeline proposal draft hash is stale or mismatched.")
+    checked_proposal_display(proposal)
     if proposal.status == "committed":
         committed_state_id = proposal.committed_state_id
         if committed_state_id is None:

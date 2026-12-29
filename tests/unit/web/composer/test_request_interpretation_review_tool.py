@@ -2908,18 +2908,16 @@ async def test_15_per_session_day_rate_cap_resets_at_utc_midnight(service: Sessi
     for i in range(10):
         # Persist a composition_states row with an LLM node carrying the
         # iteration's placeholder so the writer's boundary check passes.
+        columns = _state_with(
+            _llm_node(
+                term=f"term_{i}",
+                prompt_template=f"Rate how {{{{interpretation:term_{i}}}}} this row is.",
+            )
+        ).to_dict()
         per_iter_state_record = await _save_composition_state_with_compose_authority(
             service,
             session_id,
-            CompositionStateData(
-                nodes=_state_with(
-                    _llm_node(
-                        term=f"term_{i}",
-                        prompt_template=f"Rate how {{{{interpretation:term_{i}}}}} this row is.",
-                    )
-                ).to_dict()["nodes"],
-                is_valid=True,
-            ),
+            CompositionStateData(nodes=columns["nodes"], metadata_=columns["metadata"], is_valid=True),
         )
         await service.create_pending_interpretation_event(
             session_id=session_id,

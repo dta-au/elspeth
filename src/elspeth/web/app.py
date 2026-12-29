@@ -2183,6 +2183,7 @@ def _create_app(
             "X-Content-SHA256",
             "X-Elspeth-End-Review-Rows-Omitted",
             "X-Elspeth-Tool-Results-Unavailable",
+            "X-Elspeth-Proposals-Unavailable",
             "X-Elspeth-Instance",
             "X-ELSPETH-Plugin-Snapshot",
             "X-Preview-Limit",

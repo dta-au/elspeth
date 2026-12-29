@@ -1133,6 +1133,10 @@ async def test_evaluated_proof_exhaustion_still_surfaces_required_backend_cards(
                     "user_term": "llm_prompt_template:summarize",
                     "status": "pending",
                     "draft": prompt,
+                    "event_id": None,
+                    "accepted_value": None,
+                    "accepted_artifact_hash": None,
+                    "resolved_prompt_template_hash": None,
                 }
             ],
             "schema": {"mode": "observed"},

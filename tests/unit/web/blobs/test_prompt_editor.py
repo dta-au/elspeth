@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,7 @@ from sqlalchemy import null, select, text, update
 
 import tests.integration.pipeline.test_composer_runtime_agreement as agreement
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import run_prompt_inputs_table
@@ -39,9 +41,12 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.prompt_file_approval import (
     PromptApprovalTrigger,
+    PromptFileApprovalRequest,
     PromptFileApprovalStale,
     _blob_record,
+    _current_node_options,
     _read_custody_bytes,
+    _require_file_only_review,
     assert_latest_prompt_file_approvals_attest_surface,
 )
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
@@ -76,7 +81,9 @@ def _bound(
         nodes.append({**node, "id": "second", "options": {"system_prompt": marker}})
     data = CompositionStateData(
         nodes=nodes,
-        sources={"source": {"options": {"blob_ref": blob_id}}} if mixed else None,
+        sources={"source": {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": {"blob_ref": blob_id}}}
+        if mixed
+        else None,
         metadata_={"name": "Draft", "description": ""},
         is_valid=True,
     )
@@ -97,6 +104,41 @@ def _save(
         f"/api/sessions/{session_id}/blobs/{blob_id}/prompt-text",
         json={"content": content, "expected_sha256": expected, "node_id": node_id, "field_path": field_path},
     )
+
+
+def test_prompt_approval_reads_the_whole_admitted_checkpoint(tmp_path: Path) -> None:
+    _, service, _, session_id, blob, _, _ = _live_prompt_setup(tmp_path)
+    request = PromptFileApprovalRequest(
+        UUID(session_id), "first", "prompt_template", UUID(blob["id"]), blob["content_hash"], "alice", PromptApprovalTrigger.EDITOR_SAVE
+    )
+    with service._engine.begin() as conn:
+        assert _current_node_options(conn, request)["prompt_template"]["blob_ref"] == blob["id"]
+        conn.execute(update(composition_states_table).where(composition_states_table.c.session_id == session_id).values(metadata_=null()))
+        with pytest.raises(AuditIntegrityError, match="cannot be restored"):
+            _current_node_options(conn, request)
+
+
+@pytest.mark.parametrize(("field", "value"), [("id", "another"), ("plugin", "passthrough")])
+def test_prompt_snapshot_needs_its_original_llm_node(tmp_path: Path, field: str, value: str) -> None:
+    _, service, _, session_id, _, _, events = _live_prompt_setup(tmp_path, two_nodes=True)
+    event_id = events["first"]
+    assert asyncio.run(service.get_prompt_review_snapshot(UUID(session_id), event_id)) is not None
+    with service._engine.begin() as conn:
+        anchor = conn.scalar(
+            select(interpretation_events_table.c.composition_state_id).where(interpretation_events_table.c.id == str(event_id))
+        )
+        table = composition_states_table
+        nodes = unwrap_state_column(conn.scalar(select(table.c.nodes).where(table.c.id == anchor)))
+        next(node for node in nodes if node["id"] == "first")[field] = value
+        conn.execute(update(table).where(table.c.id == anchor).values(nodes=envelope_state_column(nodes)))
+    with pytest.raises(AuditIntegrityError, match="no matching LLM node"):
+        asyncio.run(service.get_prompt_review_snapshot(UUID(session_id), event_id))
+
+
+def test_file_only_review_rejects_incomplete_requirement() -> None:
+    options = {"interpretation_requirements": [{"kind": "vague_term", "status": "resolved"}]}
+    with pytest.raises(KeyError, match="id"):
+        _require_file_only_review(options, "prompt_template", "text")
 
 
 def test_owner_save_records_its_binding_inside_metadata_transaction(tmp_path) -> None:
@@ -1505,6 +1547,9 @@ def test_latest_prompt_file_approvals_attest_surface(tmp_path: Path, queries_for
     assert drifted_head is not None
     with pytest.raises(PromptFileApprovalStale):
         check(drifted_head)
+    drifted["nodes"][0]["options"]["interpretation_requirements"] = [{"kind": "llm_prompt_template", "status": "pending"}]
+    with pytest.raises(KeyError, match="id"):
+        check(replace(drifted_head, nodes=drifted["nodes"]))
 
 
 # --- C3: a resolved vague-term slot beside a file-backed system prompt ---
@@ -1553,11 +1598,13 @@ def _vague_beside_file_setup(tmp_path: Path, *, file_backed: bool = True) -> tup
     options["interpretation_requirements"] = [
         {
             "id": _VAGUE_TERM,
+            "kind": "vague_term",
             "user_term": _VAGUE_TERM,
             "status": "pending",
             "draft": _VAGUE_DRAFT,
             "event_id": None,
             "accepted_value": None,
+            "accepted_artifact_hash": None,
             "resolved_prompt_template_hash": None,
         }
     ]

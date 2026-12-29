@@ -34,9 +34,9 @@ from elspeth.web.composer.advisor_decision import (
 )
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer_metadata import COMPLETION_GATES_VERSION, ComposerMetadata, read_completion_gates
 from elspeth.web.composer_metadata import AdvisorSignoffGateDict as AdvisorSignoffGateDict
 from elspeth.web.composer_metadata import CompletionGatesDict as CompletionGatesDict
-from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.execution.schemas import (
     ADVISOR_SIGNOFF_BLOCKED_CODE,
     CHECK_ADVISOR_SIGNOFF,
@@ -54,8 +54,6 @@ if TYPE_CHECKING:
     from elspeth.web.sessions.protocol import CompositionStateRecord
 
 COMPLETION_GATES_META_KEY: Final = "completion_gates"
-_ADVISOR_SIGNOFF_GATE_KEY: Final = "advisor_signoff"
-_GATE_STATUS_BLOCKED: Final[str] = "blocked"
 # Versioned preimage domain so a future envelope change cannot collide with
 # fingerprints already persisted under this schema.
 _FINGERPRINT_SCHEMA: Final[str] = "elspeth.completion_gate_graph.v2"
@@ -218,9 +216,9 @@ def completion_gates_meta_from_facts(facts: CompletionGateFacts | None) -> Compl
     advisor did not see.
     """
     if facts is None or facts.advisor_signoff is None:
-        return {"schema_version": 2}
+        return {"schema_version": COMPLETION_GATES_VERSION}
     signoff = AdvisorSignoffGateDict(
-        status=_GATE_STATUS_BLOCKED,
+        status="blocked",
         detail=facts.advisor_signoff.detail,
         suggestion=facts.advisor_signoff.suggestion,
         for_graph=facts.advisor_signoff.for_graph,
@@ -230,7 +228,7 @@ def completion_gates_meta_from_facts(facts: CompletionGateFacts | None) -> Compl
     if facts.advisor_signoff.request_rejection is not None:
         signoff["request_rejection"] = facts.advisor_signoff.request_rejection.to_wire()
     return {
-        "schema_version": 2,
+        "schema_version": COMPLETION_GATES_VERSION,
         "advisor_signoff": signoff,
     }
 
@@ -293,62 +291,18 @@ def parse_completion_gates(composer_meta: ComposerMetadata | None) -> Completion
     # Sentinel probe: never-reviewed and fork/revert rows can lack the key.
     if COMPLETION_GATES_META_KEY not in composer_meta:
         return None
-    raw = composer_meta[COMPLETION_GATES_META_KEY]
-    if type(raw) not in (dict, MappingProxyType):
-        raise ValueError(f"Tier 1: composer_meta.completion_gates is {type(raw).__name__}, expected a dict or frozen dict")
-    version = raw["schema_version"] if "schema_version" in raw else None
-    if type(version) is not int or version != 2:
-        raise ValueError("Tier 1: completion_gates.schema_version must be 2")
-    unknown = set(raw) - {_ADVISOR_SIGNOFF_GATE_KEY, "schema_version"}
-    if unknown:
-        raise ValueError(f"Tier 1: composer_meta.completion_gates has unknown gate keys {sorted(unknown)!r}")
-    # Sentinel probe: the writer persists a version-only envelope after a
-    # clean review, so a missing gate key means "not withheld".
-    if _ADVISOR_SIGNOFF_GATE_KEY not in raw:
+    gates = read_completion_gates(composer_meta[COMPLETION_GATES_META_KEY])
+    if "advisor_signoff" not in gates:
         return CompletionGateFacts(advisor_signoff=None)
-    raw_signoff = raw[_ADVISOR_SIGNOFF_GATE_KEY]
-    if type(raw_signoff) not in (dict, MappingProxyType):
-        raise ValueError(f"Tier 1: completion_gates.advisor_signoff is {type(raw_signoff).__name__}, expected a dict or frozen dict")
-    # From here every probe is membership-then-assert: an absent field reads as
-    # ``None`` and falls into the same raise as a malformed one, so no absence
-    # is ever silently defaulted.
-    status = raw_signoff["status"] if "status" in raw_signoff else None
-    if type(status) is not str or status != _GATE_STATUS_BLOCKED:
-        raise ValueError(f"Tier 1: completion_gates.advisor_signoff.status is {status!r}, expected {_GATE_STATUS_BLOCKED!r}")
-    detail = raw_signoff["detail"] if "detail" in raw_signoff else None
-    if type(detail) is not str or not detail:
-        raise ValueError("Tier 1: completion_gates.advisor_signoff.detail must be a non-empty string")
-    for_graph = raw_signoff["for_graph"] if "for_graph" in raw_signoff else None
-    if type(for_graph) is not str or not for_graph:
-        raise ValueError("Tier 1: completion_gates.advisor_signoff.for_graph must be a non-empty string")
-    if "suggestion" not in raw_signoff:
-        raise ValueError("Tier 1: completion_gates.advisor_signoff.suggestion is required")
-    suggestion = raw_signoff["suggestion"]
-    if suggestion is not None and type(suggestion) is not str:
-        raise ValueError("Tier 1: completion_gates.advisor_signoff.suggestion must be a string or null")
-    if "note" not in raw_signoff:
-        raise ValueError("Tier 1: completion_gates.advisor_signoff.note is required")
-    note = raw_signoff["note"]
-    if note is not None and (type(note) is not str or not note):
-        raise ValueError("Tier 1: completion_gates.advisor_signoff.note must be a non-empty string or null")
-    allowed_fields = {"status", "detail", "suggestion", "for_graph", "note", "cause", "request_rejection"}
-    cause_raw = raw_signoff["cause"] if "cause" in raw_signoff else None
-    if type(cause_raw) is not str:
-        raise ValueError("Tier 1: completion_gates.advisor_signoff.cause must be a string")
-    try:
-        cause = AdvisorBlockCause(cause_raw)
-    except ValueError as exc:
-        raise ValueError(f"Tier 1: completion_gates.advisor_signoff.cause is unknown: {cause_raw!r}") from exc
-    if set(raw_signoff) - allowed_fields:
-        raise ValueError("Tier 1: completion_gates.advisor_signoff has unknown fields")
-    rejection = SafeRequestRejection.from_wire(raw_signoff["request_rejection"]) if "request_rejection" in raw_signoff else None
-    if (cause is AdvisorBlockCause.REQUEST_REJECTED and rejection is None) or (
-        rejection is not None and cause not in {AdvisorBlockCause.REQUEST_REJECTED, AdvisorBlockCause.BUDGET_EXHAUSTED}
-    ):
-        raise ValueError("Tier 1: request-rejected gate must carry its safe rejection descriptor")
+    signoff = gates["advisor_signoff"]
     return CompletionGateFacts(
         advisor_signoff=AdvisorSignoffGateFact(
-            detail=detail, suggestion=suggestion, for_graph=for_graph, note=note, cause=cause, request_rejection=rejection
+            detail=signoff["detail"],
+            suggestion=signoff["suggestion"],
+            for_graph=signoff["for_graph"],
+            note=signoff["note"],
+            cause=AdvisorBlockCause(signoff["cause"]),
+            request_rejection=SafeRequestRejection.from_wire(signoff["request_rejection"]) if "request_rejection" in signoff else None,
         )
     )
 

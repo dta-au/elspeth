@@ -157,7 +157,7 @@ async def test_completed_terminal_preserves_live_validation_from_exact_saved_sta
     )
 
     async def validated_state(*args, **kwargs):
-        return CompositionStateData(is_valid=True), validation
+        return CompositionStateData(is_valid=True, metadata_={"name": "Draft", "description": ""}), validation
 
     monkeypatch.setattr(composer_turn, "_state_data_from_composer_state", validated_state)
     session = await service.create_session("alice", "Validation custody", "local")

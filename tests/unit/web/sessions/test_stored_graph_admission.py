@@ -2,18 +2,25 @@
 
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
 
 import pytest
+from httpx import ASGITransport, AsyncClient
 
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.sessions.converters import composition_save_columns, state_from_committed_record
+from elspeth.web.dependencies import create_catalog_service
+from elspeth.web.sessions import converters
+from elspeth.web.sessions.converters import composition_save_columns, state_from_committed_record, state_from_record
 from elspeth.web.sessions.inline_blob_preflight import InlinePreflightState, inline_blob_refs
 from elspeth.web.sessions.models import composition_states_table
 from elspeth.web.sessions.pending_interpretation import StoredDraft, _find_interpretation_review_node, _find_llm_transform_node
 from elspeth.web.sessions.protocol import CompositionStateData, UnavailableCompositionStateVersion
 from elspeth.web.sessions.state_envelope import envelope_state_column
-from tests.unit.web.sessions.test_routes import _make_app, _save_test_composition_state
+from tests.unit.web.composer.test_tools import execute_tool
+from tests.unit.web.sessions.test_routes import _install_stored_review_handlers, _make_app, _save_test_composition_state
 
 
 def _draft() -> CompositionState:
@@ -25,6 +32,90 @@ def _draft() -> CompositionState:
         metadata=PipelineMetadata(),
         version=1,
     )
+
+
+@pytest.mark.asyncio
+async def test_node_option_named_source_authoring_survives_tool_and_import(tmp_path: Path) -> None:
+    app, service = _make_app(tmp_path)
+    session = await service.create_session("alice", "Options", "local")
+    result = execute_tool(
+        "upsert_node",
+        {
+            "id": "n",
+            "node_type": "transform",
+            "plugin": "passthrough",
+            "input": "in",
+            "on_success": "out",
+            "on_error": "discard",
+            "options": {"schema": {"mode": "observed"}, "source_authoring": {}},
+        },
+        _draft(),
+        create_catalog_service(),
+    )
+    assert result.success
+    data = CompositionStateData(**composition_save_columns(result.updated_state), is_valid=False)
+    row = await _save_test_composition_state(service, session.id, data, provenance="session_seed")
+    assert state_from_committed_record(await service.get_state(row.id)).nodes[0].options["source_authoring"] == {}
+
+    url = f"/api/sessions/{session.id}/state/yaml"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        node = (
+            "transforms: [{name: n, plugin: passthrough, input: rows, on_success: out, on_error: discard, options: {source_authoring: 7}}]"
+        )
+        imported = await client.post(url, json={"yaml": node})
+        assert imported.status_code == 200, imported.text
+        current = await service.get_current_state(session.id)
+        assert current is not None and state_from_committed_record(current).nodes[0].options["source_authoring"] == 7
+        source = "sources: {orders: {plugin: csv, on_success: rows, on_validation_failure: discard, options: {source_authoring: 7}}}"
+        refused = await client.post(url, json={"yaml": source})
+        assert refused.status_code == 400
+        assert all(word in refused.json()["detail"] for word in ("orders", "source_authoring", "Remove", "re-import"))
+        assert await service.get_current_state(session.id) == current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("old", [False, True])
+async def test_unreadable_checkpoint_reports_recovery_on_each_route(tmp_path: Path, old: bool) -> None:
+    app, service = _make_app(tmp_path)
+    _install_stored_review_handlers(app, tmp_path)
+    app.state.blob_service = BlobServiceImpl(app.state.session_engine, app.state.settings.data_dir)
+    session = await service.create_session("alice", "Graphs", "local")
+    data = CompositionStateData(**composition_save_columns(_draft()), is_valid=True)
+    first = await _save_test_composition_state(service, session.id, data, provenance="session_seed")
+    bad = await _save_test_composition_state(service, session.id, data, provenance="session_seed")
+    if old:
+        await _save_test_composition_state(service, session.id, data, provenance="session_seed")
+    message = await service.add_message(session.id, "user", "Go", composition_state_id=bad.id, writer_principal="route_user_message")
+    with service._engine.begin() as conn:
+        if old:
+            conn.exec_driver_sql("UPDATE composition_states SET nodes = ? WHERE id = ?", ("{", str(bad.id)))
+        else:
+            conn.execute(composition_states_table.update().where(composition_states_table.c.id == str(bad.id)).values(metadata_=None))
+    base = f"/api/sessions/{session.id}"
+    other = await service.create_session("alice", "Unrelated", "local")
+    with pytest.raises(AuditIntegrityError, match="checkpoint belongs to another session"):
+        await service.get_state_in_session(bad.id, other.id)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        state = await client.get(base + "/state")
+        assert state.status_code == (200 if old else 409)
+        responses = [
+            await client.post(base + "/state/revert", json={"operation_id": str(uuid4()), "state_id": str(bad.id)}),
+            await client.post(
+                base + "/fork",
+                json={"operation_id": str(uuid4()), "from_message_id": str(message.id), "new_message_content": "Edit"},
+            ),
+        ]
+        if not old:
+            responses.append(await client.get(base + "/state/yaml"))
+        for response in responses:
+            assert response.status_code == 409, response.text
+            detail = response.json()["detail"]
+            assert detail["error_type"] == "composition_state_unavailable"
+            assert "Revert" in detail["detail"]
+            assert detail["state_id"] == str(bad.id) and detail["version"] == bad.version
+            assert detail["revert_target"] == {"state_id": str(first.id), "version": first.version}
+            if not old:
+                assert response.json() == state.json()
 
 
 @pytest.mark.asyncio
@@ -65,10 +156,13 @@ async def test_hydrate_before_selection_or_review(tmp_path: Path, column: str, d
     good, bad = await service.get_state_history_page(session.id, limit=2, offset=0)
     assert good.id == first.id
     assert isinstance(bad, UnavailableCompositionStateVersion) and bad.id == last.id
-    earlier = await service.get_state(first.id)
-    restored = state_from_committed_record(earlier)
+    with patch.object(converters, "_read_decision_refs", wraps=converters._read_decision_refs) as read_reviews:
+        earlier = await service.get_state(first.id)
+        restored = state_from_committed_record(earlier)
+        read_reviews.assert_called_once()
     assert restored.to_dict() == draft.to_dict()
     assert restored is state_from_committed_record(earlier)
+    assert restored is state_from_record(earlier)
     assert state_from_committed_record(replace(earlier, nodes=None)).nodes == ()
     assert inline_blob_refs(InlinePreflightState.from_stored_state(earlier)) == ()
     for lookup in (_find_llm_transform_node, _find_interpretation_review_node):

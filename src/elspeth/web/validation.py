@@ -101,7 +101,7 @@ def reject_credential_material(value: object) -> None:
         raise PydanticCustomError("credential_material_rejected", detail)
 
 
-def _redact_sensitive_content(value: str, *, serialized_json: bool = False) -> str:
+def _redact_sensitive_content(value: str) -> str:
     """Substitute each known credential format with its named marker.
 
     This is for egress surfaces that should preserve surrounding diagnostic
@@ -113,7 +113,7 @@ def _redact_sensitive_content(value: str, *, serialized_json: bool = False) -> s
         if credential_pattern.name != "authorization_bearer" and credential_pattern.marker not in redacted:
             continue
         redacted = credential_pattern.pattern.sub(f"<redacted-sensitive:{credential_pattern.name}>", redacted)
-    return redact_credential_urls(redacted, serialized_json=serialized_json)
+    return redact_credential_urls(redacted)
 
 
 # Permitted whitespace: horizontal tab (\t), line feed (\n), carriage

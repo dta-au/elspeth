@@ -7,6 +7,7 @@ from typing import get_args
 import pytest
 
 from elspeth.contracts.data import CompatibilityResult
+from elspeth.contracts.enums import NodeType
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.dag.models import EdgeContractError, GraphValidationWarning
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
@@ -44,7 +45,7 @@ def _edge_error(
 
 
 def test_facade_diagnostic_exports_are_the_direct_implementations() -> None:
-    """Legacy imports and patch targets must keep resolving by identity."""
+    """Facade imports and patch targets must keep resolving by identity."""
     exported_pairs = (
         ("_edge_patch_target_for_node_id", validation_facade._edge_patch_target_for_node_id, diagnostics._edge_patch_target_for_node_id),
         ("_find_identity_node_advisories", validation_facade._find_identity_node_advisories, diagnostics._find_identity_node_advisories),
@@ -377,18 +378,32 @@ def test_proof_warnings_and_blockers_name_the_consumer(code: str, locator: Proof
     [
         ("gate_expression_unbounded_string_amplification", {}),
         ("gate_expression_preview_memory_exhaustion", {"node_id": False}),
+        ("gate_expression_preview_memory_exhaustion", {"node_id": 7}),
+        ("gate_expression_preview_memory_exhaustion", {"node_id": "g", "output_name": "out"}),
+        ("gate_expression_preview_memory_exhaustion", {"node_id": "g", "node_type": "gate"}),
+        ("aggregation_numeric_value_field_type_mismatch_against_source_schema", {"node_type": "aggregation"}),
+        ("aggregation_numeric_value_field_type_mismatch_against_source_schema", {"node_id": "a", "node_type": []}),
+        ("aggregation_numeric_value_field_type_mismatch_against_source_schema", {"node_id": "a", "node_type": NodeType.AGGREGATION}),
+        (
+            "aggregation_numeric_value_field_type_mismatch_against_source_schema",
+            {"node_id": "a", "node_type": "aggregation", "output_name": "out"},
+        ),
         ("aggregation_numeric_value_field_type_mismatch_against_source_schema", {"node_id": "a"}),
         ("aggregation_numeric_value_field_type_mismatch_against_source_schema", {"node_id": "a", "node_type": "unknown"}),
         ("declared_input_type_mismatch_against_source_schema", {"node_id": "n", "output_name": "out"}),
         ("declared_input_type_mismatch_against_source_schema", {"output_name": []}),
+        ("declared_input_type_mismatch_against_source_schema", {"node_id": "n", "node_type": "transform"}),
         ("declared_input_type_mismatch_against_source_schema", {"node_id": ""}),
         ("csv_duplicate_headers", {"node_id": "n"}),
+        ("csv_duplicate_headers", {"node_type": "transform"}),
+        ("csv_duplicate_headers", {"output_name": "out"}),
+        ("gate_expression_preview_memory_exhaustion", {"node_id": "g", "source": "other"}),
     ],
 )
 def test_bad_proof_target_is_local_to_one_preflight(code: str, locator: ProofEvidencePayload) -> None:
     result = _valid_result()
     broken = generation._blocking_diagnostic(
-        code=code, message="Finding", suggested_repair="Edit", evidence_locator={**locator, "source": "blob"}
+        code=code, message="Finding", suggested_repair="Edit", evidence_locator={"source": "blob", **locator}
     )
     with pytest.raises(AuditIntegrityError):
         execution_service._merge_authoritative_proof_diagnostics(result, ProofEvaluated((broken,)))
@@ -396,3 +411,21 @@ def test_bad_proof_target_is_local_to_one_preflight(code: str, locator: ProofEvi
     neighbour = _proof_diagnostic(code="csv_duplicate_headers", evidence={"source_name": "orders"})
     merged = execution_service._merge_authoritative_proof_diagnostics(result, ProofEvaluated((neighbour,)))
     assert [(item.component_type, item.component_id) for item in merged.errors] == [("source", None)]
+
+
+def test_malformed_proof_evidence_is_not_a_target() -> None:
+    broken = _proof_diagnostic(code="csv_duplicate_headers", evidence={})
+    broken["evidence_locator"] = []
+    with pytest.raises(AuditIntegrityError, match="Invalid proof evidence"):
+        execution_service._proof_target(broken)
+
+
+def test_proof_targets_name_each_affected_node_once_and_omit_sources() -> None:
+    blockers = (
+        _proof_diagnostic(code="gate_expression_type_mismatch_against_source_schema", evidence={"node_id": "g"}),
+        _proof_diagnostic(code="csv_duplicate_headers", evidence={}),
+        _proof_diagnostic(code="gate_expression_preview_memory_exhaustion", evidence={"node_id": "g"}),
+    )
+    merged = execution_service._merge_authoritative_proof_diagnostics(_valid_result(), ProofEvaluated(blockers))
+    assert len(merged.errors) == 3
+    assert merged.checks[0].affected_nodes == ("g",)

@@ -580,7 +580,7 @@ def stored_decision_review_refs(component: SourceSpec | NodeSpec, *, component_i
     """Read decision terms only after admitting all review metadata on the component."""
     options = component.options
     try:
-        if SOURCE_AUTHORING_KEY in options:
+        if isinstance(component, SourceSpec):
             _source_authoring_metadata(options)
         rows = _requirements(options)
     except (KeyError, TypeError, ValueError) as exc:
@@ -2650,10 +2650,21 @@ def _web_scrape_http_identity_matter(node: NodeSpec) -> _WebRequestIdentityMatte
         raise ValueError("pipeline_decision_artifact_hash: web_scrape_http_identity requires http.abuse_contact")
     if not isinstance(scraping_reason, str) or not scraping_reason.strip():
         raise ValueError("pipeline_decision_artifact_hash: web_scrape_http_identity requires http.scraping_reason")
-    if isinstance(allowed_hosts, (list, tuple)) and allowed_hosts and all(isinstance(host, str) for host in allowed_hosts):
+    if isinstance(allowed_hosts, (list, tuple)):
+        if not allowed_hosts:
+            raise DecisionValuesMissingError(component_id=node.id, missing="allowed hosts for its web requests")
+        valid_hosts = all(isinstance(host, str) for host in allowed_hosts)
         allowed_hosts = tuple(allowed_hosts)
-    elif not isinstance(allowed_hosts, str) or allowed_hosts not in ("public_only", "allow_private"):
-        raise DecisionValuesMissingError(component_id=node.id, missing="allowed hosts for its web requests")
+    else:
+        valid_hosts = isinstance(allowed_hosts, str) and allowed_hosts in ("public_only", "allow_private")
+    if not valid_hosts:
+        raise DecisionValuesMissingError(
+            component_id=node.id,
+            missing="allowed hosts for its web requests",
+            refusal=(
+                f"Step {node.id!r} has an invalid allowed_hosts value. Use public_only, allow_private or a non-empty list of CIDR strings."
+            ),
+        )
     return {
         "review_kind": "web_scrape_http_identity",
         "node_id": node.id,
@@ -2753,7 +2764,7 @@ class DecisionValuesMissingError(ValueError):
     """
 
     def __init__(self, *, component_id: str, missing: str, refusal: str | None = None) -> None:
-        super().__init__(f"step {component_id!r} has no {missing}")
+        super().__init__(refusal if refusal is not None else f"step {component_id!r} has no {missing}")
         self.component_id = component_id
         self.missing = missing
         self.refusal = refusal
@@ -4324,12 +4335,10 @@ def serialize_authoring_review_options(options: Mapping[str, Any]) -> dict[str, 
         ]
         serialized[INTERPRETATION_REQUIREMENTS_KEY] = compact_shells
         if parts is not None:
-            coerced_shells: dict[str, InterpretationRequirement] = {
-                str(shell["id"]): _coerce_requirement(shell) for shell in compact_shells
-            }
+            pending_by_id = {row["id"]: _pending_authoring_shell(row) for row in requirements}
             serialized["prompt_template"] = _render_prompt_parts(
                 parts,
-                coerced_shells,
+                pending_by_id,
                 unresolved_text=PENDING_INTERPRETATION_AUTHORING_TEXT,
             )
     return serialized

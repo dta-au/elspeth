@@ -243,6 +243,45 @@ def _seed_compose_turn_with_outcomes(
     return {"session_id": session_id, "assistant_id": assistant_id}
 
 
+@pytest.mark.asyncio
+async def test_unreadable_assistant_calls_keep_prose_and_count_once(test_client: TestClient) -> None:
+    seeded = _seed_compose_turn_with_outcomes(test_client)
+    with test_client.app.state.phase3_engine.begin() as conn:
+        conn.execute(chat_messages_table.update().where(chat_messages_table.c.id == seeded["assistant_id"]).values(tool_calls=[{}]))
+    response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages")
+    assert response.status_code == 200
+    assistant = next(row for row in response.json() if row["role"] == "assistant")
+    assert assistant["content"] == "Applying the pipeline"
+    assert assistant["tool_calls"] is None
+    assert response.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_tool_response_validation_error_is_local(test_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic import ValidationError
+
+    from elspeth.web.sessions.routes import messages
+
+    seeded = _seed_compose_turn_with_outcomes(test_client)
+    render = messages._message_response
+
+    def reject_one(row, **kwargs):
+        if row.role == "tool" and row.tool_call_id == "call_read":
+            raise ValidationError.from_exception_data("ChatMessageResponse", [])
+        return render(row, **kwargs)
+
+    monkeypatch.setattr(messages, "_message_response", reject_one)
+    response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages?include_tool_rows=true")
+    assert response.status_code == 200
+    assert response.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+    assistant = next(row for row in response.json() if row["role"] == "assistant")
+    applied, unavailable, rejected = assistant["tool_calls"]
+    assert (applied["outcome"], rejected["outcome"]) == ("applied", "rejected")
+    assert unavailable["result_unavailable"] is True
+    tools = [row for row in response.json() if row["role"] == "tool"]
+    assert json.loads(tools[1]["content"]) == {"error_type": "tool_result_unavailable"}
+
+
 def _assert_returned_hint_text(value: Any) -> int:
     """Walk the entire response, including JSON strings carrying a tool result."""
     if isinstance(value, str) and value.startswith(("{", "[")):

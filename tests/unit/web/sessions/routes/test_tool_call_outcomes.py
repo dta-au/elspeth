@@ -92,7 +92,14 @@ def _assistant_row(tool_call_ids: list[str]) -> ChatMessageRecord:
         created_at=_NOW,
         writer_principal="compose_loop",
         tool_calls=[
-            {"id": call_id, "type": "function", "function": {"name": "set_pipeline", "arguments": "{}"}} for call_id in tool_call_ids
+            {
+                "id": call_id,
+                "type": "function",
+                "function": {"name": "set_pipeline", "arguments": "{}"},
+                "strict_sent": None,
+                "wire_conformant": None,
+            }
+            for call_id in tool_call_ids
         ],
     )
 

@@ -898,6 +898,14 @@ reasons:
   - reason: The strict metadata validator admits the original SQL value without changing the order of its keys.
     sites:
       - {file: src/elspeth/web/composer_metadata.py, context: '_is_composer_metadata', position: 'param:raw', form: 'erasure:object', boundary: false, count: 1}
+  - reason: The gate validator checks the original container before parsing the fields and delegates the raw rejection descriptor to its wire reader.
+    sites:
+      - {file: src/elspeth/web/composer_metadata.py, context: '_gate_mapping', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer_metadata.py, context: '_gate_mapping', position: 'return', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/composer_metadata.py, context: '_rejection_wire', position: 'param:value', form: 'erasure:object', boundary: false, count: 1}
+  - reason: SQLAlchemy supplies a dynamically typed table row to the shared composition reader. Only an admitted CompositionStateRecord leaves it.
+    sites:
+      - {file: src/elspeth/web/sessions/converters.py, context: 'composition_record_from_row', position: 'param:row', form: 'erasure:nested Any', boundary: false, count: 1}
   - reason: The detached chat column is raw JSON. The storage reader verifies the invocation or supplies the admitted visible event before replacing that object with the typed listing.
     sites:
       - {file: src/elspeth/web/composer/hint_projection.py, context: 'project_listed_tool_result', position: 'param:envelope', form: 'erasure:object', boundary: false, count: 1}

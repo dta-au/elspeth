@@ -313,7 +313,7 @@ def _active_run_pipeline_dict(active_run: Any) -> LoweredPipelineDocument:
             created_at=active_run.created_at,
             derived_from_state_id=_uuid_from_db(active_run.derived_from_state_id) if active_run.derived_from_state_id is not None else None,
             composer_meta=read_composer_metadata(active_run.composer_meta),
-        )
+        ).admitted()
     )
 
 

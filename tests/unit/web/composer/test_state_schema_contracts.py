@@ -1601,6 +1601,7 @@ class TestSchemaContractValidation:
                             "event_id": "e831b8ee-2c3e-449b-975e-d213fb7eecad",
                             "accepted_value": "Drop the scraped raw HTML fields.",
                             "accepted_artifact_hash": "871d0cf160b91d8dadc0f58504a86bbed14b9fe28d05bdd0a7c918b1e5b07aa9",
+                            "resolved_prompt_template_hash": None,
                         }
                     ],
                 },

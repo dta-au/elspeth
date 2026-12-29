@@ -732,6 +732,13 @@ def _install_ready_proof_blobs(
     return blob_service
 
 
+class _StateRowBuilder(SimpleNamespace):
+    """Keep test setup mutable, then freeze the configured columns on each read."""
+
+    def build(self) -> CompositionStateRecord:
+        return CompositionStateRecord(**vars(self))
+
+
 @pytest.fixture
 def mock_session_service() -> MagicMock:
     svc = create_autospec(SessionServiceProtocol, instance=True)
@@ -772,8 +779,7 @@ def mock_session_service() -> MagicMock:
         )
 
     svc.assess_run_start_admission.side_effect = assess_run_start_admission
-    # state_record needs fields that state_from_record() accesses
-    state = SimpleNamespace(
+    state = _StateRowBuilder(
         id=uuid4(),
         session_id=uuid4(),
         version=1,
@@ -788,8 +794,14 @@ def mock_session_service() -> MagicMock:
         derived_from_state_id=None,
         composer_meta=None,
     )
-    svc.get_state.return_value = state
-    svc.get_current_state.return_value = state
+
+    def read_state(reader: AsyncMock, *_args: object, **_kwargs: object) -> CompositionStateRecord | None:
+        configured = reader.return_value
+        return configured.build() if isinstance(configured, _StateRowBuilder) else configured
+
+    for reader in (svc.get_state, svc.get_current_state):
+        reader.return_value = state
+        reader.side_effect = partial(read_state, reader)
     svc.get_active_run.return_value = None
     svc.create_run.return_value = _run_record_stub(id=uuid4())
     svc.get_run.return_value = _run_record_stub(status="pending")

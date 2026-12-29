@@ -808,7 +808,7 @@ class TestExecutionFlow:
 
         selected_record = mock_session_service.get_state.return_value
         session_id = selected_record.session_id
-        authored_state = state_from_record(selected_record)
+        authored_state = state_from_record(selected_record.build())
         fact = AdvisorSignoffGateFact(
             cause=AdvisorBlockCause.GRAPH_REJECTED,
             suggestion=None,
@@ -961,7 +961,7 @@ class TestExecutionFlow:
         mock_session_service: MagicMock,
     ) -> None:
         """validate_state() keeps sync validation off the event loop."""
-        state = state_from_record(mock_session_service.get_current_state.return_value)
+        state = state_from_record(mock_session_service.get_current_state.return_value.build())
         expected = ValidationResult(
             is_valid=True,
             checks=[],
@@ -1016,7 +1016,7 @@ class TestExecutionFlow:
         )
         from elspeth.web.execution.schemas import ADVISOR_SIGNOFF_BLOCKED_CODE, ValidationCheck
 
-        state = state_from_record(mock_session_service.get_current_state.return_value)
+        state = state_from_record(mock_session_service.get_current_state.return_value.build())
         facts = CompletionGateFacts(
             advisor_signoff=AdvisorSignoffGateFact(
                 cause=AdvisorBlockCause.GRAPH_REJECTED,

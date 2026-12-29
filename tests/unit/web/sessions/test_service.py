@@ -547,6 +547,8 @@ class TestMessagePersistence:
             {
                 "id": "call-1",
                 "type": "function",
+                "strict_sent": None,
+                "wire_conformant": None,
                 "function": {
                     "name": "set_source",
                     "arguments": '{"type":"csv"}',
@@ -603,7 +605,8 @@ class TestCompositionStateVersioning:
         await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"type": "csv", "path": "old.csv"},
+                source={**_CURRENT_SOURCE, "options": {"path": "old.csv"}},
+                metadata_={"name": "Pipeline", "description": ""},
                 is_valid=False,
             ),
             provenance="session_seed",
@@ -611,7 +614,8 @@ class TestCompositionStateVersioning:
         await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"type": "csv", "path": "new.csv"},
+                source={**_CURRENT_SOURCE, "options": {"path": "new.csv"}},
+                metadata_={"name": "Pipeline", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -682,6 +686,7 @@ class TestCompositionStateVersioning:
         session = await service.create_session("alice", "Pipeline", "local")
         state_data = CompositionStateData(
             is_valid=True,
+            metadata_={"name": "Pipeline", "description": ""},
             composer_meta={"repair_turns_used": 1},
         )
         saved = await service.save_composition_state(session.id, state_data, provenance="session_seed")
@@ -703,13 +708,13 @@ class TestCompositionStateVersioning:
     ) -> None:
         """``composer_meta`` defaulting to ``None`` round-trips as ``None``.
 
-        Honest absence: revert/fork paths and historical pre-plumbing rows
+        Honest absence: revert/fork paths
         must not synthesise a fake ``repair_turns_used: 0``. The eval scorer
         relies on this distinction (absent => AMBER with explanation, not
         silent pass).
         """
         session = await service.create_session("alice", "Pipeline", "local")
-        state_data = CompositionStateData(is_valid=True)
+        state_data = CompositionStateData(is_valid=True, metadata_={"name": "Pipeline", "description": ""})
         saved = await service.save_composition_state(session.id, state_data, provenance="session_seed")
         assert saved.composer_meta is None
 
@@ -750,7 +755,8 @@ class TestCompositionStateVersioning:
 @pytest.mark.parametrize("errors", [None, (), (CompositionValidationError(message="detail", error_code="known", component="node"),)])
 async def test_structured_validation_errors_persist_exactly(service, engine, errors):
     session = await service.create_session("alice", "Pipeline", "local")
-    saved = await service.save_composition_state(session.id, CompositionStateData(validation_errors=errors), provenance="session_seed")
+    data = CompositionStateData(validation_errors=errors, metadata_={"name": "Pipeline", "description": ""})
+    saved = await service.save_composition_state(session.id, data, provenance="session_seed")
     loaded = await service.get_current_state(session.id)
     assert loaded is not None
     assert loaded.validation_errors == errors
@@ -923,7 +929,8 @@ class TestGetState:
         saved = await service.save_composition_state(
             session.id,
             CompositionStateData(
-                source={"type": "csv"},
+                source=_CURRENT_SOURCE,
+                metadata_={"name": "Pipeline", "description": ""},
                 is_valid=True,
             ),
             provenance="session_seed",
@@ -941,19 +948,16 @@ class TestGetState:
 class TestGetStateInSession:
     """Tests for get_state_in_session -- scoped read with Tier 1 invariant check.
 
-    Regression guard (P2f): list_session_runs resolves each run's
-    state_id without a session-scope check. Migration 007's composite FK
-    prevents future cross-session state refs at the schema layer, but
-    pre-007 orphans repaired with Variant-A (delete orphans) have no
-    runtime defense-in-depth. ``get_state_in_session`` is that
-    defense-in-depth.
+    The requested session must own the stored graph.
     """
 
     @pytest.mark.asyncio
     async def test_returns_record_when_session_matches(self, service) -> None:
         session = await service.create_session("alice", "Pipeline", "local")
         saved = await service.save_composition_state(
-            session.id, CompositionStateData(source={"type": "csv"}, is_valid=True), provenance="session_seed"
+            session.id,
+            CompositionStateData(source=_CURRENT_SOURCE, is_valid=True, metadata_={"name": "Pipeline", "description": ""}),
+            provenance="session_seed",
         )
         fetched = await service.get_state_in_session(saved.id, session.id)
         assert fetched.id == saved.id
@@ -967,7 +971,9 @@ class TestGetStateInSession:
         session_a = await service.create_session("alice", "Pipeline A", "local")
         session_b = await service.create_session("alice", "Pipeline B", "local")
         state_in_a = await service.save_composition_state(
-            session_a.id, CompositionStateData(source={"type": "csv"}, is_valid=True), provenance="session_seed"
+            session_a.id,
+            CompositionStateData(source=_CURRENT_SOURCE, is_valid=True, metadata_={"name": "Pipeline A", "description": ""}),
+            provenance="session_seed",
         )
         with pytest.raises(AuditIntegrityError, match="Tier 1 audit anomaly"):
             await service.get_state_in_session(state_in_a.id, session_b.id)

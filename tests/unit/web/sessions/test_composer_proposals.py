@@ -451,8 +451,8 @@ async def test_create_composition_proposal_writes_created_event(service) -> None
             summary="Replace the pipeline with one source and one sink.",
             rationale="Requested by the user.",
             affects=("graph", "validation"),
-            arguments_json={"sources": {"primary": {"plugin": "csv", "options": {}}}},
-            arguments_redacted_json={"sources": {"primary": {"plugin": "csv", "options": {}}}},
+            arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
+            arguments_redacted_json=_pipeline_public_arguments(),
             base_state_id=None,
             actor="composer-web:user-alice",
             session_operation_context=context,
@@ -522,13 +522,20 @@ async def test_proposal_list_keeps_the_healthy_neighbour(service, damage: str) -
         assert conn.execute(change).rowcount == 1
     if damage != "rejected":
         with pytest.raises(AuditIntegrityError):
-            await service.list_composition_proposals(session.id)
-        (visible,) = await service.list_composition_proposals(session.id, for_display=True)
+            if damage == "display":
+                for record in await service.list_composition_proposals(session.id):
+                    project_composition_proposal(record)
+            else:
+                await service.list_composition_proposals(session.id)
+        listing = await service.list_composition_proposals(session.id, for_display=True)
+        assert listing.omitted_ids == [str(first.id)]
+        (visible,) = listing
         assert visible.id == second.id
     if damage in {"created", "rejected"}:
         with pytest.raises(AuditIntegrityError):
             await service.list_proposal_events(session.id)
         events = await service.list_proposal_events(session.id, for_display=True)
+        assert len(events.omitted_ids) == 1
         assert len(events) == 3
         assert sum(event.proposal_id == second.id for event in events) == 2
 
@@ -546,8 +553,8 @@ async def test_three_field_proposal_created_event_is_rejected_not_compatibly_rea
             summary="Current tool proposal.",
             rationale="Requested by the user.",
             affects=("graph",),
-            arguments_json={"sources": {"primary": {"plugin": "csv", "options": {}}}},
-            arguments_redacted_json={"sources": {"primary": {"plugin": "csv", "options": {}}}},
+            arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
+            arguments_redacted_json=_pipeline_public_arguments(),
             base_state_id=None,
             actor="test",
             session_operation_context=context,
@@ -1470,8 +1477,8 @@ async def test_reject_composition_proposal_exact_replay_and_conflicting_actor(se
             summary="Review the proposed tool.",
             rationale="Requested by the user.",
             affects=("graph",),
-            arguments_json={},
-            arguments_redacted_json={},
+            arguments_json={} if ineligible else {"sources": {}, "nodes": [], "edges": [], "outputs": []},
+            arguments_redacted_json={} if ineligible else _pipeline_public_arguments(),
             base_state_id=None,
             actor="composer-web:user-alice",
             session_operation_context=context,
@@ -1554,8 +1561,8 @@ async def _pending_proposal(service, tool_name: str) -> tuple[UUID, UUID]:
             summary="Review the proposed tool.",
             rationale="Requested by the user.",
             affects=("graph",),
-            arguments_json={},
-            arguments_redacted_json={},
+            arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []} if tool_name == "set_pipeline" else {},
+            arguments_redacted_json=_pipeline_public_arguments() if tool_name == "set_pipeline" else {},
             base_state_id=None,
             actor="composer-web:user-alice",
             session_operation_context=context,
@@ -1639,8 +1646,8 @@ async def test_reject_composition_proposal_is_forward_only(service) -> None:
             summary="Replace the pipeline.",
             rationale="Requested by the user.",
             affects=("graph",),
-            arguments_json={"sources": {"primary": {"plugin": "csv", "options": {}}}},
-            arguments_redacted_json={"sources": {"primary": {"plugin": "csv", "options": {}}}},
+            arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
+            arguments_redacted_json=_pipeline_public_arguments(),
             base_state_id=None,
             actor="composer-web:user-alice",
             session_operation_context=context,
@@ -1696,8 +1703,8 @@ async def test_accept_composition_proposal_requires_pending_status(service) -> N
             summary="Replace the pipeline.",
             rationale="Requested by the user.",
             affects=("graph",),
-            arguments_json={"sources": {"primary": {"plugin": "csv", "options": {}}}},
-            arguments_redacted_json={"sources": {"primary": {"plugin": "csv", "options": {}}}},
+            arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
+            arguments_redacted_json=_pipeline_public_arguments(),
             base_state_id=None,
             actor="composer-web:user-alice",
             session_operation_context=context,
@@ -1733,8 +1740,8 @@ async def test_accept_composition_proposal_writes_forward_event(service) -> None
             summary="Replace the pipeline.",
             rationale="Requested by the user.",
             affects=("graph",),
-            arguments_json={"sources": {"primary": {"plugin": "csv", "options": {}}}},
-            arguments_redacted_json={"sources": {"primary": {"plugin": "csv", "options": {}}}},
+            arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
+            arguments_redacted_json=_pipeline_public_arguments(),
             base_state_id=None,
             actor="composer-web:user-alice",
             session_operation_context=context,

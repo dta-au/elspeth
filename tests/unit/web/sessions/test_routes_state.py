@@ -56,7 +56,7 @@ from elspeth.web.sessions.models import (
     interpretation_events_table,
     session_operation_receipts_table,
 )
-from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
+from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord, UnavailableCompositionStateVersion
 from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.routes._helpers import merge_composer_meta_updates
 from elspeth.web.sessions.routes.composer.state import ComposerSeedMetaUpdates, LibraryForkFacts, SeedIngressUpdate, SharedImportFacts
@@ -386,9 +386,11 @@ class TestRevertEndpoint:
         versions = await service.get_state_versions(session.id)
         assert [state.version for state in versions] == [1, 2, 3]
         if head_damage == "null_metadata":
-            assert versions[1].metadata_ is None
+            assert isinstance(versions[1], UnavailableCompositionStateVersion)
+            assert versions[1].id == v2.id
             assert versions[2].metadata_ == v1.metadata_
             with service._engine.connect() as conn:
+                assert conn.scalar(select(composition_states_table.c.metadata_).where(composition_states_table.c.id == str(v2.id))) is None
                 receipt = conn.execute(select(session_operation_receipts_table)).one()
             assert (receipt.operation_id, receipt.status, receipt.result_state_id) == (
                 operation_id,
@@ -426,10 +428,13 @@ class TestRevertEndpoint:
         messages = await service.get_messages(session.id, limit=None)
 
         with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be restored"):
-            client.post(
-                f"/api/sessions/{session.id}/state/revert",
-                json={"operation_id": str(uuid.uuid4()), "state_id": str(prior.id)},
-            )
+            await service.get_state(prior.id)
+        response = client.post(
+            f"/api/sessions/{session.id}/state/revert",
+            json={"operation_id": str(uuid.uuid4()), "state_id": str(prior.id)},
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"]["error_type"] == "composition_state_unavailable"
 
         assert await service.get_current_state(session.id) == current
         assert await service.get_state_versions(session.id) == versions
@@ -460,10 +465,13 @@ class TestRevertEndpoint:
             before = tuple(conn.execute(select(table).order_by(table.c.id)).all() for table in tables)
 
         with pytest.raises(AuditIntegrityError, match="Saved composition state column has"):
-            client.post(
-                f"/api/sessions/{session.id}/state/revert",
-                json={"operation_id": str(uuid.uuid4()), "state_id": str(prior.id)},
-            )
+            await service.get_state(prior.id)
+        response = client.post(
+            f"/api/sessions/{session.id}/state/revert",
+            json={"operation_id": str(uuid.uuid4()), "state_id": str(prior.id)},
+        )
+        assert response.status_code == 409
+        assert response.json()["detail"]["error_type"] == "composition_state_unavailable"
 
         assert await service.get_current_state(session.id) == current
         with service._engine.connect() as conn:
@@ -1536,7 +1544,7 @@ sinks:
         before = await _save_test_composition_state(
             service,
             session.id,
-            CompositionStateData(is_valid=True),
+            CompositionStateData(is_valid=True, metadata_={"name": "Pipeline", "description": ""}),
             provenance="session_seed",
         )
         yaml_text = """
@@ -2495,7 +2503,7 @@ sources:
       source_authoring:
         content_hash: abc123
 """,
-                "Imported YAML contains malformed interpretation review metadata.",
+                "Source 'source' carries malformed source_authoring metadata. Remove the source_authoring block and re-import.",
                 id="malformed-source-authoring",
             ),
         ],
@@ -3361,7 +3369,6 @@ sinks:
     @pytest.mark.asyncio
     async def test_yaml_export_on_a_null_metadata_head(self, tmp_path: Path) -> None:
         """Refuse a damaged graph before YAML export records completion."""
-        from tests.helpers.earlier_release_reviews import assert_checkpoint_integrity_body
 
         app, service = _make_app(tmp_path)
         _install_stored_review_handlers(app, tmp_path)
@@ -3377,8 +3384,11 @@ sinks:
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get(url)
 
-        assert response.status_code == 500, response.text
-        assert_checkpoint_integrity_body(response.json())
+        assert response.status_code == 409, response.text
+        detail = response.json()["detail"]
+        assert detail["error_type"] == "composition_state_unavailable"
+        assert detail["state_id"] == str(head.id)
+        assert detail["revert_target"] == "empty"
         assert await service.get_state_versions(session.id) == history
         assert await service.get_messages(session.id, limit=None) == []
         with service._engine.connect() as conn:

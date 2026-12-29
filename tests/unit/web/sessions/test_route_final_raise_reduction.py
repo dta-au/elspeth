@@ -169,7 +169,9 @@ async def test_explicit_lease_close_presents_integrity_leaf(
     group_route_app.state.settings = _settings(tmp_path, e2e_state_seed_enabled=True, workflow_governance="on")
     blob_service = _install_readiness_and_share_services(group_route_app, operation_store, tmp_path, review_store)
     if path == "/approvals":
-        await _save_test_composition_state(service, sid, CompositionStateData(is_valid=True), provenance="session_seed")
+        await _save_test_composition_state(
+            service, sid, CompositionStateData(metadata_={"name": "Approval", "description": ""}, is_valid=True), provenance="session_seed"
+        )
         # The route compiles its binding through its own protocol, which the execution double lacks.
         compiler = create_autospec(ApprovalBindingCompiler, instance=True, spec_set=True)
         compiler.compile_approval_binding.return_value = create_autospec(ApprovalBinding, instance=True, spec_set=True)

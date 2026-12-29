@@ -14,11 +14,11 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import TypedDict
+from typing import Any, TypedDict
 from uuid import UUID
 
 from pydantic import JsonValue
-from sqlalchemy import Dialect
+from sqlalchemy import Dialect, Row
 
 from elspeth.contracts.composer_state import (
     CompositionEdgePayload,
@@ -32,6 +32,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer._state_json import thaw_composition_column
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, PipelineMetadata, serialize_stored_metadata
 from elspeth.web.composer.yaml_generator import LoweredPipelineDocument, generate_pipeline_dict
+from elspeth.web.composer_metadata import read_composer_metadata
 from elspeth.web.interpretation_state import (
     StoredDecisionReviewRef,
     metadata_after_decision,
@@ -41,8 +42,30 @@ from elspeth.web.interpretation_state import (
     stored_decision_review_refs,
 )
 from elspeth.web.sessions.models import composition_states_table
-from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
+from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord, decode_stored_composition_validation_errors
 from elspeth.web.sessions.state_envelope import envelope_state_column, unwrap_state_column
+from elspeth.web.sessions.time_normalization import restore_utc
+
+
+def composition_record_from_row(row: Row[Any], *, is_unfinished: bool = False) -> CompositionStateRecord:
+    """Admit a whole composition row before a transaction reads any of its components."""
+    return CompositionStateRecord(
+        id=UUID(row.id),
+        session_id=UUID(row.session_id),
+        version=row.version,
+        source=row.source,
+        sources=unwrap_state_column(row.sources),
+        nodes=unwrap_state_column(row.nodes),
+        edges=unwrap_state_column(row.edges),
+        outputs=unwrap_state_column(row.outputs),
+        metadata_=unwrap_state_column(row.metadata_),
+        is_valid=row.is_valid,
+        validation_errors=decode_stored_composition_validation_errors(row.validation_errors),
+        created_at=restore_utc(row.created_at),
+        derived_from_state_id=UUID(row.derived_from_state_id) if row.derived_from_state_id is not None else None,
+        composer_meta=read_composer_metadata(row.composer_meta),
+        is_unfinished=is_unfinished,
+    ).admitted()
 
 
 class CompositionSaveColumns(TypedDict):

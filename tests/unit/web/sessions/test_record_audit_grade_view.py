@@ -18,6 +18,7 @@ from elspeth.web.sessions.models import audit_access_log_table, chat_messages_ta
 from elspeth.web.sessions.protocol import AuditAccessLogWriteError
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
+from tests.helpers.stored_tool_turn import stored_result
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.conftest import _make_session
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -63,6 +64,7 @@ def session_owned_by_alice(sessions_service: SessionServiceImpl) -> str:
 
 
 def _seed_user_assistant_tool_rows(test_client: TestClient, *, assistant_raw_content: str | None = None) -> dict[str, str]:
+    content, envelope = stored_result("call_1", "get_pipeline_state")
     session_id = str(uuid4())
     assistant_id = str(uuid4())
     now = datetime.now(UTC)
@@ -91,7 +93,15 @@ def _seed_user_assistant_tool_rows(test_client: TestClient, *, assistant_raw_con
                     "role": "assistant",
                     "content": "Calling a tool",
                     "raw_content": assistant_raw_content,
-                    "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "get_pipeline_state"}}],
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_pipeline_state", "arguments": "{}"},
+                            "strict_sent": None,
+                            "wire_conformant": None,
+                        }
+                    ],
                     "tool_call_id": None,
                     "sequence_no": 2,
                     "writer_principal": "compose_loop",
@@ -103,9 +113,9 @@ def _seed_user_assistant_tool_rows(test_client: TestClient, *, assistant_raw_con
                     "id": str(uuid4()),
                     "session_id": session_id,
                     "role": "tool",
-                    "content": "{}",
+                    "content": content,
                     "raw_content": None,
-                    "tool_calls": None,
+                    "tool_calls": [envelope],
                     "tool_call_id": "call_1",
                     "sequence_no": 3,
                     "writer_principal": "compose_loop",

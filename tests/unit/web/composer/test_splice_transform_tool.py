@@ -21,7 +21,7 @@ from elspeth.web.composer.tools._common import ToolContext, _prevalidate_transfo
 from elspeth.web.composer.tools._dispatch import get_tool_definitions
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.dependencies import create_catalog_service
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY, stored_decision_review_refs
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.tool_calls import execute_tool
@@ -475,7 +475,7 @@ def test_splice_transform_identical_replay_rejects_noncanonical_retained_require
     first = call_declared_tool("splice_transform", arguments, state, _context())
     assert first.success, first.data
     before, inserted, after = first.updated_state.nodes
-    legacy_requirements = [
+    compact_requirements = [
         {
             field: requirement[field]
             for field in (
@@ -488,6 +488,14 @@ def test_splice_transform_identical_replay_rejects_noncanonical_retained_require
         }
         for requirement in inserted.options[INTERPRETATION_REQUIREMENTS_KEY]
     ]
+    # A compact row is refused when opening the stored graph, before replay.
+    compact = replace(inserted, options={**inserted.options, INTERPRETATION_REQUIREMENTS_KEY: compact_requirements})
+    with pytest.raises(ValueError, match="Malformed stored interpretation review"):
+        stored_decision_review_refs(compact, component_id=inserted.id)
+
+    # Keep the same projection but give pending rows an event. The reader
+    # admits the complete fields, so replay must check their consistency.
+    inconsistent = [{**row, "event_id": "unexpected"} for row in inserted.options[INTERPRETATION_REQUIREMENTS_KEY]]
     retained = replace(
         first.updated_state,
         nodes=(
@@ -496,7 +504,7 @@ def test_splice_transform_identical_replay_rejects_noncanonical_retained_require
                 inserted,
                 options={
                     **inserted.options,
-                    INTERPRETATION_REQUIREMENTS_KEY: legacy_requirements,
+                    INTERPRETATION_REQUIREMENTS_KEY: inconsistent,
                 },
             ),
             after,

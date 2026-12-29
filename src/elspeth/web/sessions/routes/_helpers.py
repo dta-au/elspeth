@@ -196,6 +196,7 @@ from elspeth.web.sessions.protocol import (
     SessionNotFoundError,
     SessionRecord,
     SessionServiceProtocol,
+    StoredGraphIntegrityError,
     TransitionAssistantDraft,
     serialize_composition_validation_errors,
 )
@@ -241,9 +242,28 @@ if TYPE_CHECKING:
     from elspeth.web.config import WebSettings
     from elspeth.web.secrets.service import ScopedSecretResolver
     from elspeth.web.sessions.composer_turn import ComposerPostComposeUpdates
+    from elspeth.web.sessions.graph_recovery import CompositionStateHead
     from elspeth.web.sessions.routes.composer.state import SeedIngressUpdate
 
 slog = structlog.get_logger()
+
+
+async def _unavailable_graph(service: SessionServiceProtocol, session_id: UUID, head: CompositionStateHead, error: str) -> HTTPException:
+    """Offer a checkpoint preceding the unreadable version, even when it is not the head."""
+    target = await service.latest_revert_target(session_id, before_version=head.version)
+    if target is not None and target.state_id is None:
+        raise AuditIntegrityError("Saved revert checkpoint is missing its id")
+    slog.error("composer.graph_hydration_unavailable", session_id=str(session_id), exc_class=error)
+    return HTTPException(
+        status_code=409,
+        detail={
+            "error_type": "composition_state_unavailable",
+            "detail": StoredGraphIntegrityError.public_detail,
+            "state_id": str(head.state_id) if head.state_id is not None else None,
+            "version": head.version,
+            "revert_target": "empty" if target is None else {"state_id": str(target.state_id), "version": target.version},
+        },
+    )
 
 
 def _log_last_resort_diagnostic(log_call: Callable[..., object], event: str, /, **fields: object) -> None:
@@ -427,7 +447,7 @@ async def _pending_proposal_responses(
     service: SessionServiceProtocol,
     session_id: UUID,
 ) -> list[CompositionProposalResponse]:
-    proposals = await service.list_composition_proposals(session_id, status="pending")
+    proposals = await service.list_composition_proposals(session_id, status="pending", for_display=True)
     return [_composition_proposal_response(proposal) for proposal in proposals]
 
 
@@ -4228,6 +4248,7 @@ __all__ = [
     "_state_data_from_composer_state",
     "_state_from_record",
     "_state_response",
+    "_unavailable_graph",
     "_validate_run_status_accounting_for_list",
     "_verify_session_ownership",
     "annotations",

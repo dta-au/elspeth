@@ -8,12 +8,20 @@ from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web import interpretation_state as reviews
-from elspeth.web.composer.interpretation_surfacing import _has_pending_prompt_template_requirement
+from elspeth.web.composer.interpretation_surfacing import _has_pending_prompt_template_requirement, _matching_requirement_draft
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.prompts import _project_component_options, project_server_owned_option_metadata
 from elspeth.web.composer.state import SourceSpec
-from elspeth.web.composer.tools._common import _pending_interpretation_requirement
-from elspeth.web.composer.tools.blobs import _prompt_replacement
+from elspeth.web.composer.tools._common import (
+    _normalize_echoed_interpretation_requirements,
+    _pending_interpretation_requirement,
+    _server_staged_requirement_boundary,
+)
+from elspeth.web.composer.tools.blobs import (
+    _count_pending_terms_stranded_by_query_file,
+    _prompt_replacement,
+    _written_options_for_prompt_replacement,
+)
 from elspeth.web.composer.tools.sources import _source_authoring_options
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.interpretation_state import parse_interpretation_requirements
@@ -45,6 +53,7 @@ def test_missing_stored_review_field_refuses_that_component(missing: str) -> Non
     assert _project_component_options(bad)["interpretation_requirements"] == bad["interpretation_requirements"]
     with pytest.raises(InvariantError):
         _has_pending_prompt_template_requirement(bad, user_term="total")
+    assert _matching_requirement_draft(bad, kind=InterpretationKind.VAGUE_TERM, user_term="total") is None
     with pytest.raises((KeyError, ValueError, TypeError)):
         _prompt_replacement(bad)
     with pytest.raises(InterpretationPlaceholderConsumedError):
@@ -71,6 +80,7 @@ def test_missing_stored_review_field_refuses_that_component(missing: str) -> Non
     ("value", "expected"),
     [
         (7, 7),
+        ([7, {"draft": "a"}], [7, {"draft": "a"}]),
         ([{"id": "x"}], [{"id": "x"}]),
         ([{"draft": "a", "status": "resolved", "event_id": "e"}], [{"historical_draft": "a", "status": "resolved"}]),
     ],
@@ -94,6 +104,143 @@ def test_direct_projection_keeps_malformed_items_and_reduces_valid_neighbours(ba
     assert right == {"id": "r", "kind": "vague_term", "user_term": "total", "draft": "sum", "status": "pending"}
     assert nodes[1]["options"]["interpretation_requirements"] == bad
     assert "accepted_value" in good
+
+
+@pytest.mark.parametrize(
+    "pipeline",
+    [
+        [],
+        {"nodes": {}},
+        {"nodes": [["id"]]},
+        {"nodes": [{}]},
+        {"nodes": [{"id": 7}]},
+        {"source": []},
+        {"sources": []},
+        {"sources": {7: {}}},
+        {"sources": {"main": []}},
+        {"source": {"options": []}},
+    ],
+)
+def test_invalid_proposal_component_cannot_hide_a_decision(pipeline) -> None:
+    with pytest.raises(AuditIntegrityError):
+        reviews.refuse_unregistered_stored_decision_pipeline(pipeline)
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        {},
+        [["kind", "user_term"]],
+        [{"kind": "vague_term"}],
+        [{"kind": 7, "user_term": "total"}],
+        [{"kind": "vague_term", "user_term": 7}],
+        [{"kind": "vague_term", "user_term": " "}],
+    ],
+)
+def test_proposal_review_requires_a_kind_and_a_term(rows) -> None:
+    with pytest.raises(AuditIntegrityError) as caught:
+        reviews.refuse_unregistered_stored_decision_pipeline({"source": {"options": {"interpretation_requirements": rows}}})
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert str(caught.value.__cause__).startswith("Invalid stored interpretation requirement")
+
+
+@pytest.mark.parametrize(("rows", "reason"), [({}, "must be a list"), ([[]], "must be mappings")])
+def test_malformed_stored_reviews_stop_the_edit_at_the_boundary(rows, reason: str) -> None:
+    stored = {"interpretation_requirements": rows}
+    with pytest.raises(TypeError, match=reason):
+        parse_interpretation_requirements(stored)
+    with pytest.raises(AuditIntegrityError, match="Malformed stored review on node 'n'") as caught:
+        _server_staged_requirement_boundary(_options(), stored_options=stored, node_id="n")
+    assert caught.value.damaged_session_state
+
+
+@pytest.mark.parametrize(
+    ("fields", "error"),
+    [
+        ({"extra": None}, ValueError),
+        ({"settled_by_opt_out": False}, ValueError),
+        ({"kind": "source_data_contract", "status": "resolved", "accepted_value": "sum", "settled_by_opt_out": 1}, TypeError),
+    ],
+)
+def test_review_fields_belong_to_their_record(fields, error) -> None:
+    options = _options()
+    options["interpretation_requirements"][0].update(fields)
+    with pytest.raises(error):
+        parse_interpretation_requirements(options)
+
+
+def test_echo_needs_a_list_and_a_stored_draft() -> None:
+    options = _options()
+    invalid = {"interpretation_requirements": None}
+    assert _normalize_echoed_interpretation_requirements(invalid, stored_options=options) == (invalid, False)
+    options["interpretation_requirements"][0]["draft"] = None
+    assert _normalize_echoed_interpretation_requirements(options, stored_options=options) == (options, False)
+
+
+@pytest.mark.parametrize(
+    ("change", "pending", "draft"),
+    [
+        ({}, True, "sum"),
+        ({"kind": "vague_term"}, False, None),
+        ({"status": "resolved", "accepted_value": "sum"}, False, None),
+        ({"user_term": "other"}, False, None),
+        ({"draft": ""}, True, None),
+    ],
+)
+def test_prompt_draft_must_match_the_pending_review(change, pending: bool, draft: str | None) -> None:
+    options = _options()
+    kind = InterpretationKind.LLM_PROMPT_TEMPLATE
+    options["interpretation_requirements"][0].update({"kind": kind.value, **change})
+    assert _has_pending_prompt_template_requirement(options, user_term="total") is pending
+    assert _matching_requirement_draft(options, kind=kind, user_term="total") == draft
+
+
+@pytest.mark.parametrize(
+    "change", [{"kind": "llm_prompt_template"}, {"status": "resolved", "accepted_value": "sum"}, {"user_term": "other"}]
+)
+def test_a_different_review_cannot_own_the_pending_slot(change) -> None:
+    options = _options()
+    options["interpretation_requirements"][0].update(change)
+    rows = list(parse_interpretation_requirements(options) or ())
+    assert not pending._has_matching_vague_term_requirement(rows, user_term="total", require_pending=True)
+    assert pending._has_matching_vague_term_requirement(rows, user_term="total", require_pending=False) == ("status" in change)
+    with pytest.raises(InterpretationPlaceholderConsumedError):
+        pending._matching_pending_requirement_index(rows, kind=InterpretationKind.VAGUE_TERM, user_term="total", context="test")
+    assert (
+        pending._patch_structured_interpretation_prompt(options=options, affected_node_id="n", user_term="total", accepted_value="sum")
+        is None
+    )
+
+
+def test_prompt_replacement_supersedes_only_the_term_and_preserves_other_rows_for_admission() -> None:
+    options = _options()
+    term = options["interpretation_requirements"][0]
+    model = {**term, "id": "model", "kind": "llm_model_choice"}
+    options["interpretation_requirements"].append(model)
+    replacement = _prompt_replacement(options)
+    assert replacement.superseded_review_ids == ("r",)
+    assert replacement.base_options == {"prompt_template": "sum", "interpretation_requirements": (model,)}
+    written = {"interpretation_requirements": [term, model, {}, 7]}
+    assert _written_options_for_prompt_replacement(written, options) == ({"interpretation_requirements": [model, {}, 7]}, None)
+
+
+@pytest.mark.parametrize(
+    ("change", "stranded"),
+    [({}, 1), ({"kind": "llm_prompt_template"}, 0), ({"status": "resolved", "accepted_value": "sum"}, 0)],
+)
+def test_query_file_counts_only_stranded_pending_terms(change, stranded: int) -> None:
+    after = _options()
+    after["interpretation_requirements"][0].update(change)
+    after["queries"] = {"q": {"template": "other"}}
+    assert _count_pending_terms_stranded_by_query_file(_options(), after) == stranded
+
+
+def test_untyped_requirement_cannot_supply_a_slot() -> None:
+    options = _options()
+    options["interpretation_requirements"][0]["kind"] = "llm_prompt_template"
+    assert reviews.vague_term_wiring_count(options, user_term="total") == 0
+    del options["interpretation_requirements"][0]["kind"]
+    assert reviews.vague_term_wiring_count(options, user_term="total") == 0
 
 
 def test_no_reviews() -> None:

@@ -61,6 +61,10 @@ harness = plural_blob_tests.harness
 @pytest.mark.parametrize("status", ["pending", "resolved"])
 def test_review_projection_separates_historical_draft_without_exposing_authority(kind: str, status: str) -> None:
     row = _canonical_pending_requirement(kind=kind) | {"status": status, "display_title": "Review title"}
+    if status == "resolved":
+        row.update(accepted_value="Reviewed meaning", event_id="event-1")
+        if kind == "source_data_contract":
+            row["settled_by_opt_out"] = False
     before = deepcopy(row)
     projected = project_planner_context_interpretation_requirement(row)
     assert projected == {
@@ -333,7 +337,7 @@ def _canonical_pending_requirement(
 @pytest.mark.parametrize(
     ("malformed", "refusal"),
     [
-        (None, "Authoring interpretation requirements must be an array"),
+        (None, "interpretation_requirements must be a list"),
         (7, "interpretation_requirements must be a list"),
         ({"unexpected": "row"}, "interpretation_requirements must be a list"),
         ("not an array", "interpretation_requirements must be a list"),

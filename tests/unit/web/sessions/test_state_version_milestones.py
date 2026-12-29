@@ -111,6 +111,17 @@ async def test_metadata_damage_keeps_previous_milestone_readable(tmp_path: Path,
 
 
 @pytest.mark.asyncio
+async def test_baseline_excludes_the_requested_revision_and_obeys_the_upper_bound(tmp_path: Path) -> None:
+    _, service = _make_app(tmp_path)
+    session = await service.create_session("alice", "History", "local")
+    data = _checkpoint(is_valid=True)
+    first, second, third = [await _save_test_composition_state(service, session.id, data, provenance="session_seed") for _ in range(3)]
+    assert third.version == 3
+    baseline = await service.get_last_validated_state(session.id, through_version=second.version, exclude_version=second.version)
+    assert baseline is not None and baseline.id == first.id
+
+
+@pytest.mark.asyncio
 async def test_baseline_pages_past_non_milestones(tmp_path: Path) -> None:
     app, service = _make_app(tmp_path)
     session = await service.create_session("alice", "History", "local")

@@ -109,7 +109,7 @@ from elspeth.web.paths import (
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
 from elspeth.web.sessions.converters import preview_stored_graph
-from elspeth.web.sessions.graph_recovery import GraphRecoveryTargetUnavailable, require_editable_stored_graph
+from elspeth.web.sessions.graph_recovery import GraphRecoveryTargetUnavailable, UnreadableCheckpoint, require_editable_stored_graph
 from elspeth.web.sessions.http_group_reduction import (
     http_route_template,
     preserve_http_exception_context,
@@ -132,7 +132,6 @@ from elspeth.web.sessions.protocol import (
     PromptFileTooLargeError,
     SessionRecord,
     StateRevertReceiptResult,
-    StoredGraphIntegrityError,
     UnavailableCompositionStateVersion,
 )
 from elspeth.web.sessions.routes.operation_receipts import (
@@ -182,6 +181,7 @@ from .._helpers import (
     _state_data_from_composer_state,
     _state_from_record,
     _state_response,
+    _unavailable_graph,
     _validation_entry_responses,
     _verify_session_ownership,
     datetime,
@@ -1463,25 +1463,7 @@ async def get_current_state(
     catalog, _snapshot = _request_plugin_policy_context(request, user)
     graph_read = await service.read_current_composition_graph(session.id)
     if graph_read.hydration_error is not None:
-        head = graph_read.head
-        target = await service.latest_revert_target(session.id, before_version=head.version)
-        if target is not None and target.state_id is None:
-            raise AuditIntegrityError("Saved revert checkpoint is missing its id")
-        slog.error(
-            "composer.graph_hydration_unavailable",
-            session_id=str(session.id),
-            exc_class=graph_read.hydration_error,
-        )
-        raise HTTPException(
-            status_code=409,
-            detail={
-                "error_type": "composition_state_unavailable",
-                "detail": StoredGraphIntegrityError.public_detail,
-                "state_id": str(head.state_id) if head.state_id is not None else None,
-                "version": head.version,
-                "revert_target": "empty" if target is None else {"state_id": str(target.state_id), "version": target.version},
-            },
-        )
+        raise await _unavailable_graph(service, session.id, graph_read.head, graph_read.hydration_error)
     state = graph_read.record
     composition = _state_from_record(state) if state is not None else None
     if state is None:
@@ -1658,6 +1640,8 @@ async def revert_state(
             try:
                 revert_target = await service.get_state(body.state_id, visible_session_id=session.id)
                 require_editable_stored_graph(revert_target)
+            except UnreadableCheckpoint as exc:
+                raise await _unavailable_graph(service, session.id, exc.head, type(exc).__name__) from exc
             except InconsistentSessionDataError:
                 # Corrupt pending evidence must still stop the operation.
                 await service.refuse_unregistered_pending_decision_events(session.id)
@@ -2315,17 +2299,21 @@ def _reject_malformed_interpretation_requirements(state: CompositionState) -> No
     surfacing pass below can parse every row without a post-persist failure
     path. Audit hygiene: name the component, never echo row content.
     """
-    components = [
-        *((f"Source '{source_name}'", source.options) for source_name, source in state.sources.items()),
-        *((f"Node '{node.id}'", node.options) for node in state.nodes),
+    components: list[tuple[str, SourceSpec | NodeSpec]] = [
+        *((f"Source '{source_name}'", source) for source_name, source in state.sources.items()),
+        *((f"Node '{node.id}'", node) for node in state.nodes),
     ]
-    for component, options in components:
+    for component, spec in components:
+        if isinstance(spec, SourceSpec):
+            try:
+                _source_authoring_metadata(spec.options)
+            except (KeyError, TypeError, ValueError) as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"{component} carries malformed source_authoring metadata. Remove the source_authoring block and re-import.",
+                ) from exc
         try:
-            _source_authoring_metadata(options)
-        except (KeyError, TypeError, ValueError) as exc:
-            raise HTTPException(status_code=400, detail="Imported YAML contains malformed interpretation review metadata.") from exc
-        try:
-            parse_interpretation_requirements(options)
+            parse_interpretation_requirements(spec.options)
         except (KeyError, TypeError, ValueError) as exc:
             raise HTTPException(
                 status_code=400,
@@ -2689,7 +2677,10 @@ async def get_state_yaml(
         lease_seconds=service.session_operation_lease_seconds,
     )
     try:
-        state_record = await service.get_current_state(session.id)
+        graph_read = await service.read_current_composition_graph(session.id)
+        if graph_read.hydration_error is not None:
+            raise await _unavailable_graph(service, session.id, graph_read.head, graph_read.hydration_error)
+        state_record = graph_read.record
         if state_record is None:
             raise HTTPException(status_code=404, detail="No composition state exists")
         state = _state_from_record(state_record)

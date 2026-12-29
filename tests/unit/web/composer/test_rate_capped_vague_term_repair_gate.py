@@ -100,8 +100,9 @@ async def test_repair_gate_gives_the_fallback_instead_of_re_asking_a_rate_capped
             composer_skill_hash="a" * 64,
         )
     ).event
+    columns = state.to_dict()
     current = await sessions_service.save_composition_state(
-        session_id, CompositionStateData(nodes=state.to_dict()["nodes"], is_valid=True), provenance="tool_call"
+        session_id, CompositionStateData(nodes=columns["nodes"], metadata_=columns["metadata"], is_valid=True), provenance="tool_call"
     )
     state_id = current.id
 
@@ -255,7 +256,17 @@ async def test_repair_gate_asks_a_site_whose_review_is_already_pending_even_when
         options={
             "prompt_template": "Rate this row.",
             "interpretation_requirements": [
-                {"id": "cool-0", "kind": "vague_term", "user_term": "cool", "draft": "Visually appealing 0.", "status": "pending"}
+                {
+                    "id": "cool-0",
+                    "kind": "vague_term",
+                    "user_term": "cool",
+                    "draft": "Visually appealing 0.",
+                    "status": "pending",
+                    "event_id": None,
+                    "accepted_value": None,
+                    "accepted_artifact_hash": None,
+                    "resolved_prompt_template_hash": None,
+                }
             ],
         },
     )

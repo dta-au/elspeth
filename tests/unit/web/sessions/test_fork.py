@@ -70,6 +70,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers.session_fences import acquire_compose_context, create_blob_under_fence, read_blob_content_under_fence
+from tests.helpers.stored_tool_turn import store_tool_turn
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 from tests.unit.web.sessions.test_service import _admit_durable_ingress
@@ -991,16 +992,8 @@ class TestForkSession:
         from elspeth.web.sessions import models
 
         session = await service.create_session("alice", "Original", "local")
-        user_msg = await service.add_message(session.id, "user", "go", writer_principal="route_user_message")  # noqa: F841
-        assistant_msg = await service.add_message(session.id, "assistant", "ok", writer_principal="compose_loop")
-        await service.add_message(
-            session.id,
-            "tool",
-            '{"ok":true}',
-            writer_principal="compose_loop",
-            tool_call_id="call_abc",
-            parent_assistant_id=assistant_msg.id,
-        )
+        await service.add_message(session.id, "user", "go", writer_principal="route_user_message")
+        assistant_msg, _ = await store_tool_turn(service, session.id, "ok", call_id="call_abc", name="get_pipeline_state")
         fork_msg = await service.add_message(session.id, "user", "again", writer_principal="route_user_message")
 
         new_session, _, _ = await _fork_session(
@@ -1456,15 +1449,11 @@ class TestForkEndpoint:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("damage", [None, "null_metadata", "malformed_edges"])
-    async def test_fork_refuses_earlier_release_checkpoint_before_reservation(self, tmp_path, damage: str | None) -> None:
-        """The fork point's checkpoint holds a decision review an earlier release wrote, with a term this release does not register.
-
-        The earlier-release 409 applies only to a readable checkpoint.
-        """
+    async def test_fork_refuses_unregistered_review_before_reservation(self, tmp_path, damage: str | None) -> None:
+        """An unreadable checkpoint takes precedence over an unregistered term."""
         from elspeth.web.middleware.request_id import RequestIdMiddleware
         from tests.helpers.earlier_release_reviews import (
             EARLIER_RELEASE_PUBLIC_DETAIL,
-            assert_checkpoint_integrity_body,
             earlier_release_state_dict,
         )
         from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
@@ -1472,7 +1461,7 @@ class TestForkEndpoint:
         app, service, _blob_service = _make_fork_app(tmp_path)
         app.add_middleware(RequestIdMiddleware)
         _install_stored_review_handlers(app, tmp_path)
-        session = await service.create_session("alice", "Earlier release", "local")
+        session = await service.create_session("alice", "Unregistered review", "local")
         data = earlier_release_state_dict()
         saved = await service.save_composition_state(
             session.id,
@@ -1510,8 +1499,11 @@ class TestForkEndpoint:
                 assert type(detail.pop("request_id")) is str
                 assert detail == EARLIER_RELEASE_PUBLIC_DETAIL
             else:
-                assert response.status_code == 500, response.text
-                assert_checkpoint_integrity_body(response.json())
+                assert response.status_code == 409, response.text
+                detail = response.json()["detail"]
+                assert detail["error_type"] == "composition_state_unavailable"
+                assert detail["state_id"] == str(saved.id)
+                assert detail["revert_target"] == "empty"
         assert len(await service.list_sessions("alice", "local")) == 1
         with service._engine.connect() as conn:
             assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
@@ -1523,14 +1515,8 @@ class TestForkEndpoint:
     @pytest.mark.parametrize(
         "damage", ["unreadable_envelope", "malformed_edges", "nontext_checkpoint_term", "cross_session_checkpoint", "null_metadata"]
     )
-    async def test_fork_from_a_damaged_checkpoint_answers_and_repeats_the_audit_integrity_500(self, tmp_path, damage: str) -> None:
-        """The fork point's checkpoint is unreadable, or belongs to another session.
-
-        The fork route reads the checkpoint before an operation is reserved, so
-        the damaged row fails closed with the audit-integrity 500 on the first
-        request and on a repeat of the same operation id; no child session and
-        no operation row exist.
-        """
+    async def test_fork_repeats_checkpoint_refusal_before_reservation(self, tmp_path, damage: str) -> None:
+        """Only an owned checkpoint can offer recovery. Neither refusal reserves an operation."""
         from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
         from elspeth.web.middleware.request_id import RequestIdMiddleware
         from tests.helpers.earlier_release_reviews import earlier_release_node
@@ -1585,10 +1571,16 @@ class TestForkEndpoint:
         first = client.post(f"/api/sessions/{session.id}/fork", json=body)
         repeat = client.post(f"/api/sessions/{session.id}/fork", json=body)
 
-        assert first.status_code == 500, first.text
-        assert first.json()["error_type"] == "audit_integrity_error"
-        assert repeat.status_code == 500, repeat.text
-        assert repeat.json()["error_type"] == "audit_integrity_error"
+        for response in (first, repeat):
+            if damage == "cross_session_checkpoint":
+                assert response.status_code == 500, response.text
+                assert response.json()["error_type"] == "audit_integrity_error"
+            else:
+                assert response.status_code == 409, response.text
+                detail = response.json()["detail"]
+                assert detail["error_type"] == "composition_state_unavailable"
+                assert detail["state_id"] == str(saved.id)
+                assert detail["revert_target"] == "empty"
         expected_sessions = 2 if damage == "cross_session_checkpoint" else 1
         assert len(await service.list_sessions("alice", "local")) == expected_sessions
         with service._engine.connect() as conn:

@@ -207,6 +207,7 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationRunning,
 )
 from elspeth.web.sessions.converters import (
+    composition_record_from_row,
     require_copyable_state,
     require_readable_reviews,
     state_from_committed_record,
@@ -230,6 +231,7 @@ from elspeth.web.sessions.graph_recovery import (
     GraphRecoveryAdmission,
     GraphRecoverySettlement,
     GraphRecoveryTargetUnavailable,
+    UnreadableCheckpoint,
     checkpoint_data,
     empty_recovery_state,
     read_editable_checkpoint,
@@ -377,6 +379,7 @@ from elspeth.web.sessions.proposal_authority import (
     _verify_pipeline_lifecycle_authority,
 )
 from elspeth.web.sessions.proposal_blob_refs import approval_custody_blob_ids
+from elspeth.web.sessions.proposal_decoder import checked_proposal_display
 from elspeth.web.sessions.protocol import (
     AUDIT_GRADE_VIEW_QUERY_ARG_ALLOWLIST,
     COMPOSER_TRUST_MODE_VALUES,
@@ -434,6 +437,7 @@ from elspeth.web.sessions.protocol import (
     ProposalAcceptanceRefusal,
     ProposalEventRecord,
     ProposalLifecycleStatus,
+    ProposalListing,
     ProposalStateConflictError,
     RedactedPipelineArguments,
     RunDiagnosticsAuditAuthority,
@@ -469,7 +473,6 @@ from elspeth.web.sessions.protocol import (
     TrustModeAutoCommitRevokedError,
     UnavailableCompositionStateVersion,
     UnnamedRunRowError,
-    decode_stored_composition_validation_errors,
     ordinary_proposal_rejected_payload,
     serialize_composition_validation_errors,
 )
@@ -5054,7 +5057,8 @@ class SessionServiceImpl:
         session_id: UUID,
         status: ProposalLifecycleStatus | None = None,
         for_display: bool = False,
-    ) -> tuple[CompositionProposalRecord, ...]:
+    ) -> ProposalListing[CompositionProposalRecord]:
+        enriched = ProposalListing[CompositionProposalRecord]()
         sid = str(session_id)
         stmt = select(composition_proposals_table).where(composition_proposals_table.c.session_id == sid)
         if status is not None:
@@ -5068,8 +5072,9 @@ class SessionServiceImpl:
             except AuditIntegrityError:
                 if not for_display:
                     raise
+                enriched.omitted_ids.append(row.id)
         if not records:
-            return tuple(records)
+            return enriched
         creation_rows = conn.execute(
             select(proposal_events_table)
             .where(proposal_events_table.c.session_id == sid)
@@ -5081,7 +5086,6 @@ class SessionServiceImpl:
             if event_row.proposal_id not in by_proposal:
                 raise AuditIntegrityError("proposal creation event escaped the constrained proposal query")
             by_proposal[event_row.proposal_id].append(event_row)
-        enriched: list[CompositionProposalRecord] = []
         pending_ordinary_ids: list[str] = []
         from elspeth.web.sessions.proposal_authority import PipelineDispatchEnvelopeIndex
 
@@ -5098,14 +5102,17 @@ class SessionServiceImpl:
                 )
                 if authority.pipeline is not None:
                     _verify_pipeline_lifecycle_authority(conn, service=self, authority=authority.pipeline, dispatch_index=dispatch_index)
-                elif record.status == "pending":
-                    pending_ordinary_ids.append(str(record.id))
+                else:
+                    if for_display:
+                        checked_proposal_display(record)
+                    if record.status == "pending":
+                        pending_ordinary_ids.append(str(record.id))
             except AuditIntegrityError:
                 if not for_display:
                     raise
+                enriched.omitted_ids.append(str(record.id))
                 continue
-            metadata = authority.pipeline.row.pipeline_metadata if authority.pipeline is not None else None
-            enriched.append(replace(record, pipeline_metadata=metadata))
+            enriched.append(authority.row)
         if pending_ordinary_ids:
             terminal_ids = set(
                 conn.scalars(
@@ -5119,8 +5126,9 @@ class SessionServiceImpl:
             if terminal_ids and not for_display:
                 raise AuditIntegrityError("pending ordinary proposal already has a terminal event")
             if terminal_ids:
-                return tuple(record for record in enriched if str(record.id) not in terminal_ids)
-        return tuple(enriched)
+                enriched.omitted_ids.extend(sorted(terminal_ids))
+                enriched[:] = [record for record in enriched if str(record.id) not in terminal_ids]
+        return enriched
 
     async def list_composition_proposals(
         self,
@@ -5128,16 +5136,14 @@ class SessionServiceImpl:
         *,
         status: ProposalLifecycleStatus | None = None,
         for_display: bool = False,
-    ) -> list[CompositionProposalRecord]:
+    ) -> ProposalListing[CompositionProposalRecord]:
         """Only the browser list can omit unavailable proposals. Authority readers require a complete list."""
 
-        def _sync() -> list[CompositionProposalRecord]:
+        def _sync() -> ProposalListing[CompositionProposalRecord]:
             with self._engine.connect() as conn:
-                return list(
-                    self._list_composition_proposals_on_connection(conn, session_id=session_id, status=status, for_display=for_display)
-                )
+                return self._list_composition_proposals_on_connection(conn, session_id=session_id, status=status, for_display=for_display)
 
-        return cast(list[CompositionProposalRecord], await self._run_sync(_sync))
+        return cast(ProposalListing[CompositionProposalRecord], await self._run_sync(_sync))
 
     async def reject_composition_proposal(
         self,
@@ -5371,11 +5377,11 @@ class SessionServiceImpl:
         session_id: UUID,
         *,
         for_display: bool = False,
-    ) -> list[ProposalEventRecord]:
+    ) -> ProposalListing[ProposalEventRecord]:
         """List immutable composer proposal lifecycle events for a session."""
         sid = str(session_id)
 
-        def _sync() -> list[ProposalEventRecord]:
+        def _sync() -> ProposalListing[ProposalEventRecord]:
             lifecycle_group = func.coalesce(proposal_events_table.c.proposal_id, proposal_events_table.c.id)
             terminal_phase = case(
                 (proposal_events_table.c.event_type.in_(("proposal.accepted", "proposal.rejected")), 1),
@@ -5392,16 +5398,17 @@ class SessionServiceImpl:
                         proposal_events_table.c.id,
                     )
                 ).fetchall()
-                events: list[ProposalEventRecord] = []
+                events = ProposalListing[ProposalEventRecord]()
                 for row in rows:
                     try:
                         events.append(_proposal_event_record_from_row(row))
                     except AuditIntegrityError:
                         if not for_display:
                             raise
+                        events.omitted_ids.append(row.id)
                 return events
 
-        return cast(list[ProposalEventRecord], await self._run_sync(_sync))
+        return cast(ProposalListing[ProposalEventRecord], await self._run_sync(_sync))
 
     async def create_pending_interpretation_event(
         self,
@@ -7993,23 +8000,7 @@ class SessionServiceImpl:
         Seam contract A: metadata_ maps DB column metadata_ back to the
         dataclass field. JSON columns are unwrapped from their _version envelope.
         """
-        return CompositionStateRecord(
-            id=UUID(row.id),
-            session_id=UUID(row.session_id),
-            version=row.version,
-            source=row.source,
-            sources=self._unwrap_envelope(row.sources),
-            nodes=self._unwrap_envelope(row.nodes),
-            edges=self._unwrap_envelope(row.edges),
-            outputs=self._unwrap_envelope(row.outputs),
-            metadata_=self._unwrap_envelope(row.metadata_),
-            is_valid=row.is_valid,
-            validation_errors=decode_stored_composition_validation_errors(row.validation_errors),
-            created_at=restore_utc(row.created_at),
-            derived_from_state_id=(UUID(row.derived_from_state_id) if row.derived_from_state_id is not None else None),
-            composer_meta=read_composer_metadata(row.composer_meta),
-            is_unfinished=is_unfinished,
-        ).admitted()
+        return composition_record_from_row(row, is_unfinished=is_unfinished)
 
     def _graph_review_on_connection(
         self,
@@ -8128,10 +8119,19 @@ class SessionServiceImpl:
 
     def _effective_state_record_on_connection(self, conn: Connection, row: Any) -> CompositionStateRecord:
         """Hydrate an owned row; an unreadable row is an integrity failure, never absence."""
+
+        def unreadable(message: str) -> UnreadableCheckpoint:
+            return UnreadableCheckpoint(
+                message, session_id=recovery_identity(row.session_id), state_id=recovery_identity(row.id), version=row.version
+            )
+
         try:
             stored = self._row_to_state_record(row)
+        except AuditIntegrityError as exc:
+            # Preserve the underlying restore refusal for callers diagnosing a damaged row.
+            raise unreadable(str(exc)) from (exc.__cause__ if exc.__cause__ is not None else exc)
         except (ValueError, TypeError, KeyError, RecursionError) as exc:
-            raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
+            raise unreadable("Saved composition state row cannot be hydrated") from exc
         return self._apply_graph_review_on_connection(conn, stored)
 
     def _effective_gates_meta_of_head(self, conn: Connection, *, session_id: str, head_id: str) -> ComposerMetadata:
@@ -9087,8 +9087,15 @@ class SessionServiceImpl:
                 try:
                     row = conn.execute(query).fetchone()
                 except (json.JSONDecodeError, RecursionError) as exc:
-                    # A stored column that no longer decodes is an integrity failure, never absence.
-                    raise AuditIntegrityError("Saved composition state row cannot be hydrated") from exc
+                    # Read only the identity of this same scoped row when the SQL JSON codec fails.
+                    table = composition_states_table
+                    identity = conn.execute(query.with_only_columns(table.c.session_id, table.c.version)).one()
+                    raise UnreadableCheckpoint(
+                        "Saved composition state row cannot be hydrated",
+                        session_id=recovery_identity(identity.session_id),
+                        state_id=state_id,
+                        version=identity.version,
+                    ) from exc
                 return self._effective_state_record_on_connection(conn, row) if row is not None else None
 
         row = await run_required_sql_in_worker(required_work, _sync) if required_work is not None else await self._run_sync(_sync)
@@ -9123,14 +9130,15 @@ class SessionServiceImpl:
         rejection — the two guards are the read-side and write-side of
         the same Tier 1 invariant.
         """
-        record = await self.get_state(state_id)
+        try:
+            record = await self.get_state(state_id)
+        except UnreadableCheckpoint as exc:
+            if exc.session_id != session_id:
+                raise AuditIntegrityError("Tier 1 audit anomaly: checkpoint belongs to another session") from exc
+            raise
         if record.session_id != session_id:
             raise AuditIntegrityError(
-                f"Tier 1 audit anomaly: composition_state {state_id} "
-                f"belongs to session {record.session_id}, not {session_id}. "
-                f"Migration 007 composite FK prevents this for post-007 "
-                f"data; pre-007 orphans should have been deleted by "
-                f"Variant-A repair. Cross-session state reference rejected."
+                f"Tier 1 audit anomaly: composition_state {state_id} belongs to session {record.session_id}, not {session_id}."
             )
         return record
 
@@ -10739,7 +10747,9 @@ class SessionServiceImpl:
                 if attempted_audit_rows is not None and audit_rows != attempted_audit_rows:
                     raise _ComposerTerminalRetryStateChanged("immutable terminal audit bundle changed")
                 attempted_audit_rows = audit_rows
-                proposals = self._list_composition_proposals_on_connection(conn, session_id=running.claim.session_id)
+                proposals = tuple(
+                    self._list_composition_proposals_on_connection(conn, session_id=running.claim.session_id, for_display=True)
+                )
                 if recovery is not None and recovery.failure_reason == "target_unavailable":
                     # Unavailable targets can accompany an unreadable head. A
                     # decision refusal instead returns the latest draft, which

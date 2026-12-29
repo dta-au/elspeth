@@ -48,6 +48,7 @@ from elspeth.web.sessions.proposal_authority import (
 )
 from elspeth.web.sessions.proposal_blob_effects import blob_row_snapshot_payload, proposal_blob_arguments_hash
 from elspeth.web.sessions.proposal_blob_refs import validate_proposal_blob_references
+from elspeth.web.sessions.proposal_decoder import checked_proposal_display
 from elspeth.web.sessions.protocol import (
     AuthoritativePipelineProposal,
     CompositionProposalRecord,
@@ -213,7 +214,9 @@ class _SessionComposerMutations:
             )
         )
         row = connection.execute(select(composition_proposals_table).where(composition_proposals_table.c.id == proposal_id)).one()
-        return _proposal_record_from_row(row)
+        record = _proposal_record_from_row(row)
+        checked_proposal_display(record)
+        return record
 
     def create_pipeline_composition_proposal(
         self,
@@ -481,6 +484,7 @@ class _SessionComposerMutations:
         )
         if authority.admission is None:
             raise ValueError("Canonical pipeline proposals require the pipeline settlement authority")
+        checked_proposal_display(authority.row)
         if authority.row.status != "pending":
             raise ProposalStateConflictError(f"Proposal {proposal_id} must be pending to commit; got {authority.row.status!r}")
         blob_effect_receipt = self._validated_blob_effect_receipt(proposal_row)

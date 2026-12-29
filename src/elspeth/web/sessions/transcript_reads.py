@@ -69,7 +69,7 @@ def chat_message_from_row(row: RowMapping, *, operation_id: str | None = None, f
         except AuditIntegrityError:
             if not for_listing:
                 raise
-            content = "The saved tool calls could not be read."
+            content = content or "The saved tool calls could not be read."
             raw_content = None
             calls = None
     return ChatMessageRecord(
@@ -86,6 +86,7 @@ def chat_message_from_row(row: RowMapping, *, operation_id: str | None = None, f
         tool_call_id=row["tool_call_id"],
         parent_assistant_id=UUID(row["parent_assistant_id"]) if row["parent_assistant_id"] else None,
         operation_id=UUID(operation_id) if operation_id is not None else None,
+        assistant_calls_unavailable=row["role"] == "assistant" and calls is None and row["tool_calls"] is not None,
     )
 
 

@@ -56,6 +56,15 @@ describe("complete conversational history retrieval", () => {
     }
   });
 
+  it.each([0, 1])("keeps the unreadable count signal from page %i", async (affected) => {
+    const pages = [response(history(500)), response([message(501)])];
+    pages[affected].headers.set("X-Elspeth-Tool-Results-Unavailable", "1");
+    fetchSpy.mockResolvedValueOnce(pages[0]).mockResolvedValueOnce(pages[1]);
+    const rows = await fetchMessages("session-1");
+    expect(rows.unavailable).toBe(true);
+    expect(rows).toHaveLength(501);
+  });
+
   it("fetches an empty terminal page for an exact page boundary", async () => {
     const rows = history(500);
     fetchSpy.mockResolvedValueOnce(response(rows)).mockResolvedValueOnce(response([]));

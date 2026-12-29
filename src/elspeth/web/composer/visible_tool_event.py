@@ -89,7 +89,7 @@ def _retained_text(tool_name: str, name: str, value: str | None, gaps: list[str]
             gaps.append(name + "_" + gap)
             return None
         assert value is not None
-    redacted = _redact_sensitive_content(value, serialized_json=True)
+    redacted = _redact_sensitive_content(value)
     if holds_pipeline:
         projected_redacted, gap = _inline_custody_safe_text(redacted)
         if gap is not None:

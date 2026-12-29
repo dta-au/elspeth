@@ -161,6 +161,28 @@ def _stored_text_list(value: JsonValue, column: str) -> tuple[str, ...]:
     raise AuditIntegrityError(f"Tier 1: {column} is not a JSON list of text")
 
 
+def checked_proposal_display(record: CompositionProposalRecord, *, rejecting: bool = False) -> ProposalDisplay:
+    """Bind a display to its authority. Rejection can return a fresh projection without trusting the stored text."""
+    display: ProposalDisplay = deep_thaw(record.arguments_redacted_json)
+    if record.pipeline_metadata is not None:
+        # The planner's review can deliberately differ from the private pipeline.
+        digest = _pipeline_audit_payload_hash(
+            summary=record.summary, rationale=record.rationale, affects=record.affects, arguments_redacted_json=display
+        )
+        if digest != record.pipeline_metadata.audit_payload_hash:
+            raise AuditIntegrityError("pipeline proposal audit payload binding mismatch")
+    else:
+        try:
+            expected = RedactedToolArguments.of_call(record.tool_name, record.arguments_json, telemetry=NoopRedactionTelemetry()).to_wire()
+            if json.dumps(expected, sort_keys=True, allow_nan=False) != json.dumps(display, sort_keys=True, allow_nan=False):
+                if rejecting:
+                    return ProposalDisplay(expected)
+                raise AuditIntegrityError("Stored proposal display differs from its tool arguments")
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise AuditIntegrityError("Stored tool proposal has malformed arguments") from exc
+    return display
+
+
 def _proposal_record_from_row(row: Any) -> CompositionProposalRecord:
     private: JsonValue = row.arguments_json
     display: JsonValue = row.arguments_redacted_json
@@ -168,15 +190,6 @@ def _proposal_record_from_row(row: Any) -> CompositionProposalRecord:
         raise AuditIntegrityError("Tier 1: composition_proposals.arguments_json is not a JSON object")
     if type(display) is not dict:
         raise AuditIntegrityError("Tier 1: composition_proposals.arguments_redacted_json is not a JSON object")
-    # A whole pipeline has a separate audit hash over the review projection
-    # (which may deliberately differ from the private pipeline authority).
-    if row.tool_name != "set_pipeline":
-        try:
-            expected = RedactedToolArguments.of_call(row.tool_name, private, telemetry=NoopRedactionTelemetry())
-            if json.dumps(expected.to_wire(), sort_keys=True, allow_nan=False) != json.dumps(display, sort_keys=True, allow_nan=False):
-                raise AuditIntegrityError("Stored proposal display differs from its tool arguments")
-        except (TypeError, ValueError, RecursionError) as exc:
-            raise AuditIntegrityError("Stored tool proposal has malformed arguments") from exc
     return CompositionProposalRecord(
         id=UUID(row.id),
         session_id=UUID(row.session_id),

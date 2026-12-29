@@ -99,7 +99,7 @@ def _project_listing(
     outcomes: dict[UUID, dict[str, _ToolCallOutcome]] = {}
     unreadable: dict[UUID, set[str]] = {}
     unreadable_audits: set[UUID] = set()
-    unavailable = 0
+    unavailable = sum(row.assistant_calls_unavailable for row in page)
     for row in messages:
         if row.role not in ("tool", "audit"):
             continue
@@ -119,7 +119,7 @@ def _project_listing(
                 require_bound_tool_display(row.content, evidence)
             if parent is not None and parent in assistant_ids and row.tool_call_id is not None:
                 outcomes.setdefault(parent, {})[row.tool_call_id] = _tool_call_outcome(row, evidence, state_versions_by_id)
-        except AuditIntegrityError:
+        except (AuditIntegrityError, ValidationError):
             unavailable += 1
             if row.role == "audit":
                 if row.id in audit_ids:

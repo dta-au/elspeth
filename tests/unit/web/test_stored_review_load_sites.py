@@ -78,6 +78,7 @@ _RECORD_TARGETS = frozenset(
         "get_state_versions",
         "get_state_history_page",
         "_row_to_state_record",
+        "composition_record_from_row",
         "_effective_state_record_on_connection",
         "_active_run_state_record",
     }
@@ -643,6 +644,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
             (_EVENT_WRITER, _RESOLVE), "derives a data-contract card inside the event writer or the resolve, each refused before commit"
         ),
     ),
+    "web/sessions/prompt_file_approval.py:_current_node_options": (
+        frozenset({"composition_record_from_row"}),
+        Refuses(),
+    ),
     "web/sessions/prompt_file_approval.py:assert_prompt_file_approvals": (
         frozenset({_EVENT_TARGET}),
         OtherEvents("reads prompt-file approval events only"),
@@ -686,7 +691,7 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         ReadOnlyRender("GET of the version list; writes nothing and calls no provider"),
     ),
     "web/sessions/routes/composer/state.py:get_state_yaml": (
-        frozenset({"get_current_state", "_state_from_record"}),
+        frozenset({"_state_from_record"}),
         Refuses(),
     ),
     "web/sessions/routes/composer/state.py:revert_state": (
@@ -832,6 +837,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
             (_EVENT_WRITER, _RESOLVE),
             "preflights the anchor and live heads for the event writer or the resolve, each refused before commit",
         ),
+    ),
+    "web/sessions/service.py:SessionServiceImpl._row_to_state_record": (
+        frozenset({"composition_record_from_row"}),
+        Producer("admitted SQL record returned to the caller"),
     ),
     "web/sessions/service.py:SessionServiceImpl.read_current_composition_graph._sync": (
         frozenset({"_row_to_state_record"}),

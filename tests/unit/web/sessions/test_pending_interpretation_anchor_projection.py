@@ -75,7 +75,7 @@ from elspeth.web.sessions.models import (
     session_operation_fences_table,
     session_operation_receipts_table,
 )
-from elspeth.web.sessions.protocol import CompositionStateNotFoundError, CompositionStateRecord
+from elspeth.web.sessions.protocol import CompositionStateNotFoundError, CompositionStateRecord, StoredGraphIntegrityError
 from elspeth.web.sessions.schemas import SendMessageRequest
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.state_envelope import envelope_state_column
@@ -890,9 +890,23 @@ async def test_saved_state_entry_points_separate_absent_from_unreadable_checkpoi
 
         assert missing.status_code == 404, missing.text
         assert public(foreign) == public(missing)
-        assert owned.status_code == 500, owned.text
+        if entry == "revert":
+            assert public(owned) == (
+                409,
+                {
+                    "detail": {
+                        "error_type": "composition_state_unavailable",
+                        "detail": StoredGraphIntegrityError.public_detail,
+                        "state_id": str(target.id),
+                        "version": target.version,
+                        "revert_target": "empty",
+                    }
+                },
+            )
+        else:
+            assert owned.status_code == 500, owned.text
+            assert owned.json()["error_type"] == "audit_integrity_error"
         assert owned.headers["content-type"] == "application/json", owned.text
-        assert owned.json()["error_type"] == "audit_integrity_error"
         assert canary not in owned.text
         assert "source.plugin" not in owned.text
         if problem == "null_metadata":

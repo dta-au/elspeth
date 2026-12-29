@@ -283,8 +283,9 @@ def test_advisor_display_requires_accounting_and_disposition(key: str, bad: obje
         del display[key]
     else:
         display[key] = bad
+    # Keep the injected 1.0 on the wire. Canonical JSON would write it as 1.
     with pytest.raises(CorruptDiscoveryResultError, match="invalid advisor disposition"):
-        project_advisor_transcript(_history(name, canonical_json(display)))
+        project_advisor_transcript(_history(name, json.dumps(display)))
 
 
 @pytest.mark.parametrize(
@@ -308,7 +309,7 @@ def test_guard_refusal_has_no_advisor_budget(decision: PromptGuardDecision) -> N
             _show(name, canonical_json(json.loads(display) | patch))
 
 
-def test_redacted_selection_can_cease_to_be_json() -> None:
+def test_redacted_selection_preserves_json_and_history_accepts_opaque_text() -> None:
     name = "get_blob_content"
     content = '"https://h.blob.core.windows.net/c/x?sv=2020-01-01&sig=abcdefghijklmnop%3D"'
     result = {
@@ -334,9 +335,13 @@ def test_redacted_selection_can_cease_to_be_json() -> None:
     display = canonical_json(redact_tool_call_response(name, result, telemetry=NoopRedactionTelemetry()))
     event = _visible(name, display, json.dumps(result))
     retained = json.loads(event.payload_json)["selected_result"]
-    with pytest.raises(json.JSONDecodeError):
-        json.loads(retained)
+    assert json.loads(json.loads(retained)["data"]["content"]) == "<redacted-sensitive:credential_url>"
     _check_history(event, display)
+
+    opaque = _visible(name, display, "plain text")
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(json.loads(opaque.payload_json)["selected_result"])
+    _check_history(opaque, display)
 
 
 @pytest.mark.parametrize(

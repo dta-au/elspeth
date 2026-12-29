@@ -3782,6 +3782,10 @@ def _pending_prompt_template_llm_node() -> NodeSpec:
                     "user_term": "cool",
                     "status": "pending",
                     "draft": "a 1-10 coolness scale",
+                    "event_id": None,
+                    "accepted_value": None,
+                    "accepted_artifact_hash": None,
+                    "resolved_prompt_template_hash": None,
                 }
             ],
             "schema": {"mode": "observed"},

@@ -69,6 +69,15 @@ class CompositionStateHead:
     version: int
 
 
+class UnreadableCheckpoint(AuditIntegrityError):
+    """The row belongs to a known session and version, but its payload failed admission."""
+
+    def __init__(self, message: str, *, session_id: UUID, state_id: UUID, version: int) -> None:
+        super().__init__(message)
+        self.session_id = session_id
+        self.head = CompositionStateHead(state_id, version)
+
+
 @dataclass(frozen=True, slots=True)
 class CompositionGraphRead:
     head: CompositionStateHead

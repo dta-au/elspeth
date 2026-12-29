@@ -41,6 +41,7 @@ from elspeth.web.paths import locate_in_session_folder, session_folder_path
 from elspeth.web.session_operation_handlers import record_session_operation_fence_loss
 from elspeth.web.sessions.converters import composition_payload_from_columns, require_readable_stored_state
 from elspeth.web.sessions.fork_custody import _free_text_embeds_parent_blob, _value_references_parent_blob
+from elspeth.web.sessions.graph_recovery import UnreadableCheckpoint
 from elspeth.web.sessions.http_group_reduction import (
     _group_leaves,
     http_route_template,
@@ -102,6 +103,7 @@ from ._helpers import (
     _get_session_compose_lock_registry,
     _log_last_resort_diagnostic,
     _session_response,
+    _unavailable_graph,
     _verify_session_ownership,
     deep_thaw,
     require_pipeline_user,
@@ -186,13 +188,20 @@ def _rewrite_inline_content_blob_refs(
     blob_map: dict[UUID, BlobRecord],
     *,
     composition_state_id: UUID,
-    new_session_id: UUID,
+    new_session_id: UUID | None,
     field_path: str,
 ) -> bool:
+    """Before reserving a child, check only marker shape. Recheck and rebase during the copy."""
     if type(value) is dict:
         mode = value["mode"] if "mode" in value else None
         if mode == "inline_content" and ("blob_ref" in value or is_headless_blob_ref_fragment(value)):
             marker = is_widened_blob_ref(value)
+            if new_session_id is None:
+                if marker is None:
+                    raise HTTPException(
+                        status_code=409, detail=f"Invalid file reference at {field_path}. Reattach the file before forking."
+                    )
+                return False
             if marker is None:
                 # Preserve the primary reference diagnosis even if the digest is also absent.
                 if "blob_ref" not in value:
@@ -1076,8 +1085,15 @@ def register_session_routes(router: APIRouter) -> None:
         # unreadable or foreign checkpoint fails closed here the same way.
         # The copy check under the parent write lock stays.
         if fork_target.composition_state_id is not None:
-            fork_point = await service.get_state_in_session(fork_target.composition_state_id, session_id)
+            try:
+                fork_point = await service.get_state_in_session(fork_target.composition_state_id, session_id)
+            except UnreadableCheckpoint as exc:
+                raise await _unavailable_graph(service, session_id, exc.head, type(exc).__name__) from exc
             require_readable_stored_state(fork_point)
+            for name, value in (("sources", fork_point.sources), ("nodes", fork_point.nodes), ("outputs", fork_point.outputs)):
+                _rewrite_inline_content_blob_refs(
+                    deep_thaw(value), {}, composition_state_id=fork_point.id, new_session_id=None, field_path=name
+                )
         require_readable_stored_tool_invocations(parent_messages, before=fork_target.id)
 
         async def _replay(result: OperationReceiptResult) -> ForkSessionResponse:
