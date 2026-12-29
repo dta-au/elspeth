@@ -76,6 +76,7 @@ from elspeth.plugins.transforms.llm.providers.gateway import GatewayConfig, _val
 from elspeth.plugins.transforms.llm.providers.openrouter import OpenRouterConfig, _validate_chat_completion_response
 from elspeth.plugins.transforms.llm.tracing import AzureAITracingConfig, LangfuseTracingConfig
 from elspeth.plugins.transforms.web_scrape import WebScrapeConfig
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_audit_authority
 from tests.fixtures.provider_runs import make_comparison_run, make_provider_run
 from tests.unit.plugins.llm.test_provider_azure import _LEADER_TOKEN as _AZURE_LEADER_TOKEN
@@ -144,6 +145,8 @@ class _Recorder:
         index = self.next_index
         self.next_index += 1
         return index
+
+    begin_call = begin_recording
 
     def record_call(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)

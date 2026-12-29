@@ -25,7 +25,7 @@ from elspeth.contracts import CallStatus, CallType, Determinism, PluginSchema, S
 from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identifiers import validate_field_names
 from elspeth.contracts.json_parser import check_json_depth
@@ -417,7 +417,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:61b0b443177eb6fc"
+    source_file_hash: str | None = "sha256:145cf934e97a57ae"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -647,6 +647,7 @@ class AzureBlobSource(BaseSource):
         if isinstance(download_result, _AzureBlobDownloadFailure):
             error_data = {"type": download_result.provider_error_type}
             recorded_call = ctx.record_call(
+                effect_class=CallEffect.READS,
                 call_type=CallType.HTTP,
                 status=CallStatus.ERROR,
                 request_data=request_data,
@@ -676,6 +677,7 @@ class AzureBlobSource(BaseSource):
 
         response_data = {"size_bytes": len(blob_data), "content_hash": hashlib.sha256(blob_data).hexdigest()}
         recorded_call = ctx.record_call(
+            effect_class=CallEffect.READS,
             call_type=CallType.HTTP,
             status=CallStatus.SUCCESS,
             request_data=request_data,

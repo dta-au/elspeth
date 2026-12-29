@@ -122,6 +122,22 @@ def test_transform_completed_allows_none_input_hash():
     assert event.input_hash is None
 
 
+def test_sent_call_has_no_completion_event() -> None:
+    from elspeth.contracts.enums import CallStatus, CallType
+    from elspeth.contracts.events import ExternalCallCompleted
+
+    with pytest.raises(ValueError, match="settled"):
+        ExternalCallCompleted(
+            timestamp=datetime.now(UTC),
+            run_id="run",
+            state_id="state",
+            call_type=CallType.LLM,
+            provider="test",
+            status=CallStatus.SENT,
+            latency_ms=None,
+        )
+
+
 class TestExternalCallCompletedSerialization:
     """Tests for ExternalCallCompleted.to_dict() with typed payloads.
 

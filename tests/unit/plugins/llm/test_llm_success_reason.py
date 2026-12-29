@@ -75,6 +75,8 @@ class _TracerDouble:
 
 
 class _PooledExecutorDouble:
+    pool_size = 4
+
     def __init__(
         self,
         execute_batch: Callable[..., list[BufferEntry[TransformResult]]],
@@ -84,7 +86,7 @@ class _PooledExecutorDouble:
     def get_stats(self) -> dict[str, Any]:
         """A PooledExecutor.get_stats() shaped reply (recorded in context_after, sweep finding #100)."""
         return {
-            "pool_config": {"pool_size": 4, "max_capacity_retry_seconds": 3600, "dispatch_delay_at_completion_ms": 0.0},
+            "pool_config": {"pool_size": self.pool_size, "max_capacity_retry_seconds": 3600, "dispatch_delay_at_completion_ms": 0.0},
             "pool_stats": {
                 "capacity_retries": 0,
                 "successes": 0,

@@ -12,6 +12,7 @@ from types import SimpleNamespace, TracebackType
 from typing import Any
 from unittest.mock import patch
 
+import pytest
 from typer.testing import CliRunner
 
 from tests.fixtures.landscape import leader_coordination_token
@@ -1049,6 +1050,23 @@ payload_store:
         settings_file.write_text(settings_content)
         return settings_file, db_path
 
+    @pytest.mark.parametrize("execute", [False, True])
+    @pytest.mark.parametrize("fmt", ["console", "json"])
+    def test_resume_notice_precedes_settings_check(self, tmp_path: Path, execute: bool, fmt: str) -> None:
+        from elspeth.cli import app
+        from elspeth.contracts.checkpoint import RESUME_NOTICE
+
+        args = ["resume", "test-run", "--settings", str(tmp_path / "missing.yaml"), "--format", fmt]
+        if execute:
+            args.append("--execute")
+        result = runner.invoke(app, args)
+        assert result.exit_code == 1
+        assert result.output.index(RESUME_NOTICE) < result.output.index("Settings file not found")
+        if fmt == "json":
+            assert json.loads(result.stderr.splitlines()[0]) == {"event": "resume_notice", "resume_notice": RESUME_NOTICE}
+        else:
+            assert result.stdout.splitlines()[0] == RESUME_NOTICE
+
     def test_resume_rejects_secret_load_error(self, tmp_path: Path) -> None:
         """resume exits cleanly when secrets fail to load.
 
@@ -1207,10 +1225,9 @@ sinks:
         assert "Traceback" not in result.output
 
         # CliRunner combines stdout+stderr in result.output by default.
-        event_lines = [line for line in result.output.splitlines() if '"event"' in line]
-        assert event_lines, f"Expected a JSON event with 'event' key in output; got {result.output!r}"
-        event = json.loads(event_lines[0])
+        notice, event = map(json.loads, result.stderr.splitlines())
         assert event["event"] == "not_resumable"
+        assert event["resume_notice"] == notice["resume_notice"]
         assert event["run_id"] == run_id
         assert event["reason"] == "no_recorded_work"
         assert "message" in event
@@ -1260,10 +1277,9 @@ sinks:
         assert result.exit_code == 1, f"Expected exit 1, got {result.exit_code}; output={result.output!r}; exception={result.exception!r}"
         assert "Traceback" not in result.output
 
-        event_lines = [line for line in result.output.splitlines() if '"event"' in line]
-        assert event_lines, f"Expected a JSON event with 'event' key in output; got {result.output!r}"
-        event = json.loads(event_lines[0])
+        notice, event = map(json.loads, result.stderr.splitlines())
         assert event["event"] == "not_resumable"
+        assert event["resume_notice"] == notice["resume_notice"]
         assert event["run_id"] == run_id
         assert event["reason"] == "source_not_exhausted"
         assert "refunds=interrupted" in event["message"]

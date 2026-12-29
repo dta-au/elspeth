@@ -10,6 +10,7 @@ from sqlalchemy import Column, MetaData, String, Table, event, select
 
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_data import RawCallPayload
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.core.landscape import journal as journal_module
@@ -61,7 +62,13 @@ def test_enrichment_uses_configured_root_and_final_call_id(tmp_path: Path, monke
         assert first.execution.allocate_operation_call_index(operation_id, coordination_token=first_token) == 0
         assert second.execution.allocate_operation_call_index(operation_id, coordination_token=second_token) == 0
         first.execution.record_operation_call(
-            operation_id, CallType.HTTP, CallStatus.SUCCESS, request_data=RawCallPayload({}), call_index=0, coordination_token=first_token
+            operation_id,
+            CallType.HTTP,
+            CallStatus.SUCCESS,
+            effect_class=CallEffect.READS,
+            request_data=RawCallPayload({}),
+            call_index=0,
+            coordination_token=first_token,
         )
 
         reads: list[str] = []
@@ -130,6 +137,7 @@ def test_alternate_identity_precedes_available_main_bytes(tmp_path: Path, strict
                 operation_id,
                 CallType.HTTP,
                 CallStatus.SUCCESS,
+                effect_class=CallEffect.READS,
                 request_data=RawCallPayload({"existing": 1}),
                 request_ref=ref,
                 coordination_token=token,
@@ -249,6 +257,7 @@ def test_failed_alternate_second_write_keeps_first_committed_call(tmp_path: Path
                 operation_id,
                 CallType.HTTP,
                 CallStatus.SUCCESS,
+                effect_class=CallEffect.READS,
                 request_data=RawCallPayload({"answer": 2}),
                 coordination_token=leader_coordination_token(factory, "run"),
             )

@@ -15,6 +15,7 @@ from elspeth.contracts import CallType
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.contexts import LimiterProtocol
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.core.rate_limit import NoOpLimiter, RateLimitRegistry
 from elspeth.core.rate_limit.registry import RunRateLimitRegistry
@@ -102,6 +103,7 @@ def test_get_operation_round_trip(clock: Clock, monkeypatch: pytest.MonkeyPatch,
 
     monkeypatch.setattr(AuditedHTTPClient, "_request_with_optional_body_cap", staticmethod(send))
     client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         execution=setup.factory.plugin_audit_writer(),
         state_id=None,
         operation_id=operation.operation_id,

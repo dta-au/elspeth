@@ -4990,7 +4990,7 @@ class TestSessionCRUDRoutes:
         tmp_path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """Running run cards must not inspect an audit DB that may still be initializing."""
+        """Running run cards read worker history without computing a discard summary."""
         app, service = _make_app(tmp_path)
         client = TestClient(app, raise_server_exceptions=False)
 
@@ -5026,6 +5026,7 @@ class TestSessionCRUDRoutes:
         assert len(runs) == 1
         assert runs[0]["status"] == "running"
         assert runs[0]["discard_summary"] is None
+        assert runs[0]["resume_notice"] is None
 
 
 def _collect_ownership_call_site_identities(module: ModuleType, helper_name: str) -> set[str]:

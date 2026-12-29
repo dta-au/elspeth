@@ -40,3 +40,6 @@ class PluginAuditWriterAdapter:
 
     def method_11(self) -> None:
         return None
+
+    def method_12(self) -> None:
+        return None

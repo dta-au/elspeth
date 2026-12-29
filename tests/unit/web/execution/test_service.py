@@ -42,7 +42,7 @@ from elspeth.contracts.chargeable_admission import (
     ChargeableAdmissionRefused,
     QuotaDisposition,
 )
-from elspeth.contracts.enums import CreationModality, RunMode, RunStatus, TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import CallEffect, CreationModality, RunMode, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, ExecutionError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
@@ -1703,6 +1703,8 @@ telemetry:
                 ),
                 safe_request.original_url,
                 Call(
+                    effect_class=CallEffect.READS,
+                    settled_at=datetime.now(UTC),
                     call_id="call-web-runtime",
                     call_index=0,
                     call_type=CallType.HTTP,

@@ -34,6 +34,7 @@ from elspeth.contracts import (
     SourceRow,
 )
 from elspeth.contracts.diversion import RowDiversion, SinkWriteResult
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -646,6 +647,7 @@ class CallRecordingTransform(BaseTransform):
         work_item = ctx.require_work_item()
         call_index = ctx.landscape.allocate_call_index(ctx.state_id, member_token=member_token, work_item=work_item)
         ctx.landscape.record_call(
+            effect_class=CallEffect.READS,
             state_id=ctx.state_id,
             call_index=call_index,
             member_token=member_token,

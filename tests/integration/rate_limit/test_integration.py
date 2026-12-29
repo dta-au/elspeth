@@ -20,6 +20,7 @@ from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow
@@ -30,6 +31,7 @@ from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import make_landscape_db
 from tests.fixtures.mock_audit import mock_item_audit_authority
@@ -89,6 +91,8 @@ class FakeCallRecorder:
         call_index = self._next_index
         self._next_index += 1
         return call_index
+
+    begin_call = begin_recording
 
     def record_call(self, *args: Any, **kwargs: Any) -> SimpleNamespace:
         self.calls.append({"args": args, **kwargs})
@@ -472,6 +476,7 @@ class TestAuditedClientRateLimiting:
 
             # Create audited client WITH limiter
             client = AuditedHTTPClient(
+                post_effect=CallEffect.CHANGES,
                 **mock_item_audit_authority("test-run-001"),
                 execution=fake_recorder,
                 state_id="test-state-001",

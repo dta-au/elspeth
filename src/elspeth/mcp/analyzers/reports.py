@@ -541,6 +541,8 @@ class _LLMUsage:
 
     calls: int = 0
     successful: int = 0
+    failed: int = 0
+    sent: int = 0
     latency_count: int = 0
     total_latency: float = 0.0
     wait_count: int = 0
@@ -551,6 +553,7 @@ class _LLMUsage:
         validate_limiter_wait_ms(self.total_wait)
         return {
             "total_calls": self.calls,
+            "sent": self.sent,
             "total_latency_ms": self.total_latency if self.latency_count else None,
             "avg_latency_ms": round(self.total_latency / self.latency_count, 2) if self.latency_count else None,
             "total_limiter_wait_ms": self.total_wait if self.wait_count else None,
@@ -675,6 +678,12 @@ def get_llm_usage_report(db: LandscapeDB, factory: AnalyzerRepositories, run_id:
             stats.calls += row.call_count
             if row.status == CallStatus.SUCCESS:
                 stats.successful += row.call_count
+            elif row.status == CallStatus.ERROR:
+                stats.failed += row.call_count
+            elif row.status == CallStatus.SENT:
+                stats.sent += row.call_count
+            else:
+                raise AuditIntegrityError("Invalid status in Landscape LLM call report")
             if row.latency_count:
                 stats.latency_count += row.latency_count
                 stats.total_latency += row.total_latency
@@ -683,8 +692,7 @@ def get_llm_usage_report(db: LandscapeDB, factory: AnalyzerRepositories, run_id:
                 stats.total_wait += row.total_wait
 
     by_plugin: dict[str, LLMPluginStats] = {
-        plugin: {**stats.summary(), "successful": stats.successful, "failed": stats.calls - stats.successful}
-        for plugin, stats in grouped.items()
+        plugin: {**stats.summary(), "successful": stats.successful, "failed": stats.failed} for plugin, stats in grouped.items()
     }
 
     return {

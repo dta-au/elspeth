@@ -217,11 +217,16 @@ def test_dataverse_member_records_unsent_header_refusal(
         def get_token(self, scope: str) -> SimpleNamespace:
             nonlocal credentials
             credentials += 1
+            sent = [item for item in factory.execution.get_all_calls_for_run(run.run_id) if item.status is CallStatus.SENT]
+            assert len(sent) == int(len(prefix) + 1 < credentials <= refused_at)
             advance(0.5)
             return SimpleNamespace(token="invalid\nvalue" if credentials == refused_at else "valid")
 
     class TimedTransport(MockTransport):
         def handle_request(self, request: httpx.Request) -> httpx.Response:
+            (sent,) = (item for item in factory.execution.get_all_calls_for_run(run.run_id) if item.status is CallStatus.SENT)
+            assert sent.effect_class.value == ("reads" if request.method == "GET" else "changes")
+            assert sent.settled_at is None
             advance(0.125)
             return super().handle_request(request)
 

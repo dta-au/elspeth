@@ -857,6 +857,7 @@ export interface RunAccountingCorruption {
  * Landscape accounting projection yet.
  */
 export interface Run {
+  resume_notice?: string | null;
   id: string;
   session_id: string;
   status: RunStatus;

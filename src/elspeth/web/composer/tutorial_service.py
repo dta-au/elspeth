@@ -581,12 +581,14 @@ def _count_calls_for_run(conn: Connection, landscape_run_id: str) -> int:
         .select_from(calls_table.join(node_states_table, calls_table.c.state_id == node_states_table.c.state_id))
         .where(node_states_table.c.run_id == landscape_run_id)
         .where(calls_table.c.call_type == CallType.LLM.value)
+        .where(calls_table.c.settled_at.is_not(None))
     ).scalar_one()
     operation_call_count = conn.execute(
         select(func.count())
         .select_from(calls_table.join(operations_table, calls_table.c.operation_id == operations_table.c.operation_id))
         .where(operations_table.c.run_id == landscape_run_id)
         .where(calls_table.c.call_type == CallType.LLM.value)
+        .where(calls_table.c.settled_at.is_not(None))
     ).scalar_one()
     return int(state_call_count) + int(operation_call_count)
 

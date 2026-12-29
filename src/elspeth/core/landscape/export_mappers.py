@@ -30,6 +30,8 @@ def call_to_export_record(run_id: str, call: Call) -> CallExportRecord:
         "call_index": call.call_index,
         "call_type": call.call_type.value,
         "status": call.status.value,
+        "effect_class": call.effect_class.value,
+        "settled_at": call.settled_at.isoformat() if call.settled_at is not None else None,
         "request_hash": call.request_hash,
         "response_hash": call.response_hash,
         "approved_prompt_artifact_hash": call.approved_prompt_artifact_hash,

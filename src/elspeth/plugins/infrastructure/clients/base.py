@@ -11,8 +11,10 @@ from typing import TYPE_CHECKING
 
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.call_data import LLMCallError
+from elspeth.contracts.call_dispatch import InvalidCallRequest, PendingCall
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitInterrupted
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.limiter_wait import limiter_cancellations, measuring_limiter_wait
@@ -210,6 +212,37 @@ class AuditedClientBase:
             self._state_id, member_token=self._require_member_token(), work_item=self._require_work_item()
         )
 
+    def _begin_call(
+        self,
+        *,
+        call_index: int,
+        call_type: CallType,
+        request_data: CallPayload,
+        effect_class: CallEffect,
+        approved_prompt_artifact_hash: str | None = None,
+        llm_call_attempt: str | None = None,
+    ) -> PendingCall:
+        """Publish a single admitted request under this client's audit parent."""
+        governance = self._llm_call_governance if call_type is CallType.LLM else None
+        try:
+            return self._execution.begin_call(
+                state_id=self._state_id,
+                member_token=self._member_token,
+                work_item=self._work_item,
+                operation_id=self._operation_id,
+                coordination_token=self._coordination_token,
+                call_index=call_index,
+                call_type=call_type,
+                effect_class=effect_class,
+                request_data=request_data,
+                approved_prompt_artifact_hash=approved_prompt_artifact_hash,
+                call_id=llm_call_attempt,
+            )
+        except InvalidCallRequest as exc:
+            if governance is not None and llm_call_attempt is not None:
+                governance.after_call(llm_call_attempt, exc.call_id)
+            raise
+
     def _record_call(
         self,
         *,
@@ -225,6 +258,8 @@ class AuditedClientBase:
         token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE,
         llm_call_attempt: str | None = None,
         source_call_id: str | None = None,
+        pending: PendingCall | None = None,
+        effect_class: CallEffect | None = None,
     ) -> Call:
         """Record a call under the configured audit parent.
 
@@ -251,9 +286,23 @@ class AuditedClientBase:
             ):
                 raise FrameworkBugError("Governed LLM audit outcome has no admitted attempt")
             governance = None
+        if pending is not None:
+            call = pending.settle(
+                settled_at=governance.timestamp_for_outcome(llm_call_attempt) if governance is not None else None,
+                status=status,
+                response_data=response_data,
+                error=error,
+                latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
+                token_usage=token_usage,
+            )
+            if governance is not None and llm_call_attempt is not None:
+                governance.after_call(llm_call_attempt, call.call_id)
+            return call
         created_at = governance.timestamp_for_outcome(llm_call_attempt) if governance is not None else None
         if self._operation_id is not None:
             call = self._execution.record_operation_call(
+                effect_class=effect_class,
                 coordination_token=self._require_coordination_token(),
                 operation_id=self._operation_id,
                 call_index=call_index,
@@ -276,6 +325,7 @@ class AuditedClientBase:
         if self._state_id is None:
             raise FrameworkBugError("Audited client has neither state_id nor operation_id")
         call = self._execution.record_call(
+            effect_class=effect_class,
             member_token=self._require_member_token(),
             work_item=self._require_work_item(),
             state_id=self._state_id,

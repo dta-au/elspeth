@@ -1,4 +1,4 @@
-"""Violation fixture: a 14th public method grew past the ratchet."""
+"""Violation fixture for a 15th public method."""
 
 
 class PluginAuditWriterAdapter:
@@ -45,4 +45,7 @@ class PluginAuditWriterAdapter:
         return None
 
     def method_13(self) -> None:
+        return None
+
+    def method_14(self) -> None:
         return None

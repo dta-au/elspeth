@@ -1262,6 +1262,7 @@ class RunStatusResponse(_StrictResponse):
     started_at: datetime | None
     finished_at: datetime | None
     accounting: RunAccounting | None = None
+    resume_notice: str | None = None
     error: str | None
     # One gate value: recovery settled the run and ``error`` says why.
     settlement: Literal["stopped_by_system"] | None = None
@@ -1293,6 +1294,7 @@ class RunResultsResponse(_StrictResponse):
     run_id: str
     status: TerminalSessionRunStatus
     accounting: RunAccounting | None = None
+    resume_notice: str | None = None
     landscape_run_id: str | None
     error: str | None
     discard_summary: DiscardSummary | None = None

@@ -564,6 +564,7 @@ class RunResponse(_StrictResponse):
     session_id: str
     status: SessionRunStatus
     accounting: RunAccounting | None = None
+    resume_notice: str | None = None
     # Explicit per-run integrity failure (elspeth-d5578ccd98): when the run's
     # recorded token outcomes fail canonical validation, the list surface
     # ships this marker INSTEAD of accounting so the corrupt run stays

@@ -6,7 +6,7 @@ from unittest.mock import MagicMock, sentinel
 
 import pytest
 
-from elspeth.contracts import CallStatus, CallType, RoutingMode, RoutingSpec, SchemaContract, create_contract_from_config
+from elspeth.contracts import CallEffect, CallStatus, CallType, RoutingMode, RoutingSpec, SchemaContract, create_contract_from_config
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.audit_protocols import CallRecorder, PluginAuditWriter
 from elspeth.contracts.call_data import RawCallPayload
@@ -76,6 +76,7 @@ class TestAdapterConstruction:
         assert call_recorder_methods == {
             "allocate_call_index",
             "allocate_operation_call_index",
+            "begin_call",
             "record_call",
             "record_operation_call",
         }
@@ -84,6 +85,30 @@ class TestAdapterConstruction:
 
 class TestCallRecordingRoutesToExecution:
     """Verify call-related methods delegate to ExecutionRepository."""
+
+    def test_begin_call_routes_to_execution(self, writer: PluginAuditWriterAdapter, repos: tuple[MagicMock, MagicMock, MagicMock]) -> None:
+        execution, _data_flow, _run_lifecycle = repos
+        execution.begin_call.return_value = sentinel.pending
+        request = _sample_payload("request")
+        result = writer.begin_call(
+            state_id="state-1",
+            member_token=_TOKEN.membership,
+            work_item=_WORK_ITEM,
+            call_index=7,
+            call_type=CallType.HTTP,
+            effect_class=CallEffect.CHANGES,
+            request_data=request,
+        )
+        assert result is sentinel.pending
+        execution.begin_call.assert_called_once_with(
+            state_id="state-1",
+            member_token=_TOKEN.membership,
+            work_item=_WORK_ITEM,
+            call_index=7,
+            call_type=CallType.HTTP,
+            effect_class=CallEffect.CHANGES,
+            request_data=request,
+        )
 
     def test_allocate_call_index_routes_to_execution(
         self,
@@ -122,6 +147,7 @@ class TestCallRecordingRoutesToExecution:
             response,
             None,
             12.5,
+            effect_class=CallEffect.READS,
             request_ref="blob-request",
             response_ref="blob-response",
             member_token=_TOKEN.membership,
@@ -139,6 +165,7 @@ class TestCallRecordingRoutesToExecution:
             response,
             None,
             latency_ms=12.5,
+            effect_class=CallEffect.READS,
             limiter_wait_ms=expected_wait,
             request_ref="blob-request",
             response_ref="blob-response",
@@ -232,6 +259,7 @@ class TestOperationCallRoutesToExecution:
             None,
             error,
             3.25,
+            effect_class=CallEffect.READS,
             request_ref="op-request-ref",
             response_ref=None,
             coordination_token=_TOKEN,
@@ -247,6 +275,7 @@ class TestOperationCallRoutesToExecution:
             None,
             error,
             latency_ms=3.25,
+            effect_class=CallEffect.READS,
             limiter_wait_ms=expected_wait,
             call_index=None,
             request_ref="op-request-ref",

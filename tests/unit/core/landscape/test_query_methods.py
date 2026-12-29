@@ -20,7 +20,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.call_data import RawCallPayload
-from elspeth.contracts.enums import FrameKind
+from elspeth.contracts.enums import CallEffect, FrameKind
 from elspeth.contracts.errors import AuditIntegrityError, CoalesceFailureReason, RowUnionFailureReason
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.payload_store import (
@@ -864,6 +864,7 @@ class TestGetCalls:
             work_item=_claim_for_state(factory, "state-1"),
         )
         factory.execution.record_call(
+            effect_class=CallEffect.READS,
             state_id="state-1",
             call_index=0,
             call_type=CallType.HTTP,
@@ -982,6 +983,7 @@ class TestGetCallsForStates:
             work_item=_claim_for_state(factory, "state-1"),
         )
         factory.execution.record_call(
+            effect_class=CallEffect.READS,
             state_id="state-2",
             call_index=0,
             call_type=CallType.HTTP,
@@ -1458,6 +1460,7 @@ class TestGetAllCallsForRun:
             work_item=_claim_for_state(factory, "state-1"),
         )
         factory.execution.record_call(
+            effect_class=CallEffect.READS,
             state_id="state-2",
             call_index=0,
             call_type=CallType.HTTP,

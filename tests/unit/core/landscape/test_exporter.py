@@ -49,6 +49,7 @@ from elspeth.contracts.audit import (
 from elspeth.contracts.call_data import LLMCallError
 from elspeth.contracts.enums import (
     BatchStatus,
+    CallEffect,
     CallStatus,
     CallType,
     Determinism,
@@ -195,6 +196,8 @@ _OPERATION = Operation(
 )
 
 _OP_CALL = Call(
+    effect_class=CallEffect.READS,
+    settled_at=_DT,
     call_id="call-op-1",
     call_index=0,
     call_type=CallType.HTTP,
@@ -211,6 +214,8 @@ _OP_CALL = Call(
 )
 
 _STATE_CALL = Call(
+    effect_class=CallEffect.PAID,
+    settled_at=_DT,
     call_id="call-st-1",
     call_index=0,
     call_type=CallType.LLM,

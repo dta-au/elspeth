@@ -30,6 +30,7 @@ from elspeth.contracts.coordination import (
     CoordinationToken,
     StoreUnansweredPolicy,
 )
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.payload_identity import PayloadLedgerError
 from elspeth.contracts.payload_policy import RunPayloadPolicy
@@ -256,6 +257,7 @@ def held_lock(tmp_path: Path) -> Iterator[Callable[[], HeldWriteLock]]:
 
 def _record_a_call(ctx: Any) -> None:
     ctx.landscape.record_call(
+        effect_class=CallEffect.READS,
         member_token=ctx.require_member_token(),
         work_item=ctx.require_work_item(),
         state_id=ctx.state_id,

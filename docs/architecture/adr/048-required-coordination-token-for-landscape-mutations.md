@@ -6,6 +6,16 @@
 **Review evidence:** the fail-closed gate `tests/unit/architecture/test_web_landscape_mutation_fencing.py` (4 red ids). Measured on `p4/d8` at `d8bf089be`: 90 mutation APIs — 11 already require an exact, non-defaulted `CoordinationToken`, 6 carry an optional/defaulted or non-exact authority parameter, and 73 have no authority parameter at all (72 once `begin_run`'s epoch-one exemption is removed from the count); 84 API violations, 278 caller violations (264 ordinary + 14 coordination), 93 transaction-order violations; the frozen inventories are 139 DML identities, 266 production callers, 15 coordination callers, 101 internal facade edges and 80 subordinate Connection-helper edges.
 **Tags:** landscape, coordination, fencing, multi-replica, audit-integrity, related-adr-030, related-adr-047
 
+## Call settlement
+
+A sender that loses authority may settle only its own outstanding call, even after completion or export. The final LLM count and any existing export reflect their observation time.
+
+Each AWS SDK invocation of AnalyzeDocument, StartDocumentAnalysis,
+GetDocumentAnalysis, ApplyGuardrail or HeadBucket owns one call record.
+The SDK can send several times under that record. The recorded answer's
+``attempts`` counts the initial send and the retries reported by the SDK,
+including on service errors.
+
 ## Context
 
 ADR-030 made the Landscape database the arbiter of run leadership, and

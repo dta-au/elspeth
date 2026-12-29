@@ -62,6 +62,7 @@ from elspeth.contracts import Call, Determinism, PluginSchema, TransformProtocol
 from elspeth.contracts.call_data import LLMCallResponse
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -75,6 +76,7 @@ from elspeth.plugins.infrastructure.batching import OutputPort
 from elspeth.plugins.infrastructure.batching.mixin import BatchTransformMixin
 from elspeth.plugins.infrastructure.templates import SandboxedTemplate
 from elspeth.testing import make_contract, make_pipeline_row, make_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
 
@@ -317,6 +319,8 @@ class _BatchContractLandscape:
         self.allocated_state_ids.append(state_id)
         return len(self.allocated_state_ids) - 1
 
+    begin_call = begin_recording
+
     def record_call(self, **kwargs: Any) -> Call:
         self.recorded_calls.append(kwargs)
         call_id = kwargs["call_id"]
@@ -324,6 +328,8 @@ class _BatchContractLandscape:
         response = kwargs["response_data"]
         error = kwargs["error"]
         return Call(
+            effect_class=CallEffect.READS,
+            settled_at=kwargs["created_at"] or datetime.now(UTC),
             call_id=call_id if call_id is not None else f"{kwargs['state_id']}-call-{kwargs['call_index']}",
             state_id=kwargs["state_id"],
             source_call_id=kwargs["source_call_id"],

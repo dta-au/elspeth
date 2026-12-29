@@ -877,6 +877,8 @@ def test_count_calls_for_run_counts_only_llm_calls() -> None:
         with db.write_connection() as conn:
             conn.execute(
                 calls_table.insert().values(
+                    effect_class="paid",
+                    settled_at=datetime.now(UTC),
                     call_id=call_id,
                     state_id=state_id,
                     operation_id=operation_id,

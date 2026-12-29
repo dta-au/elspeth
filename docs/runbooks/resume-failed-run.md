@@ -74,10 +74,9 @@ A crash before sealing and source-lifecycle completion still leaves the source
 incomplete and resume refuses. Missing or corrupt snapshot references,
 metadata or payload bytes also refuse recovery; the current input file is not
 a fallback. The usual checkpoint, authority and sink-effect checks still
-apply. In particular, a pipeline containing `web_scrape` with a non-GET method
-(including POST search) refuses automatic resume because the prior remote
-request may have succeeded without its audit call being recorded. A sealed
-source does not resolve that uncertainty.
+apply. Resuming authorises the cost of completing the run. An unfinished
+web retrieval step sends its request again, including POST. Check the
+target of any uncertain output write before deciding how to proceed.
 
 ---
 

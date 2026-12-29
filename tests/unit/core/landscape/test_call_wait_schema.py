@@ -77,6 +77,8 @@ def test_direct_insert_rejects_negative_wait() -> None:
     setup = make_recorder_with_run()
     operation = setup.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
     statement = calls_table.insert().values(
+        effect_class="reads",
+        settled_at=datetime.now(UTC),
         operation_id=operation.operation_id,
         call_type="http",
         status="success",

@@ -208,13 +208,19 @@ When a row forks to parallel paths:
 **Promise:** External calls are fully recorded. A missing file, a hash-only
 record and a call with no recorded response have distinct states.
 
+**Not yet met in 0.8.22.** Source adapters, repeated Dataverse writes, hidden
+retries inside cloud SDKs, token exchanges and Composer guard attempts still
+need individual dispatch records. Telemetry delivery is outside the pipeline
+call record.
+
 | Recorded | Details |
 |----------|---------|
 | Request | Full payload, hash, timestamp |
 | Response | Full payload, hash, timestamp |
 | Latency | Provider time in milliseconds, null when unmeasured |
 | Limiter wait | Time acquiring capacity in milliseconds, null when unmeasured |
-| Status | `success` or `error`, with the HTTP status code or error type |
+| Status | `sent` while the outcome is unknown, then `success` or `error` with the HTTP status code or error type |
+| Effect | `reads`, `changes` or `paid` |
 | Provider | Service identifier |
 | Call type | Kind of external call |
 

@@ -585,6 +585,8 @@ _REQUIRED_COLUMNS: tuple[tuple[str, str], ...] = (
     ("calls", "reasoning_tokens"),
     ("calls", "returned_model"),
     ("calls", "limiter_wait_ms"),
+    ("calls", "effect_class"),
+    ("calls", "settled_at"),
     # Phase 4 tutorial audit-story projection fields.
     ("runs", "llm_call_count"),
     ("runs", "seeded_from_cache"),
@@ -979,6 +981,8 @@ _REQUIRED_CHECK_CONSTRAINTS: tuple[tuple[str, str], ...] = (
     ("calls", "calls_cached_prompt_tokens_nonnegative"),
     ("calls", "calls_reasoning_tokens_nonnegative"),
     ("calls", "calls_limiter_wait_nonnegative"),
+    ("calls", "calls_effect_class"),
+    ("calls", "calls_settlement"),
     ("preflight_results", "ck_preflight_result_type"),
     ("runs", "ck_runs_openrouter_catalog_source"),
     # Epoch 21: multi-worker coordination substrate (ADR-030).

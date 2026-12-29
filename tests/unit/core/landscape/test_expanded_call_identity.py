@@ -70,6 +70,8 @@ def test_expanded_call_identity_is_order_independent_and_rejects_corruption(corr
         for index in (1, 0):
             conn.execute(
                 calls_table.insert().values(
+                    effect_class="reads",
+                    settled_at=datetime.now(UTC),
                     call_id=f"recorded-{1 - index}",
                     state_id=states_by_run["source"][index].state_id,
                     operation_id=None,
@@ -165,6 +167,8 @@ def test_expanded_call_lookup_reads_source_siblings_once_per_parent_group() -> N
         for index, state in enumerate(states_by_run["source"]):
             conn.execute(
                 calls_table.insert().values(
+                    effect_class="reads",
+                    settled_at=datetime.now(UTC),
                     call_id=f"recorded-{index}",
                     state_id=state.state_id,
                     operation_id=None,

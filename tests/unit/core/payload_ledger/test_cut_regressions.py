@@ -16,7 +16,7 @@ from sqlalchemy.pool import Pool
 from elspeth.cli_payload import payload_policy
 from elspeth.contracts import Determinism, NodeType
 from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.enums import RunMode, RunStatus, TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import CallEffect, RunMode, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.payload_policy import RunPayloadPolicy
@@ -795,6 +795,7 @@ def test_missing_call_files(db: LandscapeDB, tmp_path: Path) -> None:
         CallStatus.SUCCESS,
         RawCallPayload({"request": 1}),
         RawCallPayload({"response": 2}),
+        effect_class=CallEffect.READS,
         coordination_token=leader,
     )
     for ref, read in ((call.request_ref, repo.get_call_request_data), (call.response_ref, repo.get_call_response_data)):

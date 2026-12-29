@@ -20,11 +20,13 @@ import respx
 
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import Call
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.plugins.infrastructure.clients.fingerprinting import row_url_fingerprint_refusal
 from elspeth.plugins.transforms.blob_fetch import BlobFetch
 from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_item_audit_authority
 from tests.unit.plugins.transforms.test_blob_fetch import _config as blob_config
 
@@ -48,9 +50,13 @@ class _Recorder:
     def allocate_call_index(self, *_args: Any, **_kwargs: Any) -> int:
         return self.count
 
+    begin_call = begin_recording
+
     def record_call(self, *_args: Any, **_kwargs: Any) -> Call:
         self.count += 1
         return Call(
+            effect_class=CallEffect.READS,
+            settled_at=datetime.now(UTC),
             call_id=f"call-{self.count}",
             call_index=self.count - 1,
             call_type=CallType.HTTP,

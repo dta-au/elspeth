@@ -40,11 +40,12 @@ from elspeth.contracts.call_data import (
     encode_urlencoded_form,
     multipart_min_body_size,
 )
+from elspeth.contracts.call_dispatch import InvalidCallRequest
 from elspeth.contracts.call_mode import SourceRequestNotSentError
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
 from elspeth.contracts.emitted_option import EmittedToOutput
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, TransformErrorReason
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_http_header_value
@@ -909,7 +910,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:dd164d674b4212c3"
+    source_file_hash: str | None = "sha256:c3000de3b96865d5"
     config_model = WebScrapeConfig
     passes_through_input = True
     fetches_http = True
@@ -2099,6 +2100,7 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
 
         # Create audited client (records to Landscape)
         client = AuditedHTTPClient(
+            post_effect=CallEffect.READS,
             audit_policy=self._audit_policy,
             member_token=ctx.require_member_token(),
             work_item=ctx.require_work_item(),
@@ -2173,6 +2175,8 @@ class WebScrapeTransform(BaseTransform, TimeBoundedCall):
 
             return response, final_hostname_url, call
 
+        except InvalidCallRequest:
+            raise ClientError("HTTP request cannot be serialized") from None
         except httpx.TimeoutException as e:
             raise NetworkError("Timeout fetching the row's URL") from e
         except httpx.ConnectError as e:

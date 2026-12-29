@@ -40,6 +40,7 @@ def main() -> None:
         assert conn.execute("SELECT status FROM runs").fetchall() == [("completed_with_failures",)]
         assert conn.execute("SELECT count(*) FROM rows").fetchone()[0] == 4
         assert conn.execute("SELECT count(*) FROM nodes WHERE plugin_name='llm'").fetchone()[0] == 1
+        assert conn.execute("SELECT 1 FROM calls WHERE call_type='llm' AND status='sent' LIMIT 1").fetchone() is None, "Unsettled LLM call"
         calls = conn.execute(
             "SELECT r.source_data_ref, c.request_ref, c.response_ref, c.call_index "
             "FROM calls c JOIN node_states n ON n.state_id=c.state_id "
@@ -48,6 +49,7 @@ def main() -> None:
         ).fetchall()
         by_expense: dict[str, list[tuple[dict[str, object], dict[str, object]]]] = {}
         for source_ref, request_ref, response_ref, _index in calls:
+            assert response_ref is not None, "Expected a retained LLM response"
             expense_id = payload(source_ref)["expense_id"]
             by_expense.setdefault(expense_id, []).append((payload(request_ref), payload(response_ref)))
         assert {key: len(value) for key, value in by_expense.items()} == {"E101": 2, "E102": 2, "E103": 2, "E104": 1}

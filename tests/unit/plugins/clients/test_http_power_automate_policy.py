@@ -14,6 +14,7 @@ import respx
 
 from elspeth.contracts import limiter_wait
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallResponse, HTTPDecodedBodyEvidence
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.contracts.malformed_response import MalformedResponseReason, ResponseRefusedReason
@@ -38,6 +39,7 @@ def client(policy=HTTPAuditPolicy.POWER_AUTOMATE_V1, *, cap=20000, limiter=None)
     execution = _ExecutionRepositoryFake()
     telemetry = _CallRecorder()
     result = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=execution,
         state_id="state",

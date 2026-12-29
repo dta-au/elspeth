@@ -21,6 +21,7 @@ import respx
 from elspeth.contracts import CallStatus, CallType, check_compatibility
 from elspeth.contracts.audit import Call
 from elspeth.contracts.call_data import HTTPCallRequest, MultipartPart, multipart_min_body_size
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import SchemaContract
@@ -35,6 +36,7 @@ from elspeth.plugins.transforms.web_scrape_errors import (
     ServerError,
 )
 from elspeth.testing import make_field, make_pipeline_row, make_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
 # Stable test IP used for all DNS resolution mocks
@@ -52,6 +54,8 @@ class _ReturnValueCall:
 
 
 class _LandscapeRecorderFake:
+    begin_call = begin_recording
+
     def __init__(self, call: Call) -> None:
         self.record_call = _ReturnValueCall(call)
         self.allocate_call_index = _ReturnValueCall(0)
@@ -108,6 +112,8 @@ def mock_ctx():
     # Configure record_call to return a proper Call object so process() can
     # read call.request_ref and call.response_ref without FrameworkBugError.
     mock_call = Call(
+        effect_class=CallEffect.READS,
+        settled_at=datetime.now(UTC),
         call_id="test-call-id",
         call_index=0,
         call_type=CallType.HTTP,
@@ -1108,6 +1114,8 @@ def test_web_scrape_framework_bug_error_when_call_refs_none(mock_ctx):
 
     # Override the fixture's mock_call to return None refs
     mock_call_no_refs = Call(
+        effect_class=CallEffect.READS,
+        settled_at=datetime.now(UTC),
         call_id="test-call-id",
         call_index=0,
         call_type=CallType.HTTP,

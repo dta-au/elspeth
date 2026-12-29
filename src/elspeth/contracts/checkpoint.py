@@ -15,6 +15,8 @@ from elspeth.contracts.enums import RunMode
 from elspeth.contracts.freeze import require_int
 from elspeth.contracts.rate_limit import RateLimitPolicy
 
+RESUME_NOTICE = "Outstanding external queries that had not settled at time of shutdown will need to be retransmitted."
+
 
 @dataclass(frozen=True, slots=True)
 class CheckpointDraft:
@@ -73,7 +75,6 @@ class ResumeRefusalCause(StrEnum):
     TERMINAL_STATUS_CHANGED = "terminal_status_changed"
     NO_RECORDED_WORK = "no_recorded_work"
     SOURCE_NOT_EXHAUSTED = "source_not_exhausted"
-    UNCERTAIN_REMOTE_EFFECT = "uncertain_remote_effect"
     GROUP_UNSATISFIABLE = "group_unsatisfiable"
     EXPORT_ALREADY_COMPLETED = "export_already_completed"
     RUN_OWNED_BY_ADMITTING_SERVICE = "run_owned_by_admitting_service"

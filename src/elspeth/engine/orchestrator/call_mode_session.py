@@ -345,6 +345,8 @@ class AuditedCallModeSession:
                     self._mode is RunMode.VERIFY and operation.operation_type == "source_load"
                 ):
                     continue
+            if call.status is CallStatus.SENT:
+                raise AuditIntegrityError(f"Source call {call.call_id} is unsettled")
             required.append(call)
         # Each call has at most two archives.
         for page in batched(required, SOURCE_PAGE // 2, strict=False):
@@ -977,6 +979,8 @@ class AuditedCallModeSession:
     ) -> VerificationDecision:
         if self._mode is not RunMode.VERIFY:
             raise AuditIntegrityError("Verification requested outside verify mode")
+        if live_status is not CallStatus.SUCCESS and live_status is not CallStatus.ERROR:
+            raise AuditIntegrityError("Verification requires a settled live call")
         key = (call_type, current_state_id, current_operation_id, current_call_index)
         admitted_source_call_id = self._verify_admissions.pop(key) if key in self._verify_admissions else None
         if admitted_source_call_id is None:

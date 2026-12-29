@@ -21,6 +21,7 @@ from sqlalchemy.exc import OperationalError
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
@@ -166,6 +167,7 @@ def test_wait_survives_state_call_and_fence_refusal() -> None:
             CallType.HTTP,
             CallStatus.SUCCESS,
             RawCallPayload(_REQUEST),
+            effect_class=CallEffect.READS,
             latency_ms=12.5,
             limiter_wait_ms=375.0,
             member_token=setup.member,
@@ -308,7 +310,13 @@ def test_source_call_refused_at_index_allocation_records_the_call_without_an_ind
 
     with pytest.raises(RunLeadershipLostError):
         ctx.record_call(
-            CallType.HTTP, CallStatus.SUCCESS, {"url": "https://example.test/object"}, {"status": 200}, latency_ms=8.0, limiter_wait_ms=23.0
+            CallType.HTTP,
+            CallStatus.SUCCESS,
+            {"url": "https://example.test/object"},
+            {"status": 200},
+            effect_class=CallEffect.READS,
+            latency_ms=8.0,
+            limiter_wait_ms=23.0,
         )
 
     assert _call_count(setup) == 0
@@ -888,6 +896,7 @@ def test_unrecognised_latency_is_refused_at_operation_call_entry_before_any_lead
             CallStatus.SUCCESS,
             RawCallPayload(_REQUEST),
             RawCallPayload(_RESPONSE),
+            effect_class=CallEffect.READS,
             latency_ms=_unrecognised(kind),
             call_index=call_index,
             coordination_token=stale,
@@ -910,6 +919,7 @@ def test_unrecognised_latency_is_refused_before_an_operation_call_index_is_alloc
             CallStatus.SUCCESS,
             RawCallPayload(_REQUEST),
             RawCallPayload(_RESPONSE),
+            effect_class=CallEffect.READS,
             latency_ms=_unrecognised("decimal"),
             coordination_token=setup.recorder.coordination_token,
         )
@@ -919,6 +929,7 @@ def test_unrecognised_latency_is_refused_before_an_operation_call_index_is_alloc
         CallStatus.SUCCESS,
         RawCallPayload(_REQUEST),
         RawCallPayload(_RESPONSE),
+        effect_class=CallEffect.READS,
         latency_ms=12.5,
         coordination_token=setup.recorder.coordination_token,
     )
@@ -1100,6 +1111,7 @@ def test_generated_operation_call_id_is_built_from_an_exact_operation_id() -> No
         CallStatus.SUCCESS,
         RawCallPayload(_REQUEST),
         RawCallPayload(_RESPONSE),
+        effect_class=CallEffect.READS,
         latency_ms=12.5,
         coordination_token=setup.recorder.coordination_token,
     )
@@ -1239,6 +1251,7 @@ def test_operation_index_allocation_refused_after_its_body_releases_its_reservat
             CallStatus.SUCCESS,
             RawCallPayload(_REQUEST),
             RawCallPayload(_RESPONSE),
+            effect_class=CallEffect.READS,
             latency_ms=12.5,
             coordination_token=token,
         )

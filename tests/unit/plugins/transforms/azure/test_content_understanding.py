@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from functools import partial
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -25,6 +26,7 @@ from elspeth.plugins.transforms.azure.content_understanding import (
 )
 from elspeth.plugins.transforms.azure.content_understanding_result import parse_result_contents
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context
 
 _ENDPOINT = "https://test.services.ai.azure.com"
@@ -649,6 +651,7 @@ def test_reported_analyzer_id_that_is_not_an_id_is_not_echoed() -> None:
 def test_real_client_lro_round_trip() -> None:
     t = _transform(fields_field="cu_fields")
     recorder = Mock(spec=ExecutionRepository)
+    recorder.begin_call.side_effect = partial(begin_recording, recorder)
     recorder.record_call = Mock(spec_set=lambda *args, **kwargs: None)
     t._recorder = recorder
     t._run_id = "run-1"
@@ -671,6 +674,7 @@ def test_real_client_lro_round_trip() -> None:
         assert "api-version=2025-11-01" in str(post.url)
         assert respx.calls[-1].request.method == "GET"
         assert [e for e in events if isinstance(e, ExternalCallCompleted) and e.call_type == CallType.HTTP]
+        assert recorder.begin_call.call_count == 2
         assert recorder.record_call.call_count == 2
     finally:
         with t._http_clients_lock:

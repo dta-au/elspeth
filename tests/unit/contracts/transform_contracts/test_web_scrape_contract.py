@@ -11,6 +11,7 @@ from __future__ import annotations
 import socket
 from contextlib import nullcontext
 from datetime import UTC, datetime
+from functools import partial
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, Mock, patch
 
@@ -19,11 +20,13 @@ import pytest
 
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import Call
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
 from elspeth.plugins.transforms.web_scrape_errors import ForbiddenError, NotFoundError, UnauthorizedError
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_token_info
 from tests.fixtures.mock_audit import mock_audit_authority
 
@@ -134,6 +137,8 @@ def _set_stream_response(client: Mock, response: httpx.Response) -> None:
 
 def _create_audit_call() -> Call:
     return Call(
+        effect_class=CallEffect.READS,
+        settled_at=datetime.now(UTC),
         call_id="test-call-id",
         call_index=0,
         call_type=CallType.HTTP,
@@ -208,7 +213,8 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
 
         # Create mock landscape recorder — must return a proper Call so process()
         # can read call.request_ref and call.response_ref without FrameworkBugError.
-        mock_landscape = Mock(spec_set=["allocate_call_index", "record_call", "store_payload"])
+        mock_landscape = Mock(spec_set=["allocate_call_index", "begin_call", "record_call", "store_payload"])
+        mock_landscape.begin_call.side_effect = partial(begin_recording, mock_landscape)
         mock_landscape.record_call.return_value = _create_audit_call()
         mock_landscape.allocate_call_index.return_value = 0
         mock_landscape.store_payload.return_value = "test-processed-hash"

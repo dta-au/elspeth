@@ -26,7 +26,7 @@ from elspeth.contracts.audit import decode_call_error
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallRequest, HTTPCallResponse, HTTPRedirectReplayHop
 from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
@@ -38,6 +38,7 @@ from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.plugins.infrastructure.clients import http as http_client_module
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, HTTPResponseBodyRefused
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.fixtures.mock_audit import mock_audit_authority
@@ -134,6 +135,8 @@ class FakeCallRecorder:
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         raise AssertionError(f"Unexpected operation call index allocation for {operation_id}")
 
+    begin_call = begin_recording
+
     def record_call(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)
         return SimpleNamespace(**kwargs)
@@ -159,6 +162,7 @@ def http_client(monkeypatch):
     monkeypatch.setattr("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", client_factory)
 
     client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         **mock_audit_authority(),
         execution=FakeCallRecorder(),
         state_id="test-state-001",
@@ -796,6 +800,7 @@ def test_chain_replays_archived_waits_and_verifies_fresh_calls(ssrf_validator, m
                     transport.queue_get(httpx.Response(terminal, content=b"terminal", request=httpx.Request("GET", end.connection_url)))
             with closing(
                 AuditedHTTPClient(
+                    post_effect=CallEffect.CHANGES,
                     execution=execution,
                     state_id=None,
                     operation_id=operation.operation_id,

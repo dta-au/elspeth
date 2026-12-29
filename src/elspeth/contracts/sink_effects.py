@@ -886,6 +886,7 @@ class SinkEffectAttemptRequest:
     action: SinkEffectAttemptAction
     call_kind: CallType
     request_hash: str
+    local_inspection: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _require_lower_hex_64(self.effect_id, "effect_id")
@@ -898,6 +899,12 @@ class SinkEffectAttemptRequest:
             raise TypeError("action must be exact SinkEffectAttemptAction")
         if type(self.call_kind) is not CallType:
             raise TypeError("call_kind must be exact CallType")
+        if type(self.local_inspection) is not bool:
+            raise TypeError("local_inspection must be an exact bool")
+        if self.local_inspection and (
+            self.action is not SinkEffectAttemptAction.INSPECT or self.member_ordinal is not None or self.call_kind is not CallType.HTTP
+        ):
+            raise ValueError("local_inspection requires an HTTP effect inspection")
 
 
 @dataclass(frozen=True, slots=True)
@@ -2131,6 +2138,7 @@ class UncertainWrite:
     output: str
     target: str
     rows: str
+    attempt_reference: str | None = None
 
     def describe(self, *, web: bool) -> str:
         target = self.target
@@ -2140,7 +2148,8 @@ class UncertainWrite:
             path = unquote(urlsplit(target).path)
             target = path.rsplit("/", 1)[-1] if web else path
         # repr keeps control characters on one line, including after URI decoding.
-        detail = f"Output {self.output!r}, {label} {target!r}, {self.rows} (reference {self.effect_id})."
+        reference = self.effect_id if self.attempt_reference is None else f"{self.effect_id}, {self.attempt_reference}"
+        detail = f"Output {self.output!r}, {label} {target!r}, {self.rows} (reference {reference})."
         if self.rows.startswith("starting at row "):
             detail += (
                 " Ask the operator for the full list using this reference."

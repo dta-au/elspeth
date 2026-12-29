@@ -20,8 +20,10 @@ requires Landscape epoch 59 and Sessions epoch 87. Startup accepts an empty
 unstamped target or the exact current schema. Epoch 59 records each declared
 secret access. Web accesses commit a begin followed by one terminal outcome;
 command-line accesses commit completed outcomes together. An access made
-before run creation can be linked to that run. Epoch 58 records the
-order in which a step emits siblings. Epoch 57 records each run's
+before run creation can be linked to that run. The same epoch records each
+external call when it is admitted, with its effect, and settles it once with
+the time of its outcome. Epoch 58 records the order in which a step emits
+siblings. Epoch 57 records each run's
 payload mode. Runs with a payload store also record the namespace and
 input roles. Provision both databases and the payload folder together.
 Sessions records the current version separately from unfinished Composer edits

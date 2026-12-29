@@ -301,6 +301,8 @@ class TestListOperations:
         )
         state = p["node_state"]
         insert_call = calls_table.insert().values(
+            effect_class="paid",
+            settled_at=state.started_at,
             operation_id=operation.operation_id if parent == "operation" else None,
             state_id=state.state_id if parent == "state" else None,
             call_type="llm",

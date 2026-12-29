@@ -1062,12 +1062,14 @@ class RunLifecycleRepository:
             select(func.count())
             .select_from(calls_table.join(node_states_table, calls_table.c.state_id == node_states_table.c.state_id))
             .where(node_states_table.c.run_id == run_id, calls_table.c.call_type == CallType.LLM.value)
+            .where(calls_table.c.settled_at.is_not(None))
             .scalar_subquery()
         )
         operation_llm_calls = (
             select(func.count())
             .select_from(calls_table.join(operations_table, calls_table.c.operation_id == operations_table.c.operation_id))
             .where(operations_table.c.run_id == run_id, calls_table.c.call_type == CallType.LLM.value)
+            .where(calls_table.c.settled_at.is_not(None))
             .scalar_subquery()
         )
         result = conn.execute(

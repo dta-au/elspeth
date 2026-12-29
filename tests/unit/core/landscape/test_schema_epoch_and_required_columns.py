@@ -71,8 +71,10 @@ def test_current_epoch_and_required_landscape_shape() -> None:
     # Epoch 55 lets the end of a payload pin and of a RUN reservation move later.
     # Epoch 56 records a source that was not read to its end as cut_short.
     # Epoch 57 records immutable payload use/refusal and damaged file events.
-    # Epoch 58 records insertion order. Epoch 59 records every declared secret access.
+    # Epoch 58 records insertion order. Epoch 59 records declared secret accesses and call settlement.
     assert SQLITE_SCHEMA_EPOCH == 59
+    assert {("calls", "settled_at"), ("calls", "effect_class")} <= set(_REQUIRED_COLUMNS)
+    assert {("calls", "calls_settlement"), ("calls", "calls_effect_class")} <= set(_REQUIRED_CHECK_CONSTRAINTS)
     assert ("token_work_items", "creation_seq") in _REQUIRED_COLUMNS
     assert token_work_items_table.c.creation_seq.primary_key
     assert token_work_items_table.c.work_item_id.unique and not token_work_items_table.c.work_item_id.nullable

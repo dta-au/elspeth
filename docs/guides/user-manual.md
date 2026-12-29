@@ -232,7 +232,9 @@ Standard output then carries only the result document or event stream. Error
 events go to stderr, one JSON object per line, and share that stream with
 diagnostics. Read stderr line by line:
 
-- An **error event** is a line with a JSON object that has `event` and no
+- The first stderr event from `resume` is `resume_notice`, an informational
+  record with the retransmission warning in its `resume_notice` field.
+- An **error event** is any other JSON object that has `event` and no
   `level`. One failure can write more than one, such as `phase_error` and then
   `error` from `run`.
 - A **log record** is a JSON object with `event`, `level` and `timestamp`. It
@@ -489,9 +491,9 @@ state and original payload store, and use the same compatible configuration.
 Missing/corrupt snapshot references or bytes refuse recovery. A crash before
 the snapshot and lifecycle complete still refuses mid-stream recovery.
 
-Other resume gates continue to apply: `web_scrape` configured with POST or any
-other non-GET method refuses automatic resume because a prior remote effect
-may be unrecorded. See the
+Resuming authorises the remaining work, including the cost of repeating
+unsettled queries. An unfinished web retrieval step sends its request again,
+including POST, even if an answer arrived before shutdown. See the
 [resume runbook](../runbooks/resume-failed-run.md#opt-in-source-snapshots)
 for the retention requirements and refusal cases.
 
@@ -502,6 +504,7 @@ for the retention requirements and refusal cases.
 elspeth resume run-abc123 --settings settings.yaml --database ./runs/audit.db
 
 Output:
+  Outstanding external queries that had not settled at time of shutdown will need to be retransmitted.
   Run run-abc123 can be resumed.
 
   Resume point:

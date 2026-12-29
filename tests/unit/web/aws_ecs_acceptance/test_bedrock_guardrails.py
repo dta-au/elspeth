@@ -7,13 +7,14 @@ import hashlib
 import json
 import os
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from elspeth.contracts import hashing
+from elspeth.contracts import Call, CallStatus, hashing
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.events import RunStarted
@@ -22,6 +23,7 @@ from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.query_repository import QueryRepository
 from elspeth.core.landscape.scheduler.payload_codec import serialize_row_payload
 from elspeth.web import aws_ecs_acceptance as acceptance
 from elspeth.web._aws_ecs_acceptance import bedrock
@@ -839,7 +841,7 @@ def test_plugin_policy_acceptance_binds_effective_bedrock_policy_tutorial_and_sa
         acceptance.build_plugin_policy_acceptance(settings, env)
 
 
-@pytest.mark.parametrize("failure_mode", [None, "checker_failure", "claim_lost", "wrong_telemetry"])
+@pytest.mark.parametrize("failure_mode", [None, "checker_failure", "claim_lost", "wrong_telemetry", "sent"])
 def test_guardrail_live_owner_persists_four_calls_before_forwarding_telemetry_and_closes_resources(
     tmp_path: Path, failure_mode: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -958,6 +960,32 @@ def test_guardrail_live_owner_persists_four_calls_before_forwarding_telemetry_an
             policy_acceptance_factory=lambda _settings, _env: (policy_evidence, policy_receipt),
             now=lambda: datetime(2026, 7, 14, 1, 2, 3, tzinfo=UTC),
         )
+
+    if failure_mode == "sent":
+        get_calls = QueryRepository.get_calls
+
+        def open_calls(repo: QueryRepository, state_id: str) -> list[Call]:
+            return [
+                replace(
+                    call,
+                    status=CallStatus.SENT,
+                    settled_at=None,
+                    latency_ms=None,
+                    limiter_wait_ms=None,
+                    response_ref=None,
+                    response_hash=None,
+                    error_json=None,
+                )
+                for call in get_calls(repo, state_id)
+            ]
+
+        monkeypatch.setattr(QueryRepository, "get_calls", open_calls)
+        with pytest.raises(acceptance.AcceptanceCheckError, match="guardrails_audit_order"):
+            run_acceptance()
+        assert len(provider_calls) == 4
+        assert manager.events == []
+        assert manager.closed
+        return
 
     if failure_mode is not None:
         check = "guardrails_landscape" if failure_mode == "claim_lost" else "guardrails_live_check"

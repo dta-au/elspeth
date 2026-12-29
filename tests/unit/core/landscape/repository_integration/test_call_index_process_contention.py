@@ -18,6 +18,7 @@ from tests.fixtures.landscape import claim_test_work_item, leader_coordination_t
 
 from elspeth.contracts import CallStatus, CallType, NodeType
 from elspeth.contracts.call_data import RawCallPayload
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -74,6 +75,7 @@ def _record_after_effect(
                     proposed_index,
                     CallType.HTTP,
                     CallStatus.SUCCESS,
+                    effect_class=CallEffect.READS,
                     member_token=leader.membership,
                     work_item=claim,
                     request_data=RawCallPayload({"worker": worker_id}),
@@ -84,6 +86,7 @@ def _record_after_effect(
                     parent_id,
                     CallType.HTTP,
                     CallStatus.SUCCESS,
+                    effect_class=CallEffect.READS,
                     request_data=RawCallPayload({"worker": worker_id}),
                     response_data=RawCallPayload({"ok": True}),
                     call_index=proposed_index,

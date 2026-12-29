@@ -217,16 +217,22 @@ class SinkEffectRepository:
     def lease_validity_seconds(self, effect_id: str) -> float | None:
         return self._lifecycle.lease_validity_seconds(effect_id)
 
-    def begin_attempt(self, request: SinkEffectAttemptRequest, *, coordination_token: CoordinationToken) -> SinkEffectAttempt:
+    def begin_attempt(
+        self, request: SinkEffectAttemptRequest | SinkEffectAttempt, *, coordination_token: CoordinationToken
+    ) -> SinkEffectAttempt:
         return self._lifecycle.begin_attempt(request, coordination_token=coordination_token)
 
     def get_attempts(self, effect_id: str) -> tuple[SinkEffectAttempt, ...]:
         return self._lifecycle.get_attempts(effect_id)
 
     def record_attempt_result(
-        self, result: SinkEffectAttemptResult | SinkEffectAttemptRefusal, *, coordination_token: CoordinationToken
+        self,
+        result: SinkEffectAttemptResult | SinkEffectAttemptRefusal,
+        *,
+        coordination_token: CoordinationToken,
+        late_return: SinkEffectAttempt | None = None,
     ) -> SinkEffectAttempt:
-        return self._lifecycle.record_attempt_result(result, coordination_token=coordination_token)
+        return self._lifecycle.record_attempt_result(result, coordination_token=coordination_token, late_return=late_return)
 
     def complete_member_result(
         self,

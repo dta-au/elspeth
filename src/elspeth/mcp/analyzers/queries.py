@@ -510,6 +510,8 @@ def get_operation_calls(db: LandscapeDB, factory: AnalyzerRepositories, operatio
             # CallLoader validated the enums. StrEnum.value is typed as str.
             "call_type": cast(CallTypeValue, call.call_type.value),
             "status": cast(CallStatusValue, call.status.value),
+            "effect_class": call.effect_class.value,
+            "settled_at": call.settled_at.isoformat() if call.settled_at is not None else None,
             "latency_ms": call.latency_ms,
             "limiter_wait_ms": call.limiter_wait_ms,
             "request_hash": call.request_hash,

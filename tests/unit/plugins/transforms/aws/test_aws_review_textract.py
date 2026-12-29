@@ -17,6 +17,7 @@ from typing import Any, cast
 import pytest
 from sqlalchemy import select
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context
 from tests.fixtures.landscape import make_landscape_db
 from tests.fixtures.mock_audit import mock_item_audit_authority
@@ -493,6 +494,8 @@ class _Recorder:
 
     def allocate_call_index(self, _state_id: str, **_kwargs: object) -> int:
         return len(self.calls)
+
+    begin_call = begin_recording
 
     def record_call(self, **kwargs: Any) -> SimpleNamespace:
         self.calls.append(kwargs)

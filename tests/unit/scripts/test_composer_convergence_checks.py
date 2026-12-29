@@ -302,13 +302,17 @@ def _row(data: dict[str, Any]) -> PipelineRow:
     return PipelineRow(data, create_observed_contract(data))
 
 
-@pytest.mark.parametrize("mutation", ["missing_call", "preflight", "wrong_row", "wrong_run", "wrong_state", "wrong_plugin", "wrong_model"])
+@pytest.mark.parametrize(
+    "mutation", ["missing_call", "sent", "preflight", "wrong_row", "wrong_run", "wrong_state", "wrong_plugin", "wrong_model"]
+)
 def test_runtime_call_evidence_cannot_be_replaced_by_preflight(mutation: str) -> None:
     case = next(case for case in CASES if case["id"] == "05_complaint_sla")
     state, run, outputs = _positive(case)
     evidence = _evidence(case, state, run)
     if mutation == "missing_call":
         evidence["runtime_calls"].pop()
+    elif mutation == "sent":
+        evidence["runtime_calls"][0]["status"] = "sent"
     elif mutation == "preflight":
         evidence["runtime_calls"][0]["state_id"] = None
     elif mutation == "wrong_row":

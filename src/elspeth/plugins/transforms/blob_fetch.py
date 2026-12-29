@@ -17,7 +17,7 @@ from elspeth.contracts.call_data import HTTPCallRequest
 from elspeth.contracts.call_mode import SourceRequestNotSentError
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.contract_propagation import narrow_contract_to_output
-from elspeth.contracts.enums import RunMode
+from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.http_header_values import require_http_header_value
 from elspeth.contracts.malformed_response import (
@@ -328,7 +328,7 @@ class BlobFetch(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:bdab10e70243d1f2"
+    source_file_hash: str | None = "sha256:19f0b164c4d10ae0"
     config_model = BlobFetchConfig
     passes_through_input = True
     fetches_http = True
@@ -706,6 +706,7 @@ class BlobFetch(BaseTransform, TimeBoundedCall):
         # No message raised below names the URL (row data; see web_scrape).
         limiter = self._limiter.get_limiter("blob_fetch")
         client = AuditedHTTPClient(
+            post_effect=CallEffect.READS,
             member_token=ctx.require_member_token(),
             work_item=ctx.require_work_item(),
             execution=self._recorder,

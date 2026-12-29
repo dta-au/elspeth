@@ -23,10 +23,12 @@ from unittest.mock import patch
 import pytest
 
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest, parse_http_origin
 from elspeth.plugins.infrastructure.clients.deadline import GuardedClient
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
@@ -77,6 +79,8 @@ class FakeCallRecorder:
         self._next_operation_call_index += 1
         return self._next_operation_call_index
 
+    begin_call = begin_recording
+
     def record_call(
         self,
         state_id: str,
@@ -88,6 +92,7 @@ class FakeCallRecorder:
         error: object | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: object = None,
         limiter_wait_ms: float | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
@@ -133,6 +138,7 @@ class FakeCallRecorder:
         error: object | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: object = None,
         limiter_wait_ms: float | None = None,
         call_index: int | None = None,
         request_ref: str | None = None,
@@ -219,6 +225,7 @@ class TestRedirectAllowedRangesThreading:
         )
 
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,
             state_id="test-state",
@@ -280,6 +287,7 @@ class TestRedirectAllowedRangesThreading:
             headers={"location": "https://other.gov.au/search"},
         )
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,
             state_id="test-state",
@@ -333,6 +341,7 @@ class TestRedirectAllowedRangesThreading:
         )
 
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,
             state_id="test-state",
@@ -389,6 +398,7 @@ class TestRedirectAllowedRangesThreading:
         )
 
         client = AuditedHTTPClient(
+            post_effect=CallEffect.CHANGES,
             **mock_item_audit_authority("test-run"),
             execution=fake_execution,
             state_id="test-state",

@@ -189,7 +189,7 @@ def _error_call_payloads(db: Any) -> list[str]:
         return [row.error_json for row in conn.execute(select(calls_table.c.error_json).where(calls_table.c.status == "error"))]
 
 
-def test_the_unrecorded_payload_is_byte_identical_to_earlier_releases() -> None:
+def test_the_unrecorded_payload_has_the_canonical_classification_and_hash() -> None:
     evidence = response_lost_evidence(SinkEffectResponseLostCause.UNRECORDED, None)
     assert canonical_json(evidence) == UNRECORDED_BYTES
     assert (
@@ -289,7 +289,7 @@ class _ArmsHeartbeatFailureOnCommit(_CumulativeObservableSink):
 
 
 def test_a_failed_heartbeat_after_the_call_stays_unrecorded(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The heartbeat raises LandscapeRecordError, a refusal type: its place before the post-return handler keeps it unrecorded."""
+    """A renewal failure has a separate classification from a refusal of the returned evidence."""
     sink = _ArmsHeartbeatFailureOnCommit(_CumulativeTarget())
     real_refresh = sink_effects_module._SinkEffectLeaseHeartbeat.refresh_and_check
 

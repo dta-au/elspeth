@@ -555,6 +555,9 @@ export function InlineRunResults({
         </div>
       </div>
 
+      {displayRun?.resume_notice && (
+        <div role="status" className="discard-summary-warning">{displayRun.resume_notice}</div>
+      )}
       {!isCollapsed && <SourcesCutShortWarning run={displayRun} />}
       {pollMode === "final" && (
         <p>

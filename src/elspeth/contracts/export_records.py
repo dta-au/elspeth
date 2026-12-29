@@ -234,6 +234,8 @@ class CallExportRecord(TypedDict):
     call_index: int
     call_type: str
     status: str
+    effect_class: str
+    settled_at: str | None
     request_hash: str | None
     response_hash: str | None
     approved_prompt_artifact_hash: str | None

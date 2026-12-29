@@ -48,6 +48,7 @@ from elspeth.plugins.transforms.llm.providers.gateway import (
     _validate_gateway_success_response,
     _validate_readyz_payload,
 )
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import make_context
 from tests.unit.plugins.llm.test_transform import _make_config, _make_transform_with_mock_provider
 
@@ -135,6 +136,8 @@ class FakeAuditRecorder:
     def allocate_operation_call_index(self, operation_id: str, *, coordination_token: CoordinationToken) -> int:
         self.allocated_operation_ids.append(operation_id)
         return len(self.allocated_operation_ids) - 1
+
+    begin_call = begin_recording
 
     def record_call(self, **call: Any) -> SimpleNamespace:
         self.calls.append(call)

@@ -23,9 +23,11 @@ import pytest
 
 from elspeth.contracts import json_parser
 from elspeth.contracts.audit_protocols import CallRecorder
+from elspeth.contracts.enums import CallEffect
 from elspeth.core.canonical import stable_hash
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
@@ -48,6 +50,8 @@ class _HashingRecorder:
     def allocate_call_index(self, *_args: object, **_kwargs: object) -> int:
         return len(self.calls)
 
+    begin_call = begin_recording
+
     def record_call(self, **kwargs: Any) -> object:
         response_data = kwargs["response_data"]
         # core/landscape/execution/calls.py hashes the response before insert.
@@ -66,6 +70,7 @@ def _json_response(body: bytes) -> httpx.Response:
 
 def _make_client(recorder: _HashingRecorder) -> AuditedHTTPClient:
     return AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
         **mock_item_audit_authority("run-1"),
         execution=cast(CallRecorder, recorder),
         state_id="state-1",

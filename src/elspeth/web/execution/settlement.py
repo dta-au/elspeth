@@ -292,9 +292,6 @@ _RECOVERY_DECISIONS: Mapping[DriftCause, RecoverySettlement | RecoveryWait] = Ma
         ResumeRefusalCause.CHECKPOINT_MISSING: PROGRESS_UNUSABLE,
         ResumeRefusalCause.CHECKPOINT_FORMAT_MISSING: PROGRESS_UNUSABLE,
         ResumeRefusalCause.GROUP_UNSATISFIABLE: PROGRESS_UNUSABLE,
-        # A call that may have changed something outside must not be repeated
-        # unasked, and its outcome is not known.
-        ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT: RecoveryWait.FOR_THE_USER,
         ResumeRefusalCause.LEADER_LIVE: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
         ResumeRefusalCause.RUN_NOT_FOUND: RecoveryWait.FOR_THE_RUNS_OWN_STATE,
         ResumeRefusalCause.RUN_TERMINAL: RecoveryWait.FOR_THE_RUNS_OWN_STATE,

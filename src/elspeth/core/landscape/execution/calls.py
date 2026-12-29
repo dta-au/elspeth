@@ -13,8 +13,10 @@ import hashlib
 from collections import OrderedDict
 from collections.abc import Collection, Iterator, Mapping
 from concurrent.futures import Future
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
+from functools import partial
 from threading import Lock
 from typing import TYPE_CHECKING, Literal, NamedTuple, cast
 
@@ -26,8 +28,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from elspeth.contracts import Call, CallStatus, CallType, FrameworkBugError
 from elspeth.contracts.audit import CallVerification, validate_approved_prompt_artifact_hash, validate_call_admission_outcome
 from elspeth.contracts.call_data import CallPayload, LLMCallResponse
+from elspeth.contracts.call_dispatch import InvalidCallRequest, PendingCall
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.enums import NodeType, RunMode, RunStatus
+from elspeth.contracts.enums import CallEffect, NodeType, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.contracts.payload_dependencies import DependencyManifest
@@ -121,6 +124,7 @@ class _PreparedCallData(NamedTuple):
     response_bytes: bytes | None
     store: RunPayloadStore | None
     pages: _CallPages | None
+    local: bool = False
 
 
 class _CallPublication(NamedTuple):
@@ -250,6 +254,18 @@ def _exact_index_key(call_index: int) -> int:
     raise TypeError(f"call_index holds {type(call_index).__qualname__}, not int")
 
 
+def _finished_effect(call_type: CallType, status: CallStatus, effect: CallEffect | None) -> CallEffect:
+    if status is CallStatus.SENT:
+        raise ValueError("Recording a finished call requires a terminal status")
+    if effect is None:
+        if call_type in (CallType.HTTP, CallType.HTTP_REDIRECT):
+            raise ValueError("HTTP calls require effect_class")
+        return CallEffect.PAID if call_type is CallType.LLM else CallEffect.READS
+    if not isinstance(effect, CallEffect):
+        raise TypeError("effect_class must be CallEffect")
+    return effect
+
+
 class CallAuditRepository:
     """External call recording and call index allocation for the audit trail."""
 
@@ -286,6 +302,7 @@ class CallAuditRepository:
         The reservation stands only if the fenced transaction completes: a failure
         after it was taken releases it before the error propagates.
         """
+        require_no_active_transaction(self._db.engine)
         reservation: list[tuple[str, int]] = []
         try:
             with fenced_item_transaction(
@@ -327,17 +344,18 @@ class CallAuditRepository:
             reservation: Receives the reserved (state_id, index) before it is
                 marked pending, for the caller to release if its transaction fails
 
+
         Returns:
             Sequential call index (0-based), unique within this state_id
 
         Example:
             # Two different client types, same state_id
-            http_client = AuditedHTTPClient(recorder, state_id="state-001")
-            llm_client = AuditedLLMClient(recorder, state_id="state-001")
+            http_client = AuditedHTTPClient(recorder, "state-001", run_id, emit, post_effect=CallEffect.READS, **claim)
+            llm_client = AuditedLLMClient(recorder, "state-001", run_id, emit, sdk, **claim)
 
             # Both delegate to same recorder - indices coordinate correctly
             http_client.post(..., response_classifier=classify_response)  # allocates index 0
-            llm_client.query(...)   # allocates index 1 (not 0!)
+            llm_client.chat_completion(...)   # allocates index 1
         """
         # Reservations are keyed by exact copies (see _exact_parent_key).
         state_id = _exact_parent_key(state_id)
@@ -353,7 +371,6 @@ class CallAuditRepository:
                 row = conn.execute(select(func.max(calls_table.c.call_index)).where(calls_table.c.state_id == state_id)).fetchone()
                 existing_max = row[0] if row is not None and row[0] is not None else -1
                 self._call_indices[state_id] = existing_max + 1
-            # Fast path: allocate from in-memory counter (no DB access)
             idx = self._call_indices[state_id]
             self._call_indices[state_id] += 1
             # Recorded for the caller before the reservation exists, so whatever
@@ -369,6 +386,7 @@ class CallAuditRepository:
         the leader deadline renewal that follows the body: a failure after it was
         taken releases it before the error propagates.
         """
+        require_no_active_transaction(self._db.engine)
         reservation: list[tuple[str, int]] = []
         try:
             with fenced_leader_transaction(
@@ -568,7 +586,7 @@ class CallAuditRepository:
         # Validate exactly the error snapshot that will be written. The Call
         # returned by either writer is constructed after the insert commits.
         error_data = error.to_dict() if error is not None else None
-        validate_call_admission_outcome(
+        local = validate_call_admission_outcome(
             call_type=call_type,
             status=status,
             error_data=error_data,
@@ -578,10 +596,17 @@ class CallAuditRepository:
             has_provider_usage=token_usage != UNKNOWN_TOKEN_USAGE,
         )
         error_json = canonical_json(error_data) if error_data is not None else None
-        request_dict = request_data.to_dict()
+        if error_data is not None and "request_sent" in error_data and error_data["request_sent"] is False:
+            local = True
+        try:
+            request_body = canonical_json(request_data.to_dict()).encode("utf-8")
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            if not local:
+                raise
+            request_body = canonical_json({"type": "InvalidCallRequest"}).encode()
         response_dict = response_data.to_dict() if response_data is not None else None
 
-        request_hash = stable_hash(request_dict)
+        request_hash = hashlib.sha256(request_body).hexdigest()
         response_hash = stable_hash(response_dict) if response_dict is not None else None
         store = self._payload_store if isinstance(self._payload_store, RunPayloadStore) else None
         pages = None
@@ -598,7 +623,7 @@ class CallAuditRepository:
         request_bytes = None
         response_bytes = None
         if request_ref is None and self._payload_store is not None:
-            request_bytes = canonical_json(request_dict).encode("utf-8")
+            request_bytes = request_body
         if response_dict is not None and response_ref is None and self._payload_store is not None:
             response_bytes = canonical_json(response_dict).encode("utf-8")
 
@@ -612,6 +637,7 @@ class CallAuditRepository:
             response_bytes=response_bytes,
             store=store,
             pages=pages,
+            local=local,
         )
 
     def _adopt_call_refs(self, prepared: _PreparedCallData, *, run_id: str, token: CoordinationToken | None) -> _CallPublication | None:
@@ -748,11 +774,13 @@ class CallAuditRepository:
         self._verify_payload_mode(parent.payload_mode)
 
     @staticmethod
-    def _call_run_on(conn: Connection, call_id: str) -> tuple[str, CallType] | None:
+    def _call_run_on(conn: Connection, call_id: str, *, require_outcome: bool = True) -> tuple[str, CallType] | None:
         call = conn.execute(
-            select(calls_table.c.state_id, calls_table.c.operation_id, calls_table.c.call_type).where(calls_table.c.call_id == call_id)
+            select(calls_table.c.state_id, calls_table.c.operation_id, calls_table.c.call_type, calls_table.c.status).where(
+                calls_table.c.call_id == call_id
+            )
         ).one_or_none()
-        if call is None:
+        if call is None or (require_outcome and CallStatus(call.status) is CallStatus.SENT):
             return None
         if call.state_id is not None:
             run_id = conn.execute(select(node_states_table.c.run_id).where(node_states_table.c.state_id == call.state_id)).scalar_one()
@@ -844,6 +872,259 @@ class CallAuditRepository:
             self._verify_operation_parent(conn, operation_id=operation_id, run_id=coordination_token.run_id)
             self._update_call_refs_on(conn, call_id=call_id, materialized=materialized, journal_call=journal_call)
 
+    def _prepare_finished_insert(
+        self, prepared: _PreparedCallData, run_id: str, token: CoordinationToken | None, identity: str
+    ) -> tuple[_PreparedCallData, _CallPublication | None, PreparedJournalCall | None]:
+        publication = self._adopt_call_refs(prepared, run_id=run_id, token=token)
+        if not prepared.local or (prepared.request_bytes is None and prepared.response_bytes is None):
+            return prepared, publication, self._prepare_journal_call(prepared)
+        attached = self._stage_request(identity, prepared)
+        journal = self._prepare_journal_call(prepared, attached)
+        return (
+            prepared._replace(
+                request_bytes=None, response_bytes=None, request_ref=attached.request_ref, response_ref=attached.response_ref
+            ),
+            attached.publication,
+            journal,
+        )
+
+    def _stage_request(self, identity: str, prepared: _PreparedCallData) -> _MaterializedCall:
+        try:
+            return self._materialize_call_refs_after_insert(identity, prepared)
+        except LandscapePostCommitError as exc:
+            raise LandscapeRecordError("Call request materialization failed before dispatch") from exc
+
+    @contextmanager
+    def _dispatch_transaction(self, call: Call, state: _StateCall | None, leader: CoordinationToken | None) -> Iterator[Connection]:
+        if state is not None:
+            with fenced_item_transaction(
+                self._db.engine, member_token=state.member_token, work_item=state.work_item, verb="record_call"
+            ) as conn:
+                self._verify_state_parent(
+                    conn, state_id=state.state_id, run_id=state.member_token.run_id, token_id=state.work_item.token_id
+                )
+                yield conn
+        elif leader is not None and call.operation_id is not None:
+            with fenced_leader_transaction(
+                self._db.engine, token=leader, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="record_operation_call"
+            ) as conn:
+                self._verify_operation_parent(conn, operation_id=call.operation_id, run_id=leader.run_id)
+                yield conn
+        else:
+            raise FrameworkBugError("Dispatch requires exactly one authorized parent")
+
+    def begin_call(
+        self,
+        *,
+        call_index: int,
+        call_type: CallType,
+        effect_class: CallEffect,
+        request_data: CallPayload,
+        state_id: str | None = None,
+        operation_id: str | None = None,
+        member_token: WorkerMembershipToken | None = None,
+        work_item: TokenWorkItem | None = None,
+        coordination_token: CoordinationToken | None = None,
+        approved_prompt_artifact_hash: str | None = None,
+        call_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> PendingCall:
+        """Commit an admitted request and return authority to settle that row once."""
+        operation = operation_id is not None
+        parent = _exact_parent_key(operation_id if operation_id is not None else state_id or "")
+        index = _exact_index_key(call_index)
+        recorded: int | None = None
+        try:
+            require_no_active_transaction(self._db.engine)
+            if call_id is not None and (call_type is not CallType.LLM or type(call_id) is not str or not call_id or len(call_id) > 64):
+                raise ValueError("Explicit call_id requires a physical LLM call and 1 to 64 characters")
+            if created_at is not None and (type(created_at) is not datetime or created_at.tzinfo is None):
+                raise ValueError("Explicit call created_at must be an aware datetime")
+            state = None
+            if state_id is not None and member_token is not None and work_item is not None and not operation and coordination_token is None:
+                identity = call_id or generate_id()
+                state = _StateCall(state_id, identity, member_token, work_item)
+                run_id = member_token.run_id
+            elif operation and coordination_token is not None and state_id is None and member_token is None and work_item is None:
+                identity = call_id or f"call_{parent}_{index}"
+                run_id = coordination_token.run_id
+            else:
+                raise ValueError("Dispatch requires exactly one authorized parent")
+            store = self._payload_store if isinstance(self._payload_store, RunPayloadStore) else None
+            if store is not None:
+                if state is None:
+                    store = store.for_operation(parent)
+                else:
+                    store = for_claim(store, member_token=state.member_token, work_item=state.work_item)
+            refusal = None
+            try:
+                body = canonical_json(request_data.to_dict()).encode()
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                body = canonical_json({"type": "InvalidCallRequest"}).encode()
+                refusal = canonical_json({"type": "InvalidCallRequest", "request_sent": False})
+            digest = hashlib.sha256(body).hexdigest()
+            prepared = _PreparedCallData(
+                digest, None, None, None, refusal, body if self._payload_store is not None else None, None, store, None
+            )
+            self._adopt_call_refs(prepared, run_id=run_id, token=coordination_token)
+            attached = self._stage_request(identity, prepared)
+            journal = self._prepare_journal_call(prepared, attached)
+            timestamp = created_at or now()
+            opened = Call(
+                call_id=identity,
+                call_type=call_type,
+                call_index=index,
+                state_id=state_id,
+                operation_id=operation_id,
+                status=CallStatus.SENT if refusal is None else CallStatus.ERROR,
+                effect_class=effect_class,
+                request_hash=digest,
+                request_ref=attached.request_ref,
+                error_json=refusal,
+                approved_prompt_artifact_hash=approved_prompt_artifact_hash,
+                created_at=timestamp,
+                settled_at=None if refusal is None else timestamp,
+            )
+            owned = self._allocation_context(parent_id=parent, call_index=index, operation=operation)
+            with self._dispatch_transaction(opened, state, coordination_token) as conn:
+                values = self._insert_allocated_call(
+                    conn,
+                    {
+                        "call_id": identity,
+                        "call_type": call_type,
+                        "call_index": index,
+                        "state_id": state_id,
+                        "operation_id": operation_id,
+                        "status": opened.status,
+                        "effect_class": effect_class,
+                        "request_hash": digest,
+                        "request_ref": opened.request_ref,
+                        "response_ref": None,
+                        "error_json": refusal,
+                        "approved_prompt_artifact_hash": approved_prompt_artifact_hash,
+                        "created_at": timestamp,
+                        "settled_at": opened.settled_at,
+                    },
+                    parent_column="operation_id" if operation else "state_id",
+                    parent_id=parent,
+                    allocation_is_owned=owned,
+                    journal_call=journal,
+                    publication=attached.publication,
+                    preserve_call_id=call_id is not None,
+                )
+            recorded = cast(int, values["call_index"])
+            if recorded != index:
+                opened = replace(opened, call_index=recorded, call_id=cast(str, values["call_id"]))
+            if refusal is not None:
+                raise InvalidCallRequest(opened.call_id)
+        finally:
+            self._finish_allocation(parent_id=parent, proposed_index=index, recorded_index=recorded, operation=operation)
+        return PendingCall(partial(self._settle_call, opened, state, coordination_token, store))
+
+    def _settle_call(
+        self,
+        opened: Call,
+        state: _StateCall | None,
+        leader: CoordinationToken | None,
+        store: RunPayloadStore | None,
+        *,
+        status: CallStatus,
+        response_data: CallPayload | None = None,
+        error: CallPayload | None = None,
+        latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
+        token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE,
+        settled_at: datetime | None = None,
+    ) -> Call:
+        require_no_active_transaction(self._db.engine)
+        _finished_effect(opened.call_type, status, opened.effect_class)
+        if type(token_usage) is not TokenUsage:
+            raise TypeError("token_usage must be TokenUsage")
+        if settled_at is not None and (type(settled_at) is not datetime or settled_at.tzinfo is None):
+            raise ValueError("Explicit settlement time must be an aware datetime")
+        response = canonical_json(response_data.to_dict()).encode() if response_data is not None else None
+        outcome = replace(
+            opened,
+            status=status,
+            settled_at=settled_at or now(),
+            error_json=canonical_json(error.to_dict()) if error is not None else None,
+            response_hash=hashlib.sha256(response).hexdigest() if response is not None else None,
+            returned_model=response_data.model if isinstance(response_data, LLMCallResponse) else None,
+            latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
+            prompt_tokens=token_usage.prompt_tokens,
+            completion_tokens=token_usage.completion_tokens,
+            cached_prompt_tokens=token_usage.cached_prompt_tokens,
+            reasoning_tokens=token_usage.reasoning_tokens,
+        )
+        prepared = _PreparedCallData(
+            outcome.request_hash,
+            None,
+            outcome.response_hash,
+            None,
+            outcome.error_json,
+            None,
+            response if self._payload_store is not None else None,
+            store,
+            None,
+        )
+        failure = None
+        try:
+            try:
+                attached = self._materialize_call_refs_after_insert(outcome.call_id, prepared)
+            except LandscapePostCommitError as exc:
+                failure = exc
+                attached = _MaterializedCall(None, None, None)
+            journal = self._prepare_journal_call(prepared, attached)
+            result = replace(outcome, response_ref=attached.response_ref)
+            with self._dispatch_transaction(outcome, state, leader) as conn:
+                self._settle_on(conn, result, journal, attached.publication)
+        except (RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError):
+            # A former holder may finish just this attempt. Publishing further
+            # payload sites still requires current run or item authority.
+            with self._db.write_connection() as conn:
+                self._settle_on(conn, outcome, None, None)
+            result = outcome
+        if failure is not None:
+            raise failure
+        return result
+
+    @staticmethod
+    def _settle_on(conn: Connection, call: Call, journal: PreparedJournalCall | None, publication: _CallPublication | None) -> None:
+        c = calls_table.c
+        result = conn.execute(
+            calls_table.update()
+            .where(
+                c.call_id == bindparam("journal_call_id", call.call_id),
+                c.status == CallStatus.SENT,
+                c.call_index == call.call_index,
+                c.request_hash == call.request_hash,
+                c.operation_id == call.operation_id,
+                c.state_id == call.state_id,
+                c.call_type == call.call_type,
+                c.effect_class == call.effect_class,
+            )
+            .values(
+                status=call.status,
+                settled_at=call.settled_at,
+                response_hash=call.response_hash,
+                response_ref=call.response_ref,
+                error_json=call.error_json,
+                latency_ms=call.latency_ms,
+                limiter_wait_ms=call.limiter_wait_ms,
+                prompt_tokens=call.prompt_tokens,
+                completion_tokens=call.completion_tokens,
+                cached_prompt_tokens=call.cached_prompt_tokens,
+                reasoning_tokens=call.reasoning_tokens,
+                returned_model=call.returned_model,
+            ),
+            execution_options=journal.bind(call.call_id) if journal is not None else {},
+        )
+        if result.rowcount != 1:
+            raise AuditIntegrityError("Call settlement requires the matching sent attempt")
+        if publication is not None:
+            publication._replace(request_ref=call.request_ref).publish_on(conn, call_id=call.call_id, prior=(call.request_ref, None))
+
     def record_call(
         self,
         state_id: str,
@@ -855,6 +1136,7 @@ class CallAuditRepository:
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
@@ -916,6 +1198,7 @@ class CallAuditRepository:
             # AFTER execute_insert — a bad hash would commit to `calls` and only then
             # raise. Checking here keeps the audit trail pristine (Tier 1): a bad
             # hash leaves zero rows (elspeth-a94e626a36).
+            effect_class = _finished_effect(call_type, status, effect_class)
             validate_approved_prompt_artifact_hash(call_type, approved_prompt_artifact_hash)
             if type(token_usage) is not TokenUsage:
                 raise TypeError("token_usage must be TokenUsage")
@@ -980,6 +1263,8 @@ class CallAuditRepository:
                 "error_json": prepared.error_json,
                 "latency_ms": latency_ms,
                 "limiter_wait_ms": limiter_wait_ms,
+                "settled_at": timestamp,
+                "effect_class": effect_class,
                 "created_at": timestamp,
             }
 
@@ -989,8 +1274,8 @@ class CallAuditRepository:
                 operation=False,
             )
             try:
-                publication = self._adopt_call_refs(prepared, run_id=member_token.run_id, token=None)
-                journal_call = self._prepare_journal_call(prepared)
+                prepared, publication, journal_call = self._prepare_finished_insert(prepared, member_token.run_id, None, call_id)
+                values.update(request_ref=prepared.request_ref, response_ref=prepared.response_ref)
                 with fenced_item_transaction(
                     self._db.engine,
                     member_token=member_token,
@@ -1050,6 +1335,8 @@ class CallAuditRepository:
             call_type=call_type,
             status=status,
             request_hash=prepared.request_hash,
+            settled_at=timestamp,
+            effect_class=effect_class,
             created_at=timestamp,
             state_id=state_id,
             operation_id=None,
@@ -1097,6 +1384,7 @@ class CallAuditRepository:
         error: CallPayload | None = None,
         latency_ms: float | None = None,
         *,
+        effect_class: CallEffect | None = None,
         limiter_wait_ms: float | None = None,
         coordination_token: CoordinationToken,
         call_index: int | None = None,
@@ -1142,6 +1430,7 @@ class CallAuditRepository:
             # state-parented record_call for rationale): a bad hash must leave zero
             # `calls` rows rather than commit and then raise from Call.__post_init__
             # (elspeth-a94e626a36).
+            effect_class = _finished_effect(call_type, status, effect_class)
             validate_approved_prompt_artifact_hash(call_type, approved_prompt_artifact_hash)
             if type(token_usage) is not TokenUsage:
                 raise TypeError("token_usage must be TokenUsage")
@@ -1184,8 +1473,9 @@ class CallAuditRepository:
                 limiter_wait_ms=limiter_wait_ms,
             )
             try:
-                publication = self._adopt_call_refs(prepared, run_id=coordination_token.run_id, token=coordination_token)
-                journal_call = self._prepare_journal_call(prepared)
+                prepared, publication, journal_call = self._prepare_finished_insert(
+                    prepared, coordination_token.run_id, coordination_token, call_id or operation_id
+                )
                 if call_index is None:
                     call_index = self.allocate_operation_call_index(reservation_parent, coordination_token=coordination_token)
                     reservation_index = call_index
@@ -1232,6 +1522,8 @@ class CallAuditRepository:
                 "error_json": prepared.error_json,
                 "latency_ms": latency_ms,
                 "limiter_wait_ms": limiter_wait_ms,
+                "settled_at": timestamp,
+                "effect_class": effect_class,
                 "created_at": timestamp,
             }
 
@@ -1309,6 +1601,8 @@ class CallAuditRepository:
             call_type=call_type,
             status=status,
             request_hash=prepared.request_hash,
+            settled_at=timestamp,
+            effect_class=effect_class,
             created_at=timestamp,
             state_id=None,
             operation_id=operation_id,
@@ -1505,7 +1799,9 @@ class CallAuditRepository:
         row = self._ops.execute_fetchone(query)
         if row is None:
             return None
-        return self._call_loader.load(row)
+        # Keep occurrence numbering stable even when a call has no answer.
+        match = self._call_loader.load(row)
+        return None if match.status is CallStatus.SENT else match
 
     def _token_lineage_hash(
         self,
@@ -1604,7 +1900,7 @@ class CallAuditRepository:
         claim lost the row, so what it recorded decided nothing and this run
         does not repeat it.
 
-        A completed run's audit rows cannot change through repository writes.
+        A sender may settle its own outstanding call after completion. The cache indexes parents, not outcomes.
         For a still-running source (used by direct repository callers), build
         afresh so subsequent writes remain visible. The small LRU also keeps
         unrelated source rows from accumulating for the repository's lifetime.
@@ -1913,7 +2209,9 @@ class CallAuditRepository:
                 current_operation_id=current_operation_id,
                 call_index=current_call_index,
             )
-            if call.call_index == current_call_index and (request_hash is None or call.request_hash == request_hash)
+            if call.status is not CallStatus.SENT
+            and call.call_index == current_call_index
+            and (request_hash is None or call.request_hash == request_hash)
         ]
         if len(candidates) > 1:
             raise AuditIntegrityError("ambiguous source call for exact parent-local occurrence")
@@ -1928,7 +2226,7 @@ class CallAuditRepository:
             raise AuditIntegrityError("Call payload store does not match this database")
         require_no_active_transaction(self._db.engine)
         with self._db.read_only_connection() as conn:
-            source = self._call_run_on(conn, call_id)
+            source = self._call_run_on(conn, call_id, require_outcome=False)
             if source is None:
                 raise AuditIntegrityError("Missing call during publication check")
             prefix = site_prefix(run_id=source[0], table="calls", durable_key=call_id)

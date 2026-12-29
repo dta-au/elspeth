@@ -45,7 +45,7 @@ class ReplayOnlySDK:
 
 
 class DeferredAWSClient:
-    """Construct an SDK client only after a mode adapter admits its call."""
+    """Resolve the bound SDK method after mode admission and before recording dispatch."""
 
     def __init__(self, factory: Callable[[], Any]) -> None:
         self._factory = factory
@@ -58,20 +58,30 @@ class DeferredAWSClient:
                 self._client = self._factory()
             return self._client
 
-    def head_bucket(self, **kwargs: Any) -> object:
-        return self._ready().head_bucket(**kwargs)
+    @property
+    def head_bucket(self) -> Callable[..., object]:
+        method: Callable[..., object] = self._ready().head_bucket
+        return method
 
-    def start_document_analysis(self, **kwargs: Any) -> object:
-        return self._ready().start_document_analysis(**kwargs)
+    @property
+    def start_document_analysis(self) -> Callable[..., object]:
+        method: Callable[..., object] = self._ready().start_document_analysis
+        return method
 
-    def get_document_analysis(self, **kwargs: Any) -> object:
-        return self._ready().get_document_analysis(**kwargs)
+    @property
+    def get_document_analysis(self) -> Callable[..., object]:
+        method: Callable[..., object] = self._ready().get_document_analysis
+        return method
 
-    def analyze_document(self, **kwargs: Any) -> object:
-        return self._ready().analyze_document(**kwargs)
+    @property
+    def analyze_document(self) -> Callable[..., object]:
+        method: Callable[..., object] = self._ready().analyze_document
+        return method
 
-    def apply_guardrail(self, **kwargs: Any) -> object:
-        return self._ready().apply_guardrail(**kwargs)
+    @property
+    def apply_guardrail(self) -> Callable[..., object]:
+        method: Callable[..., object] = self._ready().apply_guardrail
+        return method
 
     def close(self) -> None:
         with self._lock:

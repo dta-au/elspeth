@@ -123,7 +123,6 @@ _WAITS = {
     EnvelopeRecoveryReason.SOURCE_UNAVAILABLE: RecoveryWait.FOR_THE_USER,
     EnvelopeRecoveryReason.PRINCIPAL_CHANGED: RecoveryWait.FOR_THE_USER,
     EnvelopeRecoveryReason.INVALID_ENVELOPE: RecoveryWait.FOR_THE_USER,
-    ResumeRefusalCause.UNCERTAIN_REMOTE_EFFECT: RecoveryWait.FOR_THE_USER,
     EnvelopeRecoveryReason.LITERAL_CREDENTIAL: RecoveryWait.NOT_MET_BY_RECOVERY,
     EnvelopeRecoveryReason.ENVIRONMENT_REFERENCE: RecoveryWait.NOT_MET_BY_RECOVERY,
     EnvelopeRecoveryReason.AUTOMATIC_RECOVERY_INELIGIBLE: RecoveryWait.NOT_MET_BY_RECOVERY,

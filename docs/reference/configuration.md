@@ -3156,7 +3156,9 @@ once for `db+quoted://`. The artifact metadata retains the original name.
 
 ### Landscape schema epoch 59
 
-Epoch 58 records work item insertion order in `token_work_items.creation_seq`.
+Epoch 59 records call effects and settlement times in `calls`. An admitted
+request has status `sent` until a `success` or `error` sets `settled_at`.
+Work item insertion order is recorded in `token_work_items.creation_seq`.
 Workers use it to claim eligible siblings at the same step in emission order,
 including after a retry. See [scheduler ordering](../architecture/adr/026-durable-token-scheduler.md#identity-and-ordering)
 for the effect of concurrent workers on count windows.
