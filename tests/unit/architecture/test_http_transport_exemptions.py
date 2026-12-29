@@ -457,7 +457,7 @@ _NON_HTTP_TEXT = {
     "elspeth/contracts/chat_parts.py": {"self": 2, "part": 3},
     "elspeth/contracts/composer_messages.py": {"self": 3, "block": 1},
     "elspeth/contracts/errors.py": {"self": 2},
-    "elspeth/contracts/plugin_assistance.py": {"self": 4},
+    "elspeth/contracts/plugin_assistance.py": {"self": 3},  # ComposerHint validation and serialization
     "elspeth/contracts/prompt_guard.py": {"self": 1, "part": 3},
     "elspeth/contracts/recorded_error.py": {"recorded": 1, "self": 1},
     "elspeth/contracts/results.py": {"carrier": 2, "_recorded": 1},

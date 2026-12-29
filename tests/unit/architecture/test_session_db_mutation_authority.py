@@ -1912,7 +1912,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._settle_pipeline_composition_proposal._sync",
         table="proposal_events",
         operation="insert",
-        fingerprint="29696b7b8184115d",
+        fingerprint="bcc8128253df6efc",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -1922,7 +1922,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl._settle_pipeline_composition_proposal._sync",
         table="composition_proposals",
         operation="update",
-        fingerprint="29696b7b8184115d",
+        fingerprint="bcc8128253df6efc",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -4261,7 +4261,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRunDiagnosticsAuditAuthority.append_audit_messages",
         table="chat_messages",
         operation="insert",
-        fingerprint="f7b1a0f711a9c5ab",
+        fingerprint="f56a12f4e1b64d9e",
         ordinal=1,
         authority="RunDiagnosticsAuditMutationAuthority",
         connection_escape=False,
@@ -4271,7 +4271,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRunDiagnosticsAuditAuthority.append_audit_messages",
         table="sessions",
         operation="update",
-        fingerprint="f7b1a0f711a9c5ab",
+        fingerprint="f56a12f4e1b64d9e",
         ordinal=1,
         authority="RunDiagnosticsAuditMutationAuthority",
         connection_escape=False,
@@ -4771,7 +4771,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.revert_state_for_operation_receipt._sync",
         table="composition_proposals",
         operation="update",
-        fingerprint="67fd91b49515b1f8",
+        fingerprint="66b1e4c5ffe338ec",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -4781,7 +4781,7 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.revert_state_for_operation_receipt._sync",
         table="proposal_events",
         operation="insert",
-        fingerprint="67fd91b49515b1f8",
+        fingerprint="66b1e4c5ffe338ec",
         ordinal=1,
         authority="SessionComposerMutationAuthority",
         connection_escape=False,
@@ -5084,7 +5084,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SessionServiceImpl.prepare_graph_recovery._sync",
         "<sessions-write-connection>",
         "write_connection",
-        "c7a4a07794f0a062",
+        "2452e763a41b8566",
         1,
         None,
     ),
@@ -5102,7 +5102,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "SessionServiceImpl.fork_term_answers._sync",
         "<sessions-write-connection>",
         "write_connection",
-        "4732b09821d8751a",
+        "2257a06bef02c641",
         1,
         None,
     ),
@@ -5743,7 +5743,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="RepositoryRunProgressReader.read_after",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="87c09611c62e96a3",
+        fingerprint="82a17a78ea3adf36",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5884,7 +5884,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_messages._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="461d8ee922fa0a3b",
+        fingerprint="13744235544dba3c",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5954,7 +5954,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_state._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="66ea5a2428e0c2ee",
+        fingerprint="e234cf1e1c987421",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5964,7 +5964,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_state_history_page._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="a4b2c125767cb0df",
+        fingerprint="e00e2ca3620012f1",
         ordinal=1,
         authority=None,
     ),
@@ -6001,17 +6001,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_last_validated_state._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="18c0ebca7ad88de2",
-        ordinal=1,
-        authority=None,
-        connection_escape=False,
-    ),
-    WriterIdentity(
-        path="src/elspeth/web/sessions/service.py",
-        symbol="SessionServiceImpl.get_state_versions._sync",
-        table="<sessions-write-connection>",
-        operation="write_connection",
-        fingerprint="227880bc8eb4fb5a",
+        fingerprint="433534c03e5920e2",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6058,7 +6048,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.get_prompt_review_snapshot._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="e2867ff5be0079bf",
+        fingerprint="4b6b57d8fc3daa57",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6092,7 +6082,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="SessionServiceImpl.list_proposal_events._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="7017fa5ec317a4b4",
+        fingerprint="4faa0ac78675a5a3",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6156,6 +6146,100 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
 # other identities below moved by line only. Connection acquisition expressions, database
 # domains, escape flags, authority and multiplicity remain unchanged.
 _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
+    # These begin calls open secret audit attempts or return their Landscape resolution ID.
+    WriterIdentity(
+        "src/elspeth/core/secrets.py",
+        "resolve_secret_refs.resolve",
+        "<sessions-write-connection>",
+        "write_connection",
+        "f410e4e9af5c2c4d",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/security/command_accesses.py",
+        "CommandSecretAccesses.environment",
+        "<sessions-write-connection>",
+        "write_connection",
+        "8b8dfe1dc540bd24",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/security/config_secrets.py",
+        "_read_environment_secret",
+        "<sessions-write-connection>",
+        "write_connection",
+        "94e58d906920c101",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/security/config_secrets.py",
+        "load_secrets_from_config",
+        "<sessions-write-connection>",
+        "write_connection",
+        "0f59b4a5748f3d96",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/core/security/secret_audit.py",
+        "SecretAccessRecorder.begin",
+        "<sessions-write-connection>",
+        "write_connection",
+        "a09b57b8bca73d42",
+        1,
+        None,
+        connection_escape=True,
+    ),
+    WriterIdentity(
+        "src/elspeth/engine/orchestrator/export.py",
+        "export_landscape",
+        "<sessions-write-connection>",
+        "write_connection",
+        "cf45e0cddb31d265",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/web/execution/envelope.py",
+        "restore_execution_envelope",
+        "<sessions-write-connection>",
+        "write_connection",
+        "5d488208922ccf22",
+        1,
+        None,
+    ),
+    # HTTP dispatch begins an audited call, including the deferred send and redirect hops.
+    WriterIdentity(
+        "src/elspeth/plugins/infrastructure/clients/http.py",
+        "AuditedHTTPClient._execute_request",
+        "<sessions-write-connection>",
+        "write_connection",
+        "bffb0e940e2134a2",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/plugins/infrastructure/clients/http.py",
+        "AuditedHTTPClient._follow_redirects_safe",
+        "<sessions-write-connection>",
+        "write_connection",
+        "ec39e7398e16c7e8",
+        1,
+        None,
+    ),
+    WriterIdentity(
+        "src/elspeth/plugins/infrastructure/clients/http.py",
+        "AuditedHTTPClient.request_ssrf_safe",
+        "<sessions-write-connection>",
+        "write_connection",
+        "e87631ca1e714a9d",
+        1,
+        None,
+        connection_escape=True,
+    ),
     # SQLite write intent bounds BEGIN IMMEDIATE on the connection
     # supplied by the Landscape begin_write factory.
     WriterIdentity(
@@ -6560,7 +6644,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "LandscapeDB.admit_existing_sqlite_store",
         "<sessions-write-connection>",
         "write_connection",
-        "d56db4c5688659fa",
+        "55ec43dcc31b69c9",
         1,
         None,
     ),
@@ -7089,7 +7173,7 @@ _PAYLOAD_READ_TRANSFERS = {
     # readers first require RunPayloadStore and use that store's database.
     ("src/elspeth/engine/orchestrator/run_lifecycle.py", "RunLifecycleCoordinator.run"): (
         "matches_admission_on(conn, run_id=run_id, admission=admission, permit=run_start_permit)",
-        "bea9625f426938bbc247efd1713e31d462e343890ef7f2eb56014ab0cf31582d",
+        "882126b69cdf74c0fdf47d299a44f8ac7f2853c7195ce876029bfaf1f2808abd",
     ),
     ("src/elspeth/core/replay_payload_store.py", "_require_declaration"): (
         "settled_page_on(conn, store, {prefix: (None, fields, manifest)}, recorded=recorded, source_run_id=source_run_id)",
@@ -7625,7 +7709,14 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         # used to decide it, which left ``self`` in the positional list for
         # every cross-module ``repo.method(conn, ...)`` call and bound the
         # parameter one slot off (elspeth-e483fe7f85 family H).
-        if instance_method and positional:
+        # SinkEffectLifecycle._insert_call now binds cls. Only a resolved local
+        # self.method call proves descriptor binding here.
+        bound_class = (
+            isinstance(call.func, ast.Attribute)
+            and [ast.unparse(d) for d in definition.decorator_list] == ["classmethod"]
+            and self._local_callable_definition(call) is definition
+        )
+        if (instance_method or bound_class) and positional:
             if isinstance(call.func, ast.Attribute):
                 positional = positional[1:]
             else:
@@ -7636,7 +7727,15 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             if keyword.arg == name:
                 return keyword.value
         names = [parameter.arg for parameter in positional]
+        # Trailing unpacked run IDs cannot supply the preceding explicit database.
         if any(isinstance(argument, ast.Starred) for argument in call.args):
+            if (
+                names
+                and name == names[0]
+                and not isinstance(call.args[0], ast.Starred)
+                and self._local_callable_definition(call) is definition
+            ):
+                return call.args[0]
             return None
         if name in names:
             index = names.index(name)
@@ -7895,6 +7994,15 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             return True
         if self._landscape_payload_context(expression, use=use, depth=depth):
             return True
+        # Both dispatch arms yield self._db.engine under the matching item or leader fence.
+        # Bind the two openers, their callers, imports and the generator together.
+        if self.path == "src/elspeth/core/landscape/execution/calls.py" and ast.unparse(expression) in {
+            "self._dispatch_transaction(opened, state, coordination_token)",
+            "self._dispatch_transaction(outcome, state, leader)",
+        }:
+            return hashlib.sha256(stable_ast_dump(self.tree).encode()).hexdigest() == (
+                "92377ded2af295904f246ab1ee13333242ca30e2c0b378dc564a5be09c638244"
+            )
         if self._enclosing_declared_engine_type(use) is not None:
             return True
         callee = self._local_callable_definition(expression)
@@ -10223,10 +10331,10 @@ class _ProductionWriterCollector(ast.NodeVisitor):
                     and self._is_obviously_read_only_statement(func.value, use=use, visited=visited)
                     and all(self._is_obviously_read_only_statement(arg, use=use, visited=visited) for arg in expression.args)
                 )
-            # Follow outerjoin_from only to prove an existing SELECT. Its
-            # receiver alone does not establish the joined tables' domain.
+            # Joining or projecting just the checkpoint identity preserves a
+            # proven SELECT. Neither operation proves the database domain.
             if isinstance(func, ast.Attribute) and (
-                func.attr == "outerjoin_from" or func.attr in _TRANSPARENT_SQLALCHEMY_STATEMENT_METHODS
+                func.attr in {"outerjoin_from", "with_only_columns"} or func.attr in _TRANSPARENT_SQLALCHEMY_STATEMENT_METHODS
             ):
                 return self._is_obviously_read_only_statement(func.value, use=use, visited=visited)
             return self._private_helper_returns_only_read_only_statements(expression, visited=visited)
@@ -13526,7 +13634,7 @@ def test_shared_import_authorities_are_exact_and_contained(tmp_path: Path) -> No
             "publish_import_on",
             "SessionServiceImpl.save_composition_state_with_interpretations._sync",
             "80b72b64a655460a",
-            "9dbc0250c06599c2",
+            "e4d5b05bac140f81",
             "_verify_seed_on",
         ),
     ],
@@ -22215,7 +22323,7 @@ def test_live_connection_domain_classification_is_exact() -> None:
         None,
         connection_escape=True,
     )
-    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 73
+    assert len(_REVIEWED_NON_SESSION_CONNECTIONS) == 83
     assert export_read_transaction in _REVIEWED_NON_SESSION_CONNECTIONS
     expected_session_reachable: tuple[WriterIdentity, ...] = (
         WriterIdentity(

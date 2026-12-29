@@ -15,7 +15,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_ensure_output_directories", "filesystem", "sink_parent.mkdir(parents=True, exist_ok=True)"),
         ("_admit_cli_nonlive_run", "argument", "check_source[1] = config.payload_store"),
         ("_load_raw_yaml", "filesystem", "open(config_path)"),
-        ("_load_settings_with_secrets", "argument", "str[0] = payload_store.base_path"),
         ("explain", "import", "elspeth.core.payload_ledger.inspection.DiagnosticPayloadStore"),
         ("explain", "alias", "store_settings = explain_settings.payload_store"),
         ("explain", "construct", "DiagnosticPayloadStore(db, binding.root, run_id=resolved_run_id, policy=payload_policy(store_settings))"),
@@ -87,8 +86,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("", "import", "elspeth.core.payload_ledger.provisioning.require_ready_payload_root"),
         ("", "import", "elspeth.core.payload_store.FilesystemPayloadStore"),
         ("ready_binding", "route", "require_ready_payload_root(db, root)"),
-        ("check_live_destination", "argument", "_root[0] = config.payload_store"),
-        ("check_live_destination", "route", "preflight_payload_root(existing, root)"),
+        # Live admission forwards the configured store to the destination preflight.
+        ("check_live_destination", "argument", "check_store_destination[1] = config.payload_store"),
+        ("check_store_destination", "capability", "PayloadStoreSettings"),
+        ("check_store_destination", "argument", "_root[0] = payload_store"),
+        ("check_store_destination", "route", "preflight_payload_root(existing, root)"),
         ("open_run_store", "import", "elspeth.core.payload_store.FilesystemPayloadStore"),
         ("open_run_store", "route", "provision_payload_root(db, _root(config.payload_store))"),
         ("open_run_store", "argument", "_root[0] = config.payload_store"),
@@ -1132,9 +1134,10 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     "web/managed_launch.py": (("admit_managed_web", "route", "settings.get_payload_store_path()"),),
     "enroll.py": (
         ("", "import", "elspeth.core.payload_ledger.provisioning.provision_payload_root"),
-        ("enroll", "filesystem", "settings.open(encoding='utf-8')"),
-        ("enroll", "filesystem", "database.parent.mkdir(mode=448, parents=True, exist_ok=True)"),
-        ("enroll", "route", "provision_payload_root(db, root)"),
+        # The command scopes access recording around the settings loader and provisioning.
+        ("_enroll", "alias", "store = config.payload_store"),
+        ("_enroll", "filesystem", "database.parent.mkdir(mode=448, parents=True, exist_ok=True)"),
+        ("_enroll", "route", "provision_payload_root(db, root)"),
     ),
     # Validate effective settings before any managed pipeline opens the registered payload root.
     "managed.py": (("admit_pipeline_settings", "argument", "admit_pipeline_stores[1] = config.payload_store"),),
@@ -2038,6 +2041,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ),
         ("_open_share_grants", "route", "provision_share_root(db, parent)"),
         ("_open_share_grants", "returns", "ShareGrants"),
+        # The secret recorder uses only the shared Landscape handle.
+        ("_service_lifespan", "alias", "app.state.secret_landscape_db = share_grants.db"),
         ("_service_lifespan", "alias", "app.state.share_grants = share_grants"),
         ("_service_lifespan", "bind", "library_payload_store = FilesystemPayloadStore(share_grants.binding.root.parent / 'library')"),
         ("_service_lifespan", "construct", "FilesystemPayloadStore(share_grants.binding.root.parent / 'library')"),
@@ -2894,6 +2899,7 @@ OTHER_TEXT: dict[str, tuple[str, ...]] = {
         "state_id",
         "operation_id",
         "call_type",
+        "effect_class",  # CallEffect category
         "status",
         "request_hash",
         "response_hash",
@@ -2973,6 +2979,7 @@ OTHER_TEXT: dict[str, tuple[str, ...]] = {
         "occurrence_kind",
         "run_id",
         "env_var_name",
+        "principal_id",  # Identity on the access declaration
         "source",
         "vault_url",
         "secret_name",

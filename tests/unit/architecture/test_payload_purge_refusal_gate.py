@@ -188,7 +188,7 @@ def _check_cli(tree: ast.Module) -> None:
 def _check_landscape_writer(writer: ast.FunctionDef) -> None:
     """The writer must open the verified target with the selected backup and recovery policy."""
     body = _body(writer)
-    assert len(body) == 3 and ast.unparse(body[0]) == "from elspeth.core.landscape import LandscapeDB"
+    assert len(body) == 6 and ast.unparse(body[0]) == "from elspeth.core.landscape import LandscapeDB"
     warning = body[1]
     assert isinstance(warning, ast.If) and not warning.orelse
     assert ast.unparse(warning.test) == "passphrase is not None and config.landscape.dump_to_jsonl"
@@ -198,13 +198,18 @@ def _check_landscape_writer(writer: ast.FunctionDef) -> None:
         "hint='The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.')",
     ]
     assert ast.unparse(body[2]) == (
-        "return LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=create_tables, "
+        "db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=create_tables, "
         "dump_to_jsonl=config.landscape.dump_to_jsonl, dump_to_jsonl_path=config.landscape.dump_to_jsonl_path, "
         "dump_to_jsonl_fail_on_error=config.landscape.dump_to_jsonl_fail_on_error, "
         "dump_to_jsonl_include_payloads=config.landscape.dump_to_jsonl_include_payloads, "
         "dump_to_jsonl_payload_base_path=str(config.payload_store.base_path) if config.landscape.dump_to_jsonl_payload_base_path is None "
         "else config.landscape.dump_to_jsonl_payload_base_path)"
     )
+    assert [ast.unparse(stmt) for stmt in body[3:]] == [
+        "accesses = active_accesses()",
+        "if accesses is not None:\n    accesses.write(db, no_wait=True)",
+        "return db",
+    ]
 
 
 def test_cli_refuses_maintenance_before_opening_the_landscape() -> None:
@@ -221,6 +226,8 @@ def test_cli_refuses_maintenance_before_opening_the_landscape() -> None:
         ("dump_to_jsonl=config.landscape.dump_to_jsonl", "dump_to_jsonl=False"),
         ("config.landscape.dump_to_jsonl_path", "None"),
         ("config.landscape.dump_to_jsonl_fail_on_error", "False"),
+        ("accesses.write(db,", "accesses.write(other,"),
+        ("return db", "return other"),
     ],
 )
 def test_cli_rejects_changed_writer(before: str, after: str) -> None:
@@ -505,6 +512,10 @@ def test_payload_inventory_plant(path: str, source: str, kind: str, expression: 
         ("core/payload_ledger/files.py", "src_dir_fd=shard_fd, dst_dir_fd=shard_fd", "src_dir_fd=shard_fd, dst_dir_fd=root_fd"),
         ("web/app.py", "provision_share_root(db, parent)", "provision_share_root(db, other)"),
         ("web/app.py", "grants=share_grants,", "grants=other.share_grants,"),
+        ("web/app.py", "secret_landscape_db = share_grants.db", "secret_landscape_db = share_grants.binding"),
+        ("cli_payload.py", "config.payload_store,", "other.payload_store,"),
+        ("cli_payload.py", "preflight_payload_root(existing, root)", "preflight_payload_root(existing, other)"),
+        ("enroll.py", "provision_payload_root(db, root)", "provision_payload_root(db, other)"),
         ("cli.py", "if run_requires_payload_binding(db, run_id) else None", "if run_requires_payload_binding(db, other_id) else None"),
         (
             "cli.py",

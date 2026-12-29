@@ -12,6 +12,7 @@ from tests.helpers.tree_gate import iter_gate_sources
 _ROOT = Path(__file__).resolve().parents[3] / "src"
 _COMPOSER = "elspeth.web.composer."
 _NODE_CONSTRUCTOR_AUTHORITIES: dict[tuple[str, str], str] = {
+    ("elspeth.web.interpretation_state", "prompt_shield_advice_state"): "Project existing YAML routes for CLI warnings only.",
     (_COMPOSER + "tools.sessions", "_build_set_pipeline_candidate"): "Admit the planner's complete set_pipeline payload.",
     (_COMPOSER + "tools.transforms", "_execute_upsert_node"): "Apply the planner's upsert_node call.",
     (_COMPOSER + "tools.transforms", "_execute_upsert_queue_node"): "Apply the planner's queue call.",
@@ -170,9 +171,25 @@ def _unauthorized_node_construction(module: str, source: str) -> list[str]:
 
 def test_no_production_path_authors_nodes_outside_reviewed_authorities() -> None:
     findings: list[str] = []
+    projection = "prompt_shield_advice_state"
+    uses = []
     for parsed in iter_gate_sources(_ROOT):
         module = ".".join(parsed.path.relative_to(_ROOT).with_suffix("").parts)
         findings.extend(_unauthorized_node_construction(module, parsed.source))
+        if projection in parsed.source:
+            for node in ast.walk(parsed.tree):
+                if (isinstance(node, ast.Name) and node.id == projection) or (isinstance(node, ast.Attribute) and node.attr == projection):
+                    uses.append(module)
+                if isinstance(node, ast.alias) and node.name == projection:
+                    assert module == "elspeth.cli" and node.asname is None
+            if module == "elspeth.cli":
+                [advice] = [f for f in parsed.tree.body if isinstance(f, ast.FunctionDef) and f.name == "_prompt_shield_advice"]
+                assert list(map(ast.unparse, advice.body[1:])) == [
+                    "from elspeth.web.interpretation_state import prompt_shield_advice_state, prompt_shield_recommendation_warning_groups",
+                    "state = prompt_shield_advice_state(config)",
+                    "return tuple((message for _, message in prompt_shield_recommendation_warning_groups(state, has_card=None)))",
+                ]
+    assert uses == ["elspeth.cli"]
     assert not findings, "\n".join(findings)
 
 

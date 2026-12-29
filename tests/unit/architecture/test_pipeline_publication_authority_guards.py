@@ -229,7 +229,8 @@ _EXPECTED_GUARD_RECIPE = (
     "+raise AuditIntegrityError",
     "if existing",
     "+do record = _proposal_event_record_from_row(existing[0])",
-    "+if record.actor != actor or deep_thaw(record.payload) != payload",
+    "+if record.actor != actor or not isinstance(record.payload, ComposerRevocationEvidence) "
+    "or record.payload.model_dump(mode='json', by_alias=True) != payload",
     "++raise AuditIntegrityError",
     "+return record",
     "write conn.execute(insert(proposal_events_table).values(id=event_id, session_id=sid, proposal_id=pid, event_type='auto_commit.revoked', actor=actor, payload=payload, created_at=self._now()))",

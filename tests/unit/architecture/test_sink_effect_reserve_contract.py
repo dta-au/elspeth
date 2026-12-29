@@ -383,6 +383,8 @@ def test_common_origin_proof_allows_unchanged_read_helper_imports(sink_units: tu
 def test_wait_checks_heartbeat_and_revalidates_both_sides_of_renewal(sink_units: tuple[fencing.SourceUnit, ...]) -> None:
     coordinator = next(unit for unit in sink_units if unit.path == COORDINATOR)
     commit = fencing._reserve_node_at(coordinator, "SinkEffectCoordinator._commit")
+    [dispatch] = [n for n in ast.walk(coordinator.tree) if isinstance(n, ast.Call) and ast.unparse(n.func) == "self._commit"]
+    assert ast.unparse(dispatch.args[4]) == "heartbeat"
     [wait] = [node for node in commit.body if isinstance(node, ast.FunctionDef) and node.name == "check_wait"]
     expected = ast.parse("""
 heartbeat.check_and_raise()
@@ -406,4 +408,34 @@ if next_authority_check is None or now >= next_authority_check:
     assert [ast.unparse(stmt) for stmt in guard.body] == ["result = sink.commit_effect(plan, ctx)"]
     parent = next(fencing._ancestors(guard))
     assert isinstance(parent, ast.Try)
-    assert ast.unparse(parent.body[-1]) == "heartbeat.refresh_and_check(coordination_token=coordination_token)"
+    assert parent is commit.body[-5] and parent.body[0] is guard
+    assert not any(isinstance(n, ast.Return) for stmt in commit.body[-5:-2] for n in ast.walk(stmt))
+    assert ast.unparse(ast.Module(body=commit.body[-2:], type_ignores=[])) == ast.unparse(
+        ast.parse("""
+self._record_returned(attempt, attempt_result, heartbeat, coordination_token=coordination_token, input_kind=plan.input_kind)
+return result, attempt.attempt_id
+""")
+    )
+    # Every commit supplies its heartbeat. Input kind affects only the subsequent export check.
+    record = fencing._reserve_node_at(coordinator, "SinkEffectCoordinator._record_returned")
+    attempt = record.body[1]
+    assert isinstance(attempt, ast.Try)
+    assert ast.unparse(ast.Module(body=attempt.body, type_ignores=[])) == ast.unparse(
+        ast.parse("""
+if heartbeat is not None:
+    try:
+        heartbeat.refresh_and_check(coordination_token=coordination_token)
+    except BaseException:
+        self._effects.mark_response_lost(attempt.attempt_id, coordination_token=coordination_token, member_timing=result.member_timing)
+        raise
+if input_kind is not None:
+    self._guard_export_result(input_kind)
+return self._effects.record_attempt_result(result, coordination_token=coordination_token)
+""")
+    )
+    refresh = fencing._reserve_node_at(coordinator, "_SinkEffectLeaseHeartbeat.refresh_and_check")
+    assert list(map(ast.unparse, refresh.body[1:])) == [
+        "self.check_and_raise()",
+        "self._renew(coordination_token, background=False)",
+        "self.check_and_raise()",
+    ]

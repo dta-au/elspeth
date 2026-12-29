@@ -61,6 +61,38 @@ def test_automatic_recovery_excludes_unfinished_versions(owner: str) -> None:
     source = Path(elspeth.web.__file__).parent / "sessions/service.py"
     tree = ast.parse(source.read_text(encoding="utf-8"))
     [reader] = [f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef | ast.AsyncFunctionDef) and f.name == owner]
+    if owner == "get_last_validated_state":
+        [sync] = [node for node in reader.body if isinstance(node, ast.FunctionDef) and node.name == "_sync"]
+        assert ast.unparse(ast.Module(body=sync.body, type_ignores=[])) == ast.unparse(
+            ast.parse("""
+with self._engine.begin() as conn:
+    return list(self._state_history_rows_on_connection(conn, session_id, limit=page_size, offset=0, newest=True,
+                validated_before=(page_before_version, exclude_version)))
+""")
+        )
+        [helper] = [f for f in ast.walk(tree) if isinstance(f, ast.FunctionDef) and f.name == "_state_history_rows_on_connection"]
+        # The full page, scalar identities and individual recovery reads share the same predicate.
+        assert ast.unparse(ast.Module(body=helper.body[1:4], type_ignores=[])) == ast.unparse(
+            ast.parse("""
+table = composition_states_table
+owned = table.c.session_id == str(session_id)
+if validated_before is not None:
+    before, excluded = validated_before
+    owned = owned & table.c.is_valid.is_(True) & (table.c.version < before) & (table.c.version != excluded) & ~unfinished_state()
+""")
+        )
+        assert sum(isinstance(n, ast.Name) and n.id == "owned" and isinstance(n.ctx, ast.Store) for n in ast.walk(helper)) == 2
+        predicates = Counter(
+            ast.unparse(n)
+            for n in ast.walk(helper)
+            if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr == "where"
+        )
+        assert predicates == {
+            "select(table, unfinished).where(owned)": 1,
+            "select(table.c.id, table.c.version, table.c.created_at, unfinished).where(owned)": 1,
+            "select(table).where(owned, table.c.id == identity.id, table.c.version == identity.version)": 1,
+        }
+        return
     [query] = [
         call
         for call in ast.walk(reader)
@@ -87,8 +119,9 @@ def test_version_ordering_has_a_specific_history_or_allocation_purpose() -> None
     }
     assert actual == {
         # Leaves unfinished versions out (graph recovery also admits its own fence).
-        **{("sessions/service.py", reader): 1 for reader in _LEAVES_OUT},
-        # Shows them marked on the history page.
+        ("sessions/service.py", "prepare_graph_recovery"): 1,
+        ("sessions/service.py", "_latest_revert_target_on_connection"): 1,
+        # Ascending and descending for history and the validated recovery page.
         ("sessions/service.py", "_state_history_rows_on_connection"): 2,
         # Own turn only, including its evidence of saved revisions.
         ("sessions/current_state.py", "current_state_id"): 1,
@@ -98,8 +131,6 @@ def test_version_ordering_has_a_specific_history_or_allocation_purpose() -> None
         ("coordination/repository.py", "append_state"): 1,
         ("coordination/repository.py", "_create_pending"): 1,
         ("coordination/repository.py", "insert_child_state"): 1,
-        # Explicit full history for comparison and evidence, never a current read.
-        ("sessions/service.py", "get_state_versions"): 1,
         # Independent library entries.
         ("coordination/library_authority.py", ""): 1,
     }
