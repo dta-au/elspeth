@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from tests.fixtures.call_dispatch import begin_recording
 
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.plugins.transforms.aws.guardrails_live_check import run_guardrail_live_check
@@ -41,6 +42,8 @@ class _LiveAuditRecorder:
     def allocate_call_index(self, state_id: str) -> int:
         del state_id
         return len(self.calls)
+
+    begin_call = begin_recording
 
     def record_call(self, **kwargs: Any) -> SimpleNamespace:
         self.order.append("audit")

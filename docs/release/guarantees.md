@@ -208,10 +208,10 @@ When a row forks to parallel paths:
 **Promise:** External calls are fully recorded. A missing file, a hash-only
 record and a call with no recorded response have distinct states.
 
-**Not yet met in 0.8.22.** Source adapters, AWS document and guardrail
-clients, prompt guards and token requests still need dispatch coverage.
-SDK retry accounting is also pending. Telemetry delivery is outside the
-pipeline call record.
+**Not yet met in 0.8.22.** Source adapters, repeated Dataverse writes, hidden
+retries inside cloud SDKs, token exchanges and Composer guard attempts still
+need individual dispatch records. Telemetry delivery is outside the pipeline
+call record.
 
 | Recorded | Details |
 |----------|---------|

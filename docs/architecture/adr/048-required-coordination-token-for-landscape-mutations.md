@@ -10,6 +10,12 @@
 
 A sender that loses authority may settle only its own outstanding call, even after completion or export. The final LLM count and any existing export reflect their observation time.
 
+Each AWS SDK invocation of AnalyzeDocument, StartDocumentAnalysis,
+GetDocumentAnalysis, ApplyGuardrail or HeadBucket owns one call record.
+The SDK can send several times under that record. The recorded answer's
+``attempts`` counts the initial send and the retries reported by the SDK,
+including on service errors.
+
 ## Context
 
 ADR-030 made the Landscape database the arbiter of run leadership, and

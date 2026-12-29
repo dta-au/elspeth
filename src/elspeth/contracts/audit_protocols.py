@@ -40,10 +40,9 @@ if TYPE_CHECKING:
 class CallRecorder(Protocol):
     """Narrow protocol for clients that record external calls.
 
-    AuditedClientBase and its subclasses (HTTP, LLM) only need these two
-    methods. This protocol is satisfied by both ExecutionRepository (direct
-    injection) and PluginAuditWriter (via adapter), eliminating the need
-    for type: ignore[arg-type] at plugin call sites.
+    AuditedClientBase and its subclasses use these five methods for call
+    indexing, admission and recording. ExecutionRepository implements them
+    directly and PluginAuditWriter provides them through an adapter.
     """
 
     def allocate_call_index(self, state_id: str, *, member_token: WorkerMembershipToken, work_item: TokenWorkItem) -> int: ...

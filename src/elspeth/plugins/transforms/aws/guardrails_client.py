@@ -29,6 +29,7 @@ from elspeth.plugins.transforms.aws.replay_sdk import DeferredAWSClient, require
 
 if TYPE_CHECKING:
     from elspeth.contracts.audit_protocols import CallRecorder
+    from elspeth.contracts.call_dispatch import PendingCall
 
 logger = structlog.get_logger(__name__)
 
@@ -541,9 +542,11 @@ class BedrockGuardrailsClient(AuditedClientBase):
         error_payload: RawCallPayload | None,
         status: CallStatus,
         timing: CallTiming,
+        pending: PendingCall | None = None,
         replay_evidence: ReplayCallEvidence | None = None,
     ) -> None:
         call = self._record_call(
+            pending=pending,
             effect_class=CallEffect.PAID,
             call_index=call_index,
             call_type=CallType.HTTP,
@@ -768,10 +771,15 @@ class BedrockGuardrailsClient(AuditedClientBase):
         timing = CallTiming()
         terminal_error: Exception | None = None
         attempts = 1
+        pending = None
         try:
             _reset_send_attempts()
+            send = self._sdk_client.apply_guardrail
+            pending = self._begin_call(
+                call_index=call_index, call_type=CallType.HTTP, request_data=request_payload, effect_class=CallEffect.PAID
+            )
             with timing.provider_call():
-                response = self._sdk_client.apply_guardrail(
+                response = send(
                     guardrailIdentifier=self._guardrail_identifier,
                     guardrailVersion=self._guardrail_version,
                     source=source,
@@ -831,6 +839,7 @@ class BedrockGuardrailsClient(AuditedClientBase):
             decision = None
 
         self._record_mode_outcome(
+            pending=pending,
             call_index=call_index,
             request_payload=request_payload,
             lookup_request=lookup_request,
