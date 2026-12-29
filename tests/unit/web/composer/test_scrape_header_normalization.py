@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 import yaml
 
-from elspeth.web.composer.tools._common import _options_with_default_llm_reviews, _prevalidate_plugin_options
+from elspeth.web.composer.tools._common import _options_with_default_llm_reviews, _prevalidate_plugin_options, scrape_header_refusal
 from elspeth.web.composer.yaml_importer import RuntimeYamlImportError, composition_state_from_runtime_yaml
 from tests.unit.web.composer.test_splice_transform_tool import _arguments, _state
 from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog, _valid_pipeline_args, execute_tool
@@ -33,6 +33,7 @@ def test_review_staging_preserves_both_headers() -> None:
 
 @pytest.mark.parametrize("tool", ["set_pipeline", "upsert_node", "splice_transform", "patch_node_options", "import"])
 def test_refuse_then_repeat_with_the_suggested_characters(tool: str) -> None:
+    """A blanket hyphen suggestion loses the plain letters in the reason and contact on every staging path."""
     catalog = _mock_catalog()
     state = _empty_state()
     pipeline = _valid_pipeline_args()
@@ -56,7 +57,7 @@ def test_refuse_then_repeat_with_the_suggested_characters(tool: str) -> None:
     else:
         args = node
     http = options["http"]
-    http.update(scraping_reason="Demo — “pages”…", abuse_contact="ops\u2019team@dta.gov.au")
+    http.update(scraping_reason="Demo — “pages”… café", abuse_contact="ops\u2019straße@dta.gov.au")
     original = deepcopy(args)
 
     def imported():
@@ -92,8 +93,8 @@ def test_refuse_then_repeat_with_the_suggested_characters(tool: str) -> None:
     assert "http.scraping_reason" in message and "http.abuse_contact" in message
     assert "ops" not in message and "Demo" not in message
     for field, replacements in (
-        ("scraping_reason", [("—", "-"), ("“", '"'), ("”", '"'), ("…", "...")]),
-        ("abuse_contact", [("\u2019", "'")]),
+        ("scraping_reason", [("—", "-"), ("“", '"'), ("”", '"'), ("…", "..."), ("é", "e")]),
+        ("abuse_contact", [("\u2019", "'"), ("ß", "ss")]),
     ):
         for bad, plain in replacements:
             assert f"U+{ord(bad):04X} with {plain!r}" in message
@@ -113,6 +114,27 @@ def test_refuse_then_repeat_with_the_suggested_characters(tool: str) -> None:
         replay = execute_tool(tool, args, saved, catalog)
         assert replay.success and replay.updated_state is saved
         assert replay.data["already_applied"] is True
+
+
+def test_each_distinct_header_character_has_advice_even_after_twelve() -> None:
+    """Stopping at twelve omits the final letters, including the ligature and sharp s."""
+    bad = "áàäâãåçíïéèöüñßØœŁƀ🙂"
+    plain = [*"aaaaaaciieeoun", "ss", "O", "oe", "L", "b", "-"]
+    message = scrape_header_refusal("fetch", "web_scrape", _scrape_options(bad * 2))
+    assert message is not None
+    for char, replacement in zip(bad, plain, strict=True):
+        assert message.count(f"U+{ord(char):04X} with {replacement!r}") == 1
+
+
+def test_long_header_advice_survives_yaml_error_limit() -> None:
+    """A truncated list or a hyphen catch-all gives the wrong remedy for letters late in a long input."""
+    bad = "".join(chr(code) for code in range(192, 512)) + "ß"
+    message = scrape_header_refusal("fetch", "web_scrape", _scrape_options(bad, bad))
+    assert message is not None
+    assert str(RuntimeYamlImportError(message)) == message
+    assert "Step fetch" in message and "http.scraping_reason" in message and "http.abuse_contact" in message
+    assert "plain letters" in message and "U+00DF with 'ss'" in message
+    assert "remaining non-ASCII or control characters" in message
 
 
 def test_noop_for_non_web_scrape_plugin() -> None:

@@ -26,13 +26,13 @@ GRAMMARS = {
 # Binds every SessionServiceImpl declaration header, with function bodies inert.
 # _effective_gates_meta_of_head: two reads on the caller's connection, under the
 # caller's lock; it writes nothing and an unreadable review ends the batch.
-# _with_owed_decisions_of_head: one read of the head's metadata on the caller's
-# connection, under the caller's lock; it writes nothing, and a head without
-# readable metadata leaves the picked draft as it is.
+# _with_owed_decisions_from_left_version reads only the specified version's
+# metadata under the caller's lock on its connection. It writes nothing and
+# returns None for unreadable metadata so recovery can explain the omission.
 # _listed_session: the condition of list_sessions as a function; it executes nothing.
 # list_user_blob_content_hashes: one read on its own connection; it writes nothing.
 # Graph recovery returns the proposal notice with the state ID and passes it to the receipt writer.
-NAMESPACE_GRAMMAR = "6394b59a61ec294de915484a47d18b224e92e82a1b3c1d1cefcbfe67acebf43a"
+NAMESPACE_GRAMMAR = "832b820fd21a2838a3aa5476a331cf21e34065b1abc831f38b842e9d0dbcf597"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

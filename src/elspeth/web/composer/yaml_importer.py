@@ -36,6 +36,7 @@ from elspeth.web.composer.tools import _options_with_default_llm_reviews
 # Share explicit failure-choice validation with Composer authoring tools;
 # importing YAML must not manufacture a policy the author did not choose.
 from elspeth.web.composer.tools._common import (
+    MAX_IMPORT_ERROR_CHARS,
     FailureRouteChoiceError,
     ResolvedFailureRoute,
     SuppliedFailureRoute,
@@ -242,7 +243,7 @@ class RuntimeYamlImportError(ValueError):
 
     def __init__(self, message: str, *, error_code: str | None = None) -> None:
         # The start says where and the end says why; names and keys between them have no length limit.
-        super().__init__(message if len(message) <= 2_000 else f"{message[:1_000]} ... {message[-900:]}")
+        super().__init__(message if len(message) <= MAX_IMPORT_ERROR_CHARS else f"{message[:1_000]} ... {message[-900:]}")
         self.error_code = error_code
 
 

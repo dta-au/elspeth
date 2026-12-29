@@ -7177,11 +7177,13 @@ class SessionServiceImpl:
             prepared_events.append(prepared)
         return prepared_events
 
-    def _with_owed_decisions_of_head(self, conn: Connection, session_id: str, data: CompositionStateData) -> CompositionStateData:
-        """The draft the user picks, with the head's note of owed decisions.
+    def _with_owed_decisions_from_left_version(
+        self, conn: Connection, session_id: str, data: CompositionStateData, *, left_state_id: str | ColumnElement[str]
+    ) -> CompositionStateData | None:
+        """Carry the note from the version being left, even if its nodes are unreadable.
 
-        A head that cannot be read has no note to give, and picking another
-        draft is the user's way out of it.
+        None signals unreadable metadata. The chosen draft keeps its own note
+        and a turn reset can explain the missing information in its receipt.
         """
         from elspeth.web.composer.state import CompositionRestoreError, PipelineMetadata
 
@@ -7189,12 +7191,14 @@ class SessionServiceImpl:
             stored = conn.execute(
                 select(composition_states_table.c.metadata_)
                 .where(composition_states_table.c.session_id == session_id)
-                .where(composition_states_table.c.id == selected_state_id(session_id))
-                .limit(1)
-            ).scalar_one_or_none()
-            left = PipelineMetadata.from_dict(self._unwrap_envelope(stored))
+                .where(composition_states_table.c.id == left_state_id)
+            ).one_or_none()
+            if stored is None:
+                # A first import has no preceding draft.
+                return data
+            left = PipelineMetadata.from_dict(self._unwrap_envelope(stored.metadata_))
         except (json.JSONDecodeError, RecursionError, AuditIntegrityError, KeyError, CompositionRestoreError):
-            return data
+            return None
         return with_owed_decisions_of(left, data)
 
     async def save_composition_state_with_interpretations(
@@ -7244,10 +7248,18 @@ class SessionServiceImpl:
                     expected_kind=SessionOperationKind.COMPOSE,
                     now=db_now,
                 )
+                imported = state
+                if provenance == "session_seed":
+                    imported = (
+                        self._with_owed_decisions_from_left_version(
+                            conn, sid, state, left_state_id=selected_state_id(sid, session_operation_context)
+                        )
+                        or state
+                    )
                 self._insert_composition_checkpoint(
                     conn,
                     session_id=sid,
-                    state=self._with_owed_decisions_of_head(conn, sid, state) if provenance == "session_seed" else state,
+                    state=imported,
                     provenance=provenance,
                     created_at=now,
                     state_id=state_id,
@@ -7537,7 +7549,7 @@ class SessionServiceImpl:
         session_operation_context: SessionOperationContext,
         candidate_state: CompositionState | None = None,
     ) -> GraphRecoverySettlement:
-        """Freeze a qualified target without reading the abandoned candidate."""
+        """Freeze the chosen checkpoint and retain decisions from the draft being left."""
         sid = str(session_id)
         operation_id = session_operation_context.fence.operation_id
 
@@ -7646,6 +7658,7 @@ class SessionServiceImpl:
                 from elspeth.web.execution.completion_gates import completion_gates_meta_from_facts, parse_completion_gates
 
                 data = checkpoint_data(state)
+                left_decision_note_unreadable = False
                 resetting = intent.action in ("reset_to_turn_start", "reset_to_safe_checkpoint")
                 if resetting and expected_id is not None and target_id != expected_id:
                     # A readable draft can be ineligible for editing. Count decisions
@@ -7661,7 +7674,11 @@ class SessionServiceImpl:
                         )
                         displaced = _answers_displaced_by_reset(current, state)
                     except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
-                        data = self._with_owed_decisions_of_head(conn, sid, data)
+                        carried = self._with_owed_decisions_from_left_version(conn, sid, data, left_state_id=str(expected_id))
+                        if carried is None:
+                            left_decision_note_unreadable = True
+                        else:
+                            data = carried
                     else:
                         # The target carries its own reviews. Only standing decisions
                         # can still require a row after the edit itself is undone.
@@ -7685,9 +7702,8 @@ class SessionServiceImpl:
                 prior = None
                 reviewed_state = state
                 if target_id is not None:
-                    # Graph eligibility remains independent of legacy gate or
-                    # validation decoding. A damaged old metadata envelope must
-                    # not prevent the existing graph-only recovery path.
+                    # Graph eligibility is independent of gate and validation
+                    # decoding. Recovery can use a graph with damaged review metadata.
                     try:
                         reviewed_state = read_editable_checkpoint(conn, session_id, target_id)
                     except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
@@ -7695,18 +7711,16 @@ class SessionServiceImpl:
                         # unreadable current target. A new authoritative fact,
                         # if present, still has to match below or fail closed.
                         reviewed_state = state
-                    legacy_meta = conn.execute(
+                    checkpoint_meta = conn.execute(
                         select(composition_states_table.c.composer_meta).where(
                             composition_states_table.c.id == str(target_id), composition_states_table.c.session_id == sid
                         )
                     ).scalar_one()
                     try:
-                        prior = parse_completion_gates(self._unwrap_envelope(legacy_meta))
+                        prior = parse_completion_gates(self._unwrap_envelope(checkpoint_meta))
                     except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
                         prior = None
-                # This validation is outside the legacy damage handler. New
-                # fact corruption/custody loss is an integrity refusal, never
-                # silently treated as an absent review or a safe checkpoint.
+                # Authoritative review facts must validate independently of the checkpoint.
                 review = self._graph_review_for_base_on_connection(
                     conn, session_id=session_id, state_id=target_id, read_state=lambda: reviewed_state
                 )
@@ -7729,6 +7743,7 @@ class SessionServiceImpl:
                     data=data,
                     park_id=uuid.uuid4() if intent.action == "park" else None,
                     empty_fallback=empty_fallback,
+                    left_decision_note_unreadable=left_decision_note_unreadable,
                     receipt_id=uuid.uuid4(),
                 )
 
@@ -7769,7 +7784,6 @@ class SessionServiceImpl:
         self, session_id: UUID, *, through_version: int, exclude_version: int
     ) -> CompositionStateRecord | None:
         """Page valid rows newest-first; unknown lane markers fail closed."""
-        # _row_to_state_record admits both legacy unwrapped and enveloped JSON.
         page_size = 100
         before_version = through_version + 1
 
@@ -9181,10 +9195,15 @@ class SessionServiceImpl:
                     if rejected.rowcount != 1:
                         raise OperationReceiptSettlementConflictError()
 
+                restored = data
+                if expected_current_state_id is not None:
+                    restored = (
+                        self._with_owed_decisions_from_left_version(conn, sid, data, left_state_id=str(expected_current_state_id)) or data
+                    )
                 new_state_id = self._insert_composition_state(
                     conn,
                     session_id=sid,
-                    payload=StatePayload(data=self._with_owed_decisions_of_head(conn, sid, data), derived_from_state_id=target_state_id),
+                    payload=StatePayload(data=restored, derived_from_state_id=target_state_id),
                     provenance="session_seed",
                     created_at=now,
                     session_operation_context=session_operation_context,
@@ -10440,6 +10459,8 @@ class SessionServiceImpl:
                 "Execution readiness and approvals require current checks. "
                 "The abandoned working candidate was not captured. Uploads and history remain."
             )
+        if recovery.left_decision_note_unreadable:
+            notice += " The decision note on the draft you left could not be read. Only the restored draft's own note was kept."
         self._insert_chat_message(
             conn,
             session_id=sid,

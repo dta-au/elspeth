@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import select, update
@@ -411,13 +411,20 @@ async def _reset_notice(harness: _Harness, *calls: Write) -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("damage", ["duplicate", "status", "kind", "event_id", "accepted_artifact_hash", "unreadable_nodes"])
+@pytest.mark.parametrize(
+    "damage",
+    ["duplicate", "status", "kind", "event_id", "accepted_artifact_hash", "unreadable_nodes", "safe_reset_nodes", "unreadable_note"],
+)
 async def test_turn_reset_restores_the_older_draft_with_any_note_from_the_unreadable_head(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
 ) -> None:
-    if damage == "unreadable_nodes":
+    """Reading the published draft loses the turn's note on either reset and hides an unreadable note."""
+    if damage in ("unreadable_nodes", "unreadable_note"):
         harness = await _session(tmp_path, monkeypatch, seed=_only_source_and_output)
         calls = [ADD, REMOVE]
+    elif damage == "safe_reset_nodes":
+        harness = await _gate_session(tmp_path, monkeypatch)
+        calls = [REMOVE]
     else:
         harness = await _gate_session(tmp_path, monkeypatch)
         calls = [RENAME]
@@ -429,9 +436,20 @@ async def test_turn_reset_restores_the_older_draft_with_any_note_from_the_unread
         # Damage the unfinished turn's checkpoint. The published draft is
         # still the reset target until the turn settles.
         assert (await _head(harness)).id == before.id
-        head = (await harness.service.get_state_versions(harness.session_id))[-1]
+        table = composition_states_table
+        with harness.service._engine.connect() as conn:
+            working_id = conn.execute(
+                select(table.c.id)
+                .where(
+                    table.c.session_id == str(harness.session_id),
+                    table.c.creator_operation_id == kwargs["session_operation_context"].fence.operation_id,
+                )
+                .order_by(table.c.version.desc())
+                .limit(1)
+            ).scalar_one()
+        head = await harness.service.get_state(UUID(working_id), visible_session_id=harness.session_id)
         assert head.version > before.version
-        if damage == "unreadable_nodes":
+        if damage in ("unreadable_nodes", "safe_reset_nodes", "unreadable_note"):
             assert deep_thaw(head.metadata_)["owed_decisions"] == {GATE_CONDITION_AUTHORED_USER_TERM: []}
             nodes: list[dict[str, Any]] = [{}]
         else:
@@ -443,15 +461,20 @@ async def test_turn_reset_restores_the_older_draft_with_any_note_from_the_unread
                 rows.append({**row, "id": "other"})
             else:
                 row[damage] = "unknown" if damage in ("status", "kind") else None
-        table = composition_states_table
         with harness.service._engine.begin() as conn:
-            changed = conn.execute(update(table).where(table.c.id == str(head.id)).values(nodes=envelope_state_column(nodes)))
+            change = update(table).where(table.c.id == str(head.id)).values(nodes=envelope_state_column(nodes))
+            if damage == "unreadable_note":
+                metadata = {**deep_thaw(head.metadata_), "owed_decisions": {GATE_CONDITION_AUTHORED_USER_TERM: ["b", "a"]}}
+                change = change.values(metadata_=envelope_state_column(metadata))
+            changed = conn.execute(change)
             assert changed.rowcount == 1
         settlement: GraphRecoverySettlement = await prepare(*args, **kwargs)
+        assert settlement.expected_state_id == head.id
         return settlement
 
     monkeypatch.setattr(harness.service, "prepare_graph_recovery", damage_after_write)
-    reply = await _message(harness, *calls, _handoff("reset_to_turn_start"))
+    action = "reset_to_safe_checkpoint" if damage == "safe_reset_nodes" else "reset_to_turn_start"
+    reply = await _message(harness, *calls, _handoff(action))
     assert reply.status_code == 200, reply.text
     restored = await _head(harness)
     assert restored.derived_from_state_id == before.id
@@ -463,7 +486,11 @@ async def test_turn_reset_restores_the_older_draft_with_any_note_from_the_unread
         before.edges,
         before.outputs,
     )
-    if damage == "unreadable_nodes":
+    warning = "The decision note on the draft you left could not be read. Only the restored draft's own note was kept."
+    assert (warning in reply.json()["recovery_notice"]["content"]) == (damage == "unreadable_note")
+    if damage == "safe_reset_nodes":
+        assert await _noted(harness) == {GATE_CONDITION_AUTHORED_USER_TERM: ["g"]}
+    elif damage == "unreadable_nodes":
         assert await _noted(harness) == {GATE_CONDITION_AUTHORED_USER_TERM: []}
     else:
         assert restored.metadata_ == before.metadata_

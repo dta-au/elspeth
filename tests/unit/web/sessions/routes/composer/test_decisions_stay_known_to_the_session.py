@@ -297,6 +297,29 @@ async def test_draft_the_user_picks_keeps_the_note_and_asks_nothing_itself(
         assert await _gates_with_an_open_card(harness) == {"new"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["import", "revert"])
+async def test_user_choice_leaves_the_published_draft_after_an_unfinished_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, choice: str
+) -> None:
+    """Taking the newest row instead of the published version imports a failed edit's decision note."""
+    harness = await _gate_session(tmp_path, monkeypatch)
+    published = await harness.service.get_current_state(harness.session_id)
+    assert (await _message(harness, REMOVE, TimeoutError())).status_code == 422
+    latest = (await harness.service.get_state_versions(harness.session_id))[-1]
+    assert latest.version > published.version
+    assert deep_thaw(latest.metadata_)["owed_decisions"] == {GATE_CONDITION_AUTHORED_USER_TERM: []}
+    assert (await harness.service.get_current_state(harness.session_id)).id == published.id
+    assert await _noted(harness) == {}
+
+    if choice == "import":
+        await _post(harness, "/state/yaml", {"yaml": GATE_YAML})
+    else:
+        await _post(harness, "/state/revert", {"operation_id": str(uuid4()), "state_id": str(harness.seed_state_id)})
+    assert (await harness.service.get_current_state(harness.session_id)).version > latest.version
+    assert await _noted(harness) == {}
+
+
 async def _damage_the_note(harness: _Harness) -> None:
     head = await harness.service.get_current_state(harness.session_id)
     metadata = {**deep_thaw(head.metadata_), "owed_decisions": {GATE_CONDITION_AUTHORED_USER_TERM: ["b", "a"]}}

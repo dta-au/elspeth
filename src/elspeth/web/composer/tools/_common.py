@@ -539,7 +539,9 @@ def _options_with_default_model_choice_review(
     )
 
 
-# Typographic punctuation an LLM routinely emits, mapped to its ASCII equivalent.
+# Keep header advice intact when it passes through the YAML import error envelope.
+MAX_IMPORT_ERROR_CHARS = 2_000
+
 # Suggestions for the author. Only an explicit retry supplies new values.
 _PLAIN_HEADER_SUGGESTIONS = {
     "\u2010": "-",  # hyphen
@@ -562,7 +564,47 @@ _PLAIN_HEADER_SUGGESTIONS = {
     "\u00a0": " ",  # no-break space
     "\u2009": " ",  # thin space
     "\u202f": " ",  # narrow no-break space
+    # Latin letters without an ASCII decomposition in Unicode.
+    "ß": "ss",
+    "ẞ": "SS",
+    "æ": "ae",
+    "Æ": "AE",
+    "œ": "oe",
+    "Œ": "OE",
+    "ø": "o",
+    "Ø": "O",
+    "ð": "d",
+    "Ð": "D",
+    "þ": "th",
+    "Þ": "TH",
+    "\N{LATIN SMALL LETTER DOTLESS I}": "i",
+    "ŋ": "ng",
+    "Ŋ": "NG",
 }
+
+
+def _plain_header_suggestion(char: str) -> str:
+    if char in _PLAIN_HEADER_SUGGESTIONS:
+        return _PLAIN_HEADER_SUGGESTIONS[char]
+    if unicodedata.category(char).startswith("M"):
+        return ""
+    if char.isalpha():
+        letters = "".join(
+            _PLAIN_HEADER_SUGGESTIONS.get(base, base)
+            for base in unicodedata.normalize("NFKD", char)
+            if not unicodedata.category(base).startswith("M")
+        )
+        if letters.isascii() and letters.isalpha():
+            return letters
+        # Unicode names a base for e.g. LATIN SMALL LETTER L WITH STROKE
+        # even though the character has no Unicode decomposition.
+        name = unicodedata.name(char, "")
+        for prefix in ("LATIN SMALL LETTER ", "LATIN CAPITAL LETTER "):
+            if name.startswith(prefix):
+                base, separator, _ = name.removeprefix(prefix).partition(" WITH ")
+                if separator and len(base) == 1 and base.isalpha():
+                    return base.lower() if prefix == "LATIN SMALL LETTER " else base
+    return "-"
 
 
 def scrape_header_refusal(node_id: str, plugin: str | None, options: PluginOptions) -> str | None:
@@ -572,29 +614,43 @@ def scrape_header_refusal(node_id: str, plugin: str | None, options: PluginOptio
     http = options["http"]
     if not isinstance(http, Mapping):
         return None
+    fields: list[str] = []
     problems: list[str] = []
+    prefix = f"Step {node_id} (web_scrape) needs visible ASCII in HTTP headers. "
+    suffix = " Remove leading and trailing spaces and retry."
+    # Stop accumulating details once even the substitutions alone won't fit.
+    # Still check both fields so the short rule names every field to correct.
+    suggestion_chars = 0
     for header in ("scraping_reason", "abuse_contact"):
         if header not in http:
             continue
         value = http[header]
         if type(value) is not str or is_admissible_http_header_value(value):
             continue
+        fields.append(f"http.{header}")
+        if suggestion_chars > MAX_IMPORT_ERROR_CHARS:
+            continue
         changes: dict[str, str] = {}
         for char in value:
             if " " <= char <= "~" or char in changes:
                 continue
-            if len(changes) == 12:
+            replacement = _plain_header_suggestion(char)
+            suggestion = f"U+{ord(char):04X} with {replacement!r}"
+            suggestion_chars += len(suggestion)
+            if suggestion_chars > MAX_IMPORT_ERROR_CHARS:
                 break
-            changes[char] = _PLAIN_HEADER_SUGGESTIONS[char] if char in _PLAIN_HEADER_SUGGESTIONS else "-"
-        advice = ", ".join(f"U+{ord(char):04X} with {plain!r}" for char, plain in changes.items())
+            changes[char] = suggestion
+        advice = ", ".join(changes.values())
         problems.append(f"http.{header}: replace {advice}." if advice else f"http.{header}: remove surrounding spaces.")
-    if not problems:
+    if not fields:
         return None
-    return (
-        f"Step {node_id} (web_scrape) needs visible ASCII in HTTP headers. "
-        + " ".join(problems)
-        + " Use '-' for any other non-ASCII or control character. Remove leading and trailing spaces and retry."
-    )
+    message = prefix + " ".join(problems) + suffix
+    if suggestion_chars > MAX_IMPORT_ERROR_CHARS or len(message) > MAX_IMPORT_ERROR_CHARS:
+        return (
+            prefix + "In " + " and ".join(fields) + ", use plain letters wherever possible (replace U+00E9 with 'e', U+00DF with 'ss'). "
+            "Remove combining marks, use plain ASCII punctuation and replace remaining non-ASCII or control characters with '-'." + suffix
+        )
+    return message
 
 
 def _options_with_default_llm_reviews(
