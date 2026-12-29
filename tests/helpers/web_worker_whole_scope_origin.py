@@ -29,7 +29,8 @@ TURN = "src/elspeth/web/sessions/composer_turn.py"
 # run ids, not the full path. Worker construction, admission and return are
 # unchanged.
 GRAMMARS = {
-    "_create_app": "52e69364c94c4ddd6fa9c998e1264d91ccd1fa5b73def5ab07b6b8037c66b3a3",
+    # Two secret resolvers get the recorder of declared secret accesses. Worker construction and its calls are unchanged.
+    "_create_app": "5e7a99e01c16b18d2846993a77976619c1788deb69ab5e1171cf64c8a5e5baea",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }

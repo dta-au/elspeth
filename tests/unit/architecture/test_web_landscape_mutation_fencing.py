@@ -16251,7 +16251,9 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Two more engine listeners, and a shorter lock request of a stopped run that writes its end.
     # Those are the whole difference; locked EMPTY admission, occupancy and stamping are unchanged.
     # The six payload tables change schema requirements only. The stamp still requires locked EMPTY admission.
-    "src/elspeth/core/landscape/database.py": "1bc5e3693d00086b3e36de46dd743d8a5fb0fbab3a91db55207877171e7f7672",
+    # The secret access record adds its required columns, checks, indexes and triggers to the schema admission.
+    # Locked EMPTY admission and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "8e8ff0b9eccc13bc7268af10d044139ab17dd7dfe9a8763d003b86e189a3c2c0",
     # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
     "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
 }
@@ -18418,7 +18420,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # stop: both writable constructors install these two listeners after keep_connections_alive.
     # begin_write notes how long a run holds the lock itself, and a stopped run that writes its end
     # asks with a shorter limit. Guard installation and order, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "f5f6c478f4af3533e3cf28cda88f42defb41b2af2316bcbb716cf65209763df0",
+    # The secret access record adds its required columns, checks, indexes and triggers to the schema admission.
+    # Deadline guard installation, journal attachment and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "5722fd175b744306f61cabe6991b2da207117e656c44fe3084e00f8f0c965acd",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
