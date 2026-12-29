@@ -11,6 +11,7 @@ to its output port. Could be a sink, could be another transform.
 from __future__ import annotations
 
 import threading
+import time
 import traceback
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -102,6 +103,8 @@ class BatchTransformMixin(BatchTransformRuntime):
     _batch_executor: ThreadPoolExecutor
     _batch_output: OutputPort
     _batch_release_thread: threading.Thread
+    _batch_emit_condition: threading.Condition
+    _batch_finished_emits: int
     _batch_shutdown: threading.Event
     _batch_name: str
     _batch_submissions: dict[tuple[str, str], RowTicket]
@@ -202,6 +205,8 @@ class BatchTransformMixin(BatchTransformRuntime):
         )
 
         # Release thread - emits results in FIFO order
+        self._batch_emit_condition = threading.Condition()
+        self._batch_finished_emits = 0
         self._batch_release_thread = threading.Thread(
             target=self._run_release_loop,
             name=f"{self._batch_name}-release",
@@ -519,6 +524,12 @@ class BatchTransformMixin(BatchTransformRuntime):
                         f"Original error: {e!r}. Emit error: {emit_err!r}"
                     ) from emit_err
 
+            # Count each release once, after either the result or its
+            # ExceptionResult was delivered. A crash must reach flush first.
+            with self._batch_emit_condition:
+                self._batch_finished_emits += 1
+                self._batch_emit_condition.notify_all()
+
     def flush_batch_processing(self, timeout: float = 300.0) -> None:
         """Wait for all pending rows to complete and emit.
 
@@ -530,28 +541,22 @@ class BatchTransformMixin(BatchTransformRuntime):
         Raises:
             TimeoutError: If not all rows complete in time
         """
-        self._raise_batch_worker_failure()
-        deadline = threading.Event()
-        start = threading.Event()
-
-        def check_empty() -> None:
-            start.wait()
-            while self._batch_buffer.pending_count > 0:
-                if deadline.is_set():
+        deadline = time.monotonic() + timeout
+        with self._batch_emit_condition:
+            while True:
+                # Removal and release are atomic in the buffer. Evictions
+                # remove a row without creating an obligation to emit it.
+                metrics = self._batch_buffer.get_metrics()
+                pending = metrics["current_pending"]
+                emitting = metrics["total_released"] - self._batch_finished_emits
+                self._raise_batch_worker_failure()
+                if pending == 0 and emitting == 0:
                     return
-                threading.Event().wait(0.1)  # Poll every 100ms
-
-        checker = threading.Thread(target=check_empty)
-        checker.start()
-        start.set()
-        checker.join(timeout=timeout)
-
-        if self._batch_buffer.pending_count > 0:
-            # Signal checker thread to exit before raising
-            deadline.set()
-            checker.join(timeout=1.0)  # Give it a moment to exit cleanly
-            raise TimeoutError(f"Flush timeout: {self._batch_buffer.pending_count} rows still pending")
-        self._raise_batch_worker_failure()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Flush timeout: {pending} rows still pending, unfinished emits: {emitting}")
+                # Evictions and worker failures do not signal an emit.
+                self._batch_emit_condition.wait(timeout=min(remaining, 0.1))
 
     def evict_submission(self, token_id: str, state_id: str) -> bool:
         """Evict a submission from the buffer.
