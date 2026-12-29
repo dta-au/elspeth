@@ -226,7 +226,7 @@ _MUTATION_APIS: tuple[MutationApi, ...] = (
             "record_run_source",
             "update_run_source_contract",
             "update_run_status",
-            "record_secret_resolutions",
+            "link_secret_occurrence",
             "record_preflight_results",
             "record_readiness_check",
             "set_export_status",
@@ -722,7 +722,7 @@ def _verb_authority_scope(path: str, method: str) -> str:
 # writes its prepared associations and obligations in publication._write_staged_on.
 # The members of a source pin are inserted by pins.store_drafted_pin_on, before the namespace
 # is locked; those of a share pin still by pins._issue.
-_EXPECTED_DML_COUNT = 182
+_EXPECTED_DML_COUNT = 188
 # D8.1 (P4-D8 elspeth-43ddb79074): 6ca139a7… → 504d39e2…. Count 139 and the write set
 # unchanged; twelve construction FINGERPRINTS moved because the constructions
 # themselves were rewritten to fence first / execute once: the eleven
@@ -897,7 +897,7 @@ _EXPECTED_DML_COUNT = 182
 # Admission records fresh inputs separately from both dialects' idempotent uses.
 # Inheritance, grants, import decisions and refusals replace the holder and purge writes.
 # The canonical postgresql_insert name changes only write_uses_on (0676472a5241b806 -> f85307d995f69a81).
-_EXPECTED_DML_INVENTORY_SHA256 = "074ed0a48c8b254dc08dc0df734d9d7133ca5116ca4bb74a54679845c04b032f"
+_EXPECTED_DML_INVENTORY_SHA256 = "f166d1974e604e67cadfdc72acb9c0c62ca4bc90b3697610b992c420ea24f540"
 _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
     {
         ("aggregation_result_members", "insert"),
@@ -960,8 +960,8 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
         ("runs", "insert"),
         ("runs", "update"),
         ("scheduler_events", "insert"),
-        ("secret_resolutions", "delete"),
         ("secret_resolutions", "insert"),
+        ("secret_resolutions", "update"),
         ("sidecar_journal_outbox", "insert"),
         ("sink_effect_attempts", "insert"),
         ("sink_effect_attempts", "update"),
@@ -1151,7 +1151,7 @@ _EXPECTED_DML_WRITE_SET: frozenset[tuple[str, str]] = frozenset(
 # One method renews a sink effect's lease: 244 -> 243. Arrived 1:
 # _SinkEffectLeaseHeartbeat._renew -> heartbeat_lease. Departed 2: refresh_and_check
 # and _run, which now call it with the same coordination token. Same scan.
-_EXPECTED_CALL_COUNT = 243
+_EXPECTED_CALL_COUNT = 241
 # Release integration retains the ACA callers and the Dataverse lifecycle
 # wrapper: six validation writes move from load() to _load_rows().
 # AGG-ERROR-EDGE: 0b7a9382… -> d82c45a5…, the one caller added above.
@@ -1210,7 +1210,7 @@ _EXPECTED_CALL_COUNT = 243
 # which the new record_source_end shares, with the same coordination token. 244 with the rows above.
 # The count of skipped blank lines moves within TextSource from load to _record_skipped_blank_lines. Still 244.
 # 6fa2d3ec... -> the value below, the arrival and the two departures at _EXPECTED_CALL_COUNT.
-_EXPECTED_PRODUCTION_CALLER_SHA256 = "a1068ac2bb45745cd418cf1b7bf09aed71e2bb52de69c5e9b8885ec70ed65e20"
+_EXPECTED_PRODUCTION_CALLER_SHA256 = "508bc6062c3b64f964c616bb6d4439b24cb8173ca96164608bbdcff91f5f4609"
 # C4 (recorded FAILED verdict): 138 -> 143, d3b83b4c… -> the value below. Arrived:
 # ExecutionRepository.complete_aggregation_failure -> insert_batch_transform_errors_on,
 # -> NodeStateRepository.record_routing_event_on, -> NodeStateRepository.complete_node_state_on,
@@ -1295,7 +1295,7 @@ _EXPECTED_PRODUCTION_CALLER_SHA256 = "a1068ac2bb45745cd418cf1b7bf09aed71e2bb52de
 # store_staged_rows_on arrive; two to renew_staging_on, issue_source_pin_on -> _issue and
 # _write_on -> _write_staged_on depart, and _publish_on -> _write_on moves back.
 # LedgerStore.record_file_failure.save calls record_coordination_event on the ledger's fenced connection.
-_EXPECTED_SUBORDINATE_EDGE_COUNT = 183
+_EXPECTED_SUBORDINATE_EDGE_COUNT = 190
 # Export retry repair: 154 edges remain; _reserve_export -> _lock_stream moves
 # 30cdda6842ae896d -> 79fef0a1995bd81d because create excludes existing winners.
 # Measured by the gate's scanner against 49c184508: one moved, no arrivals/departures.
@@ -1346,7 +1346,7 @@ _EXPECTED_SUBORDINATE_EDGE_COUNT = 183
 # archive of the base: four arrived, three departed. The same seven beside the renewals above: 273 -> 274.
 # Beside them, the two renamed callers of _insert_event_on in rejections: 9606d4e8… -> the value below.
 # Measured by the gate's scanner on the merged tree: 274 before and after.
-_EXPECTED_SUBORDINATE_EDGE_SHA256 = "4e5a462c4702dc5407fa7d1c9d1473b5064c349d9b44c158d5bf96890b4541d1"
+_EXPECTED_SUBORDINATE_EDGE_SHA256 = "9cf51024983539ff5de7c87d3ea50b0c9ec1cecfc52e94f3fafffc4da9db6eaa"
 # X1 join admission records departure after a post-admission refusal:
 # JoinAdmissionService.join_run -> depart_worker joins the existing admit_follower call.
 # Measured against a02f25747: 43/0ff714e7… -> 44/a980dd0f…; one arrival.
@@ -2517,6 +2517,8 @@ def _required_authority(path: str, symbol: str) -> str:
         return "RunCoordinationMutationAuthority"
     if path == _RUN_LIFECYCLE_PATH:
         return "RunLifecycleMutationAuthority"
+    if (path, symbol) in _SECRET_WRITES:
+        return "SecretUseAuditAuthority"
     if path == "src/elspeth/core/landscape/run_start_admission.py":
         return "RunStartAdmissionMutationAuthority"
     if "/data_flow/" in path or path == _DATA_FLOW_PATH:
@@ -5525,6 +5527,14 @@ def _caller_authority_violations(units: Iterable[SourceUnit]) -> tuple[str, ...]
                     violations.append(f"{unit.path}:{call.lineno} {_symbol(call)} .{call.func.attr} run_id is not capability token.run_id")
                 continue
             token_keywords = [keyword for keyword in call.keywords if keyword.arg in _AUTHORITY_PARAMETER_NAMES]
+            if identity == (_SINK_EXECUTOR, _BEFORE_SEND) and call.func.attr == "begin_attempt":
+                # The zero-argument callback captures the enclosing method's required leader parameter.
+                outer = next(_ancestors(owner))
+                if isinstance(outer, ast.FunctionDef) and _reviewed_writer(outer, "1c203424cb0506a8403e8455"):
+                    owner = outer
+                else:
+                    violations.append(f"{unit.path}:{call.lineno} {_symbol(call)} .begin_attempt lacks the captured leader token")
+                    continue
             if len(token_keywords) != 1 or not proof.expression(token_keywords[0].value, owner, resolver, call, scope):
                 violations.append(f"{unit.path}:{call.lineno} {_symbol(call)} .{call.func.attr} lacks one exact current token")
                 continue
@@ -18182,6 +18192,28 @@ def _subordinate_helper_resolution_violations(
     return tuple(violations)
 
 
+_SECRET_USE = _LANDSCAPE_PREFIX + "secret_use_repository.py"
+_CALL_AUDIT = _LANDSCAPE_PREFIX + "execution/calls.py"
+_SINK_LIFECYCLE = _LANDSCAPE_PREFIX + "execution/sink_effect_lifecycle.py"
+_SINK_EXECUTOR = "src/elspeth/engine/executors/sink_effects.py"
+_BEFORE_SEND = "SinkEffectCoordinator._member_attempt_context.before_send"
+_SINK_RESULT = (_SINK_LIFECYCLE, "SinkEffectLifecycle.record_attempt_result")
+_SINK_SETTLE = (_SINK_LIFECYCLE, "SinkEffectLifecycle._settle_call")
+# Access can precede a run. Each settlement requires one pending, unsettled row.
+# Linking requires at least one unlinked row for the occurrence.
+_SECRET_WRITES = {
+    (_SECRET_USE, "SecretUseRepository.begin"): (("insert",), "b4772065c161c0ca67690a5d"),
+    (_SECRET_USE, "SecretUseRepository.record_command"): (("insert", "update"), "b12879b5c5f8fe5e3814e49b"),
+    (_SECRET_USE, "SecretUseRepository._settle"): (("update",), "b4902d2dc464a0623fcf6ced"),
+    (_SECRET_USE, "SecretUseRepository.link_occurrence_to_existing_run"): (("update",), "6f5e12da371155a70e77bd4e"),
+}
+
+
+def _reviewed_writer(node: ast.AST, digest: str) -> bool:
+    """Bind the complete method, including branch order, predicates and row-count checks."""
+    return hashlib.sha256(stable_ast_dump(node).encode()).hexdigest()[:24] == digest
+
+
 _NON_RUN_DML_WRITERS = {
     ("src/elspeth/core/landscape/auth_audit_repository.py", "AuthAuditRepository._insert_auth_events"): (
         "auth_events",
@@ -18304,8 +18336,13 @@ def _only_the_standing_lock_wait(opener: ast.Call, resolver: _Resolver) -> bool:
 
 def _non_run_writer_violation(node: ast.FunctionDef | ast.AsyncFunctionDef, dml: Sequence[DmlIdentity]) -> str | None:
     key = (_resolver_for_node(node).unit.path, _symbol(node))
-    table, operation, _rationale = _NON_RUN_DML_WRITERS[key]
     actual = Counter((site.table, site.operation) for site in dml if (site.path, site.symbol) == key)
+    if key in _SECRET_WRITES:
+        operations, digest = _SECRET_WRITES[key]
+        if actual != Counter(("secret_resolutions", op) for op in operations) or not _reviewed_writer(node, digest):
+            return "secret access write or conditional settlement changed"
+        return None
+    table, operation, _rationale = _NON_RUN_DML_WRITERS[key]
     if actual != Counter({(table, operation): 1}):
         return "non-run writer write set differs from its exact admitted table and operation"
     return _non_run_writer_connection_violation(node)
@@ -23266,7 +23303,6 @@ from elspeth.core.landscape.schema import (
     rows_table,
     run_sources_table,
     run_start_admissions_table,
-    secret_resolutions_table,
     sink_effects_table,
 )
 
@@ -23349,7 +23385,6 @@ class RunStartAdmissionRepository:
             conn.execute(delete(run_sources_table).where(run_sources_table.c.run_id == binding.run_id))
             conn.execute(delete(nodes_table).where(nodes_table.c.run_id == binding.run_id))
             conn.execute(delete(preflight_results_table).where(preflight_results_table.c.run_id == binding.run_id))
-            conn.execute(delete(secret_resolutions_table).where(secret_resolutions_table.c.run_id == binding.run_id))
 
     def mark_executing(self, binding: RunStartPermitBinding, *, coordination_token: CoordinationToken) -> None:
         if coordination_token.run_id != binding.run_id:
@@ -24052,6 +24087,10 @@ def _transaction_order_violations(
 
     def connection_arguments(call: ast.Call, helper: ast.FunctionDef | ast.AsyncFunctionDef) -> list[ast.expr]:
         positional_parameters = [argument.arg for argument in (*helper.args.posonlyargs, *helper.args.args) if argument.arg != "self"]
+        if (_resolver_for_node(helper).unit.path, _symbol(helper)) == (_SINK_LIFECYCLE, "SinkEffectLifecycle._insert_call"):
+            if not _reviewed_writer(helper, "940491147696d79c8c84ccd2"):
+                return []
+            positional_parameters = positional_parameters[1:]  # Bound classmethod receives cls.
         values: list[ast.expr] = [keyword.value for keyword in call.keywords if keyword.arg == "conn"]
         if "conn" in positional_parameters and positional_parameters.index("conn") < len(call.args):
             values.append(call.args[positional_parameters.index("conn")])
@@ -24094,9 +24133,9 @@ def _transaction_order_violations(
                 return False
         return True
 
-    def call_site_violation(calls: list[ast.Call], *, transaction_scope: ast.AST, caller: ast.AST) -> str | None:
-        if len(calls) != 1:
-            return f"call sites={len(calls)} expected=1"
+    def call_site_violation(calls: list[ast.Call], *, transaction_scope: ast.AST, caller: ast.AST, expected: int = 1) -> str | None:
+        if len(calls) != expected:
+            return f"call sites={len(calls)} expected={expected}"
         if any(not _is_descendant(call, transaction_scope) for call in calls):
             return "subordinate call escapes its caller's fenced transaction"
         if any(_has_repeating_ancestor(call, stop=transaction_scope) for call in calls):
@@ -24139,15 +24178,59 @@ def _transaction_order_violations(
             return f"{edge.classification} write counts drifted: expected={sorted(expected.items())!r} actual={sorted(actual.items())!r}"
         return None
 
+    def sink_result_violation(caller: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+        # Only the original dispatch may settle late, on the token's run, with late=True.
+        contexts = _fenced_contexts(caller)
+        settle = index.get(_SINK_SETTLE)
+        if (
+            len(contexts) != 1
+            or contexts[0].fence not in _LEADER_FENCE_QUALIFIED
+            or not _reviewed_writer(caller, "6de2d47cd302dbb728308a86")
+            or settle is None
+            or not _reviewed_writer(settle, "7d1defdefde610704d9b5bb4")
+        ):
+            return "sink dispatch or late settlement changed"
+        return None
+
     def fenced_owner_edge_violation(helper_key: tuple[str, str], caller_key: tuple[str, str]) -> str | None:
         caller = index[caller_key]
+        if caller_key == _SINK_RESULT and helper_key == _SINK_SETTLE:
+            return sink_result_violation(caller)
+        if caller_key[0] == helper_key[0] == _CALL_AUDIT and (caller_key[1], helper_key[1]) in {
+            ("CallAuditRepository.begin_call", "CallAuditRepository._insert_allocated_call"),
+            ("CallAuditRepository._settle_call", "CallAuditRepository._settle_on"),
+        }:
+            dispatch = index.get((_CALL_AUDIT, "CallAuditRepository._dispatch_transaction"))
+            if dispatch is None or not _reviewed_writer(dispatch, "317d69394c317fd93ca78eab"):
+                return "call dispatch transaction changed"
+            fences = [context.fence for context in _fenced_contexts(dispatch)]
+            if len(fences) != 2 or fences[0] not in _ITEM_FENCE_QUALIFIED or fences[1] not in _LEADER_FENCE_QUALIFIED:
+                return "dispatch requires the item and leader fences"
+            if caller.name == "begin_call":
+                return None if _reviewed_writer(caller, "e45a2192902cb597fe8c95aa") else "call opening changed"
+            # Only leadership, membership or lease loss may settle the matching SENT call without journal or publication.
+            resolver = _resolver_for_node(caller)
+            losses = [n for n in ast.walk(caller) if isinstance(n, ast.Name) and n.id.endswith("LostError")]
+            if any(resolver.qualified_name(n, use=n) != f"elspeth.contracts.errors.{n.id}" for n in losses):
+                return "unresolved loss handler"
+            if not _reviewed_writer(caller, "b43b030923dbb1898ba5024b") or not _reviewed_writer(
+                index[helper_key], "76b580f1e87ddc0045ba8282"
+            ):
+                return "call settlement or loss handler changed"
+            return None
         caller_violation = _function_fence_violation(caller, bound_run_subjects=_run_start_bound_subjects(caller, unit_list))
         if caller_violation is not None:
             return f"is not fenced: {caller_violation}"
         fenced_context = _fenced_contexts(caller)[0]
         helper = index[helper_key]
         calls = helper_calls_in(caller, caller_key[0], helper_key)
-        site_violation = call_site_violation(calls, transaction_scope=fenced_context.owner, caller=caller)
+        # The first HTTP send and the initial intent use mutually exclusive branches.
+        two_sites = (
+            caller_key == (_SINK_LIFECYCLE, "SinkEffectLifecycle.begin_attempt")
+            and helper_key == (_SINK_LIFECYCLE, "SinkEffectLifecycle._insert_call")
+            and _reviewed_writer(caller, "69358c053c51cfa8d7eb03d6")
+        )
+        site_violation = call_site_violation(calls, transaction_scope=fenced_context.owner, caller=caller, expected=2 if two_sites else 1)
         if site_violation is not None:
             return site_violation
         if any(not exact_connection_argument(call, helper, fenced_context.connection) for call in calls):
@@ -24324,7 +24407,11 @@ def _transaction_order_violations(
             and all(site.table in _PAYLOAD_LEDGER_TABLES for site in dml if (site.path, site.symbol) == (path, symbol))
         ):
             continue
-        if (path, symbol) in _NON_RUN_DML_WRITERS:
+        if (path, symbol) == _SINK_RESULT:
+            if reason := sink_result_violation(node):
+                violations.append(f"{path}:{symbol} {reason}")
+            continue
+        if (path, symbol) in _NON_RUN_DML_WRITERS or (path, symbol) in _SECRET_WRITES:
             reason = _non_run_writer_violation(node, dml)
             if reason is not None:
                 violations.append(f"{path}:{symbol} {reason}")
@@ -29647,6 +29734,46 @@ def test_authority_establishment_exception_is_exact_and_non_release() -> None:
         assert _establishment_live_write_counts(establishment, units, dml) == Counter(
             {(table, operation): count for table, operation, count in establishment.write_counts}
         )
+
+
+@pytest.mark.parametrize(
+    ("path", "before", "after", "reason"),
+    [
+        (
+            _SECRET_USE,
+            "connection.execute(secret",
+            "connection.execute(runs_table.insert())\n                connection.execute(secret",
+            "secret access write",
+        ),
+        (_SECRET_USE, '.where(secret_resolutions_table.c.outcome == "pending")', "", "secret access write"),
+        (_CALL_AUDIT, "engine, member_token=state.member_token", "engine, member_token=other", "dispatch transaction changed"),
+        (_CALL_AUDIT, "token=leader, window_seconds=", "token=other, window_seconds=", "dispatch transaction changed"),
+        (_CALL_AUDIT, "c.status == CallStatus.SENT,", "", "call settlement or loss handler"),
+        (_CALL_AUDIT, "except (RunLeadershipLostError,", "except (Exception, RunLeadershipLostError,", "call settlement or loss handler"),
+        (_CALL_AUDIT, "conn, outcome, None, None", "conn, outcome, None, publication", "call settlement or loss handler"),
+        (_SINK_LIFECYCLE, "or self._dispatches.get(result.attempt_id) is not late_return", "", "sink dispatch or late settlement"),
+        (_SINK_LIFECYCLE, "operation.run_id != coordination_token.run_id", "False", "sink dispatch or late settlement"),
+        (
+            _SINK_EXECUTOR,
+            "begin_attempt(attempt, coordination_token=",
+            "begin_attempt(attempt, coordination_token=other or ",
+            "captured leader token",
+        ),
+    ],
+)
+def test_reviewed_audit_writers_require_exact_authority(path, before, after, reason):
+    def issues(source):
+        units = (_parse_source(path, source),)
+        if path == _SINK_EXECUTOR:
+            return _caller_authority_violations(units)
+        return _transaction_order_violations(units, scan_dml_identities(units))
+
+    source = (_repo_root() / path).read_text()
+    assert before in source and not any(reason in issue for issue in issues(source))
+    changed = issues(source.replace(before, after, 1))
+    matches = [issue for issue in changed if reason in issue]
+    assert matches, changed
+    print(matches[0])
 
 
 def test_landscape_mutation_api_inventory_is_literal_complete_and_cardinality_one() -> None:
