@@ -157,7 +157,7 @@ async def test_mcp_protective_refusal_precedes_invalid_shape(tmp_path: Path, nam
     assert row["error_class"] == "CredentialMaterialRefused" and row["version_after"] is None
     (block,) = reply.content
     assert isinstance(block, TextContent)
-    assert block.text.startswith('The tool call seems to contain a secret key: text starting with "sk-" (OpenAI API key)')
+    assert block.text.startswith('The tool call seems to contain a secret key: text starting with "sk-" (API key)')
     assert canary not in block.text
     projection = {"_redaction_status": "invalid_tool_arguments", "error_class": "<redacted-arg-error-class>", "field_count": len(arguments)}
     assert row["arguments_canonical"] == canonical_json(projection) and row["arguments_hash"] == stable_hash(projection)

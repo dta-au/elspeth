@@ -734,7 +734,7 @@ def test_capture_redacts_a_key_under_any_name_and_keeps_an_ordinary_identity():
         # The scan marks the key in place. A text that it misses is withheld whole, with a gap.
         assert payload["availability_gaps"] == []
         for name in ("received_arguments", "effective_arguments", "selected_result"):
-            assert json.loads(payload[name]) == {key: "<redacted-sensitive:openai_key>"}
+            assert json.loads(payload[name]) == {key: "<redacted-sensitive:api_key>"}
         assert captured.payload_hash == hashlib.sha256(captured.payload_json.encode()).hexdigest()
     for key in ("blob_id", "ordinary_key"):
         assert identity in capture(json.dumps({key: identity})).payload_json

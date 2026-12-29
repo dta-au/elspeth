@@ -353,7 +353,7 @@ def test_structured_refusal_contains_only_closed_evidence() -> None:
         "error_type": "credential_material_rejected",
         "failure_code": "credential_material_rejected",
         "detail": (
-            'This content seems to contain a secret key: text starting with "sk-" (OpenAI API key), in line 1. '
+            'This content seems to contain a secret key: text starting with "sk-" (API key), in line 1. '
             "It was stopped. Please remove the key. If this is not a key, please contact your administrator."
         ),
         "category": "token_shape",
@@ -412,7 +412,7 @@ def test_model_output_refusal_identifies_model_and_keeps_evidence_closed(surface
         require_no_credential_material({"ordinary": candidate}, surface=surface)
 
     detail = (
-        'The model\'s answer seems to contain a secret key: text starting with "sk-" (OpenAI API key), in line 1, '
+        'The model\'s answer seems to contain a secret key: text starting with "sk-" (API key), in line 1, '
         "so it was blocked. Please try again. If this keeps happening and no key is involved, please contact your administrator."
     )
     assert str(caught.value) == detail
@@ -469,7 +469,7 @@ def test_non_message_surfaces_name_the_place_and_offer_an_available_next_step(
     with pytest.raises(CredentialMaterialRefused) as caught:
         require_no_credential_material(candidate, surface=surface)
 
-    detail = f'{subject} seems to contain a secret key: text starting with "sk-" (OpenAI API key), in line 1. It was stopped. {next_step}'
+    detail = f'{subject} seems to contain a secret key: text starting with "sk-" (API key), in line 1. It was stopped. {next_step}'
     assert str(caught.value) == detail
     assert not caught.value.from_model_output
     assert caught.value.to_payload()["detail"] == detail

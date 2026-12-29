@@ -63,7 +63,7 @@ async def test_a_dispatch_time_credential_refusal_leaves_the_turn_as_a_credentia
     # The model wrote the arguments, so the turn reports the model-output cause.
     assert caught.value.from_model_output
     assert caught.value.progress_headline == (
-        'The model\'s answer seems to contain a secret key: text starting with "sk-" (OpenAI API key), in line 1, so it was blocked.'
+        'The model\'s answer seems to contain a secret key: text starting with "sk-" (API key), in line 1, so it was blocked.'
     )
 
 

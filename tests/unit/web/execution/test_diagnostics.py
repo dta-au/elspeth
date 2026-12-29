@@ -39,6 +39,7 @@ from elspeth.web.execution.schemas import (
     RunDiagnosticSummary,
     RunDiagnosticToken,
 )
+from tests.fixtures.credential_samples import SYNTHETIC_OPENAI_KEY
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 
 _OBSERVED_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
@@ -1660,7 +1661,7 @@ def test_diagnostics_failure_detail_does_not_correlate_two_exceptions_collapsed_
             state_id="state-token-0",
             member_token=leader_coordination_token(factory, web_run_id).membership,
         )
-        bystander_error = ExecutionError(exception=f"ValueError: sk-live-{'0' * 24} rejected by explode", exception_type="ValueError")
+        bystander_error = ExecutionError(exception=f"ValueError: {SYNTHETIC_OPENAI_KEY} rejected by explode", exception_type="ValueError")
         assert bystander_error.exception == REDACTED_SECRET_TEXT  # the state side really collapsed
         factory.execution.complete_node_state(
             bystander_state.state_id,
@@ -1756,7 +1757,7 @@ def test_diagnostics_failure_detail_still_correlates_a_genuine_cause_beside_a_sc
             state_id="state-token-1",
             member_token=leader_coordination_token(factory, web_run_id).membership,
         )
-        bystander_error = ExecutionError(exception=f"ValueError: sk-live-{'0' * 24} rejected by explode", exception_type="ValueError")
+        bystander_error = ExecutionError(exception=f"ValueError: {SYNTHETIC_OPENAI_KEY} rejected by explode", exception_type="ValueError")
         assert bystander_error.exception == REDACTED_SECRET_TEXT
         factory.execution.complete_node_state(
             bystander_state.state_id,

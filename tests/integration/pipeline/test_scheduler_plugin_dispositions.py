@@ -43,7 +43,7 @@ from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.preflight import assemble_and_validate_pipeline_config
 
-_SECRET = "sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"  # secret-scan: allow-this-line
+_SECRET = "ghp_" + "Z" * 36
 _BOUNDED_GATE_ERROR = "gate expression evaluation failed: missing key"
 
 

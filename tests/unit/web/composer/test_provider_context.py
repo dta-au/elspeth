@@ -12,6 +12,7 @@ from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, 
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope
 from elspeth.web.composer.provider_context import capture_provider_context
+from tests.fixtures.credential_samples import SYNTHETIC_OPENAI_KEY
 from tests.unit.contracts.test_composer_llm_audit import _make_call
 from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer.test_private_evidence_persistence import private_writer as _private_writer
@@ -136,7 +137,7 @@ def test_tool_definition_without_type_is_unavailable() -> None:
 
 
 def test_recognized_credential_text_and_declared_plugin_slots_are_withheld() -> None:
-    text = capture_provider_context(messages=[{"role": "user", "content": "sk-synthetic-private-value-" + "a" * 24}], tools=None)
+    text = capture_provider_context(messages=[{"role": "user", "content": SYNTHETIC_OPENAI_KEY}], tools=None)
     assert text.disposition == "unavailable"
     messages = _messages('{"plugin":"database","options":{"url":"postgresql://opaque-private-location"}}')
     messages[2]["tool_calls"][0]["function"]["name"] = "set_output"
@@ -440,7 +441,7 @@ def test_identical_tool_list_is_scanned_once_and_capture_is_unchanged(tools_scan
 def test_messages_are_still_scanned_when_the_tools_verdict_is_memoized(tools_scan_counter) -> None:
     tools = _real_planner_tools()
     assert capture_provider_context(messages=_messages(), tools=tools).disposition == "retained"
-    leaked = capture_provider_context(messages=[{"role": "user", "content": "sk-synthetic-private-value-" + "a" * 24}], tools=tools)
+    leaked = capture_provider_context(messages=[{"role": "user", "content": SYNTHETIC_OPENAI_KEY}], tools=tools)
     assert leaked.disposition == "unavailable"
     assert leaked.reasons == ("recognized_credential",)
     assert len(tools_scan_counter) == 1
@@ -450,7 +451,7 @@ def test_credential_shaped_tool_list_is_refused_on_every_call(tools_scan_counter
     safe = _real_planner_tools()
     assert capture_provider_context(messages=_messages(), tools=safe).disposition == "retained"
     poisoned = deepcopy(safe)
-    poisoned[0]["function"]["description"] = "sk-synthetic-private-value-" + "a" * 24
+    poisoned[0]["function"]["description"] = SYNTHETIC_OPENAI_KEY
     for _ in range(3):
         context = capture_provider_context(messages=_messages(), tools=poisoned)
         assert context.disposition == "unavailable"

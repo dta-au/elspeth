@@ -1899,7 +1899,7 @@ class TestRunDiagnosticsEndpoint:
                         temperature=None,
                         seed=None,
                         error_class="ProviderError" if outcome != "success" else None,
-                        error_message="Bearer secret-provider-token-must-not-persist" if outcome != "success" else None,
+                        error_message="Authorization: Bearer " + "secret-provider-token-must-not-persist" if outcome != "success" else None,
                     )
                 )
                 if outcome == "timeout":

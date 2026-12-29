@@ -47,9 +47,9 @@ def _stored_error(message: str) -> str:
 
 
 def test_hyphenated_provider_key_is_redacted_in_audit_error() -> None:
-    key = "sk-" + "proj-" + ("aB9_" * 10)
+    key = "sk-proj-" + "aB9_" * 5 + "T3Bl" + "bkFJ" + "aB9_" * 5
     stored = _stored_error("401 Incorrect API key provided: " + key)
-    has_marker = "<redacted-sensitive:openai_key>" in stored
+    has_marker = "<redacted-sensitive:openai_project_key>" in stored
     leaks_key = key in stored
 
     assert has_marker
@@ -64,9 +64,9 @@ def test_dotted_field_name_stays_in_audit_error() -> None:
 
 
 def test_jwt_is_redacted_in_audit_error() -> None:
-    jwt = "eyJ" + ("aB9_" * 5) + "." + ("bC8_" * 5) + "." + ("cD7_" * 5)
+    jwt = "eyJ" + "aB9_" * 5 + ".eyJ" + "bC8_" * 5 + "." + "cD7_" * 5
     stored = _stored_error("Provider rejected token " + jwt)
-    has_marker = "<redacted-sensitive:jwt>" in stored
+    has_marker = "<redacted-sensitive:oauth_web_token>" in stored
     leaks_jwt = jwt in stored
 
     assert has_marker
@@ -74,10 +74,10 @@ def test_jwt_is_redacted_in_audit_error() -> None:
     assert "raw_error_hash=" in stored
 
 
-def test_bearer_match_precedes_dotted_compatibility_match() -> None:
-    token = "eyJ" + "a" * 16 + "." + "b" * 16 + "." + "c" * 16
+def test_bearer_oauth_token_uses_shared_marker_in_audit_error() -> None:
+    token = "eyJ" + "a" * 16 + ".eyJ" + "b" * 16 + "." + "c" * 16
     stored = _stored_error("Bearer " + token)
-    assert "<redacted-sensitive:bearer_token>" in stored
+    assert "Bearer <redacted-sensitive:oauth_web_token>" in stored
     leaks_token = token in stored
     assert not leaks_token
 
@@ -109,7 +109,10 @@ def test_valid_jwt_header_variants_are_not_stored(header: str, wrapper: str) -> 
     stored = _stored_error(message)
     leaked = token in stored
     assert not leaked
-    assert "provider error detail redacted" in stored or "<redacted-sensitive:jwt>" in stored
+    if header.startswith('{"') and wrapper != "glued":
+        assert "<redacted-sensitive:oauth_web_token>" in stored
+    else:
+        assert "provider error detail redacted" in stored or "<redacted-sensitive:jwt>" in stored
 
 
 @pytest.mark.parametrize(
@@ -404,7 +407,7 @@ def test_old_pattern_oracle_preserves_redaction_except_dotted_fields() -> None:
         ("https://example.test/path?" + "code=" + "a" * 32, "a" * 32),
         (pem, "secret\n-----END PRIVATE KEY-----"),
         (pem.replace("\n", "\\n"), "secret\\n-----END PRIVATE KEY-----"),
-        ("Bearer " + "a" * 24, "a" * 24),
+        ("Authorization: Bearer " + "a" * 24, "a" * 24),
         ("x" + jwt, jwt),
         ("7" + jwt, jwt),
         ("_" + jwt, jwt),

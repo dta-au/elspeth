@@ -22,6 +22,7 @@ from elspeth.contracts.secret_scrub import scrub_text_for_audit
 from elspeth.core.landscape.schema import node_states_table
 from elspeth.engine.executors.sink import SinkExecutor
 from elspeth.web.execution.diagnostics import load_run_diagnostics_from_db
+from tests.fixtures.credential_samples import SYNTHETIC_OPENAI_KEY
 from tests.integration._helpers import (
     build_test_pipeline_with_discard_sink,
     build_test_pipeline_with_failsink_diversion,
@@ -154,7 +155,7 @@ class TestDisclosureNeverContradictsItsOwnHash:
     """
 
     def test_a_scrubbable_reason_falls_back_to_the_hash_form(self) -> None:
-        secret_bearing = "Constraint violation: sk-" + "a" * 24 + " already exists"
+        secret_bearing = f"Constraint violation: {SYNTHETIC_OPENAI_KEY} already exists"
         assert scrub_text_for_audit(secret_bearing) != secret_bearing
 
         reason_hash = stable_hash({"diversion_reason": secret_bearing})

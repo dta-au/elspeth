@@ -527,7 +527,7 @@ async def test_sent_text_takes_the_inline_prompt_redaction_guard_parts_and_fence
     record = store.add(body.encode(), filename='odd "name".md', created_by="assistant", modality=CreationModality.LLM_GENERATED)
     arguments, message = await _checkpoint(service, advisor, _state(_llm_node({"prompt_template": _marker(record)})), context=_context())
 
-    assert key not in message and "<redacted-sensitive:openai_key>" in message
+    assert key not in message and "<redacted-sensitive:api_key>" in message
     # The fence keeps exactly its own sentinels: the file's copy is neutralised.
     _benign_arguments, benign_message = await _checkpoint(
         service, advisor, _state(_llm_node({"prompt_template": "plain"})), context=_context()

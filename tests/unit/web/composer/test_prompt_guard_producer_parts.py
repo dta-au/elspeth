@@ -607,7 +607,7 @@ def test_advisor_decoded_projection_redacts_and_neutralizes_both_views():
     assert "".join(part.text for part in parts) == build_advisor_user_message(arguments)
     decoded = [part.inspection_text for part in parts if part.inspection_text is not None]
     assert len(decoded) == 1 and "境界" in decoded[0]
-    assert key not in decoded[0] and "<redacted-sensitive:openai_key>" in decoded[0]
+    assert key not in decoded[0] and "<redacted-sensitive:api_key>" in decoded[0]
     assert sentinel not in decoded[0] and "E\\ND_UNTRUSTED_PIPELINE_SUMMARY" in decoded[0]
     assert all(key not in part.text and part.trust is None for part in parts)
 
