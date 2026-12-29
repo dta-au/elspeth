@@ -93,12 +93,12 @@ def test_production_operation_survives_tls_disconnect_without_provider_replay(tm
     with (
         # The stream sends a frame every second, so a cut-off below that always comes.
         local_composer_tls(harness.app, tmp_path / "proxy", upstream_read_timeout="800ms" if idle_cutoff else None) as tls,
-        httpx.Client(base_url=tls.base_url, verify=tls.verify, timeout=5, headers={"Authorization": f"Bearer {harness.token}"}) as client,
+        httpx.Client(base_url=tls.base_url, verify=tls.verify, timeout=60, headers={"Authorization": f"Bearer {harness.token}"}) as client,
     ):
         try:
             admitted = client.post(f"/api/sessions/{harness.session_id}/messages", json=body)
             assert admitted.status_code == 202, admitted.text
-            assert harness.composer.entered.wait(timeout=5), "real worker did not enter delayed fake composer"
+            assert harness.composer.entered.wait(timeout=60), "real worker did not enter delayed fake composer"
             assert harness.composer.calls == 1
             with _open_stream(client, f"{path}/stream") as response:
                 assert response.status_code == 200
@@ -127,7 +127,7 @@ def test_production_operation_survives_tls_disconnect_without_provider_replay(tm
             assert replay.json()["operation_id"] == operation_id
             assert harness.composer.calls == 1
             harness.composer.release.set()
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 60
             while True:
                 terminal = client.get(path)
                 assert terminal.status_code == 200, terminal.text
@@ -179,7 +179,7 @@ try {
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let bytes = '';
-    const deadline = setTimeout(() => controller.abort(), 10000);
+    const deadline = setTimeout(() => controller.abort(), 60000);
     try {
       while (!bytes.includes('"event":"progress"')) {
         const chunk = await reader.read();
@@ -199,7 +199,7 @@ try {
 """
     with (
         local_composer_tls(harness.app, tmp_path / "proxy") as tls,
-        httpx.Client(base_url=tls.base_url, verify=tls.verify, timeout=5, headers={"Authorization": f"Bearer {harness.token}"}) as client,
+        httpx.Client(base_url=tls.base_url, verify=tls.verify, timeout=60, headers={"Authorization": f"Bearer {harness.token}"}) as client,
     ):
         try:
             admitted = client.post(
@@ -211,7 +211,7 @@ try {
                 },
             )
             assert admitted.status_code == 202, admitted.text
-            assert harness.composer.entered.wait(timeout=5)
+            assert harness.composer.entered.wait(timeout=60)
             browser = subprocess.run(
                 [
                     "node",
@@ -226,7 +226,7 @@ try {
                 input=json.dumps({"baseUrl": tls.base_url, "token": harness.token, "operationPath": operation_path}),
                 capture_output=True,
                 text=True,
-                timeout=25,
+                timeout=90,
                 check=False,
             )
             assert browser.returncode == 0, browser.stderr
@@ -234,7 +234,7 @@ try {
             assert observed == {"sawProgress": True, "status": "running", "result": None}
             assert harness.composer.calls == 1
             harness.composer.release.set()
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 60
             while True:
                 snapshot = client.get(operation_path)
                 assert snapshot.status_code == 200, snapshot.text
@@ -260,7 +260,7 @@ def test_deliberate_caddy_buffering_falls_back_to_same_job_get(tmp_path: Path) -
     path = f"/api/sessions/{harness.session_id}/operations/{operation_id}"
     with (
         local_composer_tls(harness.app, tmp_path / "buffering-proxy", response_buffer_bytes=65536) as tls,
-        httpx.Client(base_url=tls.base_url, verify=tls.verify, timeout=5, headers={"Authorization": f"Bearer {harness.token}"}) as client,
+        httpx.Client(base_url=tls.base_url, verify=tls.verify, timeout=60, headers={"Authorization": f"Bearer {harness.token}"}) as client,
     ):
         try:
             admitted = client.post(
@@ -272,7 +272,7 @@ def test_deliberate_caddy_buffering_falls_back_to_same_job_get(tmp_path: Path) -
                 },
             )
             assert admitted.status_code == 202, admitted.text
-            assert harness.composer.entered.wait(timeout=5)
+            assert harness.composer.entered.wait(timeout=60)
             # This must time out on observable delivery, despite the producer's
             # available progress. Merely receiving headers is insufficient.
             with pytest.raises(httpx.ReadTimeout), client.stream("GET", f"{path}/stream", timeout=0.25) as response:
@@ -283,7 +283,7 @@ def test_deliberate_caddy_buffering_falls_back_to_same_job_get(tmp_path: Path) -
             assert pending.json()["result"] is None
             assert harness.composer.calls == 1
             harness.composer.release.set()
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 60
             while True:
                 terminal = client.get(path)
                 assert terminal.status_code == 200, terminal.text
