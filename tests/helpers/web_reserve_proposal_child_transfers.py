@@ -233,8 +233,10 @@ REQUIRED = "src/elspeth/web/required_work.py"
 WRAPPER = "settle_pipeline_proposal_under_compose_lock"
 INTERNAL = "_settle_pipeline_proposal_under_compose_lock"
 GRAMMARS = {
-    WRAPPER: "7c7465be32aeab7821c08a1a511541f23bb394aa39cd756b2f2215cda3cde599",
-    INTERNAL: "24cbec43d7c3b679728337d79344e7decb4c51aef1d99209ac46e655d2cb4fe4",
+    # The metadata parameter has its record type; the calls are unchanged.
+    WRAPPER: "3b187a51467d1c55fbcf39424a8ee0b2477da275583b63de2b84cd53b9b95bf9",
+    # The metadata parameter has its record type; the calls are unchanged.
+    INTERNAL: "ea51981efffa18bb20d702b85be3baf32f8abe90c1504abeaae42d74e0c0423c",
 }
 PRODUCER_GRAMMARS = {
     "begin_proposal_child": "12e18ac0cd24c08443b2170d4961359f3dfc0933dfe4f15661d1592a3f6b0534",

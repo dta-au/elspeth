@@ -294,6 +294,27 @@ describe("ChatPanel", () => {
     });
   });
 
+  it.each([[1, 0], [0, 2], [1, 2], [0, 0]])(
+    "shows one saved items note for message count %i and proposal count %i",
+    async (messages, proposals) => {
+      vi.stubGlobal("fetch", async (url: string) => {
+        if (url.endsWith("/state")) return new Response(null, { status: 404 });
+        const headers = new Headers();
+        if (url.includes("/session-1/messages?")) headers.set("X-Elspeth-Tool-Results-Unavailable", String(messages));
+        if (url.includes("/session-1/proposals?")) headers.set("X-Elspeth-Proposals-Unavailable", String(proposals));
+        return new Response("[]", { headers });
+      });
+      onTestFinished(() => { vi.unstubAllGlobals(); });
+      const note = "Some saved items in this session could not be read and are not shown.";
+      await useSessionStore.getState().selectSession("session-1");
+      expect(useSessionStore.getState().compositionStateLoaded).toBe(true);
+      render(<ChatPanel />);
+      expect(screen.queryAllByText(note)).toHaveLength(messages + proposals > 0 ? 1 : 0);
+      await act(() => useSessionStore.getState().selectSession("session-2"));
+      expect(screen.queryByText(note)).not.toBeInTheDocument();
+    },
+  );
+
   it("honours store-opened files and retains toggle and Use-as-input close behaviour", () => {
     useSessionStore.setState({ activeSessionId: "session-1" });
     useBlobStore.getState().activateSession("session-1");

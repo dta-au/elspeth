@@ -171,24 +171,30 @@ def record_settled_composer_audit_message(
         return
     if envelope["_kind"] != "llm_call_audit":
         return
+    gap = None
     if len(exact_tool_calls) == 2:
         companion = exact_tool_calls[1]
         if type(companion) not in {dict, MappingProxyType} or "_kind" not in companion or companion["_kind"] != VISIBLE_RESPONSE_GAP_KIND:
             return
-        validate_visible_response_gap(companion, envelope)
+        gap = validate_visible_response_gap(companion, envelope)
     raw_call = envelope["call"]
     if type(raw_call) not in {dict, MappingProxyType}:
         return
     exact_call = cast("Mapping[str, object]", raw_call)
-    if "status" not in exact_call or "latency_ms" not in exact_call:
+    if "latency_ms" not in exact_call:
         return
-    raw_status = exact_call["status"]
     latency_ms = exact_call["latency_ms"]
-    if type(raw_status) is not str or type(latency_ms) is not int or latency_ms < 0:
+    if type(latency_ms) is not int or latency_ms < 0:
         return
-    if raw_status not in _PROVIDER_CALL_STATUSES:
-        return
-    status = ComposerLLMCallStatus(raw_status)
+    if gap is not None:
+        status = gap.status
+    else:
+        if "status" not in exact_call:
+            return
+        raw_status = exact_call["status"]
+        if type(raw_status) is not str or raw_status not in _PROVIDER_CALL_STATUSES:
+            return
+        status = ComposerLLMCallStatus(raw_status)
     _record_provider_call_facts(
         (_ProviderCallFact(status=status, latency_ms=latency_ms),),
         surface="freeform",

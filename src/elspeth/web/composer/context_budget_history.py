@@ -27,7 +27,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Literal, cast, final, get_args
+from typing import Literal, TypeGuard, cast, final, get_args
 
 from elspeth.contracts.composer_llm_audit import (
     ComposerLLMCall,
@@ -35,6 +35,7 @@ from elspeth.contracts.composer_llm_audit import (
     ContextBudgetAnchorStatus,
     ContextBudgetPricingMode,
     ContextBudgetWire,
+    LLMCallAuditEnvelope,
     LLMCallPublicRecord,
     ToolContractDialect,
 )
@@ -246,12 +247,8 @@ class ContextBudgetHistory:
             if row.role != "audit" or row.tool_calls is None:
                 continue
             for envelope in reversed(row.tool_calls):
-                if type(envelope) not in (dict, MappingProxyType) or "_kind" not in envelope or type(envelope["_kind"]) is not str:
-                    raise AuditIntegrityError("Stored audit envelope lacks its _kind")
-                if envelope["_kind"] != _LLM_CALL_AUDIT_KIND:
+                if not is_public_call(envelope):
                     continue
-                if "call" not in envelope or type(envelope["call"]) not in (dict, MappingProxyType):
-                    raise AuditIntegrityError("Stored composer call audit envelope lacks its call mapping")
                 call = _budgeted_call(envelope["call"], read_indices=shed is None)
                 if call is None:
                     continue
@@ -281,6 +278,22 @@ class _BudgetedCall:
 _PUBLIC_CALL_FIELDS = resolve_payload_schema_key_sets(LLMCallPublicRecord)[0]
 
 
+def is_public_call(envelope: object) -> TypeGuard[LLMCallAuditEnvelope]:
+    """Route the public envelope to the budget and transcript field readers."""
+    if (
+        (type(envelope) is not dict and type(envelope) is not MappingProxyType)
+        or "_kind" not in envelope
+        or type(envelope["_kind"]) is not str
+    ):
+        raise AuditIntegrityError("Stored audit envelope lacks its _kind")
+    if envelope["_kind"] != _LLM_CALL_AUDIT_KIND:
+        return False
+    if "call" not in envelope or type(envelope["call"]) not in (dict, MappingProxyType):
+        raise AuditIntegrityError("Stored composer call audit envelope lacks its call mapping")
+    require_public_call_fields(envelope["call"])
+    return True
+
+
 def require_public_call_fields(call: LLMCallPublicRecord) -> None:
     """Both transcript readers require the writer's field names, including explicit nulls."""
     for key in _PUBLIC_CALL_FIELDS:
@@ -307,7 +320,6 @@ def require_public_call_fields(call: LLMCallPublicRecord) -> None:
 
 def _budgeted_call(call: LLMCallPublicRecord, *, read_indices: bool) -> _BudgetedCall | None:
     """Check the call and budget shape without traversing superseded omissions."""
-    require_public_call_fields(call)
     budget = call["context_budget"]
     model, status, prompt_tokens = call["model_requested"], call["status"], call["prompt_tokens"]
     if type(model) is not str or not model:

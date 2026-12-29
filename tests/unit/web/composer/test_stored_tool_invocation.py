@@ -22,6 +22,7 @@ from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
 from elspeth.web.composer.stored_tool_invocation import (
     ListedToolInvocation,
     StoredToolInvocation,
+    UnexpectedInvocationFields,
     project_tool_invocation_listing,
     require_readable_stored_tool_invocations,
 )
@@ -52,9 +53,10 @@ def test_admission_is_verified_and_never_displayed() -> None:
     envelope = json.loads(json.dumps(stored.to_envelope()))
     assert StoredToolInvocation.from_envelope(envelope) == stored
     assert stored.admission_reference == operation.reference
-    project_tool_invocation_listing(envelope, content)
-    assert ListedToolInvocation.from_envelope(envelope).tool_call_id == _CALL_ID
-    assert "admission_" not in json.dumps(envelope)
+    listing = project_tool_invocation_listing(stored, content)
+    assert ListedToolInvocation.from_envelope(json.loads(json.dumps(listing))).tool_call_id == _CALL_ID
+    assert "admission_" not in json.dumps(listing)
+    assert envelope == stored.to_envelope()
     assert operation.reference not in content
 
 
@@ -342,12 +344,27 @@ def test_tagged_invocation_readers_require_the_current_field_shape(remove: str |
         StoredToolInvocation.from_envelope(envelope)
 
 
-def test_tagged_invocation_readers_tolerate_extra_keys() -> None:
+@pytest.mark.parametrize("key", ["session_id", "extra_field"])
+@pytest.mark.parametrize("outer", [True, False])
+def test_invocation_readers_refuse_unwritten_fields_and_accept_the_neighbour(key: str, outer: bool) -> None:
     content = '{"success":true}'
     payload = _historical_invocation_payload(content, version_after=1)
-    payload.update(_WIRE_FACTS, **_COMPLETED_VARIANTS, extra_field="opaque")
+    payload.update(_WIRE_FACTS, **_COMPLETED_VARIANTS)
     _bind_admission(payload)
-    envelope = {"_kind": "audit", "invocation": payload, "extra_field": "opaque"}
+    envelope = {"_kind": "audit", "invocation": payload}
+    bad = json.loads(json.dumps(envelope))
+    (bad if outer else bad["invocation"])[key] = "opaque"
+    with pytest.raises(UnexpectedInvocationFields):
+        _listing(content, bad)
+    with pytest.raises(UnexpectedInvocationFields):
+        StoredToolInvocation.from_envelope(bad)
+    stored = StoredToolInvocation.from_envelope(envelope)
+    listed = project_tool_invocation_listing(stored, content)
+    damaged_listing = json.loads(json.dumps(listed))
+    (damaged_listing if outer else damaged_listing["invocation"])[key] = "opaque"
+    with pytest.raises(UnexpectedInvocationFields):
+        ListedToolInvocation.from_envelope(damaged_listing)
+    assert ListedToolInvocation.from_envelope(json.loads(json.dumps(listed))).tool_call_id == _CALL_ID
     assert _listing(content, envelope) == ("completed", None)
     assert StoredToolInvocation.from_envelope(envelope).display_variant.value == "completed"
 
@@ -404,7 +421,8 @@ def test_listed_invocation_keeps_stored_references_separate_from_rendered_bytes(
     with pytest.raises(AuditIntegrityError):
         ListedToolInvocation.from_envelope(envelope)
 
-    project_tool_invocation_listing(envelope, '{"success": true}')
+    envelope = json.loads(json.dumps(project_tool_invocation_listing(stored, '{"success": true}')))
+    payload = envelope["invocation"]
     listed = ListedToolInvocation.from_envelope(envelope)
     assert (listed.tool_call_id, listed.tool_name) == (_CALL_ID, "set_pipeline")
     assert listed.status is stored.status
@@ -425,7 +443,9 @@ def test_listed_invocation_has_no_result_reference_for_cancelled_call() -> None:
     payload.update(_WIRE_FACTS, **_SUBSTITUTION_VARIANT)
     _bind_admission(payload)
     envelope = {"_kind": "audit", "invocation": payload}
-    project_tool_invocation_listing(envelope, None)
+    stored = StoredToolInvocation.from_envelope(envelope)
+    envelope = json.loads(json.dumps(project_tool_invocation_listing(stored, None)))
+    payload = envelope["invocation"]
     listed = ListedToolInvocation.from_envelope(envelope)
     assert listed.status.value == "cancelled" and listed.version_after is None
     payload["stored_result_hash"] = _EMPTY_ARGUMENTS_HASH

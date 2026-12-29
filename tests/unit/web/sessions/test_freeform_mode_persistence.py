@@ -10,6 +10,7 @@ from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer.protocol import ComposerResult, ComposerService
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from tests.helpers.composer_operations import settle_sync
+from tests.helpers.proposal_admission import staged_display
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.test_routes import (
     ValidationResult,
@@ -54,6 +55,60 @@ def test_rootless_freeform_proposal_survives_reload(tmp_path, monkeypatch, tool_
     input_path = tmp_path / "blobs" / str(session_id) / "input.csv"
     input_path.parent.mkdir(parents=True, exist_ok=True)
     input_path.write_text("value\n1\n", encoding="utf-8")
+    arguments = (
+        {
+            "source_name": "primary",
+            "plugin": "csv",
+            "on_success": "source_out",
+            "options": {"path": str(input_path), "schema": {"mode": "observed"}},
+            "on_validation_failure": "quarantine",
+        }
+        if tool_name == "set_source"
+        else {
+            "sources": {
+                "primary": {
+                    "plugin": "csv",
+                    "on_success": "source_out",
+                    "options": {"path": str(input_path), "schema": {"mode": "observed"}},
+                    "on_validation_failure": "quarantine",
+                }
+            },
+            "nodes": [
+                {
+                    "id": "t1",
+                    "node_type": "transform",
+                    "plugin": "passthrough",
+                    "input": "source_out",
+                    "on_success": "main",
+                    "on_error": "discard",
+                    "options": {"schema": {"mode": "observed"}},
+                }
+            ],
+            "edges": [
+                {
+                    "id": "e1",
+                    "from_node": "primary",
+                    "to_node": "t1",
+                    "edge_type": "on_success",
+                    "label": None,
+                }
+            ],
+            "outputs": [
+                {
+                    "sink_name": "main",
+                    "plugin": "csv",
+                    "options": {
+                        "path": "outputs/output.csv",
+                        "schema": {"mode": "observed"},
+                        "mode": "write",
+                        "collision_policy": "auto_increment",
+                    },
+                    "on_write_failure": "discard",
+                }
+            ],
+            "metadata": {"name": "accepted-proposal"},
+        }
+    )
     proposal = asyncio.run(
         _create_test_composition_proposal(
             service,
@@ -63,59 +118,8 @@ def test_rootless_freeform_proposal_survives_reload(tmp_path, monkeypatch, tool_
             summary="Replace the pipeline.",
             rationale="Requested by the current composer turn.",
             affects=("graph", "validation", "yaml"),
-            arguments_json={
-                "source_name": "primary",
-                "plugin": "csv",
-                "on_success": "source_out",
-                "options": {"path": str(input_path), "schema": {"mode": "observed"}},
-                "on_validation_failure": "quarantine",
-            }
-            if tool_name == "set_source"
-            else {
-                "sources": {
-                    "primary": {
-                        "plugin": "csv",
-                        "on_success": "source_out",
-                        "options": {"path": str(input_path), "schema": {"mode": "observed"}},
-                        "on_validation_failure": "quarantine",
-                    }
-                },
-                "nodes": [
-                    {
-                        "id": "t1",
-                        "node_type": "transform",
-                        "plugin": "passthrough",
-                        "input": "source_out",
-                        "on_success": "main",
-                        "on_error": "discard",
-                        "options": {"schema": {"mode": "observed"}},
-                    }
-                ],
-                "edges": [
-                    {
-                        "id": "e1",
-                        "from_node": "primary",
-                        "to_node": "t1",
-                        "edge_type": "on_success",
-                        "label": None,
-                    }
-                ],
-                "outputs": [
-                    {
-                        "sink_name": "main",
-                        "plugin": "csv",
-                        "options": {
-                            "path": "outputs/output.csv",
-                            "schema": {"mode": "observed"},
-                            "mode": "write",
-                            "collision_policy": "auto_increment",
-                        },
-                        "on_write_failure": "discard",
-                    }
-                ],
-                "metadata": {"name": "accepted-proposal"},
-            },
-            arguments_redacted_json={"summary": "redacted"},
+            arguments_json=arguments,
+            arguments_redacted_json=staged_display(tool_name, arguments),
             base_state_id=None,
             actor="composer-web:user:alice",
         )

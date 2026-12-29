@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { ToolResultUnavailableNote } from "@/components/chat/ToolResultUnavailableNote";
 import { fetchRecoveryTranscript } from "@/api/client";
 import type { FailedTurn, RecoveryTranscriptRow } from "@/types/recovery";
 import type { ToolCall } from "@/types/api";
@@ -30,10 +31,6 @@ function toolName(toolCall: ToolCall): string {
   return toolCall.function.name;
 }
 
-function renderToolContent(row: RecoveryTranscriptRow): string {
-  return row.content;
-}
-
 function ToolCallTranscript({
   assistantId,
   rows,
@@ -50,13 +47,19 @@ function ToolCallTranscript({
         <span>{toolName(toolCall)}</span>
         <code>{toolCall.id}</code>
       </div>
-      {toolRows.length === 0 ? (
+      {toolCall.result_unavailable ? (
+        <ToolResultUnavailableNote />
+      ) : toolRows.length === 0 ? (
         <p className="recovery-transcript-missing">Missing tool response</p>
       ) : (
         <ul className="recovery-transcript-tool-rows">
           {toolRows.map((row) => (
             <li key={row.id}>
-              <pre>{renderToolContent(row)}</pre>
+              {row.content === '{"error_type":"tool_result_unavailable"}' ? (
+                <ToolResultUnavailableNote />
+              ) : (
+                <pre>{row.content}</pre>
+              )}
             </li>
           ))}
         </ul>

@@ -14,6 +14,7 @@ from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.progress import ComposerProgressRegistry
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.tools._common import _pending_interpretation_requirement
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
@@ -238,20 +239,18 @@ async def test_e2e_state_seed_route_surfaces_pending_review_cards(tmp_path: Path
                     "model": "anthropic/claude-haiku-4.5",
                     "prompt_template": "Score {{ row.id }}",
                     "interpretation_requirements": [
-                        {
-                            "id": "prompt:score",
-                            "kind": "llm_prompt_template",
-                            "user_term": "llm_prompt_template:score",
-                            "status": "pending",
-                            "draft": "Score {{ row.id }}",
-                        },
-                        {
-                            "id": "model:score",
-                            "kind": "llm_model_choice",
-                            "user_term": "llm_model_choice:score",
-                            "status": "pending",
-                            "draft": "anthropic/claude-haiku-4.5",
-                        },
+                        _pending_interpretation_requirement(
+                            requirement_id="prompt:score",
+                            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+                            user_term="llm_prompt_template:score",
+                            draft="Score {{ row.id }}",
+                        ),
+                        _pending_interpretation_requirement(
+                            requirement_id="model:score",
+                            kind=InterpretationKind.LLM_MODEL_CHOICE,
+                            user_term="llm_model_choice:score",
+                            draft="anthropic/claude-haiku-4.5",
+                        ),
                     ],
                 },
                 condition=None,
@@ -305,7 +304,9 @@ async def test_e2e_state_seed_route_refuses_a_review_row_that_the_saved_pipeline
     payload = _valid_state(tmp_path, session_id=str(session.id)).to_dict()
     options = payload["sources"]["source"]["options"] if section == "source" else payload["outputs"][0]["options"]
     options["interpretation_requirements"] = [
-        {"id": "decision", "kind": "pipeline_decision", "user_term": user_term, "status": "pending", "draft": "Keep it."}
+        _pending_interpretation_requirement(
+            requirement_id="decision", kind=InterpretationKind.PIPELINE_DECISION, user_term=user_term, draft="Keep it."
+        )
     ]
 
     async def _pass_preflight(*_args, **_kwargs):

@@ -21,12 +21,14 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     RAW_HTML_CLEANUP_USER_TERM,
     SOURCE_AUTHORING_KEY,
+    DecisionValuesMissingError,
     InterpretationReviewPending,
     approved_prompt_artifact_hash_from_options,
     interpretation_sites,
     materialize_state_for_authoring,
     materialize_state_for_execution,
     pipeline_decision_artifact_hash,
+    pipeline_decision_facts,
     prompt_shield_recommendation_warning_pairs,
     prompt_structure_hash_from_options,
     raw_html_cleanup_review_contract_error,
@@ -359,16 +361,15 @@ def test_interpretation_sites_reports_legacy_and_structured_pending_sites() -> N
     assert structured_sites[1].kind is InterpretationKind.LLM_PROMPT_TEMPLATE
 
 
-def test_legacy_interpretation_requirement_missing_kind_defaults_to_vague_term() -> None:
+def test_interpretation_requirement_missing_kind_is_refused() -> None:
     options = _pending_options()
     requirement = dict(options[INTERPRETATION_REQUIREMENTS_KEY][0])  # type: ignore[index]
     del requirement["kind"]
     options[INTERPRETATION_REQUIREMENTS_KEY] = [requirement]
     state = _state_with_llm(options)
 
-    sites = interpretation_sites(state)
-
-    assert sites[0].kind is InterpretationKind.VAGUE_TERM
+    with pytest.raises(KeyError, match="kind"):
+        interpretation_sites(state)
 
 
 def test_interpretation_requirement_non_string_kind_still_fails_closed() -> None:
@@ -2079,6 +2080,22 @@ def test_web_scrape_http_identity_hash_changes_when_identity_changes() -> None:
     assert hash_a != hash_b
 
 
+@pytest.mark.parametrize("hosts", ["10.0.0.0/8", [1], ["10.0.0.0/8", False], {"public_only": True}])
+def test_wrong_allowed_hosts_names_the_accepted_forms(hosts: object) -> None:
+    state = _state_with_web_scrape_identity_node(allowed_hosts=hosts)
+    with pytest.raises(DecisionValuesMissingError, match="invalid allowed_hosts") as error:
+        pipeline_decision_facts(state.nodes[0], state, user_term="web_scrape_http_identity")
+    refusal = error.value.refusal
+    assert refusal and all(part in refusal for part in ("fetch_pages", "public_only", "allow_private", "list", "CIDR"))
+    assert "10.0.0.0" not in refusal
+
+
+def test_empty_allowed_hosts_is_missing() -> None:
+    state = _state_with_web_scrape_identity_node(allowed_hosts=[])
+    with pytest.raises(DecisionValuesMissingError, match="has no allowed hosts"):
+        pipeline_decision_facts(state.nodes[0], state, user_term="web_scrape_http_identity")
+
+
 def test_web_scrape_http_identity_hash_treats_omitted_allowed_hosts_as_public_only() -> None:
     state_explicit = _state_with_web_scrape_identity_node(allowed_hosts="public_only")
     state_omitted = _state_with_web_scrape_identity_node(allowed_hosts=None)
@@ -2201,6 +2218,7 @@ def _vague_requirement(*, term: str = "cool", status: str = "pending") -> dict[s
         "draft": "visually appealing",
         "event_id": None,
         "accepted_value": None,
+        "accepted_artifact_hash": None,
         "resolved_prompt_template_hash": None,
     }
 
@@ -2782,14 +2800,14 @@ def test_coerce_requirement_rejects_non_string_draft() -> None:
     from elspeth.web.interpretation_state import _coerce_requirement
 
     with pytest.raises(TypeError, match="interpretation requirement draft must be a string or None"):
-        _coerce_requirement(value={"id": "req-1", "user_term": "x", "status": "pending", "draft": 123})
+        _coerce_requirement(value={**_vague_requirement(), "id": "req-1", "user_term": "x", "status": "pending", "draft": 123})
 
 
 def test_coerce_requirement_rejects_non_string_event_id() -> None:
     from elspeth.web.interpretation_state import _coerce_requirement
 
     with pytest.raises(TypeError, match="interpretation requirement event_id must be a string or None"):
-        _coerce_requirement(value={"id": "req-1", "user_term": "x", "status": "pending", "event_id": 123})
+        _coerce_requirement(value={**_vague_requirement(), "id": "req-1", "user_term": "x", "status": "pending", "event_id": 123})
 
 
 @pytest.mark.parametrize("accepted_value", [5, True, ["yes"], {"value": "yes"}])
@@ -2813,7 +2831,7 @@ def test_coerce_requirement_rejects_resolved_without_string_accepted_value() -> 
     from elspeth.web.interpretation_state import _coerce_requirement
 
     with pytest.raises(TypeError, match="resolved interpretation requirement must carry accepted_value"):
-        _coerce_requirement(value={"id": "req-1", "user_term": "x", "status": "resolved", "accepted_value": 123})
+        _coerce_requirement(value={**_vague_requirement(), "id": "req-1", "user_term": "x", "status": "resolved", "accepted_value": 123})
 
 
 def test_render_prompt_parts_substitutes_resolved_accepted_value() -> None:

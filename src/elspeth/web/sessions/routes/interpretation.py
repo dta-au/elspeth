@@ -134,13 +134,14 @@ def register_interpretation_routes(router: APIRouter) -> None:
         interpretation_events = await service.list_interpretation_events(session_id, status="all")
         pending_event = next((e for e in interpretation_events if e.id == event_id), None)
         affected_node_id = pending_event.affected_node_id if pending_event is not None else None
-        current_state = await service.get_current_state(session_id)
-        if current_state is None:
-            runtime_model_identifier, runtime_model_version = None, None
-        else:
-            runtime_model_identifier, runtime_model_version = _extract_runtime_model_snapshot(current_state, affected_node_id)
-
         try:
+            # Hydrating the snapshot can itself detect a damaged checkpoint.
+            current_state = await service.get_current_state(session_id)
+            if current_state is None:
+                runtime_model_identifier, runtime_model_version = None, None
+            else:
+                runtime_model_identifier, runtime_model_version = _extract_runtime_model_snapshot(current_state, affected_node_id)
+
             compose_lock = await _get_session_compose_lock_registry(raw_request).get_lock(str(session_id))
             async with (
                 compose_lock,

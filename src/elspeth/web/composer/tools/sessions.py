@@ -3105,7 +3105,7 @@ def _matching_interpretation_sites(
             expected="source data-contract analysis within the bounded work limit",
             actual_type="source/required-field combination exceeds the review-analysis limit",
         ) from exc
-    except (TypeError, ValueError) as exc:
+    except (KeyError, TypeError, ValueError) as exc:
         raise ToolArgumentError(
             code="semantic_rule",
             argument="affected_node_id",
@@ -3380,7 +3380,8 @@ def _assert_affected_component(
                 requirement
                 for requirement in requirements
                 if isinstance(requirement, Mapping)
-                and requirement.get("kind", InterpretationKind.VAGUE_TERM.value) == InterpretationKind.VAGUE_TERM.value
+                and "kind" in requirement
+                and requirement["kind"] == InterpretationKind.VAGUE_TERM.value
                 and isinstance(requirement.get("user_term"), str)
                 and requirement["user_term"].strip() == user_term.strip()
                 and requirement.get("status") == "pending"

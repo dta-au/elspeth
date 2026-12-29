@@ -1331,6 +1331,7 @@ class TestCORSMiddleware:
             "www-authenticate",
             "x-content-sha256",
             "x-elspeth-end-review-rows-omitted",
+            "x-elspeth-tool-results-unavailable",
             "x-elspeth-instance",
             "x-elspeth-plugin-snapshot",
             "x-preview-limit",

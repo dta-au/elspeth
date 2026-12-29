@@ -8,12 +8,14 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
 from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_batch import _finalize_completed_incremental_mutation
 from elspeth.web.composer.turn_audit import _state_payload_for_compose_turn
+from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.sessions._persist_payload import RedactedToolRow
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.graph_recovery import checkpoint_data
@@ -70,19 +72,38 @@ async def test_refused_write_never_becomes_recovery_snapshot(tmp_path: Path, ope
         assert tuple(conn.execute(select(composition_states_table.c.id)).scalars()) == recorded_before
     running, admission = await begin(operation_store, state_id)
     try:
+        call_id = f"refused-{mutation}"
+        visible = VisibleToolEvent.capture(
+            context=running.session_operation_context,
+            request_id=None,
+            tool_call_id=call_id,
+            tool_name=tool,
+            received_arguments=None,
+            effective_arguments=None,
+            selected_result=None,
+            result_variant=ToolResultVariant.COMPLETED,
+            display_arguments="{}",
+            display_result="{}",
+        )
         await service.persist_compose_turn_async(
             session_id=str(session_id),
             assistant_content="The requested edit was refused.",
             redacted_assistant_tool_calls=(
-                {"id": f"refused-{mutation}", "type": "function", "function": {"name": tool, "arguments": "{}"}},
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": tool, "arguments": "{}"},
+                    "strict_sent": None,
+                    "wire_conformant": None,
+                },
             ),
-            redacted_tool_rows=(RedactedToolRow(f"refused-{mutation}", "{}", tool_call_payload),),
+            redacted_tool_rows=(RedactedToolRow(call_id, "{}", tool_call_payload, visible),),
             private_tool_evidence=(
                 build_private_tool_evidence(
                     session_id=str(session_id),
                     operation_id=running.session_operation_context.fence.operation_id,
                     operation_epoch=running.session_operation_context.fence.operation_epoch,
-                    tool_call_id=f"refused-{mutation}",
+                    tool_call_id=call_id,
                     tool_name=tool,
                     status="failed",
                     arguments_canonical="{}",

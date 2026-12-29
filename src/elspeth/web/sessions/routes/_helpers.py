@@ -19,7 +19,7 @@ from dataclasses import replace as _replace
 from datetime import UTC, datetime
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Never, NotRequired, TypedDict, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast, overload
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
@@ -127,6 +127,7 @@ from elspeth.web.composer.telemetry_phase8 import (
 from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.yaml_generator import generate_public_yaml
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.composer_progress_authority import ComposerRequestLeaseLost, DatabaseComposerProgressRegistry
 from elspeth.web.execution.accounting import load_run_accounting_for_settings
 from elspeth.web.execution.completion_gates import (
@@ -141,7 +142,6 @@ from elspeth.web.execution.validation import validate_pipeline
 from elspeth.web.interpretation_state import (
     NO_LLM_TEXT_DRAFT,
     DecisionValuesMissingError,
-    InconsistentSessionDataError,
     is_registered_decision_term,
     pipeline_decision_facts,
 )
@@ -160,6 +160,7 @@ from elspeth.web.sessions.composer_operations import CONTEXT_BUDGET_FAILURE_CODE
 from elspeth.web.sessions.converters import composition_save_columns
 from elspeth.web.sessions.converters import state_from_committed_record as _state_from_record
 from elspeth.web.sessions.models import composer_completion_events_table
+from elspeth.web.sessions.pipeline_settlement_payloads import ComposerRevocationEvidence, PipelineAcceptedEvidence
 from elspeth.web.sessions.proposal_projection import project_composition_proposal
 from elspeth.web.sessions.protocol import (
     AUDIT_GRADE_VIEW_QUERY_ARG_ALLOWLIST,
@@ -195,6 +196,7 @@ from elspeth.web.sessions.protocol import (
     SessionNotFoundError,
     SessionRecord,
     SessionServiceProtocol,
+    StoredGraphIntegrityError,
     TransitionAssistantDraft,
     serialize_composition_validation_errors,
 )
@@ -217,6 +219,7 @@ from elspeth.web.sessions.schemas import (
     InterpretationOptOutResponse,
     InterpretationResolveRequest,
     InterpretationResolveResponse,
+    ListedAssistantCall,
     ListInterpretationEventsResponse,
     MessageWithStateResponse,
     OptOutSummaryResponse,
@@ -234,12 +237,33 @@ from elspeth.web.sessions.schemas import (
 )
 
 if TYPE_CHECKING:
+    from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
+    from elspeth.web.composer.visible_tool_event import VisibleToolEvent
     from elspeth.web.config import WebSettings
     from elspeth.web.secrets.service import ScopedSecretResolver
     from elspeth.web.sessions.composer_turn import ComposerPostComposeUpdates
+    from elspeth.web.sessions.graph_recovery import CompositionStateHead
     from elspeth.web.sessions.routes.composer.state import SeedIngressUpdate
 
 slog = structlog.get_logger()
+
+
+async def _unavailable_graph(service: SessionServiceProtocol, session_id: UUID, head: CompositionStateHead, error: str) -> HTTPException:
+    """Offer a checkpoint preceding the unreadable version, even when it is not the head."""
+    target = await service.latest_revert_target(session_id, before_version=head.version)
+    if target is not None and target.state_id is None:
+        raise AuditIntegrityError("Saved revert checkpoint is missing its id")
+    slog.error("composer.graph_hydration_unavailable", session_id=str(session_id), exc_class=error)
+    return HTTPException(
+        status_code=409,
+        detail={
+            "error_type": "composition_state_unavailable",
+            "detail": StoredGraphIntegrityError.public_detail,
+            "state_id": str(head.state_id) if head.state_id is not None else None,
+            "version": head.version,
+            "revert_target": "empty" if target is None else {"state_id": str(target.state_id), "version": target.version},
+        },
+    )
 
 
 def _log_last_resort_diagnostic(log_call: Callable[..., object], event: str, /, **fields: object) -> None:
@@ -403,11 +427,11 @@ def _composition_proposal_response(record: CompositionProposalRecord) -> Composi
 
 def _proposal_event_response(record: ProposalEventRecord) -> ProposalEventResponse:
     # The admission is private evidence for the audit record, not for the browser.
-    payload = {
-        name: value
-        for name, value in deep_thaw(record.payload).items()
-        if name not in {"admission", "admission_reference", "candidate_evidence_id"}
-    }
+    payload = deep_thaw(record.payload)
+    if not isinstance(payload, (PipelineAcceptedEvidence, ComposerRevocationEvidence)):
+        for key in ("admission", "admission_reference", "candidate_evidence_id"):
+            if key in payload:
+                del payload[key]
     return ProposalEventResponse(
         id=str(record.id),
         session_id=str(record.session_id),
@@ -423,7 +447,7 @@ async def _pending_proposal_responses(
     service: SessionServiceProtocol,
     session_id: UUID,
 ) -> list[CompositionProposalResponse]:
-    proposals = await service.list_composition_proposals(session_id, status="pending")
+    proposals = await service.list_composition_proposals(session_id, status="pending", for_display=True)
     return [_composition_proposal_response(proposal) for proposal in proposals]
 
 
@@ -450,10 +474,6 @@ class _ToolCallOutcomeKind(StrEnum):
 
     COMPLETED = "completed"
     """Everything else (lookups, advisor hints)."""
-
-
-class InconsistentConversationError(InconsistentSessionDataError):
-    """The tool receipt contradicts the recorded result."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -503,7 +523,7 @@ def _tool_call_outcomes_by_call_id(
 
     Two writers produce tool rows with different per-call semantics:
 
-    * ``persist_compose_turn`` (primary): ``tool_calls`` is NULL or carries
+    * ``persist_compose_turn`` (primary): ``tool_calls`` carries
       its ordinary visible-evidence companion, and
       ``composition_state_id`` is set exactly when THAT call inserted a
       composition state — per-call ground truth on the row itself.
@@ -516,96 +536,55 @@ def _tool_call_outcomes_by_call_id(
     and was refused must not render as applied, which is exactly the
     dishonesty class this projection exists to remove.
     """
-    from elspeth.web.composer.stored_tool_invocation import is_stored_tool_invocation_envelope, read_stored_tool_outcome
-    from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND, VisibleToolEvent
+    from elspeth.web.composer.hint_projection import read_tool_evidence
+    from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, is_stored_tool_invocation_envelope
 
     outcomes: dict[str, _ToolCallOutcome] = {}
     for row in messages:
         if row.role == "audit":
-            for audit_envelope in row.tool_calls or ():
-                if is_stored_tool_invocation_envelope(audit_envelope):
-                    read_stored_tool_outcome(audit_envelope)
-            continue
-        if row.role != "tool" or row.tool_call_id is None:
-            continue
-        envelope = row.tool_calls[0] if row.tool_calls else None
-        primary_row = envelope is None
-        if envelope is not None and "_kind" in envelope and envelope["_kind"] == VISIBLE_TOOL_EVENT_KIND:
-            assert row.tool_calls is not None
-            if len(row.tool_calls) != 1:
-                raise AuditIntegrityError("Primary tool row must carry exactly one visible companion")
-            # Validate the closed stored shape, then classify from the real
-            # row's state/content. Companion payloads and copied operation IDs
-            # are historical evidence, never outcome or execution authority.
-            VisibleToolEvent.from_envelope(envelope)
-            primary_row = True
-        if primary_row and row.composition_state_id is not None:
-            state_key = str(row.composition_state_id)
-            outcomes[row.tool_call_id] = _ToolCallOutcome(
-                outcome=_ToolCallOutcomeKind.APPLIED,
-                # ``state_versions_by_id`` covers the fetched window only; a row
-                # whose state version was not fetched still renders as applied,
-                # just without a version number.
-                applied_state_version=state_versions_by_id[state_key] if state_key in state_versions_by_id else None,
-            )
-            continue
-        status: ComposerToolStatus | None = None
-        version_before = version_after = None
-        if envelope is not None and not primary_row:
-            delta = read_stored_tool_outcome(envelope)
-            status, version_before, version_after = delta.status, delta.version_before, delta.version_after
-            if status is ComposerToolStatus.CANCELLED:
-                outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.CANCELLED, applied_state_version=None)
-                continue
-            if status in (ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH):
-                outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.FAILED, applied_state_version=None)
-                continue
-        # Tool-row ``content`` is first-party JSON on BOTH writer paths: the
-        # compose loop ``json.dumps``'s every tool message it persists and the
-        # fallback drain writes canonical JSON (``ChatMessageRecord.content``
-        # is a non-nullable ``str``, so a ``TypeError`` cannot fire honestly
-        # either). An undecodable tool row is Tier-1 corruption and crashes
-        # rather than defaulting to a fabricated COMPLETED classification.
-        try:
-            content = json.loads(row.content)
-        except json.JSONDecodeError as exc:
-            raise AuditIntegrityError("tool-row content is not the first-party JSON both tool-row writers guarantee") from exc
-        if status is ComposerToolStatus.FAILED:
-            outcomes[row.tool_call_id] = _ToolCallOutcome(
-                outcome=_ToolCallOutcomeKind.REJECTED,
-                applied_state_version=None,
-                rejection=_tool_call_rejection(content),
-            )
-            continue
-        # ``content`` is freshly decoded by ``json.loads`` above — never a value
-        # read off a ``deep_freeze``d owner — so a JSON object is an exact
-        # ``dict`` here and the exact-type form is the accurate check.
-        if type(content) is dict:
-            refused = "success" in content and content["success"] is False
-            if status is ComposerToolStatus.SUCCESS and refused:
-                raise InconsistentConversationError
-            if "error_class" in content and content["error_class"]:
-                cancelled = "_redaction_status" in content and content["_redaction_status"] == ComposerToolStatus.CANCELLED.value
-                outcomes[row.tool_call_id] = _ToolCallOutcome(
-                    outcome=_ToolCallOutcomeKind.CANCELLED if cancelled else _ToolCallOutcomeKind.FAILED,
-                    applied_state_version=None,
-                )
-                continue
-            if primary_row and refused:
-                outcomes[row.tool_call_id] = _ToolCallOutcome(
-                    outcome=_ToolCallOutcomeKind.REJECTED, applied_state_version=None, rejection=_tool_call_rejection(content)
-                )
-                continue
-        if (
-            status is ComposerToolStatus.SUCCESS
-            and type(version_before) is int
-            and type(version_after) is int
-            and 0 <= version_before < version_after
-        ):
-            outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.APPLIED, applied_state_version=version_after)
-            continue
-        outcomes[row.tool_call_id] = _ToolCallOutcome(outcome=_ToolCallOutcomeKind.COMPLETED, applied_state_version=None)
+            for envelope in row.tool_calls or ():
+                if is_stored_tool_invocation_envelope(envelope):
+                    StoredToolInvocation.from_envelope(envelope)
+        elif row.role == "tool" and row.tool_call_id is not None:
+            outcomes[row.tool_call_id] = _tool_call_outcome(row, read_tool_evidence(row), state_versions_by_id)
     return outcomes
+
+
+def _tool_call_outcome(
+    row: ChatMessageRecord,
+    evidence: VisibleToolEvent | StoredToolInvocation,
+    state_versions_by_id: Mapping[str, int],
+) -> _ToolCallOutcome:
+    """Only primary rows own the state link. Drained receipts own their version delta."""
+    from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
+
+    receipt = evidence if type(evidence) is StoredToolInvocation else None
+    if receipt is None and row.composition_state_id is not None:
+        return _ToolCallOutcome(_ToolCallOutcomeKind.APPLIED, state_versions_by_id.get(str(row.composition_state_id)))
+    status = receipt.status if receipt is not None else None
+    if status is ComposerToolStatus.CANCELLED:
+        return _ToolCallOutcome(_ToolCallOutcomeKind.CANCELLED, None)
+    if status in (ComposerToolStatus.ARG_ERROR, ComposerToolStatus.PLUGIN_CRASH):
+        return _ToolCallOutcome(_ToolCallOutcomeKind.FAILED, None)
+    try:
+        content = json.loads(row.content)
+    except json.JSONDecodeError as exc:
+        raise AuditIntegrityError("tool-row content is not the first-party JSON both tool-row writers guarantee") from exc
+    if type(content) is not dict:
+        raise AuditIntegrityError("Tool display must be an object")
+    refused = "success" in content and content["success"] is False
+    if status is ComposerToolStatus.SUCCESS and refused:
+        raise AuditIntegrityError("Tool receipt status contradicts the refusal")
+    if status is ComposerToolStatus.FAILED:
+        return _ToolCallOutcome(_ToolCallOutcomeKind.REJECTED, None, _tool_call_rejection(content))
+    if "error_class" in content and content["error_class"]:
+        cancelled = "_redaction_status" in content and content["_redaction_status"] == ComposerToolStatus.CANCELLED.value
+        return _ToolCallOutcome(_ToolCallOutcomeKind.CANCELLED if cancelled else _ToolCallOutcomeKind.FAILED, None)
+    if refused:
+        return _ToolCallOutcome(_ToolCallOutcomeKind.REJECTED, None, _tool_call_rejection(content))
+    if receipt is not None and receipt.version_after is not None and 0 <= receipt.version_before < receipt.version_after:
+        return _ToolCallOutcome(_ToolCallOutcomeKind.APPLIED, receipt.version_after)
+    return _ToolCallOutcome(_ToolCallOutcomeKind.COMPLETED, None)
 
 
 def _rejections_by_tool_call_id(
@@ -630,6 +609,8 @@ def _message_response(
     *,
     include_raw_content: bool = False,
     tool_outcomes: Mapping[str, _ToolCallOutcome] | None = None,
+    unavailable_calls: set[str] | None = None,
+    tool_evidence: VisibleToolEvent | StoredToolInvocation | None = None,
     rejections: Mapping[str, CompositionRejectionEventRecord] | None = None,
 ) -> ChatMessageResponse:
     """Convert a ChatMessageRecord to a ChatMessageResponse.
@@ -665,26 +646,25 @@ def _message_response(
 
     content = msg.content
     tool_calls = deep_thaw(msg.tool_calls) if msg.tool_calls is not None else None
-    for envelope in tool_calls or ():
-        visible = None
-        if "_kind" in envelope and envelope["_kind"] == VISIBLE_TOOL_EVENT_KIND:
-            visible = VisibleToolEvent.from_envelope(envelope)
-        if msg.role == "tool":
-            from elspeth.web.composer.hint_projection import project_listed_tool_result
+    if msg.role == "tool":
+        from elspeth.web.composer.hint_projection import project_listed_tool_result, read_tool_evidence
 
-            content = project_listed_tool_result(content, envelope, visible)
-    if tool_calls is not None and tool_outcomes:
-        stamped: list[Any] = []
+        evidence = read_tool_evidence(msg) if tool_evidence is None else tool_evidence
+        assert tool_calls is not None  # The admitted companion has a detached listing copy.
+        content = project_listed_tool_result(content, tool_calls[0], evidence)
+    else:
+        for envelope in tool_calls or ():
+            if "_kind" in envelope and envelope["_kind"] == VISIBLE_TOOL_EVENT_KIND:
+                VisibleToolEvent.from_envelope(envelope)
+    if msg.role == "assistant" and tool_calls is not None and (tool_outcomes or unavailable_calls):
+        stamped: list[ListedAssistantCall] = []
         for entry in tool_calls:
-            # The ``deep_thaw`` above is WHAT MAKES the exact-type form correct:
-            # ``ChatMessageRecord.__post_init__`` runs ``freeze_fields(self,
-            # "tool_calls")``, so reading ``msg.tool_calls`` directly would hand
-            # this loop ``mappingproxy`` entries for which ``type(...) is dict``
-            # is permanently False — silently disabling every stamp with no test
-            # failure. Do not move, inline, or drop that thaw without converting
-            # this guard back to ``isinstance(entry, Mapping)``.
-            call_id = entry["id"] if type(entry) is dict and "id" in entry else None
-            projected = tool_outcomes[call_id] if type(call_id) is str and call_id in tool_outcomes else None
+            call_id = entry["id"]
+            if unavailable_calls and call_id in unavailable_calls:
+                entry["result_unavailable"] = True
+                stamped.append(entry)
+                continue
+            projected = tool_outcomes[call_id] if tool_outcomes and call_id in tool_outcomes else None
             if projected is not None:
                 entry = {
                     **entry,
@@ -1065,7 +1045,7 @@ def _state_response(
         redacted = redact_source_storage_path({"sources": sources_data})
         sources_data = redacted["sources"]
 
-    composer_meta_data = deep_thaw(state.composer_meta) if state.composer_meta is not None else None
+    composer_meta_data: ComposerMetadata | None = deep_thaw(state.composer_meta) if state.composer_meta is not None else None
     # The page shows what an author writes; the note of owed decisions stays with the stored draft.
     metadata = deep_thaw(state.metadata_)
     if type(metadata) is dict and "owed_decisions" in metadata:
@@ -1205,22 +1185,21 @@ class _ChatUpdate(TypedDict):
     chat_ingress_inputs: list[ChatIngressInput]
 
 
-class _GateUpdate(TypedDict):
+class _GateUpdate(TypedDict, total=False):
     completion_gates: CompletionGatesDict
 
 
 def merge_composer_meta_updates(
-    existing_meta: Mapping[str, Any] | None,
-    updates: ComposerPostComposeUpdates | _ChatUpdate | _GateUpdate | SeedIngressUpdate | dict[str, Never],
-) -> dict[str, object]:
+    existing_meta: ComposerMetadata | None,
+    updates: ComposerPostComposeUpdates | _ChatUpdate | _GateUpdate | SeedIngressUpdate,
+) -> ComposerMetadata:
     """Merge route-owned updates without dropping opaque lifecycle metadata.
 
     ``composer_meta`` is a shared persistence envelope. Version-changing
     writes retain keys owned by other subsystems.
     """
-    merged: dict[str, object] = dict(deep_thaw(existing_meta)) if existing_meta is not None else {}
-    merged.update(updates)
-    return merged
+    merged: ComposerMetadata = deep_thaw(existing_meta) if existing_meta is not None else {}
+    return {**merged, **updates}
 
 
 def _recovery_partial_state_response(state: CompositionStateRecord) -> CompositionStateResponse:
@@ -1902,9 +1881,7 @@ def _is_composer_llm_audit_tool_message(message: ChatMessageRecord) -> bool:
     """
     if message.role != "audit" or message.tool_calls is None:
         return False
-    return any(
-        "_kind" in tool_call and tool_call["_kind"] in {"llm_call_audit", "planner_attempt_audit"} for tool_call in message.tool_calls
-    )
+    return any(tool_call.get("_kind") in {"llm_call_audit", "planner_attempt_audit"} for tool_call in message.tool_calls)
 
 
 def _composer_conversation_messages(messages: Sequence[ChatMessageRecord]) -> list[ChatMessageRecord]:
@@ -2967,7 +2944,7 @@ async def _state_data_from_composer_state(
     preflight_exception_policy: _PreflightExceptionPolicy,
     initial_version: int | None,
     telemetry_source: _ComposerPreflightTelemetrySource,
-    composer_meta: Mapping[str, Any] | None = None,
+    composer_meta: ComposerMetadata | None = None,
     prior_completion_gates: CompletionGatesDict | None = None,
     advisor_gate_decision: AdvisorGateDecision | None = None,
 ) -> tuple[CompositionStateData, ValidationSummary]:
@@ -3048,7 +3025,7 @@ async def _state_data_from_composer_state(
         runtime,
     )
     columns = composition_save_columns(state)
-    surface_meta = dict(deep_thaw(composer_meta)) if composer_meta is not None else {}
+    surface_meta: ComposerMetadata = deep_thaw(composer_meta) if composer_meta is not None else {}
     # Which predicate produced this row's ``is_valid``: this writer always
     # derives it through the strict authoring+runtime pipeline above
     # (``_composer_persisted_validation``), so the lane marker is
@@ -4271,6 +4248,7 @@ __all__ = [
     "_state_data_from_composer_state",
     "_state_from_record",
     "_state_response",
+    "_unavailable_graph",
     "_validate_run_status_accounting_for_list",
     "_verify_session_ownership",
     "annotations",

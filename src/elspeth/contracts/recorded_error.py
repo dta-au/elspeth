@@ -10,12 +10,11 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
-from typing import Any, Self, cast, get_args
+from typing import Annotated, Any, NotRequired, Self, TypedDict, TypeGuard, cast, get_args
 
 import rfc8785
-from pydantic import JsonValue
+from pydantic import AfterValidator, Field, JsonValue, TypeAdapter, ValidationError, with_config
 
-import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT, scrub_credential_material
 from elspeth.contracts.errors import AuditIntegrityError, RecordedReason, TransformErrorCategory
 from elspeth.contracts.freeze import deep_freeze
@@ -69,10 +68,6 @@ EVIDENCE_DIAGNOSTICS = {
     TypeError: "TypeError: unsupported JSON type",
 }
 WITHHELD_DIAGNOSTIC = "SerializationError: detail withheld"
-_EARLIER_RELEASE_VERDICT_MESSAGE = (
-    "The recorded transform verdict uses the fallback format of an earlier release (with 'repr'). "
-    "This release cannot resume the run. Rerun the pipeline from its source."
-)
 TRANSFORM_CATEGORIES = frozenset(get_args(TransformErrorCategory))
 RESERVED_ENVELOPE_KEYS = frozenset({"__non_canonical__", "serialization_error", "representation", "repr"})
 type _RecordedObject = dict[str, JsonValue]
@@ -96,11 +91,6 @@ def envelope_diagnostic(details: object) -> str | None:
     if "reason" in details and not _known_category(details["reason"]):
         raise invalid
     fields = details.keys() - {"reason"}
-    if fields == {"__non_canonical__", "repr", "serialization_error"}:
-        representation = details["repr"]
-        if type(representation) is not str or not 0 < len(representation) <= 500:
-            raise invalid
-        raise contract_errors.EarlierReleaseTransformVerdictError(_EARLIER_RELEASE_VERDICT_MESSAGE)
     if fields != {"__non_canonical__", "representation", "serialization_error"} or details["representation"] != "unavailable":
         raise invalid
     if diagnostic != WITHHELD_DIAGNOSTIC and diagnostic not in EVIDENCE_DIAGNOSTICS.values():
@@ -165,25 +155,37 @@ class InvalidRecordedSyntaxError(AuditIntegrityError):
     """Malformed JSON text, distinct from a rejected decoded verdict."""
 
 
-def _decode_recorded_json(value: object, *, transform_verdict: bool) -> _RecordedObject:
+# Success metadata and transform verdicts both come from the canonical writer.
+# Reuse the decoder, including its duplicate-key and exact-number rules, across
+# the many completions in a single diagnostics page.
+_COMPLETION_DECODER = json.JSONDecoder(
+    object_pairs_hook=_unique_fields,
+    parse_int=_verdict_integer,
+    parse_float=_verdict_float,
+    parse_constant=_verdict_float,
+)
+
+
+def _decode_recorded_json(value: object, *, transform_verdict: bool, success: bool = False) -> _RecordedObject:
     """Decode one persisted object. Never chain a parser exception carrying its input."""
     refusal = AuditIntegrityError
     if type(value) is str:
         try:
-            if transform_verdict:
+            if transform_verdict or success:
                 # Check the spelling of numeric tokens before rounding loses
                 # evidence. The fallback envelope has its own JSON layout.
-                details = json.loads(
-                    value,
-                    object_pairs_hook=_unique_fields,
-                    parse_int=_verdict_integer,
-                    parse_float=_verdict_float,
-                    parse_constant=_verdict_float,
-                )
+                details = _COMPLETION_DECODER.decode(value)
             else:
                 details = canonical_json_loads(value, object_pairs_hook=_unique_fields)
             if type(details) is dict:
-                _check_recorded_tree(details, () if transform_verdict else None)
+                if transform_verdict:
+                    _check_recorded_tree(details, ())
+                elif "\\u" in value:
+                    _check_recorded_tree(details, None)
+                elif not value.isascii():
+                    # With no Unicode escapes, lone surrogates can only be
+                    # literal. Check the text once instead of walking the tree.
+                    value.encode("utf-8")
                 return details
         except json.JSONDecodeError:
             if not transform_verdict:
@@ -194,9 +196,17 @@ def _decode_recorded_json(value: object, *, transform_verdict: bool) -> _Recorde
     raise refusal("Invalid recorded error JSON")
 
 
-def decode_recorded_json(value: object) -> _RecordedObject:
-    """Decode a general error object without imposing transform writer rules."""
-    return _decode_recorded_json(value, transform_verdict=False)
+def decode_recorded_json(value: object, *, success: bool = False) -> _RecordedObject:
+    """Decode one stored object for admission by its record schema.
+
+    The count's nonnegative domain is not expressed by its int annotation.
+    """
+    details = _decode_recorded_json(value, transform_verdict=False, success=success)
+    if success and "queries_completed" in details:
+        count = details["queries_completed"]
+        if type(count) is int and count < 0:
+            raise AuditIntegrityError("Recorded query count cannot be negative")
+    return details
 
 
 def read_node_error(value: object) -> _RecordedObject:
@@ -219,6 +229,91 @@ def read_transform_verdict(value: object) -> _RecordedObject:
     if "reason" not in details or not _known_category(details["reason"]):
         raise AuditIntegrityError("Invalid recorded transform verdict")
     return details
+
+
+type _NonEmpty = Annotated[str, Field(min_length=1)]
+
+
+def _context_object(value: JsonValue) -> JsonValue:
+    # Only the producer knows these keys. Context cannot supply an exception.
+    if type(value) is not dict:
+        raise ValueError("Execution context must be a JSON object")
+    return value
+
+
+class RecordedExecutionError(TypedDict):
+    """The serialized fields of ExecutionError, without re-scrubbing its text."""
+
+    exception: _NonEmpty
+    type: _NonEmpty
+    traceback: NotRequired[str]
+    phase: NotRequired[str]
+    context: NotRequired[Annotated[JsonValue, AfterValidator(_context_object)]]
+
+
+class RecordedRowUnionError(TypedDict):
+    failure_reason: _NonEmpty
+    expected_branches: Annotated[list[str], Field(min_length=1)]
+    branches_arrived: list[str]
+    timeout_ms: NotRequired[Annotated[int, Field(ge=0)]]
+
+
+class RecordedCoalesceError(RecordedRowUnionError):
+    merge_policy: _NonEmpty
+    select_branch: NotRequired[str]
+    member_disposition: NotRequired[_NonEmpty]
+
+
+class RecordedOmission(TypedDict):
+    __evidence_redacted__: str
+    path: str | None
+
+
+@with_config(extra="allow")
+class RecordedTransformError(TypedDict):
+    """Only the discriminator is universal. The recorded evidence can include
+    structured omission markers in place of any plugin detail.
+    """
+
+    reason: TransformErrorCategory
+    status_code: NotRequired[int | RecordedOmission]
+    http_status: NotRequired[int | RecordedOmission]
+    error_type: NotRequired[str | RecordedOmission]
+    code: NotRequired[str | RecordedOmission]
+    cause: NotRequired[str | RecordedOmission]
+
+
+type RecordedNodeError = RecordedExecutionError | RecordedRowUnionError | RecordedCoalesceError | RecordedTransformError
+_EXECUTION = TypeAdapter(RecordedExecutionError)
+_UNION = TypeAdapter(RecordedRowUnionError)
+_COALESCE = TypeAdapter(RecordedCoalesceError)
+_TRANSFORM = TypeAdapter(RecordedTransformError)
+
+
+def is_recorded_transform(details: RecordedNodeError) -> TypeGuard[RecordedTransformError]:
+    return "reason" in details
+
+
+def is_recorded_execution(details: RecordedNodeError) -> TypeGuard[RecordedExecutionError]:
+    return "reason" not in details and "exception" in details
+
+
+def node_error_variant(details: object) -> RecordedNodeError:
+    """Complete the typed read of the object decoded by read_node_error."""
+    if type(details) is not dict:
+        raise AuditIntegrityError("Expected an object for a recorded node failure")
+    try:
+        if "reason" in details:
+            # The verdict reader checked marker paths. Keep plugin-specific
+            # evidence alongside the named fields for the operator.
+            return _TRANSFORM.validate_python(details, strict=True)
+        if "merge_policy" in details:
+            return _COALESCE.validate_python(details, strict=True, extra="forbid")
+        if "failure_reason" in details:
+            return _UNION.validate_python(details, strict=True, extra="forbid")
+        return _EXECUTION.validate_python(details, strict=True, extra="forbid")
+    except ValidationError:
+        raise AuditIntegrityError("Invalid recorded node failure") from None
 
 
 def checked_verdict(recorded: RecordedReason) -> _RecordedObject:

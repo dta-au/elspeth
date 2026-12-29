@@ -45,7 +45,7 @@
   },
   "src/elspeth/web/sessions/proposal_authority.py": {
     "protected_exports": [],
-    "sha256": "bc5fbfd51a6badde7a865777c66850b06fc79ba429360bb08989b4dc7f6ee2b1"
+    "sha256": "7cbf2506c9b85f5ae2479d67925f2e8ba4c7b5d5641e577339494b66fbeb2cdb"
   },
   "src/elspeth/web/sessions/proposal_decoder.py": {
     "protected_exports": [
@@ -54,14 +54,14 @@
       "_restore_authoritative_pipeline_proposal",
       "_pipeline_public_metadata"
     ],
-    "sha256": "4a5c5d19db3bf1707e871be12c741028595efe913f8e35e01ab661e8c228d6a3"
+    "sha256": "8bfaa5da317ae34dcfc388f6395d211d7d2650f4f6bf62c072c504f2fd976b34"
   },
   "src/elspeth/web/sessions/protocol.py": {
     "protected_exports": [],
-    "sha256": "2ec4fb9c56bb697a7e336c0566af9d6f214fa72ee6aa61209c276984bf5cf6b4"
+    "sha256": "2fc93ee038f62021500ae11029ea656dacbfec0df44e927be4d287540b8e0e47"
   },
   "src/elspeth/web/sessions/service.py": {
     "protected_exports": [],
-    "sha256": "d3ce3159b54b3ce42846703683164560fdd09ade5f738bb191a7b1643b7f8617"
+    "sha256": "299ef2851bdd6c5d60fc2d01c29e59545ddef193f0530ffba301d7913f4478a7"
   }
 }

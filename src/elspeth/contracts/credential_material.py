@@ -782,7 +782,12 @@ def redact_credential_urls(value: str) -> str:
     """Substitute each address in which the detector finds a credential, and keep the text around it."""
 
     def substitute(match: re.Match[str]) -> str:
-        return "<redacted-sensitive:credential_url>" if _classify_http_url(match.group(0)) is not None else match.group(0)
+        address = match.group(0)
+        if _classify_http_url(address) is None:
+            return address
+        marker = "<redacted-sensitive:credential_url>"
+        # Preserve every escape layer surrounding an address in nested JSON.
+        return marker + address[len(address.rstrip("\\")) :]
 
     for pattern in _CREDENTIAL_URL_PATTERNS:
         value = pattern.sub("<redacted-sensitive:credential_url>", value)

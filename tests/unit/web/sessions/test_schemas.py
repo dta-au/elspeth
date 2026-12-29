@@ -358,6 +358,8 @@ class TestSessionStrictCoercionRejected:
                     "name": "set_source",
                     "arguments": '{"type":"csv"}',
                 },
+                "strict_sent": None,
+                "wire_conformant": None,
             }
         ]
         resp = ChatMessageResponse(**kwargs)  # type: ignore[arg-type]

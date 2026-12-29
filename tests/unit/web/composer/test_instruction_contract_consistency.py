@@ -57,6 +57,7 @@ def test_structured_wiring_matches_actual_resolution(mode: str) -> None:
         "draft": "Prefer direct language.",
         "event_id": None,
         "accepted_value": None,
+        "accepted_artifact_hash": None,
         "resolved_prompt_template_hash": None,
     }
     parts = [

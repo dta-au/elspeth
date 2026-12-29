@@ -17,7 +17,7 @@ boundary instead of being silently reinterpreted by the route layer.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Final, Literal
+from typing import Final, Literal, NotRequired, TypedDict
 from uuid import UUID
 
 import pydantic
@@ -29,6 +29,8 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSource,
     InterpretationSurfaceOrigin,
 )
+from elspeth.contracts.composer_llm_audit import LLMCallAuditEnvelope
+from elspeth.contracts.composer_planner_audit import PlannerAttemptAuditEnvelope
 from elspeth.contracts.composer_progress import ComposerProgressPhase, ComposerProgressReason
 from elspeth.contracts.tool_calls import PROVIDER_TOOL_CALL_ID_MAX_LENGTH
 from elspeth.web.composer.advisor_checkpoint_telemetry import (
@@ -38,6 +40,9 @@ from elspeth.web.composer.advisor_checkpoint_telemetry import (
     AdvisorPublicationVerdict,
 )
 from elspeth.web.composer.authority_hashing import ORDERED_BRANCH_NODE_TYPES
+from elspeth.web.composer.stored_tool_invocation import ListedToolInvocationEnvelope, StoredToolInvocationEnvelope
+from elspeth.web.composer.visible_tool_event import ListedVisibleToolEvent, VisibleResponseGapEnvelope, VisibleToolEventEnvelope
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.execution.schemas import (
     DiscardSummary,
     RunAccounting,
@@ -54,6 +59,7 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationStatus,
     require_canonical_operation_id,
 )
+from elspeth.web.sessions.proposal_payloads import ProposalDisplay, PublicProposalEvent
 from elspeth.web.sessions.protocol import (
     ComposerDensityDefault,
     ComposerTrustMode,
@@ -204,8 +210,26 @@ class RecomposeRequest(_SessionOperationRequest):
         return _canonical_request_uuid(value)
 
 
-type ToolCallObject = dict[str, JsonValue]
-type ToolCallList = list[ToolCallObject]
+class _ListedFunction(TypedDict):
+    name: str
+    arguments: str
+
+
+class _ListedRejection(TypedDict):
+    error_code: str
+    guidance: list[str]
+
+
+class ListedAssistantCall(TypedDict):
+    id: str
+    type: Literal["function"]
+    function: _ListedFunction
+    strict_sent: bool | None
+    wire_conformant: bool | None
+    result_unavailable: NotRequired[Literal[True]]
+    outcome: NotRequired[str]
+    applied_state_version: NotRequired[int | None]
+    rejection: NotRequired[_ListedRejection]
 
 
 class ChatMessageSegmentResponse(_StrictResponse):
@@ -258,6 +282,27 @@ class AdvisorEndReviewPassResponse(_StrictResponse):
     publication_verdict: AdvisorPublicationVerdict | None
 
 
+class _ListedPublicCall(LLMCallAuditEnvelope):
+    """Run diagnostics attach the run to the same public call record."""
+
+    run_id: NotRequired[str]
+
+
+_EndReviewEnvelope = TypedDict(
+    "_EndReviewEnvelope", {"_kind": Literal["advisor_checkpoint_pass_audit"], "pass": AdvisorEndReviewPassResponse}
+)
+type _ListedSidecar = (
+    ListedToolInvocationEnvelope
+    | ListedVisibleToolEvent
+    | StoredToolInvocationEnvelope
+    | VisibleToolEventEnvelope
+    | _ListedPublicCall
+    | VisibleResponseGapEnvelope
+    | PlannerAttemptAuditEnvelope
+    | _EndReviewEnvelope
+)
+
+
 class ChatMessageResponse(_StrictResponse):
     """Response for a single chat message.
 
@@ -282,7 +327,7 @@ class ChatMessageResponse(_StrictResponse):
     content: str
     raw_content: str | None = None
     segments: list[ChatMessageSegmentResponse]
-    tool_calls: ToolCallList | None = None
+    tool_calls: list[ListedAssistantCall] | list[_ListedSidecar] | None = None
     created_at: datetime
     composition_state_id: str | None = None
     tool_call_id: str | None = None
@@ -394,7 +439,7 @@ class CompositionProposalResponse(_StrictResponse):
     summary: str
     rationale: str
     affects: list[str]
-    arguments_redacted_json: CompositionObject
+    arguments_redacted_json: ProposalDisplay
     declared_order: DeclaredOrder
     base_state_id: str | None = None
     committed_state_id: str | None = None
@@ -418,7 +463,7 @@ class ProposalEventResponse(_StrictResponse):
     proposal_id: str | None = None
     event_type: ProposalEventType
     actor: str
-    payload: CompositionObject
+    payload: PublicProposalEvent
     created_at: datetime
 
 
@@ -460,7 +505,7 @@ class CompositionStateResponse(_StrictResponse):
     # Operational/audit metadata produced by the composer pipeline.
     # Known keys include ``repair_turns_used`` and ``implicit_decisions``.
     # Copies carry the source metadata; historical states may have none.
-    composer_meta: CompositionObject | None = None
+    composer_meta: ComposerMetadata | None = None
     plugin_policy_findings: list[PluginPolicyFindingResponse] = pydantic.Field(default_factory=list)
 
 

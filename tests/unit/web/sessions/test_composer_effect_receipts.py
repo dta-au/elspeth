@@ -1462,7 +1462,7 @@ async def test_approval_receipt_refuses_a_proposal_from_another_operation(realis
     ("change", "message"),
     [
         ("null", "proposal locator has no Composer operation binding"),
-        ("absent", "pipeline proposal creation event fields are malformed"),
+        ("absent", "^Proposal creation event fields are malformed$"),
         ("wrong-fence-id", "proposal locator refers to a different operation"),
         ("wrong-fence-epoch", "proposal locator refers to a different operation"),
         ("wrong-job-id", "historical proposal operation authority mismatch"),

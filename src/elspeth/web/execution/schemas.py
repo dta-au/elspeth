@@ -13,13 +13,14 @@ from datetime import datetime
 from typing import Annotated, Any, ClassVar, Final, Literal, Self, get_args
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SerializeAsAny, WrapValidator, field_validator, model_validator
 
 from elspeth.contracts import OPERATION_TYPE_VALUES, NodeStateStatus, Operation, OperationType, TerminalOutcome
-from elspeth.contracts.errors import TransformErrorCategory
+from elspeth.contracts.errors import TransformErrorCategory, TransformSuccessReason
 from elspeth.contracts.generation import ModelWaitNotice
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.provider_rejection import SafeRequestRejection
+from elspeth.contracts.recorded_error import RecordedNodeError, node_error_variant
 from elspeth.web.sessions.protocol import (
     OPERATOR_COMPLETION_RUN_STATUS_VALUES,
     SessionRunStatus,
@@ -973,8 +974,10 @@ class RunDiagnosticNodeState(_StrictResponse):
     duration_ms: RunDiagnosticDurationMs | None
     started_at: datetime
     completed_at: datetime | None
-    error: Any | None = None
-    success_reason: Any | None = None
+    # Keep all admitted verdict evidence in the operator response, including
+    # plugin details and omission markers outside the universal discriminator.
+    error: Annotated[RecordedNodeError, WrapValidator(lambda value, _handler: node_error_variant(value)), SerializeAsAny()] | None = None
+    success_reason: TransformSuccessReason | None = None
 
 
 class RunDiagnosticLineageFrame(_StrictResponse):

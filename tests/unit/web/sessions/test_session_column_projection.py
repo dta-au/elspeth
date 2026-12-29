@@ -13,7 +13,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer.state import CompositionMetadataNameError, CompositionRestoreError, CompositionState
-from elspeth.web.sessions import graph_recovery
+from elspeth.web.sessions import converters
 from elspeth.web.sessions.converters import CompositionColumnPayload, state_from_record
 from elspeth.web.sessions.graph_recovery import GraphRecoveryTargetUnavailable, read_editable_checkpoint
 from elspeth.web.sessions.models import composition_states_table
@@ -164,7 +164,7 @@ def test_recovery_compares_pre_admission_content_even_when_admission_mutates_inp
             assert canonical_json(payload) == canonical_json(written)
             return state
 
-    monkeypatch.setattr(graph_recovery, "CompositionState", MutatingAdmission)
+    monkeypatch.setattr(converters, "CompositionState", MutatingAdmission)
     recovered: CompositionState | None
     try:
         recovered = _recover(engine, _record("empty"))
@@ -177,5 +177,7 @@ def test_recovery_compares_pre_admission_content_even_when_admission_mutates_inp
 def test_recovery_preserves_admission_refusal_when_projection_cannot_be_canonicalized(engine: Engine) -> None:
     # This value is neither a valid metadata name nor a canonical JSON integer.
     record = replace(_record("empty"), metadata_={"name": 2**53, "description": ""})
-    with pytest.raises(CompositionMetadataNameError, match=r"^metadata\.name must be text$"):
+    with pytest.raises(AuditIntegrityError, match=r"^Saved composition state cannot be restored$") as refused:
         _recover(engine, record)
+    assert isinstance(refused.value.__cause__, CompositionMetadataNameError)
+    assert str(refused.value.__cause__) == "metadata.name must be text"

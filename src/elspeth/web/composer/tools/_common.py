@@ -135,11 +135,10 @@ from elspeth.web.interpretation_state import (
     parse_interpretation_requirements,
     project_planner_context_interpretation_requirement,
     prompt_review_draft_from_options,
-    refuse_unregistered_stored_decision_review_refs,
+    refuse_unregistered_stored_decision_review,
     resolved_review_evidence_is_coherent,
     serialize_authoring_review_options,
     source_name_from_component_id,
-    stored_decision_review_refs,
     strip_authoring_options,
 )
 from elspeth.web.paths import (
@@ -247,19 +246,6 @@ _BLOB_INLINE_REF_OWNERSHIP_SCHEMA_NOTE: Final[str] = (
 _OUTPUT_OPTIONS_OWNERSHIP_SCHEMA_NOTE: Final[str] = (
     f" The {INTERPRETATION_REQUIREMENTS_KEY} option root is not settable on outputs. "
     "Stage an authorable review on its source or node instead."
-)
-_CANONICAL_INTERPRETATION_REQUIREMENT_FIELDS: Final[frozenset[str]] = frozenset(
-    {
-        "id",
-        "kind",
-        "user_term",
-        "draft",
-        "status",
-        "event_id",
-        "accepted_value",
-        "accepted_artifact_hash",
-        "resolved_prompt_template_hash",
-    }
 )
 
 
@@ -3062,17 +3048,14 @@ def _normalize_echoed_interpretation_requirements(
     if INTERPRETATION_REQUIREMENTS_KEY not in stored_options:
         return options, False
     supplied_rows = options[INTERPRETATION_REQUIREMENTS_KEY]
-    stored_rows = stored_options[INTERPRETATION_REQUIREMENTS_KEY]
-    if type(supplied_rows) is not list or type(stored_rows) not in (list, tuple):
+    if type(supplied_rows) is not list:
         return options, False
     shells_by_echo_hash: dict[str, dict[str, Any]] = {}
-    for stored in stored_rows:
-        if not isinstance(stored, Mapping):
-            continue
-        kind = stored["kind"] if "kind" in stored else None
-        user_term = stored["user_term"] if "user_term" in stored else None
-        draft = stored["draft"] if "draft" in stored else None
-        if type(kind) is not str or type(user_term) is not str or type(draft) is not str:
+    for stored in parse_interpretation_requirements(stored_options) or ():
+        kind = stored["kind"]
+        user_term = stored["user_term"]
+        draft = stored["draft"]
+        if draft is None:
             continue
         shell = {"kind": kind, "user_term": user_term, "draft": draft}
         if "display_title" in stored:
@@ -3114,22 +3097,14 @@ def _server_staged_requirement_boundary(
         return options, None
     if INTERPRETATION_REQUIREMENTS_KEY not in stored_options:
         return options, None
-    stored_rows = stored_options[INTERPRETATION_REQUIREMENTS_KEY]
-    if not isinstance(stored_rows, (list, tuple)):
-        raise AuditIntegrityError(f"Stored interpretation requirements for node {node_id!r} are not rows", damaged_session_state=True)
-    # A stored decision review whose term this release does not register is
-    # not server-staged here, so the loop below would skip it and the model's
-    # rows would replace it unseen. Refuse the session instead.
-    refuse_unregistered_stored_decision_review_refs(stored_decision_review_refs(stored_options, component_id=node_id))
+    try:
+        stored_rows = parse_interpretation_requirements(stored_options)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AuditIntegrityError(f"Malformed stored review on node {node_id!r}", damaged_session_state=True) from exc
     echoes: dict[str, str] = {}
-    for stored in stored_rows:
-        if not isinstance(stored, Mapping):
-            raise AuditIntegrityError(f"Stored interpretation requirement for node {node_id!r} is not a row", damaged_session_state=True)
+    for stored in stored_rows or ():
         term = stored["user_term"]
-        if not isinstance(term, str):
-            raise AuditIntegrityError(
-                f"Stored interpretation requirement for node {node_id!r} has no valid user term", damaged_session_state=True
-            )
+        refuse_unregistered_stored_decision_review(kind=InterpretationKind(stored["kind"]), component_id=node_id, user_term=term)
         if not is_server_staged_review(stored["kind"], term):
             continue
         shell = {
@@ -3394,36 +3369,6 @@ def _canonical_interpretation_requirement_error(
         return None
 
     error = f"{tool_name}: interpretation_requirements_invalid: canonical interpretation requirements failed invariant validation."
-    requirements_value = options[INTERPRETATION_REQUIREMENTS_KEY]
-    if type(requirements_value) not in (list, tuple):
-        return error
-
-    for requirement in requirements_value:
-        if not isinstance(requirement, Mapping):
-            return error
-        if set(requirement) - {"display_title", "settled_by_opt_out"} != _CANONICAL_INTERPRETATION_REQUIREMENT_FIELDS:
-            return error
-        if type(requirement["id"]) is not str or not requirement["id"].strip():
-            return error
-        if type(requirement["kind"]) is not str:
-            return error
-        if type(requirement["user_term"]) is not str or not requirement["user_term"].strip():
-            return error
-        if type(requirement["status"]) is not str:
-            return error
-        draft = requirement["draft"]
-        if draft is not None and type(draft) is not str:
-            return error
-        for field_name in (
-            "event_id",
-            "accepted_value",
-            "accepted_artifact_hash",
-            "resolved_prompt_template_hash",
-        ):
-            field_value = requirement[field_name]
-            if field_value is not None and type(field_value) is not str:
-                return error
-
     try:
         requirements = parse_interpretation_requirements(options)
     except (KeyError, TypeError, ValueError):

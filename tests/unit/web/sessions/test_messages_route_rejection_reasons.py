@@ -24,13 +24,15 @@ import pytest
 from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import insert
 
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory, display_variant_for
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.composer._compose_loop_carriers import _AdmittedToolCall, _AdmittedToolFunction, _ToolOutcome
-from elspeth.web.composer.redaction import redact_arg_error_response, redact_failure_response
+from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools._common import ToolResult
-from elspeth.web.composer.turn_audit import build_rejection_records
+from elspeth.web.composer.turn_audit import _serialize_response_via_walker, build_rejection_records
+from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.sessions._persist_payload import RedactedToolRow, RejectionRecord
 from elspeth.web.sessions.models import composition_rejection_events_table, session_operation_fences_table
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
@@ -132,23 +134,29 @@ def _success_outcome(call_id: str) -> _ToolOutcome:
     )
 
 
-def _tool_row_content(outcome: _ToolOutcome) -> str:
-    """A stand-in for the redacted chat tool row the compose loop persists."""
+def _tool_row(outcome: _ToolOutcome, context: SessionOperationContext) -> RedactedToolRow:
     if outcome.error_class == "ToolArgumentError":
-        return json.dumps(
-            redact_arg_error_response(
-                error_class=outcome.error_class,
-                error_category=outcome.error_category,
-                error_message=outcome.error_message,
-            )
-        )
-    if outcome.error_class is not None:
-        return json.dumps(
-            redact_failure_response(status="plugin_crash", error_class=outcome.error_class, error_message=outcome.error_message)
-        )
-    if isinstance(outcome.response, ToolResult) and not outcome.response.success:
-        return json.dumps({"success": False})
-    return json.dumps({"success": True})
+        status = ComposerToolStatus.ARG_ERROR
+    elif outcome.error_class is not None:
+        status = ComposerToolStatus.PLUGIN_CRASH
+    elif isinstance(outcome.response, ToolResult) and not outcome.response.success:
+        status = ComposerToolStatus.FAILED
+    else:
+        status = ComposerToolStatus.SUCCESS
+    content = _serialize_response_via_walker(outcome, telemetry=NoopRedactionTelemetry(), failure_status=status)
+    event = VisibleToolEvent.capture(
+        context=context,
+        request_id=None,
+        tool_call_id=outcome.call.id,
+        tool_name=outcome.call.function.name,
+        received_arguments=None,
+        effective_arguments=None,
+        selected_result=None,
+        result_variant=display_variant_for(status, has_canonical=outcome.response is not None),
+        display_arguments="{}",
+        display_result=content,
+    )
+    return RedactedToolRow(tool_call_id=outcome.call.id, content=content, composition_state_payload=None, visible_event=event)
 
 
 def _open_session(test_client: TestClient) -> str:
@@ -180,21 +188,20 @@ async def _persist_turn(
     rejection_records: tuple[RejectionRecord, ...] | None = None,
 ) -> None:
     service = test_client.app.state.phase3_sessions_service
+    context = _test_compose_context(session_id)
     await service.persist_compose_turn_async(
         session_id=session_id,
         assistant_content="calling tools",
         redacted_assistant_tool_calls=tuple(
             {"id": o.call.id, "type": "function", "function": {"name": o.call.function.name, "arguments": "{}"}} for o in outcomes
         ),
-        redacted_tool_rows=tuple(
-            RedactedToolRow(tool_call_id=o.call.id, content=_tool_row_content(o), composition_state_payload=None) for o in outcomes
-        ),
+        redacted_tool_rows=tuple(_tool_row(o, context) for o in outcomes),
         rejection_records=build_rejection_records(outcomes) if rejection_records is None else rejection_records,
         parent_composition_state_id=None,
         expected_current_state_id=None,
         writer_principal="compose_loop",
         plugin_crash_pending=False,
-        session_operation_context=_test_compose_context(session_id),
+        session_operation_context=context,
     )
 
 

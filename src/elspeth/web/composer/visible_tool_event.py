@@ -11,11 +11,12 @@ import hashlib
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
+from types import MappingProxyType
 from typing import Any, Final, Literal, TypedDict, final
 
 from pydantic import JsonValue
 
-from elspeth.contracts.composer_llm_audit import ComposerLLMCall, LLMCallAuditEnvelope
+from elspeth.contracts.composer_llm_audit import ComposerLLMCall, ComposerLLMCallStatus, LLMCallAuditEnvelope
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
 from elspeth.contracts.errors import AuditIntegrityError
@@ -31,6 +32,10 @@ from elspeth.web.validation import _redact_sensitive_content
 VISIBLE_TOOL_EVENT_KIND: Final = "composer_visible_tool_event"
 VISIBLE_TOOL_EVENT_SCHEMA: Final = "composer.visible-tool-event.v1"
 VISIBLE_RESPONSE_GAP_KIND: Final = "composer_visible_response_gap"
+_RESPONSE_GAP_REASON: Final = (
+    "This public call metadata record contains no response bytes. "
+    "Ordinary visible tool/reply records remain separate; unrecorded response fields are unavailable."
+)
 
 
 def _hash(text: str) -> str:
@@ -115,8 +120,8 @@ class VisibleToolEventContent(TypedDict):
     availability_gaps: list[str]
 
 
-class VisibleToolEventEnvelope(TypedDict):
-    """The stored ``tool_calls`` envelope of a visible tool event."""
+class _VisibleToolEventFields(TypedDict):
+    """Fields shared by the storage envelope and detached listing."""
 
     _kind: Literal["composer_visible_tool_event"]
     schema: Literal["composer.visible-tool-event.v1"]
@@ -126,11 +131,24 @@ class VisibleToolEventEnvelope(TypedDict):
     producer_declared_request_id: str | None
     tool_call_id: str
     tool_name: str
+    payload_json: str
+    parent_assistant_id: str | None
+
+
+class VisibleToolEventEnvelope(_VisibleToolEventFields):
+    """The stored ``tool_calls`` envelope of a visible tool event."""
+
     display_arguments_hash: str
     display_result_hash: str
-    payload_json: str
     payload_hash: str
-    parent_assistant_id: str | None
+
+
+class ListedVisibleToolEvent(_VisibleToolEventFields):
+    """References to stored hashes remain distinct from the rendered payload."""
+
+    stored_payload_hash: str
+    stored_display_arguments_hash: str
+    stored_display_result_hash: str
 
 
 class VisibleResponseGapEnvelope(TypedDict):
@@ -385,39 +403,63 @@ def visible_response_gap(
         "provider_call_id": call.call_id,
         "status": call.status.value,
         "public_call_hash": _hash(json.dumps(deep_thaw(public_call), ensure_ascii=False, sort_keys=True)),
-        "reason": "This public call metadata record contains no response bytes. Ordinary visible tool/reply records remain separate; unrecorded response fields are unavailable.",
+        "reason": _RESPONSE_GAP_REASON,
     }
 
 
-def validate_visible_response_gap(gap: Mapping[str, Any], public_call: Mapping[str, Any]) -> None:
-    expected = {
-        "_kind",
-        "schema",
-        "session_id",
-        "operation_id",
-        "operation_epoch",
-        "provider_call_id",
-        "status",
-        "public_call_hash",
-        "reason",
-    }
-    call = public_call.get("call")
+@dataclass(frozen=True, slots=True)
+class RecordedResponseGap:
+    session_id: str
+    operation_id: str
+    operation_epoch: int
+    provider_call_id: str | None
+    status: ComposerLLMCallStatus
+    reason: str
+
+
+def recorded_call_status(value: object) -> ComposerLLMCallStatus:
+    """Read the exact string the public model call writer emits."""
+    if type(value) is not str or value not in ComposerLLMCallStatus:
+        raise AuditIntegrityError("Stored public call status is invalid")
+    return ComposerLLMCallStatus(value)
+
+
+def validate_visible_response_gap(gap: object, public_call: object) -> RecordedResponseGap:
+    """Admit the stored row and its public binding together, including frozen chat records."""
     if (
-        set(gap) != expected
-        or gap.get("_kind") != VISIBLE_RESPONSE_GAP_KIND
-        or gap.get("schema") != "composer.visible-response-gap.v1"
-        or not isinstance(call, Mapping)
-        or gap.get("provider_call_id") != call.get("call_id")
-        or gap.get("status") != call.get("status")
-        or gap.get("public_call_hash") != _hash(json.dumps(deep_thaw(public_call), ensure_ascii=False, sort_keys=True))
-        or gap.get("reason")
-        != "This public call metadata record contains no response bytes. Ordinary visible tool/reply records remain separate; unrecorded response fields are unavailable."
-        or type(gap.get("session_id")) is not str
-        or type(gap.get("operation_id")) is not str
-        or type(gap.get("operation_epoch")) is not int
+        (type(gap) is not dict and type(gap) is not MappingProxyType)
+        or (type(public_call) is not dict and type(public_call) is not MappingProxyType)
+        or gap.keys() != VisibleResponseGapEnvelope.__annotations__.keys()
+        or public_call.keys() != LLMCallAuditEnvelope.__annotations__.keys()
+        or public_call["_kind"] != "llm_call_audit"
+    ):
+        raise AuditIntegrityError("Stored visible-response gap lost its exact public call binding")
+    call = public_call["call"]
+    if (type(call) is not dict and type(call) is not MappingProxyType) or "call_id" not in call or "status" not in call:
+        raise AuditIntegrityError("Stored visible-response gap lost its exact public call binding")
+    status = recorded_call_status(call["status"])
+    call_id = call["call_id"]
+    if (
+        gap["_kind"] != VISIBLE_RESPONSE_GAP_KIND
+        or gap["schema"] != "composer.visible-response-gap.v1"
+        or (call_id is not None and (type(call_id) is not str or not call_id.strip()))
+        or gap["provider_call_id"] != call_id
+        or type(gap["status"]) is not str
+        or gap["status"] != status.value
+        or gap["reason"] != _RESPONSE_GAP_REASON
+        or type(gap["session_id"]) is not str
+        or type(gap["operation_id"]) is not str
+        or type(gap["operation_epoch"]) is not int
         or gap["operation_epoch"] < 1
     ):
         raise AuditIntegrityError("Stored visible-response gap lost its exact public call binding")
+    try:
+        public_hash = _hash(json.dumps(deep_thaw(public_call), ensure_ascii=False, sort_keys=True))
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise AuditIntegrityError("Stored public call cannot be serialized") from exc
+    if gap["public_call_hash"] != public_hash:
+        raise AuditIntegrityError("Stored visible-response gap lost its exact public call binding")
+    return RecordedResponseGap(gap["session_id"], gap["operation_id"], gap["operation_epoch"], call_id, status, _RESPONSE_GAP_REASON)
 
 
 def validate_visible_audit_row(
@@ -450,11 +492,11 @@ def validate_visible_audit_row(
     companion = companions[0]
     public = next(item for item in envelopes if item is not companion)
     if companion["_kind"] == VISIBLE_RESPONSE_GAP_KIND:
-        validate_visible_response_gap(companion, public)
+        gap = validate_visible_response_gap(companion, public)
         if (
-            companion["session_id"] != session_id
-            or companion["operation_id"] != context.fence.operation_id
-            or companion["operation_epoch"] != context.fence.operation_epoch
+            gap.session_id != session_id
+            or gap.operation_id != context.fence.operation_id
+            or gap.operation_epoch != context.fence.operation_epoch
         ):
             raise AuditIntegrityError("Visible response coverage belongs to another operation")
     else:

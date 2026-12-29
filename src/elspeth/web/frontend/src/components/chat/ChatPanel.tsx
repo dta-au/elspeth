@@ -289,6 +289,7 @@ export function ChatPanelContent({
   const standaloneFailureOutcomes = useMemo(() => failureOutcomes.filter((item) => !messages.some((message) => message.role === "user" && (message.id === item.user_message_id || message.operation_id === item.operation_id))), [failureOutcomes, messages]);
   const compositionState = useSessionStore((s) => s.compositionState);
   const compositionProposals = useSessionStore((s) => s.compositionProposals);
+  const rowsUnavailable = useSessionStore((s) => s.messagesUnavailable || s.proposalsUnavailable);
   const staleProposalIds = useSessionStore((s) => s.staleProposalIds);
   const proposalActionPendingIds = useSessionStore(
     (s) => s.proposalActionPendingIds,
@@ -1045,6 +1046,7 @@ export function ChatPanelContent({
     ) : null;
   const decisionPanel = (
     <>
+      {rowsUnavailable && <AlertBanner>Some saved items in this session could not be read and are not shown.</AlertBanner>}
       {draftRefreshFailed && (
         <AlertBanner action={<Button onClick={() => void retryDraftRefresh()}>Reload draft</Button>}>
           We couldn't reload your draft. Reload it before sending another message.

@@ -60,7 +60,7 @@ from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools._common import RuntimePreflight, ToolContext, ToolResult
 from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
-from elspeth.web.interpretation_state import refuse_unregistered_stored_decision_pipeline
+from elspeth.web.interpretation_state import ProposalReviews, refuse_unregistered_stored_decision_pipeline
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import AuthoritativePipelineProposal, PipelineDispatchRecovery, SessionOperationAuthority
@@ -525,7 +525,8 @@ async def prepare_pipeline_proposal_commit(
     # is built, so the proposal is neither committed nor rejected as a
     # validation failure. (A head holding one is refused by the dispatched
     # tool's preservation guard.)
-    refuse_unregistered_stored_decision_pipeline(pipeline_arguments)
+    # The check admits every part of the pipeline that it reads.
+    refuse_unregistered_stored_decision_pipeline(cast(ProposalReviews, pipeline_arguments))
     owned_state_authority = is_owned_composition_state_authority(pipeline_arguments)
     proposed_state: CompositionState | None = None
     if owned_state_authority:

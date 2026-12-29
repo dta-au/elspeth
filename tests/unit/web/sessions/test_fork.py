@@ -61,7 +61,7 @@ from elspeth.web.sessions.protocol import (
     SessionForkSettlementCommand,
 )
 from elspeth.web.sessions.routes import create_session_router
-from elspeth.web.sessions.routes.sessions import _copied_blob_for_inline_marker
+from elspeth.web.sessions.routes.sessions import _rewrite_inline_content_blob_refs
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.schemas import ForkSessionResponse
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -70,6 +70,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers.session_fences import acquire_compose_context, create_blob_under_fence, read_blob_content_under_fence
+from tests.helpers.stored_tool_turn import store_tool_turn
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 from tests.unit.web.sessions.test_service import _admit_durable_ingress
@@ -85,7 +86,7 @@ from tests.unit.web.sessions.test_service import _admit_durable_ingress
 )
 def test_inline_marker_reports_a_wrong_blob_ref_before_a_missing_sha256(blob_ref: object, refusal: str) -> None:
     with pytest.raises(AuditIntegrityError, match=refusal):
-        _copied_blob_for_inline_marker(
+        _rewrite_inline_content_blob_refs(
             {"mode": "inline_content", "blob_ref": blob_ref},
             {},
             composition_state_id=uuid.uuid4(),
@@ -184,6 +185,65 @@ async def _fork_session(
 
 class TestForkSession:
     """Tests for SessionServiceImpl.fork_session."""
+
+    @pytest.mark.asyncio
+    async def test_bad_blob_size_refuses_only_its_fork(self, tmp_path: Path) -> None:
+        _, service, blobs = _make_fork_app(tmp_path)
+        bad = await service.create_session("alice", "Bad", "local")
+        healthy = await service.create_session("alice", "Healthy", "local")
+        source = await create_blob_under_fence(service, blobs, bad.id, "data.csv", b"x\n1", "text/csv")
+        damaged = await service.add_message(bad.id, "user", "Read", writer_principal="route_user_message")
+        neighbour = await service.add_message(healthy.id, "user", "Read", writer_principal="route_user_message")
+        with service._engine.begin() as conn:
+            conn.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
+            try:
+                conn.execute(update(blobs_table).where(blobs_table.c.id == str(source.id)).values(size_bytes=-1))
+            finally:
+                conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+
+        with pytest.raises(AuditIntegrityError, match="Invalid ready blob"):
+            await _fork_session(
+                service,
+                source_session_id=bad.id,
+                fork_message_id=damaged.id,
+                new_message_content="Again",
+                user_id="alice",
+                auth_provider_type="local",
+            )
+        with service._engine.connect() as conn:
+            assert set(conn.execute(select(sessions_table.c.id)).scalars()) == {str(bad.id), str(healthy.id)}
+        child, _, _ = await _fork_session(
+            service,
+            source_session_id=healthy.id,
+            fork_message_id=neighbour.id,
+            new_message_content="Again",
+            user_id="alice",
+            auth_provider_type="local",
+        )
+        assert child.id != healthy.id
+
+    @pytest.mark.asyncio
+    async def test_copied_inline_blob_requires_the_entire_marker(self, tmp_path: Path) -> None:
+        _, service, blobs = _make_fork_app(tmp_path)
+        session = await service.create_session("alice", "Files", "local")
+        blob = await create_blob_under_fence(service, blobs, session.id, "body.txt", b"note", "text/plain")
+        original = uuid.uuid4()
+        marker = {"mode": "inline_content", "blob_ref": str(original), "sha256": blob.content_hash}
+
+        def rewrite(value):
+            return _rewrite_inline_content_blob_refs(
+                value, {original: blob}, composition_state_id=uuid.uuid4(), new_session_id=session.id, field_path="node:n.options.prompt"
+            )
+
+        for missing in ("blob_ref", "sha256"):
+            with pytest.raises(AuditIntegrityError):
+                rewrite({k: v for k, v in marker.items() if k != missing})
+        for invalid in ({"encoding": False}, {"sha256": None}, {"extra": 0}, {"sha256": "b" * 64}):
+            with pytest.raises(AuditIntegrityError):
+                rewrite(marker | invalid)
+        assert not rewrite({"ordinary": True})
+        assert rewrite(marker)
+        assert marker["blob_ref"] == str(blob.id)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -932,16 +992,8 @@ class TestForkSession:
         from elspeth.web.sessions import models
 
         session = await service.create_session("alice", "Original", "local")
-        user_msg = await service.add_message(session.id, "user", "go", writer_principal="route_user_message")  # noqa: F841
-        assistant_msg = await service.add_message(session.id, "assistant", "ok", writer_principal="compose_loop")
-        await service.add_message(
-            session.id,
-            "tool",
-            '{"ok":true}',
-            writer_principal="compose_loop",
-            tool_call_id="call_abc",
-            parent_assistant_id=assistant_msg.id,
-        )
+        await service.add_message(session.id, "user", "go", writer_principal="route_user_message")
+        assistant_msg, _ = await store_tool_turn(service, session.id, "ok", call_id="call_abc", name="get_pipeline_state")
         fork_msg = await service.add_message(session.id, "user", "again", writer_principal="route_user_message")
 
         new_session, _, _ = await _fork_session(
@@ -1397,15 +1449,11 @@ class TestForkEndpoint:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("damage", [None, "null_metadata", "malformed_edges"])
-    async def test_fork_refuses_earlier_release_checkpoint_before_reservation(self, tmp_path, damage: str | None) -> None:
-        """The fork point's checkpoint holds a decision review an earlier release wrote, with a term this release does not register.
-
-        The earlier-release 409 applies only to a readable checkpoint.
-        """
+    async def test_fork_refuses_unregistered_review_before_reservation(self, tmp_path, damage: str | None) -> None:
+        """An unreadable checkpoint takes precedence over an unregistered term."""
         from elspeth.web.middleware.request_id import RequestIdMiddleware
         from tests.helpers.earlier_release_reviews import (
             EARLIER_RELEASE_PUBLIC_DETAIL,
-            assert_checkpoint_integrity_body,
             earlier_release_state_dict,
         )
         from tests.unit.web.sessions.test_routes import _install_stored_review_handlers
@@ -1413,7 +1461,7 @@ class TestForkEndpoint:
         app, service, _blob_service = _make_fork_app(tmp_path)
         app.add_middleware(RequestIdMiddleware)
         _install_stored_review_handlers(app, tmp_path)
-        session = await service.create_session("alice", "Earlier release", "local")
+        session = await service.create_session("alice", "Unregistered review", "local")
         data = earlier_release_state_dict()
         saved = await service.save_composition_state(
             session.id,
@@ -1451,8 +1499,11 @@ class TestForkEndpoint:
                 assert type(detail.pop("request_id")) is str
                 assert detail == EARLIER_RELEASE_PUBLIC_DETAIL
             else:
-                assert response.status_code == 500, response.text
-                assert_checkpoint_integrity_body(response.json())
+                assert response.status_code == 409, response.text
+                detail = response.json()["detail"]
+                assert detail["error_type"] == "composition_state_unavailable"
+                assert detail["state_id"] == str(saved.id)
+                assert detail["revert_target"] == "empty"
         assert len(await service.list_sessions("alice", "local")) == 1
         with service._engine.connect() as conn:
             assert conn.execute(select(func.count()).select_from(session_operation_receipts_table)).scalar_one() == 0
@@ -1464,14 +1515,8 @@ class TestForkEndpoint:
     @pytest.mark.parametrize(
         "damage", ["unreadable_envelope", "malformed_edges", "nontext_checkpoint_term", "cross_session_checkpoint", "null_metadata"]
     )
-    async def test_fork_from_a_damaged_checkpoint_answers_and_repeats_the_audit_integrity_500(self, tmp_path, damage: str) -> None:
-        """The fork point's checkpoint is unreadable, or belongs to another session.
-
-        The fork route reads the checkpoint before an operation is reserved, so
-        the damaged row fails closed with the audit-integrity 500 on the first
-        request and on a repeat of the same operation id; no child session and
-        no operation row exist.
-        """
+    async def test_fork_repeats_checkpoint_refusal_before_reservation(self, tmp_path, damage: str) -> None:
+        """Only an owned checkpoint can offer recovery. Neither refusal reserves an operation."""
         from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
         from elspeth.web.middleware.request_id import RequestIdMiddleware
         from tests.helpers.earlier_release_reviews import earlier_release_node
@@ -1526,10 +1571,16 @@ class TestForkEndpoint:
         first = client.post(f"/api/sessions/{session.id}/fork", json=body)
         repeat = client.post(f"/api/sessions/{session.id}/fork", json=body)
 
-        assert first.status_code == 500, first.text
-        assert first.json()["error_type"] == "audit_integrity_error"
-        assert repeat.status_code == 500, repeat.text
-        assert repeat.json()["error_type"] == "audit_integrity_error"
+        for response in (first, repeat):
+            if damage == "cross_session_checkpoint":
+                assert response.status_code == 500, response.text
+                assert response.json()["error_type"] == "audit_integrity_error"
+            else:
+                assert response.status_code == 409, response.text
+                detail = response.json()["detail"]
+                assert detail["error_type"] == "composition_state_unavailable"
+                assert detail["state_id"] == str(saved.id)
+                assert detail["revert_target"] == "empty"
         expected_sessions = 2 if damage == "cross_session_checkpoint" else 1
         assert len(await service.list_sessions("alice", "local")) == expected_sessions
         with service._engine.connect() as conn:

@@ -1162,7 +1162,7 @@ session_operation_receipt_events_table = Table(
 #   Readers must never reinterpret malformed metadata as another schema.
 #
 # Payload contract for event_type="proposal.accepted":
-#   Canonical pipeline rows use schema="pipeline_proposal_accepted.v1" and
+#   Canonical pipeline rows use schema="pipeline_proposal_accepted.v2" and
 #   bind the draft, committed state id/content, final composer metadata, and
 #   the exact durable redacted dispatch envelope (including its canonical
 #   executor-content hash and admission hash).

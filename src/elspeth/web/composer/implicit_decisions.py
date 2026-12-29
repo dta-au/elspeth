@@ -10,7 +10,7 @@ state-derived report that survives reload and can be inspected by auditors.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, Literal, TypedDict
+from typing import Any
 from uuid import UUID
 
 from elspeth.contracts.blobs import BLOB_REF_PATH_PREFIX
@@ -22,6 +22,13 @@ from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.plugins.infrastructure.config_base import OutputCollisionPolicy
 from elspeth.web.composer.redaction import REDACTED_BLOB_SOURCE_PATH
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
+from elspeth.web.composer_metadata import (
+    ComposerMetadata,
+    DecisionCategory,
+    DecisionProvenance,
+    ImplicitDecisionEntry,
+    ImplicitDecisionsReport,
+)
 from elspeth.web.interpretation_state import (
     SOURCE_AUTHORING_KEY,
     parse_interpretation_requirements,
@@ -29,41 +36,6 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.paths import SOURCE_LOCAL_PATH_OPTION_KEYS
 from elspeth.web.plugin_policy.validation import _PROFILE_LOWERING_METADATA_OPTION_KEYS
-
-DecisionCategory = Literal[
-    "error_routing",
-    "identity",
-    "model",
-    "output",
-    "plugin_option",
-    "policy_control",
-    "source",
-]
-DecisionProvenance = Literal[
-    "composer_selected",
-    "default",
-    "derived_from_content",
-    "explicit_source_required",
-    "picked",
-    "policy_required",
-    "server_stamped",
-    "user_acknowledged",
-]
-
-
-class ImplicitDecisionEntry(TypedDict, total=False):
-    path: str
-    value: object
-    category: DecisionCategory
-    provenance: DecisionProvenance
-    candidate_alternatives: list[str]
-    note: str
-
-
-class ImplicitDecisionsReport(TypedDict):
-    schema_version: int
-    entries: list[ImplicitDecisionEntry]
-
 
 _FORMAT_ALTERNATIVES = ["html", "markdown", "text"]
 _ALLOWED_HOSTS_ALTERNATIVES = ["public_only", "same_site", "explicit_allowlist"]
@@ -101,12 +73,12 @@ def build_implicit_decisions_report(state: CompositionState) -> ImplicitDecision
 
 
 def merge_implicit_decisions_meta(
-    composer_meta: Mapping[str, Any] | None,
+    composer_meta: ComposerMetadata | None,
     state: CompositionState,
-) -> dict[str, object]:
+) -> ComposerMetadata:
     """Merge the current implicit-decision report into ``composer_meta``."""
 
-    merged: dict[str, object] = dict(deep_thaw(composer_meta)) if composer_meta is not None else {}
+    merged: ComposerMetadata = deep_thaw(composer_meta) if composer_meta is not None else {}
     merged["implicit_decisions"] = build_implicit_decisions_report(state)
     return merged
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
@@ -15,8 +16,11 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.composer.authority_hashing import composer_authority_hash, project_composer_authority_payload
+from elspeth.web.composer.call_arguments import RedactedToolArguments
 from elspeth.web.composer.pipeline_proposal import AbsentBase, PipelineProposal, PresentBase
+from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.sessions.pipeline_settlement_payloads import ComposerOperationBinding
+from elspeth.web.sessions.proposal_payloads import ProposalDisplay, read_proposal_event
 from elspeth.web.sessions.protocol import (
     AuthoritativeCompositionProposal,
     AuthoritativePipelineProposal,
@@ -149,12 +153,6 @@ def _pipeline_provenance_hash(
     )
 
 
-def _stored_object(value: JsonValue, column: str) -> dict[str, JsonValue]:
-    if type(value) is not dict:
-        raise AuditIntegrityError(f"Tier 1: {column} is not a JSON object")
-    return value
-
-
 def _stored_text_list(value: JsonValue, column: str) -> tuple[str, ...]:
     if type(value) is list:
         texts = tuple(item for item in value if type(item) is str)
@@ -163,7 +161,35 @@ def _stored_text_list(value: JsonValue, column: str) -> tuple[str, ...]:
     raise AuditIntegrityError(f"Tier 1: {column} is not a JSON list of text")
 
 
+def checked_proposal_display(record: CompositionProposalRecord, *, rejecting: bool = False) -> ProposalDisplay:
+    """Bind a display to its authority. Rejection can return a fresh projection without trusting the stored text."""
+    display: ProposalDisplay = deep_thaw(record.arguments_redacted_json)
+    if record.pipeline_metadata is not None:
+        # The planner's review can deliberately differ from the private pipeline.
+        digest = _pipeline_audit_payload_hash(
+            summary=record.summary, rationale=record.rationale, affects=record.affects, arguments_redacted_json=display
+        )
+        if digest != record.pipeline_metadata.audit_payload_hash:
+            raise AuditIntegrityError("pipeline proposal audit payload binding mismatch")
+    else:
+        try:
+            expected = RedactedToolArguments.of_call(record.tool_name, record.arguments_json, telemetry=NoopRedactionTelemetry()).to_wire()
+            if json.dumps(expected, sort_keys=True, allow_nan=False) != json.dumps(display, sort_keys=True, allow_nan=False):
+                if rejecting:
+                    return ProposalDisplay(expected)
+                raise AuditIntegrityError("Stored proposal display differs from its tool arguments")
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise AuditIntegrityError("Stored tool proposal has malformed arguments") from exc
+    return display
+
+
 def _proposal_record_from_row(row: Any) -> CompositionProposalRecord:
+    private: JsonValue = row.arguments_json
+    display: JsonValue = row.arguments_redacted_json
+    if type(private) is not dict:
+        raise AuditIntegrityError("Tier 1: composition_proposals.arguments_json is not a JSON object")
+    if type(display) is not dict:
+        raise AuditIntegrityError("Tier 1: composition_proposals.arguments_redacted_json is not a JSON object")
     return CompositionProposalRecord(
         id=UUID(row.id),
         session_id=UUID(row.session_id),
@@ -179,8 +205,8 @@ def _proposal_record_from_row(row: Any) -> CompositionProposalRecord:
         summary=row.summary,
         rationale=row.rationale,
         affects=_stored_text_list(row.affects, "composition_proposals.affects"),
-        arguments_json=_stored_object(row.arguments_json, "composition_proposals.arguments_json"),
-        arguments_redacted_json=_stored_object(row.arguments_redacted_json, "composition_proposals.arguments_redacted_json"),
+        arguments_json=private,
+        arguments_redacted_json=ProposalDisplay(display),
         base_state_id=UUID(row.base_state_id) if row.base_state_id else None,
         committed_state_id=UUID(row.committed_state_id) if row.committed_state_id else None,
         audit_event_id=UUID(row.audit_event_id) if row.audit_event_id else None,
@@ -196,7 +222,7 @@ def _proposal_event_record_from_row(row: Any) -> ProposalEventRecord:
         proposal_id=UUID(row.proposal_id) if row.proposal_id else None,
         event_type=row.event_type,
         actor=row.actor,
-        payload=_stored_object(row.payload, "proposal_events.payload"),
+        payload=read_proposal_event(row.event_type, row.payload, has_proposal=row.proposal_id is not None),
         created_at=restore_utc(row.created_at),
     )
 
@@ -331,11 +357,6 @@ def _classify_authoritative_composition_proposal(
     creation_event: ProposalEventRecord,
 ) -> AuthoritativeCompositionProposal:
     """Accept only one of the two closed current proposal event schemas."""
-    # ``ProposalEventRecord.payload`` is typed ``Mapping[str, Any]`` and frozen
-    # by the record's own ``__post_init__`` — a first-party audit-event value
-    # whose authorship a DB round-trip does not demote. Read it directly; a
-    # corrupted non-mapping crashes on the key-set dispatch below instead of
-    # being defensively revalidated here.
     payload = creation_event.payload
     if type(payload) not in (dict, MappingProxyType):
         raise AuditIntegrityError("proposal creation event payload must be a mapping")

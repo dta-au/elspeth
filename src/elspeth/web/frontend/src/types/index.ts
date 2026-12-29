@@ -110,6 +110,8 @@ export interface ToolCall {
    * argument error or a crash.
    */
   outcome?: "applied" | "rejected" | "failed" | "cancelled" | "completed";
+  /** The listing could not read this call's stored result. */
+  result_unavailable?: true;
   /** Composition-state version this call created; only with outcome "applied". */
   applied_state_version?: number | null;
   /** Public repair guidance authored by the server; excludes session data. */

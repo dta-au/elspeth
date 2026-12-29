@@ -83,7 +83,7 @@ async def _claim_fork(service: SessionServiceImpl, parent_id: UUID, *, operation
 
 
 def _stale_report(entries: list[dict[str, object]]) -> dict[str, object]:
-    return {"schema_version": 1, "entries": entries, "normalization_events": []}
+    return {"schema_version": 2, "entries": entries}
 
 
 def _entry(path: str, value: str) -> dict[str, object]:
@@ -749,7 +749,8 @@ async def test_settlement_does_not_activate_an_unreadable_graph(engine, rewrite:
                 update(composition_states_table).where(composition_states_table.c.id == str(staged.state.id)).values(edges=malformed_edges)
             )
 
-    with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be copied"):
+    reason = "Saved composition state cannot be copied" if rewrite else "Saved composition state cannot be restored"
+    with pytest.raises(AuditIntegrityError, match=reason):
         await service.settle_fork_operation_receipt(_settlement_command(staged, rewritten))
 
     assert (await service.get_session(staged.session.id)).archived_at is not None
@@ -776,7 +777,7 @@ async def test_fork_refuses_a_checkpoint_without_saved_metadata(engine) -> None:
         conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(state.id)).values(metadata_=None))
     authority = await _claim_fork(service, parent.id, operation_id=str(uuid4()))
 
-    with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be copied"):
+    with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be restored"):
         await service.fork_session(authority, fork_message_id=message.id, new_message_content="edited")
 
     with engine.connect() as conn:

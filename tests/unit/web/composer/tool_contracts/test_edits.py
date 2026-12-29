@@ -9,6 +9,7 @@ from uuid import UUID
 import pytest
 from httpx import ASGITransport, AsyncClient
 from mcp.types import JSONRPCResponse
+from pydantic import ValidationError
 from sqlalchemy import select, update
 
 from elspeth.composer_mcp import server
@@ -38,7 +39,7 @@ from elspeth.web.sessions import models
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.routes.composer import proposals
 from tests.helpers.composer_effect_origins import effect_binder
-from tests.helpers.proposal_admission import staged_admission
+from tests.helpers.proposal_admission import staged_admission, staged_display
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer import test_blob_inline_tools as inline
@@ -1145,9 +1146,23 @@ async def decide(s: Any, n: str, case: str, patch: pytest.MonkeyPatch) -> None:
         async with acquire_compose_context(ss, s.sid) as ctx:
             msg = await ss.add_message(s.sid, "user", "Edit.", writer_principal="route_user_message", session_operation_context=ctx)
         info: Row = {"tool_name": n, "tool_call_id": "edit", "summary": "Edit", "rationale": "Requested", "affects": ("graph",)}
-        info.update(arguments_json=args, arguments_redacted_json={}, actor="composer-web:user:alice", base_state_id=UUID(s.base.head))
+        info.update(arguments_json=args, actor="composer-web:user:alice", base_state_id=UUID(s.base.head))
         info.update(user_message_id=msg.id, tool_arguments_hash=stable_hash(args), composer_skill_hash=stable_hash("test"))
         info.update(composer_model_identifier="test", composer_model_version="1", composer_provider="test")
+        if n in (FILE, "set_source"):
+            # The manifest refuses these before staging. The ordinary
+            # argument error is exercised at dispatch by test_edit.
+            with pytest.raises(ValidationError):
+                staged_display(n, args)
+            with ss._engine.connect() as c:
+                previous = c.execute(select(events)).all()
+            with pytest.raises(AuditIntegrityError, match="Stored tool proposal has malformed arguments"):
+                await routes._create_test_composition_proposal(ss, session_id=s.sid, arguments_redacted_json={}, **info)
+            with ss._engine.connect() as c:
+                assert c.execute(select(rows)).first() is None
+                assert c.execute(select(events)).all() == previous
+            return
+        info["arguments_redacted_json"] = staged_display(n, args)
         await routes._create_test_composition_proposal(ss, session_id=s.sid, **info)
     if case == "stale":
         await routes._save_test_composition_state(ss, s.sid, s.seed, provenance="session_seed")

@@ -324,7 +324,7 @@ async def provider(root: Path, start: Start, path: str, patch: pytest.MonkeyPatc
                 rationale="Requested",
                 affects=("metadata",),
                 arguments_json=edit,
-                arguments_redacted_json=edit,
+                arguments_redacted_json={"patch": "<metadata-patch:name>"},
                 base_state_id=store.SAVED_DRAFT,
                 actor="composer-web:user:test-user",
                 user_message_id=msg.id,

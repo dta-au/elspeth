@@ -1412,17 +1412,19 @@ class TestPreviewPipelineStructuralPreview:
         """A resolved-parts prompt renders identically → identical state object."""
         from dataclasses import replace as dc_replace
 
+        from elspeth.core.canonical import stable_hash
         from elspeth.web.interpretation_state import materialize_state_for_authoring
 
         node = _pending_prompt_template_llm_node()
         resolved_options = dict(node.options)
+        accepted = "a 1-10 coolness scale"
         resolved_options["interpretation_requirements"] = [
             {
-                "id": "req-1",
-                "kind": "vague_term",
-                "user_term": "cool",
+                **node.options["interpretation_requirements"][0],
                 "status": "resolved",
-                "accepted_value": "a 1-10 coolness scale",
+                "event_id": "accepted-cool",
+                "accepted_value": accepted,
+                "resolved_prompt_template_hash": stable_hash(accepted),
             }
         ]
         resolved_options["prompt_template"] = "Rate {{ row.colour }} as a 1-10 coolness scale"

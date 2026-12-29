@@ -185,10 +185,13 @@ def test_tool_outcomes_agree_with_the_server_projection() -> None:
     from uuid import uuid4
 
     from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+    from elspeth.contracts.composer_result_origin import ToolResultVariant
     from elspeth.web.composer.audit import finish_arg_error, finish_cancelled, finish_success
     from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+    from elspeth.web.composer.visible_tool_event import VisibleToolEvent
     from elspeth.web.sessions.protocol import ChatMessageRecord
     from elspeth.web.sessions.routes._helpers import _message_response, _tool_call_outcomes_by_call_id
+    from tests.helpers.session_fences import make_compose_context
     from tests.helpers.tool_calls import begin_dispatch
 
     state_id = uuid4()
@@ -230,20 +233,39 @@ def test_tool_outcomes_agree_with_the_server_projection() -> None:
                 tg.call("rejected", "set_pipeline", {}),
                 tg.call("failed", "set_pipeline", {}),
                 tg.call("cancelled", "set_pipeline", {}),
-                tg.call("completed", "get_plugin_schema", {}),
+                tg.call("completed", "get_pipeline_state", {}),
                 tg.call("env_applied", "upsert_node", upsert_args),
                 tg.call("err_cancelled", "set_output", {}),
             ],
         ),
-        tg.tool_row(2, "applied_pair", "as1", content={"success": True}, state_id=str(state_id)),
-        tg.tool_row(3, "rejected", "as1", content={"success": False, "error": "no"}),
+        tg.tool_row(2, "applied_pair", "as1", content=completed_result(2), state_id=str(state_id)),
+        tg.tool_row(3, "rejected", "as1", content=completed_result(2, success=False)),
         tg.tool_row(4, "failed", "as1", content=json.loads(failed_content), envelope=failed_envelope),
         tg.tool_row(5, "cancelled", "as1", content=json.loads(cancelled_content), envelope=cancelled_envelope),
-        tg.tool_row(6, "completed", "as1", content={"success": True, "schema": {}}),
+        tg.tool_row(6, "completed", "as1", content=completed_result(2)),
         tg.tool_row(7, "env_applied", "as1", content=json.loads(applied_content), envelope=applied_envelope),
-        tg.tool_row(8, "err_cancelled", "as1", content={"error_class": "ToolCancelled", "_redaction_status": "cancelled"}),
+        tg.tool_row(8, "err_cancelled", "as1", content=json.loads(cancelled_content)),
     ]
     session_id, parent = uuid4(), uuid4()
+    displays = {"failed": failed_content, "cancelled": cancelled_content, "env_applied": applied_content}
+    for tool, call in zip(rows[1:], rows[0]["tool_calls"], strict=True):
+        call_id = tool["tool_call_id"]
+        if call_id in displays:
+            tool["content"] = displays[call_id]
+            continue
+        event = VisibleToolEvent.capture(
+            context=make_compose_context(session_id),
+            request_id=None,
+            tool_call_id=call_id,
+            tool_name=call["function"]["name"],
+            received_arguments="{}",
+            effective_arguments="{}",
+            display_arguments="{}",
+            display_result=tool["content"],
+            selected_result=None,
+            result_variant=ToolResultVariant.SUBSTITUTION if call_id == "err_cancelled" else ToolResultVariant.COMPLETED,
+        ).with_parent(str(parent))
+        tool["tool_calls"] = [event.to_envelope()]
     records = [
         ChatMessageRecord(
             id=parent if m["role"] == "assistant" else uuid4(),

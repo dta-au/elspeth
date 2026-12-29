@@ -106,7 +106,6 @@ def test_legacy_accept_maps_runtime_preflight_failure_and_leaves_proposal_pendin
             rationale="Requested by the current composer turn.",
             affects=("graph", "validation", "yaml"),
             arguments_json=_set_pipeline_arguments(input_path),
-            arguments_redacted_json={"summary": "redacted"},
             base_state_id=None,
             actor="composer-web:user:alice",
         )

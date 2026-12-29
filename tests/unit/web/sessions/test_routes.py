@@ -141,7 +141,7 @@ from tests.helpers.composer_operations import (
 )
 from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_USER_TERM
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_check_shape, assert_prompt_guard_wire_payloads
-from tests.helpers.proposal_admission import admitted
+from tests.helpers.proposal_admission import admitted, staged_display
 from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer.test_context_budget_history import stored_budget
@@ -483,6 +483,8 @@ async def _create_test_composition_proposal(
     session_id: uuid.UUID,
     **kwargs: Any,
 ) -> CompositionProposalRecord:
+    if "arguments_redacted_json" not in kwargs:
+        kwargs["arguments_redacted_json"] = staged_display(kwargs["tool_name"], kwargs["arguments_json"])
     async with _compose_session_operation_context(service, session_id) as context:
         return await service.create_composition_proposal(
             session_id=session_id,
@@ -586,14 +588,18 @@ def _make_composer_mock(
 
 
 def _audit_tool_calls(tool_call_id: str = "call-audit", *, version: int = 1) -> list[dict[str, Any]]:
+    return _audit_tool_row(tool_call_id, version=version)[1]
+
+
+def _audit_tool_row(tool_call_id: str, *, version: int = 1) -> tuple[str, list[dict[str, Any]]]:
     from elspeth.web.composer.audit import finish_success
     from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
     from tests.helpers.tool_calls import begin_dispatch
 
     dispatch = begin_dispatch(tool_call_id, "preview_pipeline", {}, version_before=version, actor="compose_loop")
     invocation = finish_success(dispatch, result_payload={"success": True}, version_after=version)
-    _, envelope = redacted_tool_invocation_content_and_envelope(invocation)
-    return [dict(envelope)]
+    content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    return content, [dict(envelope)]
 
 
 def _llm_call(**overrides: Any) -> ComposerLLMCall:
@@ -628,12 +634,9 @@ def _cancelled_error_with_llm_call(call: ComposerLLMCall) -> asyncio.CancelledEr
 
 
 def _llm_call_audit_tool_calls(call: ComposerLLMCall | None = None) -> list[dict[str, Any]]:
-    return [
-        {
-            "_kind": "llm_call_audit",
-            "call": (call or _llm_call()).to_dict(),
-        }
-    ]
+    from elspeth.web.composer.audit import llm_call_audit_envelope
+
+    return [dict(llm_call_audit_envelope(call or _llm_call()))]
 
 
 def _planner_attempt_audit_tool_calls() -> list[dict[str, Any]]:
@@ -1179,6 +1182,7 @@ def test_send_message_response_includes_pending_proposals_created_during_compose
     async def _compose_with_pending_proposal(*args: object, **kwargs: object) -> ComposerResult:
         del args
         session_id = uuid.UUID(str(kwargs["session_id"]))
+        arguments = {"sources": {}, "nodes": [], "edges": [], "outputs": []}
         await service.create_composition_proposal(
             session_id=session_id,
             tool_call_id="call_set_pipeline",
@@ -1186,8 +1190,8 @@ def test_send_message_response_includes_pending_proposals_created_during_compose
             summary="Replace the pipeline.",
             rationale="Requested by the current composer turn.",
             affects=("graph", "yaml"),
-            arguments_json={"sources": {"primary": {"plugin": "csv", "options": {}}}},
-            arguments_redacted_json={"sources": {"primary": {"plugin": "csv", "options": {}}}},
+            arguments_json=arguments,
+            arguments_redacted_json=staged_display("set_pipeline", arguments),
             base_state_id=None,
             actor="composer-web:alice",
             session_operation_context=cast(SessionOperationContext, kwargs["session_operation_context"]),
@@ -1211,6 +1215,168 @@ def test_send_message_response_includes_pending_proposals_created_during_compose
     assert body["message"]["content"] == "Needs approval."
     assert body["proposals"][0]["tool_call_id"] == "call_set_pipeline"
     assert body["proposals"][0]["status"] == "pending"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("road", ["pending", "send", "finish", "reject", "accept", "transaction", "list", "events", "terminal"])
+async def test_proposal_display_boundaries(tmp_path: Path, road: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.web.sessions.models import composition_proposals_table as cards
+    from elspeth.web.sessions.models import proposal_events_table as events
+
+    app, service = _make_app(tmp_path)
+    app.state.composer_service = _make_composer_mock()
+    session = await service.create_session("alice", "Review", "local")
+    arguments = {"patch": {"name": "Actual"}}
+    display = staged_display("set_metadata", arguments)
+    proposal = await _create_test_composition_proposal(
+        service,
+        session_id=session.id,
+        tool_call_id="call_meta",
+        tool_name="set_metadata",
+        summary="Set metadata",
+        rationale="Requested",
+        affects=("metadata",),
+        arguments_json=arguments,
+        arguments_redacted_json=display,
+        base_state_id=None,
+        actor="composer-web:user:alice",
+    )
+    pid = str(proposal.id)
+    base = f"/api/sessions/{session.id}"
+    endpoint = f"{base}/proposals/{pid}"
+
+    def damage_display() -> None:
+        with service._engine.begin() as conn:
+            conn.execute(cards.update().where(cards.c.id == pid).values(arguments_redacted_json={"name": "wrong-display"}))
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        omitted = pid
+        if road == "events":
+            (event,) = await service.list_proposal_events(session.id)
+            omitted = str(event.id)
+            with service._engine.begin() as conn:
+                conn.execute(events.update().where(events.c.id == omitted).values(payload={}))
+        elif road == "terminal":
+            assert (await client.post(f"{endpoint}/reject", json={})).status_code == 200
+            assert "X-Elspeth-Proposals-Unavailable" not in (await client.get(f"{base}/proposals?status=pending")).headers
+            with service._engine.begin() as conn:
+                conn.execute(cards.update().where(cards.c.id == pid).values(status="pending"))
+        elif road != "finish":
+            damage_display()
+
+        if road == "pending":
+            (pending,) = await service.list_composition_proposals(session.id, status="pending")
+            assert pending.id == proposal.id
+        elif road in ("send", "finish"):
+
+            async def compose(*args: Any, **kwargs: Any) -> ComposerResult:
+                if road == "finish":
+                    damage_display()
+                else:
+                    (pending,) = await service.list_composition_proposals(session.id, status="pending")
+                    assert pending.id == proposal.id
+                return ComposerResult(message="Continuing", state=_EMPTY_STATE)
+
+            app.state.composer_service.compose.side_effect = compose
+            reply = await _settled_composer_response_async(client, app, path=f"{base}/messages", body=message_body("Please continue"))
+            assert reply.status_code == 200, reply.text
+            assert reply.json()["message"]["content"] == "Continuing"
+            assert reply.json()["proposals"] == []
+        elif road == "reject":
+            reply = await client.post(f"{endpoint}/reject", json={})
+            assert reply.status_code == 200, reply.text
+            assert reply.json()["status"] == "rejected"
+            assert reply.json()["arguments_redacted_json"] == display
+            assert "wrong-display" not in reply.text
+        elif road in ("accept", "transaction"):
+            execute = MagicMock(side_effect=AssertionError("Unverified proposal reached tool execution"))
+            monkeypatch.setattr("elspeth.web.sessions.routes.composer.proposals.execute_tool", execute)
+            with pytest.raises(AuditIntegrityError, match="Stored proposal display"):
+                if road == "accept":
+                    await client.post(f"{endpoint}/accept", json={})
+                else:
+                    await service.accept_composition_proposal(
+                        session_id=session.id,
+                        proposal_id=proposal.id,
+                        expected_current_state_id=None,
+                        state=CompositionStateData(is_valid=True),
+                        actor="user:alice",
+                    )
+            execute.assert_not_called()
+            assert await service.get_current_state(session.id) is None
+            assert [row.event_type for row in await service.list_proposal_events(session.id)] == ["proposal.created"]
+            with service._engine.connect() as conn:
+                assert conn.scalar(cards.select().with_only_columns(cards.c.status).where(cards.c.id == pid)) == "pending"
+        else:
+            path = "proposal-events" if road == "events" else "proposals?status=pending"
+            with structlog.testing.capture_logs() as log:
+                listing = await client.get(f"{base}/{path}")
+            assert listing.status_code == 200 and listing.json() == []
+            assert listing.headers["X-Elspeth-Proposals-Unavailable"] == "1"
+            (line,) = [entry for entry in log if entry["event"] == "session_proposal_rows_unavailable"]
+            assert line["session_id"] == str(session.id) and line["row_ids"] == [omitted]
+            assert "wrong-display" not in str(line) and "Actual" not in str(line)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("road", ["revert", "recover"])
+async def test_damaged_pending_pipeline_rolls_back_healthy_neighbour(tmp_path: Path, road: str) -> None:
+    from sqlalchemy import select
+
+    from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
+    from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
+    from elspeth.web.sessions.models import composition_proposals_table as cards
+    from elspeth.web.sessions.models import proposal_events_table as events
+    from tests.unit.web.coordination.test_graph_recovery_persistence import begin, finish
+    from tests.unit.web.sessions.test_composer_proposals import _pipeline_plan_result, _pipeline_public_arguments
+
+    app, service = _make_app(tmp_path)
+    sid = (await service.create_session("alice", "Reset", "local")).id
+    engine = service._engine
+    for name in ("left", "right"):
+        await _create_test_pipeline_composition_proposal(
+            service,
+            session_id=sid,
+            plan=_pipeline_plan_result(tool_call_id=name),
+            summary="Replace the pipeline.",
+            rationale="Requested by the user.",
+            affects=("graph",),
+            arguments_redacted_json=_pipeline_public_arguments(),
+            actor="composer-web:user-alice",
+            composer_model_identifier="planner-model",
+            composer_model_version="planner-model-v1",
+            composer_provider="provider",
+        )
+    with engine.begin() as conn:
+        order = (cards.c.id,) if road == "recover" else (cards.c.created_at, cards.c.id)
+        first, last = conn.scalars(select(cards.c.id).order_by(*order))
+        conn.execute(cards.update().where(cards.c.id == last).values(arguments_redacted_json={"changed": True}))
+        prior = conn.execute(select(events)).all()
+    assert [str(row.id) for row in await service.list_composition_proposals(sid, for_display=True)] == [first]
+    if road == "revert":
+        target = await _save_test_composition_state(
+            service, sid, CompositionStateData(metadata_={"name": "Clean", "description": ""}), provenance="session_seed"
+        )
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            with pytest.raises(AuditIntegrityError, match="audit payload binding"):
+                await client.post(f"/api/sessions/{sid}/state/revert", json={"operation_id": str(uuid.uuid4()), "state_id": str(target.id)})
+        assert await service.get_current_state(sid) == target
+    else:
+        authority = ComposerAsyncOperationAuthority(engine, owner_instance_id="test-owner", claim_lease_seconds=30)
+        store = (engine, service.session_operation_authority, authority, service, sid)
+        running, admission = await begin(store)
+        settlement = await service.prepare_graph_recovery(
+            sid,
+            context=admission.context,
+            intent=GraphRecoveryIntent("reset_to_safe_checkpoint", "Let's discuss.", None, "recover-1"),
+            session_operation_context=running.session_operation_context,
+        )
+        with pytest.raises(AuditIntegrityError, match="audit payload binding"):
+            await finish(store, running, settlement)
+        assert await service.get_current_state(sid) is None
+    with engine.connect() as conn:
+        assert conn.scalars(select(cards.c.status)).all() == ["pending", "pending"]
+        assert conn.execute(select(events)).all() == prior
 
 
 def test_accept_unknown_proposal_returns_404(test_client) -> None:
@@ -1310,7 +1476,6 @@ def test_accept_proposal_executes_tool_and_commits_state(tmp_path, monkeypatch) 
                 ],
                 "metadata": {"name": "accepted-proposal"},
             },
-            arguments_redacted_json={"summary": "redacted"},
             base_state_id=None,
             actor="composer-web:user:alice",
             user_message_id=user_message.id,
@@ -1356,7 +1521,7 @@ def test_accept_schema_stale_proposal_returns_422_and_rejects(tmp_path) -> None:
             rationale="Persisted before the current tool schema was deployed.",
             affects=("metadata",),
             arguments_json=arguments,
-            arguments_redacted_json=arguments,
+            arguments_redacted_json=staged_display("set_metadata", arguments),
             base_state_id=None,
             actor="composer-web:user:alice",
             composer_model_identifier="test-model",
@@ -1400,7 +1565,7 @@ def test_accept_failed_proposal_uses_only_the_rejection_detail(tmp_path, monkeyp
             rationale="Requested update.",
             affects=("metadata",),
             arguments_json=arguments,
-            arguments_redacted_json=arguments,
+            arguments_redacted_json=staged_display("set_metadata", arguments),
             base_state_id=None,
             actor="composer-web:user:alice",
             composer_model_identifier="test-model",
@@ -1666,7 +1831,7 @@ async def test_ordinary_reject_joins_worker_before_lease_close_and_exact_retry(
         rationale="Requested by the operator.",
         affects=("metadata",),
         arguments_json={"patch": {"name": "Unused"}},
-        arguments_redacted_json={"patch": {"name": "Unused"}},
+        arguments_redacted_json=staged_display("set_metadata", {"patch": {"name": "Unused"}}),
         base_state_id=None,
         actor="composer-web:user:alice",
     )
@@ -1903,6 +2068,7 @@ async def test_accepting_a_pipeline_proposal_refuses_a_damaged_head(
 
     from elspeth.web.composer.pipeline_proposal import PipelineProposal, PresentBase, composition_content_hash
     from elspeth.web.sessions.converters import state_from_committed_record
+    from elspeth.web.sessions.current_state import current_state_id
     from elspeth.web.sessions.models import composition_states_table, proposal_events_table, session_operation_receipts_table
     from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_PUBLIC_DETAIL, earlier_release_state_dict
 
@@ -1957,11 +2123,16 @@ async def test_accepting_a_pipeline_proposal_refuses_a_damaged_head(
         assert type(body["detail"].pop("request_id")) is str
         assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
     assert (await service.list_composition_proposals(session_id))[0].status == "pending"
-    current = await service.get_current_state(session_id)
-    assert current is not None and current.id == head.id
+    if damage == "null_metadata":
+        with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be restored"):
+            await service.get_current_state(session_id)
+    else:
+        current = await service.get_current_state(session_id)
+        assert current is not None and current.id == head.id
     assert await service.get_state_versions(session_id) == history
     assert await service.get_messages(session_id, limit=None) == messages
     with service._engine.connect() as conn:
+        assert conn.scalar(select(current_state_id(str(session_id)))) == str(head.id)
         assert conn.execute(select(proposal_events_table)).all() == events
         assert conn.execute(select(session_operation_receipts_table)).first() is None
 
@@ -1997,6 +2168,9 @@ async def test_replaying_a_canonical_pipeline_proposal_with_null_metadata(
         versions = await service.get_state_versions(session_id)
         messages = await service.get_messages(session_id, limit=None)
 
+        listing = await client.get(f"/api/sessions/{session_id}/proposals")
+        assert listing.status_code == 200 and listing.json() == []
+        assert listing.headers["X-Elspeth-Proposals-Unavailable"] == "1"
         refused = await client.post(url, json=body)
 
     assert refused.status_code == 500, refused.text
@@ -2015,6 +2189,7 @@ async def test_accepting_a_tool_proposal_on_a_damaged_head(tmp_path: Path, damag
     """Distinguish an unknown decision term from malformed storage before replay."""
     from sqlalchemy import null, select, update
 
+    from elspeth.web.sessions.current_state import current_state_id
     from elspeth.web.sessions.models import composition_states_table, proposal_events_table, session_operation_receipts_table
     from tests.helpers.earlier_release_reviews import (
         EARLIER_RELEASE_PUBLIC_DETAIL,
@@ -2053,7 +2228,7 @@ async def test_accepting_a_tool_proposal_on_a_damaged_head(tmp_path: Path, damag
         rationale="Requested by the operator.",
         affects=("graph",),
         arguments_json=arguments,
-        arguments_redacted_json=arguments,
+        arguments_redacted_json=staged_display("set_metadata", arguments),
         base_state_id=head.id,
         actor="composer-web:user:alice",
     )
@@ -2078,11 +2253,16 @@ async def test_accepting_a_tool_proposal_on_a_damaged_head(tmp_path: Path, damag
         assert type(body["detail"].pop("request_id")) is str
         assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
     assert (await service.list_composition_proposals(session.id))[0].status == "pending"
-    current = await service.get_current_state(session.id)
-    assert current is not None and current.id == head.id
+    if damage == "null_metadata":
+        with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be restored"):
+            await service.get_current_state(session.id)
+    else:
+        current = await service.get_current_state(session.id)
+        assert current is not None and current.id == head.id
     assert await service.get_state_versions(session.id) == history
     assert await service.get_messages(session.id, limit=None) == messages
     with service._engine.connect() as conn:
+        assert conn.scalar(select(current_state_id(str(session.id)))) == str(head.id)
         assert conn.execute(select(proposal_events_table)).all() == events
         assert conn.execute(select(session_operation_receipts_table)).first() is None
 
@@ -2091,19 +2271,19 @@ async def test_accepting_a_tool_proposal_on_a_damaged_head(tmp_path: Path, damag
 @pytest.mark.parametrize(
     ("target_review", "pending_terms", "expected_status"),
     [
-        pytest.param("earlier_release", (), 409, id="target_checkpoint"),
+        pytest.param("unregistered", (), 409, id="target_checkpoint"),
         pytest.param(None, (EARLIER_RELEASE_USER_TERM,), 409, id="pending_event"),
-        pytest.param(None, (EARLIER_RELEASE_USER_TERM, b"corrupt"), 500, id="earlier_release_then_corrupt"),
-        pytest.param(None, (b"corrupt", EARLIER_RELEASE_USER_TERM), 500, id="corrupt_then_earlier_release"),
-        pytest.param("earlier_release", (b"corrupt",), 500, id="earlier_target_corrupt_pending"),
-        pytest.param("null_metadata", (EARLIER_RELEASE_USER_TERM,), 500, id="corrupt_target_earlier_pending"),
-        pytest.param("null_metadata_with_review", (), 500, id="null_metadata_with_review"),
+        pytest.param(None, (EARLIER_RELEASE_USER_TERM, b"corrupt"), 500, id="unregistered_then_corrupt"),
+        pytest.param(None, (b"corrupt", EARLIER_RELEASE_USER_TERM), 500, id="corrupt_then_unregistered"),
+        pytest.param("unregistered", (b"corrupt",), 500, id="unregistered_target_corrupt_pending"),
+        pytest.param("null_metadata", (EARLIER_RELEASE_USER_TERM,), 409, id="corrupt_target_unregistered_pending"),
+        pytest.param("null_metadata_with_review", (), 409, id="null_metadata_with_review"),
         pytest.param(None, (b"corrupt",), 500, id="corrupt_pending_event_only"),
-        pytest.param("nontext", (), 500, id="nontext_checkpoint_term"),
-        pytest.param("null_metadata", (), 500, id="null_metadata"),
+        pytest.param("nontext", (), 409, id="nontext_checkpoint_term"),
+        pytest.param("null_metadata", (), 409, id="null_metadata"),
     ],
 )
-async def test_revert_refuses_unreadable_or_earlier_release_reviews_before_reservation(
+async def test_revert_refuses_unreadable_or_unregistered_reviews_before_reservation(
     tmp_path: Path, target_review: str | None, pending_terms: tuple[str | bytes, ...], expected_status: int
 ) -> None:
     from datetime import UTC, datetime, timedelta
@@ -2130,7 +2310,7 @@ async def test_revert_refuses_unreadable_or_earlier_release_reviews_before_reser
 
     app, service = _make_app(tmp_path)
     _install_stored_review_handlers(app, tmp_path)
-    session = await service.create_session("alice", "Earlier release", "local")
+    session = await service.create_session("alice", "Unregistered review", "local")
     data = earlier_release_state_dict()
     target = await _save_test_composition_state(
         service,
@@ -2143,7 +2323,7 @@ async def test_revert_refuses_unreadable_or_earlier_release_reviews_before_reser
             metadata_=data["metadata"],
             is_valid=False,
         )
-        if target_review in {"earlier_release", "null_metadata_with_review"}
+        if target_review in {"unregistered", "null_metadata_with_review"}
         else CompositionStateData(metadata_={"name": "Clean target", "description": ""}),
         provenance="session_seed",
     )
@@ -2196,7 +2376,11 @@ async def test_revert_refuses_unreadable_or_earlier_release_reviews_before_reser
     for response in (first, repeat):
         assert response.status_code == expected_status, response.text
         body = response.json()
-        if expected_status == 409:
+        if target_review in {"null_metadata", "null_metadata_with_review", "nontext"}:
+            assert body["detail"]["error_type"] == "composition_state_unavailable"
+            assert body["detail"]["state_id"] == str(target.id)
+            assert body["detail"]["revert_target"] == "empty"
+        elif expected_status == 409:
             assert type(body["detail"].pop("request_id")) is str
             assert body == {"detail": EARLIER_RELEASE_PUBLIC_DETAIL}
         else:
@@ -2541,6 +2725,34 @@ def test_manual_pipeline_accept_retains_prior_chat_paste(tmp_path, monkeypatch: 
     assert metadata["ingress"]["text_sha256"] == hashlib.sha256(b"yes").hexdigest()
     assert [entry["foreign_compartment_ids"] for entry in metadata["chat_ingress_inputs"]] == [["foreign"], []]
     assert metadata["chat_ingress_inputs"][0]["text_sha256"] == hashlib.sha256(pasted.encode("utf-8")).hexdigest()
+
+
+@pytest.mark.asyncio
+async def test_auto_commit_checks_the_review_before_settlement(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.web.sessions.composer_app_services import composer_app_services
+    from elspeth.web.sessions.routes.composer.pipeline_settlement import settle_auto_commit_intent
+
+    app, service, _, sid, row, _ = await _create_canonical_pipeline_route_proposal(tmp_path, monkeypatch, tool_call_id="auto-review")
+    app.state.composer_service = _make_composer_mock()
+    authority = await service.get_authoritative_pipeline_proposal(session_id=sid, proposal_id=row.id)
+    changed = replace(authority.row, arguments_redacted_json={"changed": True})
+    monkeypatch.setattr(service, "get_authoritative_pipeline_proposal", AsyncMock(return_value=replace(authority, row=changed)))
+    before = await service.get_state_versions(sid)
+    async with _compose_session_operation_context(service, sid) as context:
+        with pytest.raises(AuditIntegrityError, match="audit payload binding"):
+            await settle_auto_commit_intent(
+                services=composer_app_services(app),
+                user_id="alice",
+                service=service,
+                session_id=sid,
+                intent=PipelineCommitIntent(proposal_id=row.id, draft_hash=row.pipeline_metadata.draft_hash),
+                composer_meta=None,
+                telemetry_source="compose",
+                session_operation_context=context,
+                commit_timeout_seconds=10,
+            )
+    assert await service.get_state_versions(sid) == before
+    assert [event.event_type for event in await service.list_proposal_events(sid)] == ["proposal.created"]
 
 
 def test_send_message_auto_commit_settles_exact_pipeline_intent(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -3820,7 +4032,6 @@ def test_accept_proposal_refuses_fresh_inline_source_without_writing_blob(tmp_pa
             rationale="Requested by the current composer turn.",
             affects=("graph", "blob"),
             arguments_json=arguments,
-            arguments_redacted_json={"summary": "redacted"},
             base_state_id=None,
             actor="composer-web:user:alice",
             user_message_id=user_message.id,
@@ -3878,15 +4089,16 @@ def test_accept_inline_blob_proposal_without_composer_provenance_fails_closed(tm
         _create_test_composition_proposal(
             service,
             session_id=session_id,
-            tool_call_id="call_set_pipeline_inline_blob_legacy",
+            tool_call_id="call_set_pipeline_inline_blob_missing_provenance",
             tool_name="set_pipeline",
             summary="Replace the pipeline with inline CSV.",
-            rationale="Legacy proposal missing composer provenance.",
+            rationale="Proposal missing composer provenance.",
             affects=("graph", "blob"),
             arguments_json={
                 "source": {
                     "plugin": "csv",
                     "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {"schema": {"mode": "observed"}},
                     "inline_blob": {
                         "filename": "ada.csv",
@@ -3897,9 +4109,8 @@ def test_accept_inline_blob_proposal_without_composer_provenance_fails_closed(tm
                 "nodes": [],
                 "edges": [],
                 "outputs": [],
-                "metadata": {"name": "legacy-inline-blob-proposal"},
+                "metadata": {"name": "inline-blob-proposal"},
             },
-            arguments_redacted_json={"summary": "redacted"},
             base_state_id=None,
             actor="composer-web:user:alice",
             user_message_id=user_message.id,
@@ -3951,7 +4162,8 @@ def test_accept_refuses_server_provider_proposal_provenance(tmp_path, monkeypatc
         )
     )
     proposal = asyncio.run(
-        service.create_composition_proposal(
+        _create_test_composition_proposal(
+            service,
             session_id=session_id,
             tool_call_id="call_set_pipeline_inline_blob_server",
             tool_name="set_pipeline",
@@ -3962,6 +4174,7 @@ def test_accept_refuses_server_provider_proposal_provenance(tmp_path, monkeypatc
                 "source": {
                     "plugin": "csv",
                     "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {"schema": {"mode": "observed"}},
                     "inline_blob": {
                         "filename": "ada.csv",
@@ -3974,7 +4187,6 @@ def test_accept_refuses_server_provider_proposal_provenance(tmp_path, monkeypatc
                 "outputs": [],
                 "metadata": {"name": "server-provider-proposal"},
             },
-            arguments_redacted_json={"summary": "redacted"},
             base_state_id=None,
             actor="composer-web:user:alice",
             user_message_id=user_message.id,
@@ -4029,15 +4241,16 @@ def test_accept_empty_inline_blob_proposal_without_composer_provenance_fails_clo
         _create_test_composition_proposal(
             service,
             session_id=session_id,
-            tool_call_id="call_set_pipeline_empty_inline_blob_legacy",
+            tool_call_id="call_set_pipeline_empty_inline_blob_missing_provenance",
             tool_name="set_pipeline",
             summary="Replace the pipeline with an empty inline source.",
-            rationale="Legacy proposal missing composer provenance.",
+            rationale="Proposal missing composer provenance.",
             affects=("graph", "blob"),
             arguments_json={
                 "source": {
                     "plugin": "text",
                     "on_success": "rows",
+                    "on_validation_failure": "discard",
                     "options": {
                         "column": "text",
                         "schema": {"mode": "observed", "guaranteed_fields": ["text"]},
@@ -4051,9 +4264,8 @@ def test_accept_empty_inline_blob_proposal_without_composer_provenance_fails_clo
                 "nodes": [],
                 "edges": [],
                 "outputs": [],
-                "metadata": {"name": "legacy-empty-inline-blob-proposal"},
+                "metadata": {"name": "empty-inline-blob-proposal"},
             },
-            arguments_redacted_json={"summary": "redacted"},
             base_state_id=None,
             actor="composer-web:user:alice",
             user_message_id=user_message.id,
@@ -6424,6 +6636,8 @@ class TestMessageRoutes:
                     {
                         "id": "call-1",
                         "type": "function",
+                        "strict_sent": None,
+                        "wire_conformant": None,
                         "function": {
                             "name": "list_sources",
                             "arguments": '{"kind":"csv"}',
@@ -6443,6 +6657,8 @@ class TestMessageRoutes:
             {
                 "id": "call-1",
                 "type": "function",
+                "strict_sent": None,
+                "wire_conformant": None,
                 "function": {
                     "name": "list_sources",
                     "arguments": '{"kind":"csv"}',
@@ -6451,8 +6667,7 @@ class TestMessageRoutes:
         ]
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("historical_envelope", [True, False], ids=["historical", "current-primary"])
-    async def test_get_messages_refuses_pre_0821_refusal_envelope(self, tmp_path, historical_envelope: bool) -> None:
+    async def test_tool_without_companion_is_refused_and_damaged_receipt_is_isolated(self, tmp_path) -> None:
         app, service = _make_app(tmp_path)
         session = await service.create_session("alice", "Refused tool", "local")
         call_id = "call-refused"
@@ -6461,14 +6676,32 @@ class TestMessageRoutes:
             session.id,
             "assistant",
             "Checking a node.",
-            tool_calls=[{"id": call_id, "type": "function", "function": {"name": "preview_pipeline", "arguments": "{}"}}],
+            tool_calls=[
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "strict_sent": None,
+                    "wire_conformant": None,
+                    "function": {"name": "preview_pipeline", "arguments": "{}"},
+                }
+            ],
             writer_principal="compose_loop",
         )
-        envelopes = _audit_tool_calls(call_id, version=1) if historical_envelope else None
-        if envelopes is not None:
-            invocation = envelopes[0]["invocation"]
-            invocation["result_canonical"] = content
-            invocation["result_hash"] = hashlib.sha256(content.encode()).hexdigest()
+        with pytest.raises(AuditIntegrityError):
+            await service.add_message(
+                session.id,
+                "tool",
+                content,
+                tool_calls=None,
+                tool_call_id=call_id,
+                parent_assistant_id=assistant.id,
+                writer_principal="compose_loop",
+            )
+        assert [row.id for row in await service.get_messages(session.id)] == [assistant.id]
+        envelopes = _audit_tool_calls(call_id, version=1)
+        invocation = envelopes[0]["invocation"]
+        invocation["result_canonical"] = content
+        invocation["result_hash"] = hashlib.sha256(content.encode()).hexdigest()
         await service.add_message(
             session.id,
             "tool",
@@ -6480,17 +6713,11 @@ class TestMessageRoutes:
         )
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get(f"/api/sessions/{session.id}/messages")
-        if historical_envelope:
-            assert response.status_code == 409, response.text
-            assert response.json() == {
-                "detail": {
-                    "code": "session_conversation_inconsistent",
-                    "message": "This session contains inconsistent records. Start a new session to continue.",
-                }
-            }
-        else:
-            assert response.status_code == 200, response.text
-            assert response.json()[0]["tool_calls"][0]["outcome"] == "rejected"
+        assert response.status_code == 200, response.text
+        assert response.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+        call = response.json()[0]["tool_calls"][0]
+        assert call["result_unavailable"] is True
+        assert "outcome" not in call
 
     def test_get_messages_hides_audit_tool_rows_from_chat_response(self, tmp_path) -> None:
         app, service = _make_app(tmp_path)
@@ -6657,9 +6884,6 @@ class TestMessageRoutes:
         audit_resp = client.get(f"/api/sessions/{session_id}/messages?include_llm_audit=true")
         assert audit_resp.status_code == 200
         messages = audit_resp.json()
-        # Rev-4: the LLM-call audit sidecar surfaces as ``role="audit"``
-        # in the response (it was previously surfaced as ``role="tool"``
-        # because that's how it was persisted).
         assert [message["role"] for message in messages] == ["user", "audit", "audit", "assistant"]
         assert [message["tool_calls"][0]["_kind"] for message in messages[1:3]] == [
             "llm_call_audit",
@@ -11966,20 +12190,18 @@ def test_send_message_does_not_replay_audit_tool_rows_to_composer(tmp_path) -> N
     session_resp = client.post("/api/sessions", json={"title": "Chat"})
     session_id = uuid.UUID(session_resp.json()["id"])
 
-    audit_calls = _audit_tool_calls("call-1")
+    audit_content, audit_calls = _audit_tool_row("call-1")
 
     loop = asyncio.new_event_loop()
     try:
         loop.run_until_complete(service.add_message(session_id, "user", "Build it", writer_principal="route_user_message"))
         loop.run_until_complete(service.add_message(session_id, "assistant", "I started.", writer_principal="compose_loop"))
-        # Rev-4: dispatch-trail audit envelopes without a real assistant
-        # parent are persisted with ``role="audit"`` so the parent-CHECK
-        # biconditional is satisfied. Pre-rev-4 used ``role="tool"``.
+        # An audit envelope with no assistant parent has the audit role.
         loop.run_until_complete(
             service.add_message(
                 session_id,
                 "audit",
-                '{"success": true}',
+                audit_content,
                 tool_calls=audit_calls,
                 writer_principal="compose_loop",
             )
@@ -12020,13 +12242,13 @@ def test_recompose_uses_last_conversational_user_before_audit_tool_rows(tmp_path
                 writer_principal="route_user_message",
             )
         )
-        # Rev-4 audit-only breadcrumb (no assistant parent).
+        audit_content, audit_calls = _audit_tool_row("call-1")
         loop.run_until_complete(
             service.add_message(
                 session_id,
                 "audit",
-                '{"success": true}',
-                tool_calls=_audit_tool_calls("call-1"),
+                audit_content,
+                tool_calls=audit_calls,
                 writer_principal="compose_loop",
             )
         )
@@ -12063,6 +12285,7 @@ def test_recompose_replays_trailing_control_row_without_ordinary_audit(
 
     session_id = uuid.UUID(client.post("/api/sessions", json={"title": "Retry"}).json()["id"])
     control_content = f"Backend control from {origin}"
+    audit_content, audit_calls = _audit_tool_row("call-1")
     loop = asyncio.new_event_loop()
     try:
         user_message = loop.run_until_complete(
@@ -12072,8 +12295,8 @@ def test_recompose_replays_trailing_control_row_without_ordinary_audit(
             service.add_message(
                 session_id,
                 "audit",
-                "ordinary dispatch audit",
-                tool_calls=_audit_tool_calls("call-1"),
+                audit_content,
+                tool_calls=audit_calls,
                 writer_principal="compose_loop",
             )
         )

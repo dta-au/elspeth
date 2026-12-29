@@ -532,6 +532,8 @@ def _llm_authored_source() -> SourceSpec:
             SOURCE_AUTHORING_KEY: {
                 "modality": "llm_generated",
                 "content_hash": content_hash,
+                "review_event_id": None,
+                "resolved_kind": None,
             },
             INTERPRETATION_REQUIREMENTS_KEY: [
                 {

@@ -83,6 +83,7 @@ from tests.helpers.earlier_release_reviews import (
 )
 from tests.helpers.session_fences import fenced_operation_context, make_compose_context
 from tests.helpers.stage_entry import require_stage_entry
+from tests.helpers.stored_tool_turn import store_tool_turn
 from tests.unit.web.sessions.test_routes import (
     _EMPTY_STATE,
     _cancelled_error_with_llm_call,
@@ -3457,23 +3458,7 @@ async def test_detached_retry_preserves_partial_tool_prefix_without_replaying_to
     state = await _save_test_composition_state(
         service, session.id, CompositionStateData(metadata_={"name": "Already set", "description": ""}), provenance="tool_call"
     )
-    assistant = await service.add_message(
-        session.id,
-        "assistant",
-        narration,
-        writer_principal="compose_loop",
-        tool_calls=[{"id": "call_done", "type": "function", "function": {"name": "set_metadata", "arguments": "{}"}}],
-        composition_state_id=state.id,
-    )
-    tool = await service.add_message(
-        session.id,
-        "tool",
-        '{"success":true}',
-        writer_principal="compose_loop",
-        tool_call_id="call_done",
-        parent_assistant_id=assistant.id,
-        composition_state_id=state.id,
-    )
+    _, tool = await store_tool_turn(service, session.id, narration, call_id="call_done", name="set_metadata", state_id=state.id)
     before = await service.get_messages(session.id, limit=None)
     async with _running_job(app, service, session.id, kind="compose_recompose", expected_user_message_id=user.id) as job:
         record = await _run(app, job)

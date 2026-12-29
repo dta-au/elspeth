@@ -23,7 +23,12 @@ from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.web.blobs.service import _inline_custody_directory_fds
-from elspeth.web.interpretation_state import multi_query_prompt_surface_from_options, prompt_request_items_from_options
+from elspeth.web.interpretation_state import (
+    multi_query_prompt_surface_from_options,
+    parse_interpretation_requirements,
+    prompt_request_items_from_options,
+)
+from elspeth.web.sessions.converters import composition_record_from_row, require_readable_reviews
 from elspeth.web.sessions.current_state import current_state_id as selected_state_id
 from elspeth.web.sessions.models import (
     blobs_table,
@@ -44,7 +49,6 @@ from elspeth.web.sessions.prompt_file_review import (
     resolve_prompt_review_snapshot,
 )
 from elspeth.web.sessions.protocol import CompositionStateRecord
-from elspeth.web.sessions.state_envelope import require_empty_source_column, unwrap_state_column
 
 
 class PromptApprovalTrigger(StrEnum):
@@ -155,16 +159,16 @@ def _blob_record(conn: Connection, session_id: UUID, blob_id: UUID) -> BlobRecor
 
 def _current_node_options(conn: Connection, request: PromptFileApprovalRequest) -> Mapping[str, Any]:
     row = conn.execute(
-        select(composition_states_table.c.source, composition_states_table.c.nodes)
+        select(composition_states_table)
         .where(composition_states_table.c.session_id == str(request.session_id))
         .where(composition_states_table.c.id == selected_state_id(str(request.session_id)))
         .limit(1)
     ).one_or_none()
     if row is None:
         raise PromptFileApprovalStale()
-    require_empty_source_column(row.source)
-    nodes = unwrap_state_column(row.nodes)
-    for node in nodes:
+    record = composition_record_from_row(row)
+    require_readable_reviews(record)
+    for node in record.nodes or ():
         if node["id"] == request.node_id and node["node_type"] == "transform" and node["plugin"] == "llm":
             return cast(Mapping[str, Any], deep_thaw(node["options"]))
     raise PromptFileApprovalStale()
@@ -578,7 +582,7 @@ def assert_latest_prompt_file_approvals_attest_surface(
     except (KeyError, TypeError, ValueError) as exc:
         raise PromptFileUnreadable() from exc
     if snapshot is None or not _latest_approvals_attest(conn, snapshot):
-        requirements = options["interpretation_requirements"] if "interpretation_requirements" in options else ()
+        requirements = parse_interpretation_requirements(options) or ()
         if any(requirement["kind"] == "llm_prompt_template" and requirement["status"] == "pending" for requirement in requirements):
             raise PromptFileReviewCardOwed()
         raise PromptFileApprovalStale()
@@ -599,7 +603,7 @@ def _require_file_only_review(options: PluginOptions, field_path: str, text: str
     unseen = [value for path, value in _surface_slots(options) if path != field_path and value is not None]
     if unseen:
         raise PromptFileReviewCardPending(only_inline_text=all(type(value) is str for value in unseen))
-    requirements = options["interpretation_requirements"] if "interpretation_requirements" in options else ()
+    requirements = parse_interpretation_requirements(options) or ()
     if any(row["status"] == "pending" and row["kind"] == "vague_term" for row in requirements):
         raise PromptFileReviewCardPending(only_inline_text=True)
     surface = multi_query_prompt_surface_from_options(options)

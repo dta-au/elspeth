@@ -8,12 +8,16 @@ from uuid import UUID
 
 import pytest
 from pydantic import create_model
+from sqlalchemy import update
 
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer_metadata import ComposerMetadata
+from elspeth.web.sessions.models import composition_states_table
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
 from elspeth.web.sessions.routes._helpers import _state_response
 from elspeth.web.sessions.schemas import CompositionStateResponse
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.sessions.test_routes import _make_app, _save_test_composition_state
 
@@ -21,7 +25,7 @@ from tests.unit.web.sessions.test_routes import _make_app, _save_test_compositio
 def _checkpoint(
     *,
     is_valid: bool,
-    composer_meta: dict[str, object] | None = None,
+    composer_meta: ComposerMetadata | None = None,
     name: str = "Untitled Pipeline",
 ) -> CompositionStateData:
     draft = CompositionState(nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(name=name), version=1).to_dict()
@@ -38,9 +42,7 @@ def _checkpoint(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("valid", [True, False])
-@pytest.mark.parametrize(
-    "meta", [None, {}, {"validation_lane": "strict"}, {"validation_lane": "authoring_only"}, {"validation_lane": "unknown"}]
-)
+@pytest.mark.parametrize("meta", [None, {}, {"validation_lane": "strict"}, {"validation_lane": "authoring_only"}])
 async def test_milestone_agrees_with_baseline_and_versions(tmp_path: Path, valid, meta) -> None:
     app, service = _make_app(tmp_path)
     session = await service.create_session("alice", "Milestones", "local")
@@ -59,6 +61,64 @@ async def test_milestone_agrees_with_baseline_and_versions(tmp_path: Path, valid
     from elspeth.web.sessions.validation_milestone import is_validation_milestone
 
     assert is_validation_milestone(row) is expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("valid", [True, False])
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"validation_lane": "unknown"},
+        {"validation_lane": 7},
+        {"repair_turns_used": []},
+        {"repair_turns_used": True},
+        {"repair_turns_used": 3},
+        {"repair_turns_used": -1},
+        {"repair_turns_used": "1"},
+        {"repair_turns_used": 1.0},
+        {"implicit_decisions": {"schema_version": 2, "entries": [{"value": 1}]}},
+        {"implicit_decisions": {"schema_version": 2.0, "entries": []}},
+        {"ingress": {}},
+        {"ingress": {"text_sha256": "a" * 64, "foreign_compartment_ids": [], "additional": 0}},
+        {"chat_ingress_inputs": [{}]},
+        {"shared_import": {}},
+        {"library_fork": {}},
+        {"completion_gates": []},
+    ],
+)
+async def test_metadata_damage_keeps_previous_milestone_readable(tmp_path: Path, valid: bool, damage: object) -> None:
+    app, service = _make_app(tmp_path)
+    session = await service.create_session("alice", "History", "local")
+    healthy: ComposerMetadata = {"repair_turns_used": 2, "validation_lane": "strict"}
+    earlier = await _save_test_composition_state(
+        service, session.id, _checkpoint(is_valid=True, composer_meta=healthy), provenance="session_seed"
+    )
+    head = await _save_test_composition_state(service, session.id, _checkpoint(is_valid=valid), provenance="session_seed")
+    with app.state.session_engine.begin() as conn:
+        conn.execute(
+            update(composition_states_table)
+            .where(composition_states_table.c.id == str(head.id))
+            .values(composer_meta=envelope_state_column(damage))
+        )
+    baseline = await service.get_last_validated_state(session.id, through_version=2, exclude_version=3)
+    assert baseline is not None and baseline.id == earlier.id
+    response = SyncASGITestClient(app).get(f"/api/sessions/{session.id}/state/versions")
+    assert response.status_code == 200
+    first, last = response.json()
+    assert first["composer_meta"] == healthy and first["is_milestone"] is True
+    assert last["id"] == str(head.id) and last["error_type"] == "composition_state_unavailable"
+    assert "composer_meta" not in last
+
+
+@pytest.mark.asyncio
+async def test_baseline_excludes_the_requested_revision_and_obeys_the_upper_bound(tmp_path: Path) -> None:
+    _, service = _make_app(tmp_path)
+    session = await service.create_session("alice", "History", "local")
+    data = _checkpoint(is_valid=True)
+    first, second, third = [await _save_test_composition_state(service, session.id, data, provenance="session_seed") for _ in range(3)]
+    assert third.version == 3
+    baseline = await service.get_last_validated_state(session.id, through_version=second.version, exclude_version=second.version)
+    assert baseline is not None and baseline.id == first.id
 
 
 @pytest.mark.asyncio

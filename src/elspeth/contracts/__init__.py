@@ -200,7 +200,6 @@ from elspeth.contracts.errors import (
     ContractMergeError,
     ContractViolation,
     DependencyFailedError,
-    EarlierReleaseTransformVerdictError,
     EmptyResumeStateError,
     ErrorDetail,
     ExecutionError,
@@ -407,7 +406,6 @@ __all__ = [  # Grouped by category for readability
     # errors
     "CommencementGateFailedError",
     "DependencyFailedError",
-    "EarlierReleaseTransformVerdictError",
     "EmptyResumeStateError",
     "FrameworkBugError",
     "GracefulShutdownError",

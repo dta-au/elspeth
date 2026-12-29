@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.blobs import BLOB_REF_PATH_PREFIX, StorageAccountingUnavailableError
+from elspeth.contracts.blobs_inline import WidenedBlobRefShape, is_headless_blob_ref_fragment, is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.web.blobs.protocol import (
     BlobContentMissingError,
@@ -25,6 +26,7 @@ from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_met
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.stored_tool_invocation import require_readable_stored_tool_invocations
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
+from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.composer_progress_authority import ComposerProgressIdentityInactive
 from elspeth.web.coordination.contracts import (
     FenceLossReason,
@@ -39,6 +41,7 @@ from elspeth.web.paths import locate_in_session_folder, session_folder_path
 from elspeth.web.session_operation_handlers import record_session_operation_fence_loss
 from elspeth.web.sessions.converters import composition_payload_from_columns, require_readable_stored_state
 from elspeth.web.sessions.fork_custody import _free_text_embeds_parent_blob, _value_references_parent_blob
+from elspeth.web.sessions.graph_recovery import UnreadableCheckpoint
 from elspeth.web.sessions.http_group_reduction import (
     _group_leaves,
     http_route_template,
@@ -100,6 +103,7 @@ from ._helpers import (
     _get_session_compose_lock_registry,
     _log_last_resort_diagnostic,
     _session_response,
+    _unavailable_graph,
     _verify_session_ownership,
     deep_thaw,
     require_pipeline_user,
@@ -156,44 +160,21 @@ def _bounded_fork_diagnostics(notes: list[str]) -> tuple[str, ...]:
 
 
 def _copied_blob_for_inline_marker(
-    marker: Mapping[str, Any],
+    marker: WidenedBlobRefShape,
     blob_map: dict[UUID, BlobRecord],
     *,
     composition_state_id: UUID,
     new_session_id: UUID,
     field_path: str,
 ) -> BlobRecord:
-    old_ref = marker["blob_ref"]
-    if type(old_ref) is not str:
+    if marker.blob_id not in blob_map:
         raise AuditIntegrityError(
             f"Tier 1 audit anomaly: composition_state {composition_state_id} "
-            f"has inline_content blob_ref type {type(old_ref).__name__} at "
-            f"{field_path} (expected UUID string). Fork aborted to prevent "
-            f"cross-session blob reference in forked session {new_session_id}."
-        )
-    try:
-        old_uuid = UUID(old_ref)
-    except ValueError as exc:
-        raise AuditIntegrityError(
-            f"Tier 1 audit anomaly: composition_state {composition_state_id} "
-            f"has non-UUID inline_content blob_ref {old_ref!r} at {field_path}. "
-            f"Fork aborted to prevent cross-session blob reference in forked "
-            f"session {new_session_id}."
-        ) from exc
-    if old_uuid not in blob_map:
-        raise AuditIntegrityError(
-            f"Tier 1 audit anomaly: composition_state {composition_state_id} "
-            f"has inline_content blob_ref {old_ref!r} at {field_path}, but "
+            f"has inline_content blob_ref {marker.blob_id} at {field_path}, but "
             f"the source blob was not copied into forked session {new_session_id}."
         )
-    copied_blob = blob_map[old_uuid]
-    marker_hash = marker["sha256"]
-    if type(marker_hash) is not str:
-        raise AuditIntegrityError(
-            f"Tier 1 audit anomaly: composition_state {composition_state_id} "
-            f"has inline_content marker at {field_path} without string sha256."
-        )
-    if copied_blob.content_hash != marker_hash:
+    copied_blob = blob_map[marker.blob_id]
+    if copied_blob.content_hash != marker.sha256:
         raise AuditIntegrityError(
             f"Tier 1 audit anomaly: copied blob {copied_blob.id} hash does "
             f"not match inline_content marker at {field_path} in forked "
@@ -207,14 +188,36 @@ def _rewrite_inline_content_blob_refs(
     blob_map: dict[UUID, BlobRecord],
     *,
     composition_state_id: UUID,
-    new_session_id: UUID,
+    new_session_id: UUID | None,
     field_path: str,
 ) -> bool:
+    """Before reserving a child, check only marker shape. Recheck and rebase during the copy."""
     if type(value) is dict:
         mode = value["mode"] if "mode" in value else None
-        if mode == "inline_content" and "blob_ref" in value:
+        if mode == "inline_content" and ("blob_ref" in value or is_headless_blob_ref_fragment(value)):
+            marker = is_widened_blob_ref(value)
+            if new_session_id is None:
+                if marker is None:
+                    raise HTTPException(
+                        status_code=409, detail=f"Invalid file reference at {field_path}. Reattach the file before forking."
+                    )
+                return False
+            if marker is None:
+                # Preserve the primary reference diagnosis even if the digest is also absent.
+                if "blob_ref" not in value:
+                    raise AuditIntegrityError(f"Missing inline_content blob_ref at {field_path}")
+                old_ref = value["blob_ref"]
+                if type(old_ref) is not str:
+                    raise AuditIntegrityError(f"Unexpected inline_content blob_ref type {type(old_ref).__name__} at {field_path}")
+                try:
+                    old_uuid = UUID(old_ref)
+                except ValueError as exc:
+                    raise AuditIntegrityError(f"Found non-UUID inline_content blob_ref at {field_path}") from exc
+                if old_uuid not in blob_map:
+                    raise AuditIntegrityError(f"Invalid inline_content marker at {field_path}, the source blob was not copied")
+                raise AuditIntegrityError(f"Invalid inline_content marker or sha256 at {field_path}")
             copied_blob = _copied_blob_for_inline_marker(
-                value,
+                marker,
                 blob_map,
                 composition_state_id=composition_state_id,
                 new_session_id=new_session_id,
@@ -506,7 +509,7 @@ def _rewrite_fork_state_blob_custody(
     edges = deep_thaw(state.edges)
     outputs = deep_thaw(state.outputs)
     metadata = deep_thaw(state.metadata_)
-    composer_meta = deep_thaw(state.composer_meta) if state.composer_meta is not None else None
+    composer_meta: ComposerMetadata | None = deep_thaw(state.composer_meta) if state.composer_meta is not None else None
     rewritten = False
     # ``options`` presence is asserted rather than defaulted past: every
     # persisted source and output dict is written from
@@ -573,8 +576,7 @@ def _rewrite_fork_state_blob_custody(
     if composer_meta is not None and "implicit_decisions" in composer_meta:
         # Shape and Tier-1 posture both mirror ``sessions/converters.py::state_from_record``,
         # the canonical persisted-record -> CompositionState reconstruction: a row with
-        # no ``metadata_`` is corruption or a migration gap there, and is corruption
-        # here for the same reason. Such a row already fails every ordinary state read,
+        # no ``metadata_`` is corrupt. Such a row already fails every ordinary state read,
         # so refusing to fork it reports an existing defect rather than creating one --
         # and fabricating metadata to proceed would hide it.
         #
@@ -594,8 +596,7 @@ def _rewrite_fork_state_blob_custody(
         )
         composer_meta = merge_implicit_decisions_meta(composer_meta, rederived_state)
         rewritten = True
-    # Fail-closed backstop over the OPEN ``composer_meta`` envelope. That envelope
-    # has no schema (``Column("composer_meta", JSON)``, ``Mapping[str, Any]``) and
+    # Fail-closed backstop over the shared ``composer_meta`` envelope.
     # ``merge_composer_meta_updates`` is contractually REQUIRED to carry forward
     # keys owned by other subsystems -- so a field-targeted rewriter over it can
     # never be complete, while the settlement verifier walks it exhaustively. Any
@@ -1084,8 +1085,15 @@ def register_session_routes(router: APIRouter) -> None:
         # unreadable or foreign checkpoint fails closed here the same way.
         # The copy check under the parent write lock stays.
         if fork_target.composition_state_id is not None:
-            fork_point = await service.get_state_in_session(fork_target.composition_state_id, session_id)
+            try:
+                fork_point = await service.get_state_in_session(fork_target.composition_state_id, session_id)
+            except UnreadableCheckpoint as exc:
+                raise await _unavailable_graph(service, session_id, exc.head, type(exc).__name__) from exc
             require_readable_stored_state(fork_point)
+            for name, value in (("sources", fork_point.sources), ("nodes", fork_point.nodes), ("outputs", fork_point.outputs)):
+                _rewrite_inline_content_blob_refs(
+                    deep_thaw(value), {}, composition_state_id=fork_point.id, new_session_id=None, field_path=name
+                )
         require_readable_stored_tool_invocations(parent_messages, before=fork_target.id)
 
         async def _replay(result: OperationReceiptResult) -> ForkSessionResponse:

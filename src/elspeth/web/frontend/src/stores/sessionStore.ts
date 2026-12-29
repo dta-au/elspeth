@@ -326,6 +326,7 @@ async function reconcileProposalConflict(
     if (!isCurrent() || !snapshot.isCurrent()) return;
     useSessionStore.setState((state) => ({
       compositionProposals: snapshot.reconcile(state.compositionProposals, proposals),
+      proposalsUnavailable: !!proposals.unavailable,
       staleProposalIds: !confirmedStaleBase && proposals.some(
         (proposal) => proposal.id === proposalId && proposal.status === "pending",
       )
@@ -502,10 +503,10 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
   if (!current()) return;
   let messagesAtReadDispatch = useSessionStore.getState().messages;
   const proposalSnapshot = beginProposalSnapshot();
-  let authoritativeMessages: ChatMessage[] | null = null;
+  let authoritativeMessages: api.SavedRows<ChatMessage> | null = null;
   let authoritativeState: CompositionState | null | undefined;
   let unavailableHead: UnavailableCompositionHead | null | undefined;
-  let proposals: CompositionProposal[] | null = null;
+  let proposals: api.SavedRows<CompositionProposal> | null = null;
   let refreshed = false;
   const error = failure as ApiError | null;
   const terminalFailure = failure instanceof ComposerActiveAttachment ? failure.terminal.status === "failed" ? failure.terminal.error : null : error;
@@ -574,7 +575,7 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
     const confirmedRecovery = result?.recovery_notice != null && result.state != null && nextState !== null;
     const nextProposals = proposals !== null ? proposalSnapshot.reconcile(state.compositionProposals, mergeCompositionProposals(proposals, result?.proposals ?? [])) : proposalSnapshot.isCurrent() ? mergeCompositionProposals(state.compositionProposals, result?.proposals ?? []) : state.compositionProposals;
     const head = { compositionState: nextState, unavailableCompositionHead: nextUnavailableHead, compositionStateLoaded: refreshed || confirmedRecovery, draftRefreshFailed: false, ...(state.selectedNodeId && componentOptionsById(nextState, state.selectedNodeId) === null ? { selectedNodeId: null } : {}) };
-    if (surface === "messages") return { messages };
+    if (surface === "messages") return { messages, messagesUnavailable: !!authoritativeMessages?.unavailable };
     if (surface === "state") {
       if (nextUnavailableHead === null) {
         return nextState && state.recoveryError?.partial_state.id === nextState.id
@@ -586,7 +587,10 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
       }
       return { ...head, ...(state.error === null ? { error: GRAPH_UNAVAILABLE_MESSAGE } : {}) };
     }
-    if (surface === "proposals") return { compositionProposals: nextProposals };
+    if (surface === "proposals") return {
+      compositionProposals: nextProposals,
+      proposalsUnavailable: proposalSnapshot.isCurrent() ? !!proposals?.unavailable : state.proposalsUnavailable,
+    };
     return {
       messages,
       ...head,
@@ -796,6 +800,8 @@ interface SessionState {
   draftRefreshFailed: boolean;
   retryDraftRefresh: () => Promise<void>;
   compositionProposals: CompositionProposal[];
+  messagesUnavailable: boolean;
+  proposalsUnavailable: boolean;
   /**
    * source_blob_ids sidecar captured on the last export fetch, so a
    * same-session verbatim re-import can rebind blob-backed sources. Null
@@ -939,7 +945,9 @@ interface SessionState {
   reset: () => void;
 }
 
+const availableRows = { messagesUnavailable: false, proposalsUnavailable: false };
 const initialState = {
+  ...availableRows,
   sessions: [] as Session[],
   sessionsLoaded: false,
   activeSessionId: null as string | null,
@@ -1159,6 +1167,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       compositionStateLoaded: true,
       exportedYamlBlobBinding: null,
       compositionProposals: [],
+      ...availableRows,
       composerPreferences: null,
       staleProposalIds: [],
       proposalActionPendingIds: [],
@@ -1209,6 +1218,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
                 compositionState: null,
                 compositionStateLoaded: false,
                 compositionProposals: [],
+                ...availableRows,
                 composerPreferences: null,
                 staleProposalIds: [],
                 proposalActionPendingIds: [],
@@ -1273,6 +1283,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       exportedYamlBlobBinding: null,
       compositionStateLoaded: false,
       compositionProposals: [],
+      ...availableRows,
       composerPreferences: null,
       staleProposalIds: [],
       proposalActionPendingIds: [],
@@ -1305,6 +1316,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         compositionStateLoaded: true,
         error: snapshot.unavailableCompositionHead === null ? null : GRAPH_UNAVAILABLE_MESSAGE,
         compositionProposals: compositionProposals ?? [],
+        messagesUnavailable: !!messages.unavailable,
+        proposalsUnavailable: !!compositionProposals?.unavailable,
         composerPreferences: composerPreferences ?? null,
       });
       useBlobStore.getState().loadBlobs(id);
@@ -1320,6 +1333,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           compositionState: null,
           compositionStateLoaded: false,
           compositionProposals: [],
+          ...availableRows,
           composerPreferences: null,
           staleProposalIds: [],
           proposalActionPendingIds: [],
@@ -1352,6 +1366,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       compositionState: null,
       compositionStateLoaded: false,
       compositionProposals: [],
+      ...availableRows,
       composerPreferences: null,
       staleProposalIds: [],
       proposalActionPendingIds: [],
@@ -1379,6 +1394,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       compositionState: null,
       compositionStateLoaded: false,
       compositionProposals: [],
+      ...availableRows,
       composerPreferences: null,
       staleProposalIds: [],
       proposalActionPendingIds: [],
@@ -1466,7 +1482,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       if (!isCurrent()) {
         return;
       }
-      set((state) => ({ compositionProposals: snapshot.reconcile(state.compositionProposals, proposals ?? []) }));
+      set((state) => ({
+        compositionProposals: snapshot.reconcile(state.compositionProposals, proposals ?? []),
+        proposalsUnavailable: snapshot.isCurrent() ? !!proposals?.unavailable : state.proposalsUnavailable,
+      }));
     } catch {
       if (isCurrent() && snapshot.isCurrent()) set({ error: "Failed to load composition proposals. Please try again." });
     }
@@ -1509,7 +1528,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         compositionProposals: mergeCompositionProposals(state.compositionProposals, [proposal]),
       }));
       let compositionState: CompositionState | null;
-      let proposals: CompositionProposal[];
+      let proposals: api.SavedRows<CompositionProposal>;
       const snapshot = beginProposalSnapshot();
       try {
         [compositionState, proposals] = await Promise.all([
@@ -1530,6 +1549,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         unavailableCompositionHead: null,
         compositionStateLoaded: true,
         draftRefreshFailed: false,
+        proposalsUnavailable: snapshot.isCurrent() ? !!proposals?.unavailable : state.proposalsUnavailable,
         compositionProposals: mergeCompositionProposals(
           snapshot.reconcile(state.compositionProposals, proposals ?? []),
           [proposal],
@@ -1606,7 +1626,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       set((state) => ({
         compositionProposals: mergeCompositionProposals(state.compositionProposals, [proposal]),
       }));
-      let proposals: CompositionProposal[];
+      let proposals: api.SavedRows<CompositionProposal>;
       const snapshot = beginProposalSnapshot();
       try {
         proposals = await api.fetchCompositionProposals(activeSessionId);
@@ -1620,6 +1640,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         return;
       }
       set((state) => ({
+        proposalsUnavailable: snapshot.isCurrent() ? !!proposals?.unavailable : state.proposalsUnavailable,
         compositionProposals: mergeCompositionProposals(
           snapshot.reconcile(state.compositionProposals, proposals ?? []),
           [proposal],
@@ -1826,7 +1847,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
               : {}),
           };
         });
-        return { messages: [...reconciled, ...survivors] };
+        return { messages: [...reconciled, ...survivors], messagesUnavailable: !!fresh.unavailable };
       });
       return fresh;
     } catch {
@@ -1974,6 +1995,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           compositionState,
           compositionStateLoaded: true,
           compositionProposals: compositionProposals ?? [],
+          messagesUnavailable: !!messages.unavailable,
+          proposalsUnavailable: !!compositionProposals?.unavailable,
           composerPreferences: composerPreferences ?? null,
           staleProposalIds: [],
           proposalActionPendingIds: [],
@@ -2168,7 +2191,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         try {
           const messages = await boundedComposerRead((signal) => api.fetchMessages(activeSessionId, signal));
           if (isCurrent() && get().messages === before && get().compositionState === compositionState) {
-            set({ messages: withUnsentMessages(messages, before) });
+            set({ messages: withUnsentMessages(messages, before), messagesUnavailable: !!messages.unavailable });
           }
         } catch {
           // A failed history read must not turn a committed revert into a retry.

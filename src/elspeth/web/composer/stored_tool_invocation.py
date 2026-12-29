@@ -28,14 +28,11 @@ if TYPE_CHECKING:
     from elspeth.web.sessions.protocol import ChatMessageRecord
 
 
-class _StoredToolInvocationWire(TypedDict):
-    admission_reference: str | None
+class _ToolInvocationFields(TypedDict):
     tool_call_id: str
     tool_name: str
     arguments_canonical: str
-    arguments_hash: str
     result_canonical: str | None
-    result_hash: str | None
     status: str
     error_class: str | None
     error_message: str | None
@@ -47,8 +44,6 @@ class _StoredToolInvocationWire(TypedDict):
     actor: str
     cache_hit: bool
     authority_arguments_canonical: NotRequired[str]
-    authority_arguments_hash: NotRequired[str]
-    staged_proposal_id: NotRequired[str]
     error_category: str | None
     strict_sent: bool | None
     wire_conformant: bool | None
@@ -56,9 +51,40 @@ class _StoredToolInvocationWire(TypedDict):
     result_variant: NotRequired[str]
 
 
+class _StoredToolInvocationWire(_ToolInvocationFields):
+    admission_reference: str | None
+    arguments_hash: str
+    result_hash: str | None
+    authority_arguments_hash: NotRequired[str]
+    staged_proposal_id: NotRequired[str]
+
+
+class _ListedHashReferences(TypedDict):
+    stored_arguments_hash: str
+    stored_result_hash: str | None
+    stored_authority_arguments_hash: NotRequired[str]
+
+
+class _ListedToolInvocationWire(_ToolInvocationFields, _ListedHashReferences):
+    """Rendered fields followed by the references to their stored originals."""
+
+
+class ListedToolInvocationEnvelope(TypedDict):
+    _kind: Literal["audit"]
+    invocation: _ListedToolInvocationWire
+
+
 class StoredToolInvocationEnvelope(TypedDict):
     _kind: Literal["audit"]
     invocation: _StoredToolInvocationWire
+
+
+_STORED_FIELDS = frozenset(_StoredToolInvocationWire.__annotations__)
+_LISTED_FIELDS = frozenset(_ListedToolInvocationWire.__annotations__)
+
+
+class UnexpectedInvocationFields(AuditIntegrityError):
+    """A stored or listed invocation includes fields outside its writer's vocabulary."""
 
 
 def read_recorded_variant(fields: Mapping[str, JsonValue], key: str, tool_name: JsonValue) -> ToolResultVariant:
@@ -100,35 +126,22 @@ def indexed_invocation_call_id(envelope: JsonValue) -> str | None:
     return None
 
 
-@dataclass(frozen=True, slots=True)
-class StoredToolOutcome:
-    status: ComposerToolStatus
-    version_before: int
-    version_after: int | None
-
-
-def read_stored_tool_outcome(envelope: object) -> StoredToolOutcome:
-    """Read listing metadata from a fully verified invocation.
-
-    Stored bytes that no longer match their hashes are corruption, so the
-    listing refuses them like any other unreadable row.
-    """
-    invocation = StoredToolInvocation.from_envelope(envelope)
-    return StoredToolOutcome(invocation.status, invocation.version_before, invocation.version_after)
-
-
 def require_readable_stored_tool_invocations(messages: Iterable[ChatMessageRecord], *, before: UUID | None = None) -> None:
     """Check audit invocations in ordered transcript rows, stopping at the fork target.
 
     The transcript read already admits ordinary visible companions. Audit
-    invocations use the turn's decoder to verify both canonical hashes.
+    invocations must match both canonical hashes and their stored display.
     """
+    from elspeth.web.composer.stored_result import require_invocation_display
+
     for row in messages:
         if row.id == before:
             break
+        if row.role == "tool" and (not row.tool_calls or len(row.tool_calls) != 1):
+            raise AuditIntegrityError("Tool display requires one stored envelope")
         for envelope in row.tool_calls or ():
             if is_stored_tool_invocation_envelope(envelope):
-                StoredToolInvocation.from_envelope(envelope)
+                require_invocation_display(row.content, StoredToolInvocation.from_envelope(envelope))
 
 
 def _verified_reference(reference: str | None, status: ComposerToolStatus) -> str | None:
@@ -171,7 +184,6 @@ class StoredToolInvocation:
     error_category: str | None
     strict_sent: bool | None
     wire_conformant: bool | None
-    session_id: str | None
     variants: PublicResultVariants
     admission_reference: str | None
     staged_proposal_id: str | None
@@ -223,7 +235,6 @@ class StoredToolInvocation:
             error_category=invocation.error_category.value if invocation.error_category is not None else None,
             strict_sent=invocation.strict_sent,
             wire_conformant=invocation.wire_conformant,
-            session_id=None,
             variants=public_result_variants(invocation.status, result_canonical is not None),
         )
 
@@ -269,18 +280,42 @@ class StoredToolInvocation:
         return {"_kind": "audit", "invocation": payload}
 
 
-def project_tool_invocation_listing(envelope: dict[str, JsonValue], rendered_result: str | None) -> None:
-    """Serialize the listing's detached, admitted invocation with stored hash references."""
-    payload = envelope["invocation"]
-    assert type(payload) is dict
-    del payload["admission_reference"]
-    if "staged_proposal_id" in payload:
-        del payload["staged_proposal_id"]
-    payload["result_canonical"] = rendered_result
-    payload["stored_arguments_hash"] = payload.pop("arguments_hash")
-    payload["stored_result_hash"] = payload.pop("result_hash")
-    if "authority_arguments_hash" in payload:
-        payload["stored_authority_arguments_hash"] = payload.pop("authority_arguments_hash")
+def project_tool_invocation_listing(invocation: StoredToolInvocation, rendered_result: str | None) -> ListedToolInvocationEnvelope:
+    """Emit only the public listing fields from the verified record."""
+    if type(invocation) is not StoredToolInvocation or (rendered_result is None) != (invocation.result_canonical is None):
+        raise AuditIntegrityError("Listed tool audit differs from its stored invocation")
+    fields: _ToolInvocationFields = {
+        "tool_call_id": invocation.tool_call_id,
+        "tool_name": invocation.tool_name,
+        "arguments_canonical": invocation.arguments_canonical,
+        "result_canonical": rendered_result,
+        "status": invocation.status.value,
+        "error_class": invocation.error_class,
+        "error_message": invocation.error_message,
+        "version_before": invocation.version_before,
+        "version_after": invocation.version_after,
+        "started_at": invocation.started_at,
+        "finished_at": invocation.finished_at,
+        "latency_ms": invocation.latency_ms,
+        "actor": invocation.actor,
+        "cache_hit": invocation.cache_hit,
+        "error_category": invocation.error_category,
+        "strict_sent": invocation.strict_sent,
+        "wire_conformant": invocation.wire_conformant,
+        "display_result_variant": invocation.display_variant.value,
+    }
+    if invocation.authority_arguments_canonical is not None:
+        fields["authority_arguments_canonical"] = invocation.authority_arguments_canonical
+    if invocation.result_variant is not None:
+        fields["result_variant"] = invocation.result_variant.value
+    # The detached listing keeps the hash references after the rendered fields.
+    references: _ListedHashReferences = {
+        "stored_arguments_hash": invocation.arguments_hash,
+        "stored_result_hash": invocation.result_hash,
+    }
+    if invocation.authority_arguments_hash is not None:
+        references["stored_authority_arguments_hash"] = invocation.authority_arguments_hash
+    return {"_kind": "audit", "invocation": {**fields, **references}}
 
 
 @final
@@ -308,6 +343,8 @@ def _invocation_fields(envelope: object) -> Mapping[str, JsonValue]:
         raise AuditIntegrityError("Historical tool audit envelope is malformed")
     if not is_stored_tool_invocation_envelope(envelope):
         raise AuditIntegrityError("Historical tool audit envelope is malformed")
+    if envelope.keys() != {"_kind", "invocation"}:
+        raise UnexpectedInvocationFields("Historical tool audit contains unknown envelope fields")
     payload = envelope.get("invocation")
     if type(payload) is not dict and type(payload) is not MappingProxyType:
         raise AuditIntegrityError("Historical tool audit invocation is malformed")
@@ -346,26 +383,19 @@ def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["stored",
     except ValueError as exc:
         raise AuditIntegrityError("Historical tool audit status is malformed") from exc
 
-    unexpected: tuple[str, ...]
     if source == "listed":
         arguments_key, result_key, authority_key = "stored_arguments_hash", "stored_result_hash", "stored_authority_arguments_hash"
-        unexpected = (
-            "arguments_hash",
-            "result_hash",
-            "authority_arguments_hash",
-            "admission_reference",
-            "staged_proposal_id",
-        )
+        allowed = _LISTED_FIELDS
     else:
         arguments_key, result_key, authority_key = "arguments_hash", "result_hash", "authority_arguments_hash"
-        unexpected = ("stored_arguments_hash", "stored_result_hash", "stored_authority_arguments_hash")
+        allowed = _STORED_FIELDS
 
     arguments = required("arguments_canonical", str)
     arguments_hash = required(arguments_key, str)
     result = nullable("result_canonical", str)
     result_hash = nullable(result_key, str)
-    if any(key in payload for key in unexpected):
-        raise AuditIntegrityError("Historical tool audit contains inconsistent hash references")
+    if not payload.keys() <= allowed:
+        raise UnexpectedInvocationFields("Historical tool audit contains unknown invocation fields")
     if arguments_hash != _hash(arguments) or (result is None) != (result_hash is None):
         raise AuditIntegrityError("Historical tool audit canonical binding is invalid")
     if result is not None:
@@ -396,7 +426,6 @@ def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["stored",
     cache_hit = required("cache_hit", bool)
     strict_sent = nullable("strict_sent", bool)
     wire_conformant = nullable("wire_conformant", bool)
-    session_id = nullable("session_id", str) if "session_id" in payload else None
     if source == "listed":
         return ListedToolInvocation(
             tool_call_id=required("tool_call_id", str),
@@ -435,6 +464,5 @@ def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["stored",
         error_category=error_category,
         strict_sent=strict_sent,
         wire_conformant=wire_conformant,
-        session_id=session_id,
         variants=variants,
     )

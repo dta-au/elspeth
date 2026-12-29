@@ -80,6 +80,21 @@ def _amended_approved_state(
     return reconcile_authoritative_reviews(state, state, turn_start=None)
 
 
+def test_structured_prompt_replacement_keeps_the_position_of_retained_reviews() -> None:
+    state = _approved_state(structured=True)
+    node = state.nodes[0]
+    result = execute_tool(
+        "patch_node_options",
+        {"node_id": node.id, "patch": {"prompt_template": "Other {{ row.text }}", "prompt_template_parts": None}},
+        state,
+        _mock_catalog(),
+    )
+    assert result.success
+    updated = result.updated_state.nodes[0].options
+    assert "interpretation_requirements" in updated
+    assert list(updated) == [key for key in node.options if key not in ("prompt_template_parts", "approved_prompt_artifact_hash")]
+
+
 @pytest.mark.parametrize("pending_audience", [False, True])
 def test_inline_limit_counts_definition_slots_in_every_review_state(pending_audience: bool) -> None:
     """Counting rendered answers rejects the legal boundary, ignoring slots admits the next word."""

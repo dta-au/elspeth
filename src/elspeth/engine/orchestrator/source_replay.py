@@ -24,7 +24,6 @@ from elspeth.contracts.enums import NodeType, RoutingMode, RunMode, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     ContractViolation,
-    EarlierReleaseTransformVerdictError,
     ExtraFieldViolation,
     MissingFieldViolation,
     OrchestrationInvariantError,
@@ -353,8 +352,6 @@ def _quarantine_details(
         raise AuditIntegrityError(f"Source replay row {row_id}: quarantine destination missing")
     try:
         error_record = read_node_error(source_failure.error_json)
-    except EarlierReleaseTransformVerdictError:
-        raise
     except AuditIntegrityError as exc:
         raise AuditIntegrityError(f"Source replay row {row_id}: malformed source validation error evidence") from exc
     if "exception" not in error_record:

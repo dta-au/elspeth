@@ -288,7 +288,15 @@ async def test_private_evidence_read_refuses_corrupt_or_cross_bound_records(test
         assert generic.status_code == 500
         with pytest.raises(AuditIntegrityError, match=r"^Private Composer evidence requires a dedicated Composer audit row$"):
             await _get(test_client, messages_path)
-    if corruption in {"role", "mixed", "writer"}:
+    if corruption == "role":
+        # Both reads reject the assistant row before the history builder sees it.
+        with pytest.raises(AuditIntegrityError, match=r"^Stored assistant tool calls are unreadable$"):
+            await _get(test_client, diagnostic_path)
+        with pytest.raises(AuditIntegrityError, match=r"^Stored assistant tool calls are unreadable$"):
+            await service.get_messages(session.id, limit=None)
+        with pytest.raises(AuditIntegrityError, match=r"^Private Composer evidence requires a dedicated Composer audit row$"):
+            _composer_chat_history([replace(private, role="assistant")])
+    elif corruption in {"mixed", "writer"}:
         with pytest.raises(AuditIntegrityError, match=r"^Private Composer evidence requires a dedicated Composer audit row$"):
             await _get(test_client, diagnostic_path)
         messages = await service.get_messages(session.id, limit=None)

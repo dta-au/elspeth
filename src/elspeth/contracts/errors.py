@@ -1162,17 +1162,6 @@ def is_confined_to_session_state(error: BaseException) -> bool:
     return bool(faults) and all(is_confined_to_session_state(member) for member in faults)
 
 
-# TIER-2: An earlier release could legitimately record this format. AuditIntegrityError still stops resume.
-class EarlierReleaseTransformVerdictError(AuditIntegrityError):
-    """An earlier release recorded a transform verdict in its fallback format.
-
-    This release refuses to reinterpret the verdict. The run cannot be
-    resumed and the pipeline must be rerun from its source.
-    """
-
-    code: ClassVar[str] = "earlier_release_transform_verdict"
-
-
 # TIER-2: Authoring-state lowering defect — the state is malformed, no audit mutation has begun, and the author can repair and retry.
 class PipelineLoweringError(ValueError):
     """Raised when a composition state cannot be lowered to runtime pipeline YAML.

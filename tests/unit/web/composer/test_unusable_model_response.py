@@ -134,7 +134,7 @@ async def test_call_id_already_stored_in_the_session_is_requested_again(
         rationale="Owns the ID.",
         affects=("metadata",),
         arguments_json={"patch": {"name": "prior"}},
-        arguments_redacted_json={"patch": {"name": "prior"}},
+        arguments_redacted_json={"patch": "<metadata-patch:name>"},
         base_state_id=None,
         actor="test",
     )

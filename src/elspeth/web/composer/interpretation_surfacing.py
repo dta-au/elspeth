@@ -6,10 +6,9 @@ provenance at construction; state and operation fences remain per call.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from datetime import UTC, datetime
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
 import structlog
@@ -17,7 +16,6 @@ import structlog
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSource, InterpretationSurfaceOrigin
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
-from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.web.composer.held_draft import HeldDraft
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.source_demand import (
@@ -36,6 +34,7 @@ from elspeth.web.interpretation_state import (
     current_source_data_contract_demand,
     interpretation_sites,
     llm_prompt_review_refusal,
+    parse_interpretation_requirements,
     prompt_review_draft_from_options,
     refuse_unregistered_stored_decision_reviews,
     source_name_from_component_id,
@@ -62,26 +61,19 @@ def _has_pending_prompt_template_requirement(options: Mapping[str, Any], *, user
 
     if INTERPRETATION_REQUIREMENTS_KEY not in options:
         return False
-    raw = options[INTERPRETATION_REQUIREMENTS_KEY]
-    # NodeSpec freezes nested lists into tuples; pre-freeze test fixtures may
-    # still exercise the list form. Any other present shape is internal drift.
-    if type(raw) not in (list, tuple):
-        raise InvariantError("_has_pending_prompt_template_requirement: interpretation requirements must be a list or tuple")
-    matches = 0
-    for requirement in raw:
-        if type(requirement) not in (dict, MappingProxyType):
-            raise InvariantError("_has_pending_prompt_template_requirement: interpretation requirement entries must be dict-shaped")
-        requirement_map = cast(Mapping[str, Any], requirement)
-        requirement_kind = requirement_map["kind"] if "kind" in requirement_map else InterpretationKind.VAGUE_TERM.value
-        if requirement_kind != InterpretationKind.LLM_PROMPT_TEMPLATE.value:
-            continue
-        if requirement_map["status"] != "pending":
-            continue
-        requirement_term = requirement_map["user_term"]
-        if type(requirement_term) is not str:
-            raise InvariantError("_has_pending_prompt_template_requirement: prompt-template requirement user_term must be a string")
-        if requirement_term.strip() == user_term.strip():
-            matches += 1
+    try:
+        rows = parse_interpretation_requirements(options)
+    except TypeError as exc:
+        raise InvariantError(str(exc)) from exc
+    except (KeyError, ValueError) as exc:
+        raise InvariantError("_has_pending_prompt_template_requirement: invalid interpretation requirements") from exc
+    matches = sum(
+        1
+        for row in rows or ()
+        if row["kind"] == InterpretationKind.LLM_PROMPT_TEMPLATE.value
+        and row["status"] == "pending"
+        and row["user_term"].strip() == user_term.strip()
+    )
     # (Task 7 LOW-a) Mirror _matching_pending_requirement_index's EXACTLY-ONE
     # multiplicity: create_pending raises on 0 or >1 matching pending PT
     # requirements. Return True only on exactly one so a duplicate-requirement
@@ -90,17 +82,6 @@ def _has_pending_prompt_template_requirement(options: Mapping[str, Any], *, user
     return matches == 1
 
 
-@observation_boundary(
-    tier=3,
-    source="web-authored node/source options mapping (untrusted interpretation requirements)",
-    source_param="options",
-    suppresses=("R1", "R5"),
-    invariant=(
-        "returns the draft only when exactly one pending requirement matches "
-        "(kind, user_term); any missing, mistyped, or ambiguous requirement data "
-        "yields None and never raises"
-    ),
-)
 def _matching_requirement_draft(
     options: Mapping[str, Any],
     *,
@@ -110,24 +91,15 @@ def _matching_requirement_draft(
     """Return the ``draft`` of the single pending requirement matching
     ``(kind, user_term)``, or ``None`` when there is not exactly one."""
 
-    raw = options.get(INTERPRETATION_REQUIREMENTS_KEY)
-    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+    try:
+        rows = parse_interpretation_requirements(options)
+    except (KeyError, TypeError, ValueError):
         return None
-    matches: list[str] = []
-    for requirement in raw:
-        if not isinstance(requirement, Mapping):
-            continue
-        requirement_kind = requirement.get("kind", InterpretationKind.VAGUE_TERM.value)
-        if requirement_kind != kind.value:
-            continue
-        if requirement.get("status") != "pending":
-            continue
-        requirement_term = requirement.get("user_term")
-        if not isinstance(requirement_term, str) or requirement_term.strip() != user_term.strip():
-            continue
-        draft = requirement.get("draft")
-        if isinstance(draft, str) and draft:
-            matches.append(draft)
+    matches = [
+        row["draft"]
+        for row in rows or ()
+        if row["kind"] == kind.value and row["status"] == "pending" and row["user_term"].strip() == user_term.strip() and row["draft"]
+    ]
     return matches[0] if len(matches) == 1 else None
 
 

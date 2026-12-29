@@ -388,7 +388,8 @@ _REVIEWED_METHOD_SHAPES = {
     TURN: "7e8d686d35ccd7185e70f6f2fd02a5368f2712589f5e40c4f3a08c3c9a6212a0",
     SERVICE: "2bc9e2805d0525c75d1fddb84ad3a2d106dc7cb7733cc7c6dec88dcf5d0d6093",
     PROPOSALS: "65c77c7db88ba25d41af2c7e5d8136ad52b514a1106cca80442ee064d55c91c4",
-    SETTLEMENT: "7c7465be32aeab7821c08a1a511541f23bb394aa39cd756b2f2215cda3cde599",
+    # The metadata parameter has its record type; the calls are unchanged.
+    SETTLEMENT: "3b187a51467d1c55fbcf39424a8ee0b2477da275583b63de2b84cd53b9b95bf9",
 }
 _REVIEWED_ANNOTATIONS = {TURN: frozenset({"assistant_write", "parent_assistant_id"})}
 _METHOD_PATHS = {

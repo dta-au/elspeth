@@ -188,12 +188,34 @@ def private_writer(tmp_path):
 
 
 def _normal_kwargs(session, context, evidence):
+    from elspeth.contracts.composer_result_origin import ToolResultVariant
+
+    companion = VisibleToolEvent.capture(
+        context=context,
+        request_id=None,
+        tool_call_id="private-call",
+        tool_name="create_blob",
+        received_arguments=None,
+        effective_arguments=None,
+        selected_result=None,
+        result_variant=ToolResultVariant.COMPLETED,
+        display_arguments="{}",
+        display_result="{}",
+    )
     return {
         "session_id": str(session.id),
         "assistant_content": "",
         "raw_content": None,
-        "redacted_assistant_tool_calls": ({"id": "private-call", "function": {"name": "create_blob"}},),
-        "redacted_tool_rows": (RedactedToolRow("private-call", "{}", None),),
+        "redacted_assistant_tool_calls": (
+            {
+                "id": "private-call",
+                "type": "function",
+                "function": {"name": "create_blob", "arguments": "{}"},
+                "strict_sent": None,
+                "wire_conformant": None,
+            },
+        ),
+        "redacted_tool_rows": (RedactedToolRow("private-call", "{}", None, companion),),
         "private_tool_evidence": (evidence,),
         "parent_composition_state_id": None,
         "expected_current_state_id": None,
@@ -201,6 +223,62 @@ def _normal_kwargs(session, context, evidence):
         "plugin_crash_pending": False,
         "session_operation_context": context,
     }
+
+
+@pytest.mark.asyncio
+async def test_companion_required_before_visible_write(private_writer):
+    service, session, context, evidence = private_writer
+    args = _normal_kwargs(session, context, evidence)
+    (row,) = args["redacted_tool_rows"]
+    args["redacted_tool_rows"] = (replace(row, visible_event=None),)
+    with pytest.raises(AuditIntegrityError, match="Visible tool evidence"):
+        await service.persist_compose_turn_async(**args)
+    assert await service.get_messages(session.id) == []
+    await service.persist_compose_turn_async(**_normal_kwargs(session, context, evidence))
+    assert [row.role for row in await service.get_messages(session.id)] == ["assistant", "tool", "audit"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "defect", ["missing", "extra", "id", "oversize", "surrogate", "blank", "arguments", "function", "flag", "duplicate", "empty"]
+)
+async def test_assistant_calls_admitted_at_hydration_and_fork(private_writer, defect):
+    from elspeth.web.sessions.composer_effect_receipts import normalize_untyped_chat_tool_calls
+
+    service, session, context, evidence = private_writer
+    args = _normal_kwargs(session, context, evidence)
+    await service.persist_compose_turn_async(**args)
+    later = await service.add_message(session.id, "user", "Next", writer_principal="route_user_message", session_operation_context=context)
+    first, *_ = await service.get_messages(session.id)
+    original = deep_thaw(first.tool_calls)
+    assert original == list(args["redacted_assistant_tool_calls"])
+    assert _helpers._message_response(first).tool_calls == original
+    assert normalize_untyped_chat_tool_calls(first.tool_calls, role="assistant") == original
+    assert normalize_untyped_chat_tool_calls(None, role="assistant") is None
+    (call,) = original
+    bad = {
+        "missing": [{k: v for k, v in call.items() if k != "wire_conformant"}],
+        "extra": [dict(call, unknown=True)],
+        "id": [dict(call, id=42)],
+        "oversize": [dict(call, id="x" * 257)],
+        "surrogate": [dict(call, id="\ud800")],
+        "blank": [dict(call, function=dict(call["function"], name=" "))],
+        "arguments": [dict(call, function=dict(call["function"], arguments="[]"))],
+        "function": [dict(call, function=[])],
+        "flag": [dict(call, strict_sent=1)],
+        "duplicate": [call, call],
+        "empty": [],
+    }[defect]
+    with pytest.raises(AuditIntegrityError):
+        normalize_untyped_chat_tool_calls(bad, role="assistant")
+    with service._engine.begin() as conn:
+        conn.execute(update(chat_messages_table).where(chat_messages_table.c.id == str(first.id)).values(tool_calls=bad))
+    with pytest.raises(AuditIntegrityError):
+        await service.get_messages(session.id, include_private_evidence=False)
+    listing = await service.get_messages(session.id, include_private_evidence=False, for_listing=True)
+    assert listing[0].tool_calls is listing[0].raw_content is None
+    assert listing[0].content == "The saved tool calls could not be read."
+    assert listing[-1].id == later.id and listing[-1].content == "Next"
 
 
 @pytest.mark.asyncio

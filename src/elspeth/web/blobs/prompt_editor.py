@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from elspeth.contracts.blobs import BlobRecord, names_same_blob
+from elspeth.contracts.composer_state import CompositionNodePayload
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.sessions.protocol import CompositionStateRecord
 
@@ -108,9 +110,9 @@ def prompt_bindings_for_blob(state: CompositionStateRecord | None, blob: BlobRec
 
 def repin_prompt_bindings(
     state: CompositionStateRecord, bindings: tuple[PromptBinding, ...], new_sha256: str
-) -> Sequence[Mapping[str, Any]]:
+) -> Sequence[CompositionNodePayload]:
     """Build the next authored nodes with only bound marker hashes changed."""
-    nodes: list[dict[str, Any]] = deep_thaw(state.nodes or ())
+    nodes: list[CompositionNodePayload] = deep_thaw(state.nodes or ())
     for binding in bindings:
         node = next(node for node in nodes if node["id"] == binding.node_id)
         options = node["options"]
@@ -119,7 +121,13 @@ def repin_prompt_bindings(
             marker = options[parts[0]]
         else:
             queries = options["queries"]
+            if not isinstance(queries, list | dict):
+                raise AuditIntegrityError("Bound prompt has no queries")
             entry = queries[int(parts[1])] if isinstance(queries, list) else queries[parts[1]]
+            if not isinstance(entry, dict):
+                raise AuditIntegrityError("Bound prompt has no query record")
             marker = entry["template"]
+        if not isinstance(marker, dict):
+            raise AuditIntegrityError("Bound prompt has no marker")
         marker["sha256"] = new_sha256
     return nodes

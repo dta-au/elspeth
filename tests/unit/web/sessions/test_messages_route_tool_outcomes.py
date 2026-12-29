@@ -33,8 +33,10 @@ from sqlalchemy import func, insert, select
 from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+from elspeth.web.composer.redaction import GetBlobContentValidationModel
 from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, StoredToolInvocationEnvelope
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
@@ -45,7 +47,8 @@ from elspeth.web.sessions.models import (
     composition_states_table,
     sessions_table,
 )
-from elspeth.web.sessions.routes._helpers import _tool_call_outcomes_by_call_id
+from elspeth.web.sessions.routes._helpers import _message_response, _tool_call_outcomes_by_call_id
+from elspeth.web.sessions.routes.messages import _project_listing
 from tests.helpers.composer_operations import SettledComposerOperation, settle_composer_operation
 from tests.helpers.session_fences import fenced_operation_context, make_compose_context
 from tests.helpers.tool_calls import begin_dispatch
@@ -65,13 +68,19 @@ async def _get(test_client: TestClient, url: str) -> Response:
         return response
 
 
+def _validation(*, valid: bool = True) -> GetBlobContentValidationModel:
+    return GetBlobContentValidationModel(
+        is_valid=valid, errors=[], warnings=[], suggestions=[], semantic_contracts=[], graph_repair_suggestions=[]
+    )
+
+
 def _seed_compose_turn_with_outcomes(
     test_client: TestClient,
     *,
     stored_contents: dict[str, dict[str, Any]] | None = None,
     read_envelope: StoredToolInvocationEnvelope | None = None,
+    damage_visible_hash: bool = False,
     read_tool_name: str = "list_transforms",
-    with_visible_companions: bool = False,
     read_selected: tuple[str, ToolResultVariant] | None = None,
 ) -> dict[str, Any]:
     """One assistant round-trip: an applied mutation, a lookup, a rejection.
@@ -80,11 +89,22 @@ def _seed_compose_turn_with_outcomes(
     (``chat_messages.content`` is append-only, so it is chosen at insert).
     """
     contents: dict[str, dict[str, Any]] = {
-        "call_mutate": {"success": True, "validation": {}, "affected_nodes": [], "version": 2},
-        "call_read": {"success": True, "data": {"transforms": []}},
+        "call_mutate": {"success": True, "validation": _validation().model_dump(), "affected_nodes": [], "version": 2},
+        "call_read": {
+            "success": True,
+            "validation": _validation().model_dump(),
+            "affected_nodes": [],
+            "version": 2,
+            "data": {"transforms": []},
+        },
         "call_reject": {
             "success": False,
-            "validation": {"errors": [{"error_code": "plugin_options_invalid", "message": "<redacted-response-text>"}]},
+            "validation": {
+                **_validation(valid=False).model_dump(),
+                "errors": [
+                    {"component": "node", "severity": "high", "error_code": "plugin_options_invalid", "message": "<redacted-response-text>"}
+                ],
+            },
             "affected_nodes": [],
             "version": 2,
         },
@@ -96,32 +116,33 @@ def _seed_compose_turn_with_outcomes(
     now = datetime.now(UTC)
     tools = {"call_mutate": "upsert_node", "call_read": read_tool_name, "call_reject": "upsert_node"}
     envelopes: dict[str, list[StoredToolInvocationEnvelope | dict[str, Any]]] = {}
-    if with_visible_companions:
-        assert read_envelope is None
-        context = make_compose_context(session_id)
-        for call_id, tool_name in tools.items():
-            selected_result, selected_variant = (
-                read_selected
-                if call_id == "call_read" and read_selected is not None
-                else (json.dumps(contents[call_id] | {"version_after": 999}), ToolResultVariant.COMPLETED)
-            )
-            event = VisibleToolEvent.capture(
-                context=context,
-                request_id=None,
-                tool_call_id=call_id,
-                tool_name=tool_name,
-                received_arguments="{}",
-                effective_arguments="{}",
-                # The selected version cannot establish that the tool applied a change.
-                selected_result=selected_result,
-                result_variant=selected_variant,
-                display_arguments="{}",
-                display_result=json.dumps(contents[call_id]),
-                display_result_variant=ToolResultVariant.COMPLETED,
-            ).with_parent(assistant_id)
-            envelopes[call_id] = [event.to_envelope()]
-    elif read_envelope is not None:
-        envelopes["call_read"] = [read_envelope]
+    context = make_compose_context(session_id)
+    for call_id, tool_name in tools.items():
+        if call_id == "call_read" and read_envelope is not None:
+            envelopes[call_id] = [read_envelope]
+            continue
+        selected_result, selected_variant = (
+            read_selected
+            if call_id == "call_read" and read_selected is not None
+            else (json.dumps(contents[call_id] | {"version": 999}), ToolResultVariant.COMPLETED)
+        )
+        event = VisibleToolEvent.capture(
+            context=context,
+            request_id=None,
+            tool_call_id=call_id,
+            tool_name=tool_name,
+            received_arguments="{}",
+            effective_arguments="{}",
+            # The selected version cannot establish that the tool applied a change.
+            selected_result=selected_result,
+            result_variant=selected_variant,
+            display_arguments="{}",
+            display_result=json.dumps(contents[call_id]),
+            display_result_variant=ToolResultVariant.COMPLETED,
+        ).with_parent(assistant_id)
+        envelopes[call_id] = [event.to_envelope()]
+        if call_id == "call_read" and damage_visible_hash:
+            envelopes[call_id] = [dict(event.to_envelope()) | {"payload_hash": "0" * 64}]
     with test_client.app.state.phase3_engine.begin() as conn:
         _make_session(conn, session_id=session_id, user_id="alice")
         conn.execute(
@@ -158,7 +179,13 @@ def _seed_compose_turn_with_outcomes(
                     "content": "Applying the pipeline",
                     "raw_content": None,
                     "tool_calls": [
-                        {"id": call_id, "type": "function", "function": {"name": tool_name, "arguments": "{}"}}
+                        {
+                            "id": call_id,
+                            "type": "function",
+                            "function": {"name": tool_name, "arguments": "{}"},
+                            "strict_sent": None,
+                            "wire_conformant": None,
+                        }
                         for call_id, tool_name in tools.items()
                     ],
                     "tool_call_id": None,
@@ -174,7 +201,7 @@ def _seed_compose_turn_with_outcomes(
                     "role": "tool",
                     "content": json.dumps(contents["call_mutate"]),
                     "raw_content": None,
-                    "tool_calls": envelopes.get("call_mutate"),
+                    "tool_calls": envelopes["call_mutate"],
                     "tool_call_id": "call_mutate",
                     "sequence_no": 3,
                     "writer_principal": "compose_loop",
@@ -187,9 +214,9 @@ def _seed_compose_turn_with_outcomes(
                     "id": str(uuid4()),
                     "session_id": session_id,
                     "role": "tool",
-                    "content": json.dumps(contents["call_read"]),
+                    "content": canonical_json(contents["call_read"]) if read_envelope is not None else json.dumps(contents["call_read"]),
                     "raw_content": None,
-                    "tool_calls": envelopes.get("call_read"),
+                    "tool_calls": envelopes["call_read"],
                     "tool_call_id": "call_read",
                     "sequence_no": 4,
                     "writer_principal": "compose_loop",
@@ -203,7 +230,7 @@ def _seed_compose_turn_with_outcomes(
                     "role": "tool",
                     "content": json.dumps(contents["call_reject"]),
                     "raw_content": None,
-                    "tool_calls": envelopes.get("call_reject"),
+                    "tool_calls": envelopes["call_reject"],
                     "tool_call_id": "call_reject",
                     "sequence_no": 5,
                     "writer_principal": "compose_loop",
@@ -214,6 +241,45 @@ def _seed_compose_turn_with_outcomes(
             ],
         )
     return {"session_id": session_id, "assistant_id": assistant_id}
+
+
+@pytest.mark.asyncio
+async def test_unreadable_assistant_calls_keep_prose_and_count_once(test_client: TestClient) -> None:
+    seeded = _seed_compose_turn_with_outcomes(test_client)
+    with test_client.app.state.phase3_engine.begin() as conn:
+        conn.execute(chat_messages_table.update().where(chat_messages_table.c.id == seeded["assistant_id"]).values(tool_calls=[{}]))
+    response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages")
+    assert response.status_code == 200
+    assistant = next(row for row in response.json() if row["role"] == "assistant")
+    assert assistant["content"] == "Applying the pipeline"
+    assert assistant["tool_calls"] is None
+    assert response.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+
+
+@pytest.mark.asyncio
+async def test_tool_response_validation_error_is_local(test_client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from pydantic import ValidationError
+
+    from elspeth.web.sessions.routes import messages
+
+    seeded = _seed_compose_turn_with_outcomes(test_client)
+    render = messages._message_response
+
+    def reject_one(row, **kwargs):
+        if row.role == "tool" and row.tool_call_id == "call_read":
+            raise ValidationError.from_exception_data("ChatMessageResponse", [])
+        return render(row, **kwargs)
+
+    monkeypatch.setattr(messages, "_message_response", reject_one)
+    response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages?include_tool_rows=true")
+    assert response.status_code == 200
+    assert response.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+    assistant = next(row for row in response.json() if row["role"] == "assistant")
+    applied, unavailable, rejected = assistant["tool_calls"]
+    assert (applied["outcome"], rejected["outcome"]) == ("applied", "rejected")
+    assert unavailable["result_unavailable"] is True
+    tools = [row for row in response.json() if row["role"] == "tool"]
+    assert json.loads(tools[1]["content"]) == {"error_type": "tool_result_unavailable"}
 
 
 def _assert_returned_hint_text(value: Any) -> int:
@@ -265,7 +331,7 @@ async def test_returned_composer_hints_are_text_on_every_path(test_client: TestC
     assert expected
     result = {
         "success": True,
-        "validation": {},
+        "validation": _validation().model_dump(),
         "affected_nodes": [],
         "version": 2,
         "data": PLUGIN_SCHEMA_RESPONSE_CONTRACT.admit(schema).to_wire(),
@@ -342,7 +408,7 @@ async def test_returned_composer_hints_are_text_on_every_path(test_client: TestC
         (receipt,) = row["tool_calls"]
         with test_client.app.state.phase3_engine.connect() as conn:
             stored = conn.execute(select(chat_messages_table).where(chat_messages_table.c.id == row["id"])).one()
-        assert stored.content == json.dumps(result)
+        assert stored.content == canonical_json(result) == invocation.result_canonical
         assert stored.tool_calls == [deep_thaw(envelope)]
         (stored_receipt,) = stored.tool_calls
         stored_invocation = StoredToolInvocation.from_envelope(stored_receipt)
@@ -358,9 +424,7 @@ async def test_returned_composer_hints_are_text_on_every_path(test_client: TestC
             StoredToolInvocation.from_envelope(receipt)
         assert json.loads(receipt["invocation"]["result_canonical"])["data"]["composer_hints"] == expected
 
-        primary = _seed_compose_turn_with_outcomes(
-            test_client, stored_contents={"call_read": result}, read_tool_name="get_plugin_schema", with_visible_companions=True
-        )
+        primary = _seed_compose_turn_with_outcomes(test_client, stored_contents={"call_read": result}, read_tool_name="get_plugin_schema")
         response = await _get(test_client, f"/api/sessions/{primary['session_id']}/messages?{query}")
         assert response.status_code == 200, response.text
         returned_primary = response.json()
@@ -384,7 +448,7 @@ async def test_returned_composer_hints_are_text_on_every_path(test_client: TestC
 
 @pytest.mark.asyncio
 async def test_untouched_fallback_listing_keeps_stored_hashes(test_client: TestClient) -> None:
-    result = {"success": True, "validation": {}, "affected_nodes": [], "version": 2}
+    result = {"success": True, "validation": _validation().model_dump(), "affected_nodes": [], "version": 2}
     invocation = finish_success(
         begin_dispatch("call_read", "set_pipeline", {"sources": {}}, version_before=1, actor="compose_loop"),
         result_payload=result,
@@ -423,7 +487,7 @@ async def test_untouched_fallback_listing_keeps_stored_hashes(test_client: TestC
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_tool_rows", [False, True], ids=["conversation", "tool-opt-in"])
 async def test_visible_companions_preserve_api_outcomes_and_do_not_become_calls(test_client: TestClient, include_tool_rows: bool) -> None:
-    seeded = _seed_compose_turn_with_outcomes(test_client, with_visible_companions=True)
+    seeded = _seed_compose_turn_with_outcomes(test_client)
     session_id = seeded["session_id"]
 
     response = await _get(test_client, f"/api/sessions/{session_id}/messages?include_tool_rows={str(include_tool_rows).lower()}")
@@ -458,7 +522,7 @@ async def test_visible_companions_preserve_api_outcomes_and_do_not_become_calls(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("damage", ["payload_hash", "schema"])
 async def test_visible_companion_corruption_is_not_silently_treated_as_a_primary_row(test_client: TestClient, damage: str) -> None:
-    seeded = _seed_compose_turn_with_outcomes(test_client, with_visible_companions=True)
+    seeded = _seed_compose_turn_with_outcomes(test_client)
     rows = await test_client.app.state.session_service.get_messages(UUID(seeded["session_id"]), limit=None)
     row = next(row for row in rows if row.tool_call_id == "call_read")
     assert row.tool_calls is not None
@@ -469,13 +533,14 @@ async def test_visible_companion_corruption_is_not_silently_treated_as_a_primary
 
 
 @pytest.mark.asyncio
-async def test_malformed_legacy_invocation_still_fails_closed_with_a_state_id(test_client: TestClient) -> None:
+async def test_malformed_stored_invocation_still_fails_closed_with_a_state_id(test_client: TestClient) -> None:
     seeded = _seed_compose_turn_with_outcomes(test_client)
     rows = await test_client.app.state.session_service.get_messages(UUID(seeded["session_id"]), limit=None)
     row = next(row for row in rows if row.tool_call_id == "call_mutate")
-    malformed = replace(row, tool_calls=[{"_kind": "audit"}])
-    with pytest.raises(AuditIntegrityError, match="Historical tool audit invocation is malformed"):
-        _tool_call_outcomes_by_call_id([malformed], state_versions_by_id={str(row.composition_state_id): 2})
+    for fields, reason in (({}, "unknown envelope fields"), ({"invocation": []}, "invocation is malformed")):
+        malformed = replace(row, tool_calls=[{"_kind": "audit", **fields}])
+        with pytest.raises(AuditIntegrityError, match=reason):
+            _tool_call_outcomes_by_call_id([malformed], state_versions_by_id={str(row.composition_state_id): 2})
 
 
 @pytest.mark.asyncio
@@ -488,24 +553,28 @@ async def test_tool_row_listing_refuses_an_incomplete_stored_planner_schema(test
         test_client,
         stored_contents={"call_read": _completed(success=True, data=_stored_csv_schema())},
         read_tool_name="get_plugin_schema",
-        with_visible_companions=True,
         read_selected=(json.dumps(_completed(success=True, data=_incomplete_planner_card())), ToolResultVariant.PLANNER_SCHEMA),
     )
     path = f"/api/sessions/{seeded['session_id']}/messages"
     assert (await _get(test_client, path)).status_code == 200
+    records = await test_client.app.state.session_service.get_messages(UUID(seeded["session_id"]), limit=None)
+    with pytest.raises(AuditIntegrityError):
+        _message_response(next(row for row in records if row.tool_call_id == "call_read"))
     response = await _get(test_client, f"{path}?include_tool_rows=true")
-    assert response.status_code == 500, response.text
-    assert response.json()["error_type"] == "audit_integrity_error"
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+    tools = {row["tool_call_id"]: row for row in response.json() if row["role"] == "tool"}
+    assert json.loads(tools["call_read"]["content"]) == {"error_type": "tool_result_unavailable"}
+    assert tools["call_read"]["tool_calls"] is None
+    assert json.loads(tools["call_mutate"]["content"])["success"] is True
+    assert json.loads(tools["call_reject"]["content"])["success"] is False
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("shape", "status"),
-    [("missing", 500), ("missing-hash-mismatched", 500), ("corrupt", 500), ("hash-mismatched", 500), ("current", 200)],
-)
-async def test_get_messages_refuses_damaged_tool_history(test_client: TestClient, tmp_path: Path, shape: str, status: int) -> None:
+@pytest.mark.parametrize("shape", ["missing", "missing-hash-mismatched", "corrupt", "hash-mismatched", "current"])
+async def test_get_messages_isolates_damaged_tool_history(test_client: TestClient, tmp_path: Path, shape: str) -> None:
     _install_stored_review_handlers(test_client.app, tmp_path)
-    result = {"success": True, "data": {"transforms": []}}
+    result = {"success": True, "validation": _validation().model_dump(), "affected_nodes": [], "version": 2, "data": {"transforms": []}}
     dispatch = begin_dispatch("call_read", "list_transforms", {}, version_before=2, actor="compose_loop")
     invocation = finish_success(dispatch, result_payload=result, version_after=2)
     envelope = StoredToolInvocation.for_write(
@@ -528,13 +597,20 @@ async def test_get_messages_refuses_damaged_tool_history(test_client: TestClient
 
     seeded = _seed_compose_turn_with_outcomes(test_client, read_envelope=envelope)
     response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages")
-    assert response.status_code == status
-    if status == 500:
-        assert response.json()["error_type"] == "audit_integrity_error"
-        assert response.json()["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
+    assert response.status_code == 200
+    assistant = next(row for row in response.json() if row["role"] == "assistant")
+    applied, read, rejected = assistant["tool_calls"]
+    assert applied["outcome"] == "applied"
+    assert rejected["outcome"] == "rejected"
+    if shape != "current":
+        assert response.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+        assert read["result_unavailable"] is True
+        assert "outcome" not in read
+        with pytest.raises(AuditIntegrityError):
+            StoredToolInvocation.from_envelope(envelope)
     else:
-        assistant = next(row for row in response.json() if row["role"] == "assistant")
-        assert assistant["tool_calls"][1]["outcome"] == "completed"
+        assert "X-Elspeth-Tool-Results-Unavailable" not in response.headers
+        assert read["outcome"] == "completed"
 
 
 @pytest.fixture(params=["visible-companion", "audit-only"])
@@ -608,7 +684,13 @@ def stored_tool_history_client(tmp_path: Path, request: pytest.FixtureRequest):
                             role="assistant",
                             content="Checking the catalog",
                             tool_calls=[
-                                {"id": "call_lookup", "type": "function", "function": {"name": "list_transforms", "arguments": "{}"}}
+                                {
+                                    "id": "call_lookup",
+                                    "type": "function",
+                                    "function": {"name": "list_transforms", "arguments": "{}"},
+                                    "strict_sent": None,
+                                    "wire_conformant": None,
+                                }
                             ],
                         )
                     )
@@ -639,11 +721,21 @@ def stored_tool_history_client(tmp_path: Path, request: pytest.FixtureRequest):
         yield client, engine, composer, *asyncio.run(seed())
 
 
+def _assert_isolated_listing(listing: Response) -> None:
+    assert listing.status_code == 200
+    assert listing.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+    assert [row["content"] for row in listing.json() if row["role"] == "user"] == ["Build it", "Continue"]
+    for row in listing.json():
+        if row["role"] == "assistant":
+            assert row["tool_calls"][0]["result_unavailable"] is True
+            assert "outcome" not in row["tool_calls"][0]
+
+
 def _assert_damaged_tool_history_refusal(post: Response, listing: Response) -> None:
-    for response in (post, listing):
-        assert response.status_code == 500
-        assert response.json()["error_type"] == "audit_integrity_error"
-        assert response.json()["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
+    _assert_isolated_listing(listing)
+    assert post.status_code == 500
+    assert post.json()["error_type"] == "audit_integrity_error"
+    assert post.json()["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
 
 
 def test_fork_refuses_damaged_tool_history_before_creating_child(stored_tool_history_client) -> None:
@@ -750,7 +842,8 @@ def test_compose_accepts_then_fails_for_unreadable_tool_history(stored_tool_hist
     settled = SettledComposerOperation(accepted, terminal)
     assert settled.final.json()["status"] == "failed"
     status, body = settled.error()
-    assert status == listing.status_code == 500
+    _assert_isolated_listing(listing)
+    assert status == 500
     assert body["error_type"] == "audit_integrity_error"
     assert body["detail"] == "ELSPETH stopped before replying because it could not verify this session's audit trail."
     with engine.connect() as conn:
@@ -829,7 +922,15 @@ async def test_envelopes_without_tool_rows_are_left_unstamped(
                 role="assistant",
                 content="Calling a tool",
                 raw_content=None,
-                tool_calls=[{"id": "call_1", "type": "function", "function": {"name": "upsert_node", "arguments": "{}"}}],
+                tool_calls=[
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "upsert_node", "arguments": "{}"},
+                        "strict_sent": None,
+                        "wire_conformant": None,
+                    }
+                ],
                 tool_call_id=None,
                 sequence_no=1,
                 writer_principal="compose_loop",
@@ -848,49 +949,17 @@ async def test_envelopes_without_tool_rows_are_left_unstamped(
     assert "outcome" not in entry
 
 
-def _stored_old_shape_repair_suggestion() -> list[dict[str, Any]]:
-    """``graph_repair_suggestions`` as rows stored before it became facts-only (redacted at write time)."""
-    return [
-        {
-            "code": "<redacted-response-text>",
-            "connection": "<redacted-response-text>",
-            "strategy": "<redacted-response-text>",
-            "reason": "<redacted-response-text>",
-            "affected_consumers": [
-                {"id": "<redacted-response-text>", "current_input": "<redacted-response-text>", "new_input": "<redacted-response-text>"}
-            ],
-            "tool_sequence": [
-                {"tool": "<redacted-response-text>", "arguments": "<redacted-repair-arguments>"},
-                {"tool": "<redacted-response-text>", "arguments": "<redacted-repair-arguments>"},
-            ],
-        }
-    ]
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_tool_rows", [False, True], ids=["conversation", "tool-opt-in"])
-async def test_stored_rows_in_the_old_repair_suggestion_shape_still_read(test_client: TestClient, include_tool_rows: bool) -> None:
-    """A stored tool row whose validation carries the pre-facts-only suggestion still reads, unchanged.
-
-    No read path re-validates a stored result against the narrowed shadow
-    model: the outcome projection decodes the JSON generically and the
-    conversation view returns the row's text as stored.
-    """
-    old_contents: dict[str, dict[str, Any]] = {
-        "call_mutate": {
-            "success": True,
-            "validation": {"is_valid": False, "errors": [], "graph_repair_suggestions": _stored_old_shape_repair_suggestion()},
-        },
-        "call_reject": {
-            "success": False,
-            "validation": {
-                "is_valid": False,
-                "errors": [{"error_code": "plugin_options_invalid", "message": "<redacted-response-text>"}],
-                "graph_repair_suggestions": _stored_old_shape_repair_suggestion(),
-            },
-        },
+async def test_current_repair_facts_round_trip_in_admission_and_refusal(test_client: TestClient, include_tool_rows: bool) -> None:
+    suggestion = {"code": "<redacted-response-text>", "reason": "<redacted-response-text>"}
+    validation = {**_validation(valid=False).model_dump(), "graph_repair_suggestions": [suggestion]}
+    entry = {"error_code": "plugin_options_invalid", "message": "<redacted-response-text>", "component": "node", "severity": "high"}
+    contents = {
+        "call_mutate": {"success": True, "validation": validation, "affected_nodes": [], "version": 2},
+        "call_reject": {"success": False, "validation": {**validation, "errors": [entry]}, "affected_nodes": [], "version": 2},
     }
-    seeded = _seed_compose_turn_with_outcomes(test_client, stored_contents=old_contents)
+    seeded = _seed_compose_turn_with_outcomes(test_client, stored_contents=contents)
     session_id = seeded["session_id"]
 
     response = await _get(test_client, f"/api/sessions/{session_id}/messages?include_tool_rows={str(include_tool_rows).lower()}")
@@ -905,6 +974,158 @@ async def test_stored_rows_in_the_old_repair_suggestion_shape_still_read(test_cl
     }
     tools = {row["tool_call_id"]: row for row in rows if row["role"] == "tool"}
     if include_tool_rows:
-        assert {call_id: json.loads(tools[call_id]["content"]) for call_id in old_contents} == old_contents
+        assert {call_id: json.loads(tools[call_id]["content"]) for call_id in contents} == contents
     else:
         assert tools == {}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("include_tool_rows", [False, True])
+@pytest.mark.parametrize("damage", ["extra_key", "display", "validation", "repair_facts", "visible_hash"])
+async def test_only_the_unreadable_tool_result_is_withheld(test_client: TestClient, include_tool_rows: bool, damage: str) -> None:
+    validation = _validation().model_dump()
+    if damage == "validation":
+        validation["errors"] = 42
+    elif damage == "repair_facts":
+        validation["graph_repair_suggestions"] = [{"code": "x", "reason": "y", "tool_sequence": []}]
+    result = {"success": True, "validation": validation, "affected_nodes": [], "version": 2, "data": {"transforms": []}}
+    invocation = finish_success(
+        begin_dispatch("call_read", "list_transforms", {}, version_before=2, actor="compose_loop"), result_payload=result, version_after=2
+    )
+    envelope = StoredToolInvocation.for_write(
+        invocation,
+        arguments_canonical=invocation.arguments_canonical,
+        authority_arguments_canonical=None,
+        result_canonical=invocation.result_canonical,
+        error_class=None,
+        error_message=None,
+    ).to_envelope()
+    if damage == "extra_key":
+        dict.update(envelope["invocation"], unexpected=1)
+    if damage == "display":
+        result["version"] = 5
+    seeded = _seed_compose_turn_with_outcomes(
+        test_client,
+        stored_contents={"call_read": result},
+        read_envelope=None if damage == "visible_hash" else envelope,
+        damage_visible_hash=damage == "visible_hash",
+    )
+    response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages?include_tool_rows={str(include_tool_rows).lower()}")
+    assert response.status_code == 200
+    assert response.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+    rows = response.json()
+    assistant = next(row for row in rows if row["role"] == "assistant")
+    applied, unreadable, rejected = assistant["tool_calls"]
+    assert applied["outcome"] == "applied"
+    assert rejected["outcome"] == "rejected"
+    assert unreadable["result_unavailable"] is True
+    assert "outcome" not in unreadable
+    assert "applied_state_version" not in unreadable
+    if include_tool_rows:
+        tool_rows = [row for row in rows if row["role"] == "tool"]
+        assert [row["tool_call_id"] for row in tool_rows] == ["call_mutate", "call_read", "call_reject"]
+        assert json.loads(tool_rows[1]["content"]) == {"error_type": "tool_result_unavailable"}
+        assert tool_rows[1]["tool_calls"] is None
+        assert tool_rows[1]["rejection"] is None
+
+
+def test_listing_keeps_the_neighbouring_audit_receipt() -> None:
+    from elspeth.web.sessions.protocol import ChatMessageRecord
+
+    result = {"success": True, "validation": _validation().model_dump(), "affected_nodes": [], "version": 2, "data": {"transforms": []}}
+    dispatch = begin_dispatch("call_read", "list_transforms", {}, version_before=2, actor="compose_loop")
+    content, envelope = redacted_tool_invocation_content_and_envelope(finish_success(dispatch, result_payload=result, version_after=2))
+    good = ChatMessageRecord(
+        id=uuid4(),
+        session_id=uuid4(),
+        role="audit",
+        content=content,
+        created_at=datetime.now(UTC),
+        writer_principal="compose_loop",
+        sequence_no=1,
+        tool_calls=[envelope],
+    )
+    damaged = deep_thaw(good.tool_calls)
+    damaged[0]["invocation"]["result_hash"] = "0" * 64
+    broken = replace(good, id=uuid4(), sequence_no=2, tool_calls=damaged)
+    rows = [good, broken]
+    listing, count = _project_listing(rows, rows, state_versions_by_id={}, include_raw_content=True, rejections=None)
+    assert count == 1
+    assert listing[0].tool_calls == [envelope]
+    assert listing[0].content == content
+    assert listing[1].tool_calls is None
+    assert json.loads(listing[1].content) == {"error_type": "tool_result_unavailable"}
+
+
+@pytest.mark.parametrize("damage", ["bare", "paired", "detached", "missing"])
+def test_listing_withholds_only_the_corrupt_call_status(damage: str) -> None:
+    paired = damage in ("paired", "detached")
+    from elspeth.web.composer.audit import llm_call_audit_envelope
+    from elspeth.web.composer.visible_tool_event import visible_response_gap
+    from elspeth.web.sessions.protocol import ChatMessageRecord
+    from tests.unit.web.composer.test_llm_call_audit_summary import _call
+
+    sid = uuid4()
+    call = _call()
+    public = llm_call_audit_envelope(call)
+    gap = visible_response_gap(call, make_compose_context(sid), public)
+    good = ChatMessageRecord(
+        id=uuid4(),
+        session_id=sid,
+        role="audit",
+        content="Call recorded",
+        created_at=datetime.now(UTC),
+        writer_principal="compose_loop",
+        sequence_no=1,
+        tool_calls=[public, gap] if paired else [public],
+    )
+    damaged = deep_thaw(good.tool_calls)
+    if damage == "detached":
+        damaged = [damaged[1]]
+    elif damage == "missing":
+        del damaged[0]["call"]["status"]
+    else:
+        damaged[0]["call"]["status"] = False
+    if damage == "paired":
+        damaged[1]["status"] = False
+        damaged[1]["public_call_hash"] = hashlib.sha256(json.dumps(damaged[0], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+    from elspeth.web.sessions.routes.messages import _require_listed_call_status
+
+    broken = replace(good, id=uuid4(), sequence_no=2, tool_calls=damaged)
+    if damage in ("detached", "missing"):
+        with pytest.raises(
+            AuditIntegrityError, match="Detached visible response gap" if damage == "detached" else "Public call lacks a status"
+        ):
+            _require_listed_call_status(broken)
+    rows = [good, broken]
+    listing, count = _project_listing(rows, rows, state_versions_by_id={}, include_raw_content=True, rejections=None)
+    assert count == 1
+    assert listing[0] == _message_response(good)
+    assert listing[1].tool_calls is None
+    assert json.loads(listing[1].content) == {"error_type": "tool_result_unavailable"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["display", "absent"])
+async def test_off_page_tool_still_requires_bound_display(test_client: TestClient, damage: str) -> None:
+    seeded = _seed_compose_turn_with_outcomes(test_client)
+    rows = await test_client.app.state.session_service.get_messages(UUID(seeded["session_id"]), limit=None)
+    assistant = next(row for row in rows if row.role == "assistant")
+    target = next(row for row in rows if row.tool_call_id == "call_read")
+    broken = replace(target, content=target.content + " ") if damage == "display" else replace(target, tool_calls=None)
+    with pytest.raises(AuditIntegrityError):
+        _message_response(broken)
+    listing, count = _project_listing(
+        [broken if row.id == target.id else row for row in rows],
+        [assistant],
+        state_versions_by_id={},
+        include_raw_content=False,
+        rejections=None,
+    )
+    assert count == 1
+    assert listing[0].tool_calls is not None
+    applied, unavailable, rejected = listing[0].tool_calls
+    assert applied["outcome"] == "applied"
+    assert rejected["outcome"] == "rejected"
+    assert unavailable["result_unavailable"] is True
+    assert "outcome" not in unavailable

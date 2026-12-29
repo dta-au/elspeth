@@ -157,7 +157,6 @@ async def test_tool_rows_are_listed_after_a_plugin_option_refusal(
         test_client,
         stored_contents={"call_read": stored},
         read_tool_name=tool,
-        with_visible_companions=True,
         read_selected=(canonical_json(selected), ToolResultVariant.COMPLETED),
     )
     response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages?include_tool_rows=true")
@@ -183,7 +182,6 @@ async def test_tool_rows_are_listed_for_a_draft_with_many_findings(test_client: 
         test_client,
         stored_contents={"call_mutate": upsert, "call_read": lookup},
         read_tool_name="list_sources",
-        with_visible_companions=True,
     )
     response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages?include_tool_rows=true")
     assert response.status_code == 200, response.text
@@ -197,7 +195,7 @@ async def test_tool_rows_are_listed_for_a_result_with_many_affected_nodes(test_c
     result = _run("upsert_node", _node("passthrough", _OBSERVED), _empty_state()).to_dict()
     stored = _redacted("upsert_node", {**result, "affected_nodes": [f"n{index}" for index in range(65)]})
     assert stored["affected_nodes"] == "<redacted-response-projection-limit>"
-    seeded = _seed_compose_turn_with_outcomes(test_client, stored_contents={"call_mutate": stored}, with_visible_companions=True)
+    seeded = _seed_compose_turn_with_outcomes(test_client, stored_contents={"call_mutate": stored})
     response = await _get(test_client, f"/api/sessions/{seeded['session_id']}/messages?include_tool_rows=true")
     assert response.status_code == 200, response.text
     (row,) = (row for row in response.json() if row["role"] == "tool" and row["tool_call_id"] == "call_mutate")

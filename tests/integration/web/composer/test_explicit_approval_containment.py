@@ -672,7 +672,7 @@ async def test_stale_pending_proposal_is_named_as_reject_only(tmp_path: Path) ->
         rationale="Drawn against a state that is no longer the base of this request.",
         affects=("metadata",),
         arguments_json={"patch": {"name": "stale"}},
-        arguments_redacted_json={"patch": {"name": "stale"}},
+        arguments_redacted_json={"patch": "<metadata-patch:name>"},
         base_state_id=earlier.id,
         actor="test",
     )
@@ -717,7 +717,7 @@ async def test_baseless_pending_proposal_is_reject_only_once_a_state_exists(tmp_
         rationale="Its base is no state at all.",
         affects=("metadata",),
         arguments_json={"patch": {"name": "baseless"}},
-        arguments_redacted_json={"patch": {"name": "baseless"}},
+        arguments_redacted_json={"patch": "<metadata-patch:name>"},
         base_state_id=None,
         actor="test",
     )

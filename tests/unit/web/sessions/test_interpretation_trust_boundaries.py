@@ -3,8 +3,8 @@
 Each test pins the raising invariant declared by the matching
 ``@trust_boundary`` metadata in ``web/sessions/pending_interpretation.py``: the boundary
 rejects a malformed persisted composer shape with
-``InterpretationPlaceholderConsumedError`` instead of silently routing it to
-a legacy arm or defaulting it away. The ``trust_boundary.tests`` gate binds
+``InterpretationPlaceholderConsumedError`` instead of defaulting it away.
+The ``trust_boundary.tests`` gate binds
 these nodeids (and their AST fingerprints) to the decorated functions.
 """
 
@@ -17,20 +17,27 @@ from uuid import uuid4
 import pytest
 
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, SOURCE_AUTHORING_KEY
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.blobs.prompt_editor import PromptBinding, repin_prompt_bindings
+from elspeth.web.composer.source_demand import build_source_data_contract_draft
+from elspeth.web.composer.tools._common import _pending_interpretation_requirement
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, SOURCE_AUTHORING_KEY, parse_interpretation_requirements
 from elspeth.web.sessions.pending_interpretation import (
     StoredDraft,
+    _find_llm_transform_node,
     _has_matching_vague_term_requirement,
     _matching_pending_requirement_index,
     _patch_llm_transform_prompt,
     _patch_structured_interpretation_prompt,
     _require_mapping,
     _resolve_invented_source,
+    _resolve_source_data_contract,
     _reviewed_content_identity,
     _SessionPendingInterpretationPlanner,
 )
 from elspeth.web.sessions.protocol import (
     CompositionStateRecord,
+    InterpretationNodePluginMutatedError,
     InterpretationPlaceholderConsumedError,
     SessionPendingInterpretationCommand,
     SessionPendingInterpretationSnapshot,
@@ -62,6 +69,46 @@ def _state_record(nodes: list[dict[str, object]]) -> CompositionStateRecord:
     )
 
 
+@pytest.mark.parametrize("queries", [None, [None], [{"template": "inline"}]])
+def test_repin_requires_a_query_record_and_a_marker(queries) -> None:
+    state = _state_record([_llm_node({"queries": queries})])
+    with pytest.raises(AuditIntegrityError):
+        repin_prompt_bindings(state, (PromptBinding("n1", "queries.0.template", "utf-8"),), "a" * 64)
+
+
+def test_wrong_node_kind_cannot_receive_a_prompt_review() -> None:
+    node = {**_llm_node({"prompt_template": "hi"}), "node_type": "gate"}
+    with pytest.raises(InterpretationNodePluginMutatedError, match="expected node_type"):
+        _find_llm_transform_node(StoredDraft(_state_record([node])), affected_node_id="n1", context="review")
+
+
+@pytest.mark.parametrize("sources", [None, {}])
+def test_missing_source_cannot_receive_a_resolution(sources) -> None:
+    state = replace(_state_record([]), sources=sources)
+    draft = build_source_data_contract_draft(("name",), None)
+    args = {"event_id": "e", "affected_node_id": "source:primary", "user_term": "names", "llm_draft": draft, "accepted_value": draft}
+    with pytest.raises(InterpretationPlaceholderConsumedError, match="invented_source requires"):
+        _resolve_invented_source(state, **args)
+    with pytest.raises(InterpretationPlaceholderConsumedError, match="source_data_contract requires"):
+        _resolve_source_data_contract(state, settled_by_opt_out=False, **args)
+
+
+def test_missing_authoring_metadata_prevents_invented_source_review() -> None:
+    state = replace(_state_record([]), sources={"primary": {"options": {}}})
+    with pytest.raises(InterpretationPlaceholderConsumedError):
+        _resolve_invented_source(
+            state, event_id="e", affected_node_id="source:primary", user_term="names", llm_draft="Joe", accepted_value="Joe"
+        )
+    with pytest.raises(InterpretationPlaceholderConsumedError):
+        _reviewed_content_identity(
+            StoredDraft(state),
+            kind=InterpretationKind.INVENTED_SOURCE,
+            affected_node_id="source:primary",
+            user_term="names",
+            context="review",
+        )
+
+
 def test_require_mapping_rejects_non_mapping() -> None:
     with pytest.raises(InterpretationPlaceholderConsumedError):
         _require_mapping(["not", "a", "mapping"], message="ctx: value is not a mapping")
@@ -70,9 +117,11 @@ def test_require_mapping_rejects_non_mapping() -> None:
 def test_invented_source_splice_leaves_unchecked_sibling_key_untouched() -> None:
     source = {
         "options": {
-            SOURCE_AUTHORING_KEY: {"content_hash": "a" * 64},
+            SOURCE_AUTHORING_KEY: {"content_hash": "a" * 64, "modality": "llm_generated", "resolved_kind": None, "review_event_id": None},
             INTERPRETATION_REQUIREMENTS_KEY: [
-                {"kind": "invented_source", "user_term": "websites", "status": "pending", "draft": "example.org"},
+                _pending_interpretation_requirement(
+                    requirement_id="src", kind=InterpretationKind.INVENTED_SOURCE, user_term="websites", draft="example.org"
+                ),
             ],
         }
     }
@@ -95,63 +144,49 @@ def test_invented_source_splice_leaves_unchecked_sibling_key_untouched() -> None
     assert prompt_hash is None
 
 
-def test_matching_pending_requirement_index_rejects_non_list() -> None:
+@pytest.mark.parametrize("value", ["not-a-list", ["not-a-mapping"], None])
+def test_matching_pending_requirement_index_rejects_malformed_value(value: object) -> None:
     with pytest.raises(InterpretationPlaceholderConsumedError):
         _matching_pending_requirement_index(
-            "not-a-list",
+            list(
+                parse_interpretation_requirements({INTERPRETATION_REQUIREMENTS_KEY: value}, refusal=InterpretationPlaceholderConsumedError)
+                or ()
+            ),
             kind=InterpretationKind.VAGUE_TERM,
             user_term="recent",
             context="ctx",
         )
-
-
-def test_matching_pending_requirement_index_rejects_non_mapping_entry() -> None:
-    with pytest.raises(InterpretationPlaceholderConsumedError):
-        _matching_pending_requirement_index(
-            ["not-a-mapping"],
-            kind=InterpretationKind.VAGUE_TERM,
-            user_term="recent",
-            context="ctx",
-        )
-
-
-def test_has_matching_vague_term_requirement_rejects_malformed_value() -> None:
-    # A PRESENT non-list value must raise — it may never read as "legacy node".
     with pytest.raises(InterpretationPlaceholderConsumedError):
         _has_matching_vague_term_requirement(
-            "not-a-list",
+            list(
+                parse_interpretation_requirements({INTERPRETATION_REQUIREMENTS_KEY: value}, refusal=InterpretationPlaceholderConsumedError)
+                or ()
+            ),
             user_term="recent",
-            context="ctx",
             require_pending=True,
         )
-    # A non-mapping row inside a present list must raise too.
-    with pytest.raises(InterpretationPlaceholderConsumedError):
+
+
+def test_has_matching_vague_term_requirement_absent_is_false() -> None:
+    assert (
         _has_matching_vague_term_requirement(
-            ["not-a-mapping"],
+            list(parse_interpretation_requirements({}, refusal=InterpretationPlaceholderConsumedError) or ()),
             user_term="recent",
-            context="ctx",
-            require_pending=False,
+            require_pending=True,
         )
-
-
-def test_has_matching_vague_term_requirement_absent_is_legacy_false() -> None:
-    assert _has_matching_vague_term_requirement(None, user_term="recent", context="ctx", require_pending=True) is False
+        is False
+    )
 
 
 def test_has_matching_vague_term_requirement_matches_pending_row() -> None:
-    rows = [
-        {
-            "id": "req-1",
-            "kind": InterpretationKind.VAGUE_TERM.value,
-            "user_term": "recent",
-            "status": "pending",
-            "draft": "last 30 days",
-        }
-    ]
-    assert _has_matching_vague_term_requirement(rows, user_term="recent", context="ctx", require_pending=True) is True
-    resolved = [dict(rows[0], status="resolved")]
-    assert _has_matching_vague_term_requirement(resolved, user_term="recent", context="ctx", require_pending=True) is False
-    assert _has_matching_vague_term_requirement(resolved, user_term="recent", context="ctx", require_pending=False) is True
+    row = _pending_interpretation_requirement(
+        requirement_id="req-1", kind=InterpretationKind.VAGUE_TERM, user_term="recent", draft="last 30 days"
+    )
+    assert _has_matching_vague_term_requirement([row], user_term="recent", require_pending=True) is True
+    row["status"] = "resolved"
+    row["accepted_value"] = "last month"
+    assert _has_matching_vague_term_requirement([row], user_term="recent", require_pending=True) is False
+    assert _has_matching_vague_term_requirement([row], user_term="recent", require_pending=False) is True
 
 
 def test_patch_structured_interpretation_prompt_rejects_non_list_requirements() -> None:
@@ -219,7 +254,7 @@ def test_reviewed_content_identity_rejects_malformed_requirements() -> None:
     ],
 )
 def test_reviewed_content_identity_changes_with_the_reviewed_row(kind: InterpretationKind, content: dict[str, object], known: str) -> None:
-    row = {"id": "row-one", "kind": kind.value, "user_term": "recent", "status": "pending", "draft": "last 30 days"}
+    row = _pending_interpretation_requirement(requirement_id="row-one", kind=kind, user_term="recent", draft="last 30 days")
 
     def identity(changed: dict[str, str]) -> str:
         return _reviewed_content_identity(
@@ -274,4 +309,37 @@ def test_pending_interpretation_plan_rejects_malformed_requirements() -> None:
             pytest.fail("malformed requirements must be rejected before validation")
 
     with pytest.raises(InterpretationPlaceholderConsumedError):
+        _SessionPendingInterpretationPlanner.plan(command, snapshot, UnreachableValidator())
+
+
+@pytest.mark.parametrize(
+    ("sources", "reason"), [({}, "requires persisted source"), ({"primary": {"options": {}}}, "requires source.options")]
+)
+def test_missing_source_evidence_prevents_staging_the_review(sources, reason: str) -> None:
+    state = replace(_state_record([]), sources=sources)
+    command = SessionPendingInterpretationCommand(
+        event_id=uuid4(),
+        opt_out_marker_event_id=uuid4(),
+        composition_state_id=state.id,
+        affected_node_id="source:primary",
+        tool_call_id="call_1",
+        user_term="names",
+        kind=InterpretationKind.INVENTED_SOURCE,
+        llm_draft="Joe",
+        surface_origin=InterpretationSurfaceOrigin.COMPOSER_LLM,
+        model_identifier="composer-model",
+        model_version="composer-model",
+        provider="composer",
+        composer_skill_hash="a" * 64,
+        created_at=datetime(2026, 8, 31, 12, 0, 0, tzinfo=UTC),
+    )
+    snapshot = SessionPendingInterpretationSnapshot(
+        anchor_state=state, live_state=state, pending_sites=(), review_disabled=False, opt_out_marker_exists=False
+    )
+
+    class UnreachableValidator:
+        def validate(self, candidate):
+            pytest.fail("missing source must be rejected before validation")
+
+    with pytest.raises(ValueError, match=reason):
         _SessionPendingInterpretationPlanner.plan(command, snapshot, UnreachableValidator())

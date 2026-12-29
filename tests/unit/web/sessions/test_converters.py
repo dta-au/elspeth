@@ -130,13 +130,12 @@ def test_state_from_record_keeps_current_node_values_and_branches() -> None:
 @pytest.mark.parametrize("status", ["pending", "resolved"])
 def test_a_stored_unregistered_decision_review_never_runs(status: str) -> None:
     """Pins the readiness lane: the run gate's own outcome; run start refuses earlier with UnregisteredStoredDecisionReviewError."""
-    # No current writer stores a pipeline_decision row with an unregistered
-    # user_term; the row below is the shape an earlier release wrote. It is
-    # never run: a resolved row is an integrity failure at execution, and a
-    # pending one keeps the run blocked on a review that cannot be resolved.
+    from elspeth.web.composer.tools._common import _pending_interpretation_requirement
     from elspeth.web.interpretation_state import (
+        InterpretationKind,
         InterpretationReviewIntegrityError,
         InterpretationReviewPending,
+        UnregisteredStoredDecisionReviewError,
         materialize_state_for_execution,
     )
     from elspeth.web.sessions.converters import state_from_committed_record
@@ -151,23 +150,29 @@ def test_a_stored_unregistered_decision_review_never_runs(status: str) -> None:
         "options": {
             "interpretation_requirements": [
                 {
-                    "id": "control_review",
-                    "kind": "pipeline_decision",
-                    "user_term": "required_control_auto_wired",
+                    **_pending_interpretation_requirement(
+                        requirement_id="control_review",
+                        kind=InterpretationKind.PIPELINE_DECISION,
+                        user_term="unregistered_term",
+                        draft="Review",
+                    ),
                     "status": status,
                     "accepted_value": "Acknowledge" if status == "resolved" else None,
                 }
             ]
         },
     }
-    state = state_from_committed_record(_make_record(nodes=[node]))
+    record = _make_record(nodes=[node])
+    state = state_from_committed_record(record)
+    with pytest.raises(UnregisteredStoredDecisionReviewError):
+        require_copyable_state(record)
     if status == "resolved":
         with pytest.raises(InterpretationReviewIntegrityError):
             materialize_state_for_execution(state)
     else:
         blocked = materialize_state_for_execution(state)
         assert type(blocked) is InterpretationReviewPending
-        assert [(site.component_id, site.user_term) for site in blocked.sites] == [("control", "required_control_auto_wired")]
+        assert [(site.component_id, site.user_term) for site in blocked.sites] == [("control", "unregistered_term")]
 
     node["options"] = {}
     clean = state_from_committed_record(_make_record(nodes=[node]))

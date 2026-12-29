@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 from sqlalchemy import select
 
 from elspeth.contracts.composer_effect_receipts import UserRequest
@@ -340,6 +341,41 @@ async def test_revert_restores_an_unmoded_source_and_resurfaces_its_prompt_card(
     assert restored.sources["source"]["options"]["blob_ref"] == str(csv.id)
     cards = [event for event in await env.pending(session_id) if event.kind is InterpretationKind.LLM_PROMPT_TEMPLATE]
     assert [(event.affected_node_id, event.composition_state_id) for event in cards] == [(NODE, restored.id)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("nested", [False, True], ids=["fragment", "extra_key"])
+async def test_fork_of_imported_fragment_names_only_the_field(tmp_path: Path, nested: bool) -> None:
+    env = _Env(tmp_path)
+    sid = await env.session()
+    csv = await env.upload(sid, "reviews.csv", CSV, "text/csv")
+    document = yaml.safe_load(_yaml())
+    options = {"mode": "inline_content", "sha256": "private-marker-value"}
+    if nested:
+        options = {
+            "schema": {"mode": "observed"},
+            "custom": {"mode": "inline_content", "blob_ref": str(csv.id), "sha256": csv.content_hash, "extra": "private-marker-value"},
+        }
+    document["transforms"][0].update(plugin="passthrough", options=options)
+    imported = env.import_yaml(
+        sid,
+        {
+            "yaml": yaml.safe_dump(document),
+            "source_blob_ids": {"source": str(csv.id)},
+            "sink_path_bindings": SINK_BINDING,
+        },
+    )
+    assert imported.status_code == 200, imported.text
+    draft = await env.service.get_current_state(sid)
+    assert draft.nodes[0]["options"] == options
+    message = await env.service.add_message(sid, "user", "Go", composition_state_id=draft.id, writer_principal="route_user_message")
+    body = {"operation_id": str(uuid.uuid4()), "from_message_id": str(message.id), "new_message_content": "Continue"}
+    for _ in range(2):
+        fork = env.client.post(f"/api/sessions/{sid}/fork", json=body)
+        assert fork.status_code == 409, fork.text
+        assert ("nodes[0].options.custom" if nested else "nodes[0].options") in fork.json()["detail"]
+        assert "private-marker-value" not in fork.text
+        assert str(csv.id) not in fork.text
 
 
 def test_fork_rebases_an_unmoded_source_binding_without_adding_mode() -> None:

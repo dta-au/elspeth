@@ -144,7 +144,7 @@ def test_rejection_record_links_to_state_current_at_rejection(service):
                 tool_call_id="tc_ok",
                 content='{"ok": true}',
                 composition_state_payload=StatePayload(
-                    data=CompositionStateData(),
+                    data=CompositionStateData(sources={}, nodes=[], edges=[], outputs=[], metadata_={"name": "Source", "description": ""}),
                     derived_from_state_id=None,
                 ),
             ),

@@ -26,15 +26,48 @@ from tests.helpers.proposal_admission import current_staged_admission
 
 
 def private_evidence_for_test_turn(kwargs: dict[str, Any]) -> tuple:
-    """Give legacy direct-writer fixtures explicit synthetic private evidence.
+    """Build the private and visible evidence for synthetic direct-writer fixtures.
 
     These fixtures only possess their already-redacted transcript. Production
     callers must capture the actual authored values before that projection.
     """
+    from elspeth.contracts.composer_result_origin import ToolResultVariant
     from elspeth.core.canonical import canonical_json
     from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
+    from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 
     context = kwargs["session_operation_context"]
+    kwargs["redacted_assistant_tool_calls"] = tuple(
+        {
+            "type": "function",
+            "strict_sent": None,
+            "wire_conformant": None,
+            **call,
+            "function": {"arguments": "{}", **call["function"]},
+        }
+        for call in kwargs["redacted_assistant_tool_calls"]
+    )
+    functions = {call["id"]: call["function"] for call in kwargs["redacted_assistant_tool_calls"]}
+    kwargs["redacted_tool_rows"] = tuple(
+        replace(
+            row,
+            visible_event=VisibleToolEvent.capture(
+                context=context,
+                request_id=None,
+                tool_call_id=row.tool_call_id,
+                tool_name=functions[row.tool_call_id]["name"],
+                received_arguments=None,
+                effective_arguments=None,
+                selected_result=None,
+                result_variant=ToolResultVariant.COMPLETED,
+                display_arguments=functions[row.tool_call_id]["arguments"],
+                display_result=row.content,
+            ),
+        )
+        if row.tool_call_id in functions and row.visible_event is None
+        else row
+        for row in kwargs["redacted_tool_rows"]
+    )
     names = {call["id"]: call["function"]["name"] for call in kwargs["redacted_assistant_tool_calls"]}
     return tuple(
         build_private_tool_evidence(

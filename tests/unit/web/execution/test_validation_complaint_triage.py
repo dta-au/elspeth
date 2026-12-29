@@ -21,6 +21,10 @@ def complaint_triage_state(*, pending: bool, narrow_consumer: bool = True) -> Co
                 "user_term": "category",
                 "status": "pending",
                 "draft": "billing, outage, or other",
+                "accepted_value": None,
+                "event_id": None,
+                "accepted_artifact_hash": None,
+                "resolved_prompt_template_hash": None,
             },
             {
                 "id": "prompt_template_review:classify_category",
@@ -28,6 +32,10 @@ def complaint_triage_state(*, pending: bool, narrow_consumer: bool = True) -> Co
                 "user_term": "llm_prompt_template:classify_category",
                 "status": "pending",
                 "draft": "Classify {{ row.complaint }}",
+                "accepted_value": None,
+                "event_id": None,
+                "accepted_artifact_hash": None,
+                "resolved_prompt_template_hash": None,
             },
         ]
         if pending

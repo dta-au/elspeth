@@ -923,12 +923,15 @@ export async function archiveSession(sessionId: string): Promise<void> {
 
 // ── Messages ────────────────────────────────────────────────────────────────
 
+export type SavedRows<T> = T[] & { unavailable?: boolean };
+
 /** Get the complete conversational history, preserving the server's order. */
 export async function fetchMessages(
   sessionId: string,
   signal?: AbortSignal,
-): Promise<ChatMessage[]> {
+): Promise<SavedRows<ChatMessage>> {
   const limit = 500;
+  let unavailable = false;
   const messages = new Map<string, ChatMessage>();
   for (let offset = 0; ; offset += limit) {
     const params = new URLSearchParams({ limit: String(limit), offset: String(offset) });
@@ -940,9 +943,13 @@ export async function fetchMessages(
     // append-only and ordered by sequence number, so new rows cannot move the
     // earlier page boundaries. Preserve that order and avoid duplicate rows.
     const page = await parseResponse<ChatMessage[]>(response);
+    unavailable ||= Number(response.headers.get("X-Elspeth-Tool-Results-Unavailable")) > 0;
     const previousCount = messages.size;
     for (const message of page) messages.set(message.id, message);
-    if (page.length < limit) return [...messages.values()];
+    if (page.length < limit) {
+      const rows = [...messages.values()];
+      return unavailable ? Object.assign(rows, { unavailable }) : rows;
+    }
     if (messages.size === previousCount) {
       throw new Error("Conversation history pagination did not advance.");
     }
@@ -1038,7 +1045,7 @@ export async function updateUserComposerPreferences(
 export async function fetchCompositionProposals(
   sessionId: string,
   signal?: AbortSignal,
-): Promise<CompositionProposal[]> {
+): Promise<SavedRows<CompositionProposal>> {
   const response = await authFetch(
     `/api/sessions/${sessionId}/proposals?status=pending`,
     {
@@ -1048,7 +1055,9 @@ export async function fetchCompositionProposals(
   );
   const proposals = await parseResponse<unknown>(response);
   if (!Array.isArray(proposals)) throw new Error("Expected a list of proposals");
-  return proposals.map((item) => decodeCompositionProposal(item, sessionId));
+  const rows = proposals.map((item) => decodeCompositionProposal(item, sessionId));
+  const unavailable = Number(response.headers.get("X-Elspeth-Proposals-Unavailable")) > 0;
+  return unavailable ? Object.assign(rows, { unavailable }) : rows;
 }
 
 /** Accept a pending composition proposal and commit its resulting state. */

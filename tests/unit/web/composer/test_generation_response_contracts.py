@@ -15,7 +15,7 @@ from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_s
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.plugin_assistance import PluginAssistanceExample
-from elspeth.web.composer._compose_loop_carriers import StoredAssistantToolCall, StoredToolCallFunction
+from elspeth.contracts.tool_calls import StoredAssistantToolCall, StoredToolCallFunction
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools import _generation_responses as responses
 from elspeth.web.composer.tools import generation

@@ -94,7 +94,7 @@ from elspeth.web.plugin_policy.coverage import (
 )
 from elspeth.web.validation import INTERPRETATION_PLACEHOLDER_RE
 
-INTERPRETATION_REQUIREMENTS_KEY = "interpretation_requirements"
+INTERPRETATION_REQUIREMENTS_KEY: Final = "interpretation_requirements"
 DISPLAY_TITLE_MAX_LENGTH: Final[int] = 200
 PROMPT_TEMPLATE_PARTS_KEY = "prompt_template_parts"
 SOURCE_COMPONENT_ID = "source"
@@ -296,21 +296,38 @@ PLANNER_CONTEXT_INTERPRETATION_REQUIREMENT_FIELDS: Final[tuple[str, ...]] = (
 )
 
 
-def project_planner_context_interpretation_requirement(requirement: Mapping[str, Any]) -> dict[str, Any]:
-    """Project review facts without exposing resolver authority for authoring.
+class PlannerReview(TypedDict):
+    id: str
+    kind: str
+    user_term: str
+    status: Literal["pending", "resolved"]
+    draft: NotRequired[str | None]
+    historical_draft: NotRequired[str | None]
+    display_title: NotRequired[str]
 
-    Exact echoes are compared against this same view before reducing to the
-    original author shell. Historical read-view keys never enter stored rows
-    or the authored-field admission vocabulary. Old reduced resolved rows using
-    ``draft`` no longer match: re-inspect the current view before retrying.
-    Pending projections and exact full saved-row echoes remain supported.
-    """
-    resolved = "status" in requirement and requirement["status"] == "resolved"
-    return {
-        "historical_draft" if resolved and field == "draft" else field: deep_thaw(requirement[field])
-        for field in PLANNER_CONTEXT_INTERPRETATION_REQUIREMENT_FIELDS
-        if field in requirement
-    }
+
+def project_planner_context_interpretation_requirement(requirement: InterpretationRequirement) -> PlannerReview:
+    """Project editable or historical wording in the same field order as the planner's echo."""
+    # Keep the wording before status on the wire.
+    if requirement["status"] == "resolved":
+        result: PlannerReview = {
+            "id": requirement["id"],
+            "kind": requirement["kind"],
+            "user_term": requirement["user_term"],
+            "historical_draft": requirement["draft"],
+            "status": requirement["status"],
+        }
+    else:
+        result = {
+            "id": requirement["id"],
+            "kind": requirement["kind"],
+            "user_term": requirement["user_term"],
+            "draft": requirement["draft"],
+            "status": requirement["status"],
+        }
+    if "display_title" in requirement:
+        result["display_title"] = requirement["display_title"]
+    return result
 
 
 def source_component_id(source_name: str) -> str:
@@ -561,32 +578,19 @@ class StoredDecisionReviewRef:
     user_term: str
 
 
-@observation_boundary(
-    tier=3,
-    source="interpretation_requirements rows inside stored component options: a stored NodeSpec or SourceSpec, or raw stored JSON",
-    source_param="options",
-    suppresses=("R1", "R5"),
-    invariant=(
-        "returns one StoredDecisionReviewRef per pipeline_decision row with a text user term, in row order; options "
-        "that are not a mapping, rows that are not a list, and a row that is not a mapping or has no kind and "
-        "user_term are left to their own readers; never raises"
-    ),
-)
-def stored_decision_review_refs(options: object, *, component_id: str | None) -> tuple[StoredDecisionReviewRef, ...]:
-    """Parse stored review rows into owned references to their pipeline_decision reviews."""
-    if not isinstance(options, Mapping) or INTERPRETATION_REQUIREMENTS_KEY not in options:
-        return ()
-    rows = options[INTERPRETATION_REQUIREMENTS_KEY]
-    if not isinstance(rows, (list, tuple)):
-        return ()
+def stored_decision_review_refs(component: SourceSpec | NodeSpec, *, component_id: str | None) -> tuple[StoredDecisionReviewRef, ...]:
+    """Read decision terms only after admitting all review metadata on the component."""
+    options = component.options
+    try:
+        if isinstance(component, SourceSpec):
+            _source_authoring_metadata(options)
+        rows = _requirements(options)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ValueError("Malformed stored interpretation review") from exc
     return tuple(
         StoredDecisionReviewRef(component_id=component_id, user_term=row["user_term"])
-        for row in rows
-        if isinstance(row, Mapping)
-        and "kind" in row
-        and "user_term" in row
-        and row["kind"] == InterpretationKind.PIPELINE_DECISION.value
-        and isinstance(row["user_term"], str)
+        for row in rows or ()
+        if row["kind"] == InterpretationKind.PIPELINE_DECISION.value
     )
 
 
@@ -605,53 +609,84 @@ def refuse_unregistered_stored_decision_reviews(state: CompositionState) -> None
     read as the previous state, never on a state built from a planner proposal.
     """
     for source_name, source in state.sources.items():
-        refuse_unregistered_stored_decision_review_refs(
-            stored_decision_review_refs(source.options, component_id=source_component_id(source_name))
-        )
+        refuse_unregistered_stored_decision_review_refs(stored_decision_review_refs(source, component_id=source_component_id(source_name)))
     for node in state.nodes:
-        refuse_unregistered_stored_decision_review_refs(stored_decision_review_refs(node.options, component_id=node.id))
+        refuse_unregistered_stored_decision_review_refs(stored_decision_review_refs(node, component_id=node.id))
 
 
-@observation_boundary(
-    tier=3,
-    source=(
-        "stored pipeline components as raw JSON: a composition proposal's set_pipeline arguments or owned-state "
-        "projection, or the raw nodes and sources of a stored composition state record"
-    ),
-    source_param="pipeline",
-    suppresses=("R1", "R5"),
-    invariant=(
-        "returns a StoredDecisionReviewRef for every pipeline_decision row across nodes, source and sources; a "
-        "pipeline or component that is not a mapping is left to the candidate builder; never raises"
-    ),
-)
-def _stored_pipeline_decision_review_refs(pipeline: object) -> tuple[StoredDecisionReviewRef, ...]:
-    """Parse raw stored pipeline JSON into owned references to its pipeline_decision reviews."""
-    if not isinstance(pipeline, Mapping):
+class _ProposalReviewOptions(TypedDict, total=False):
+    interpretation_requirements: list[AuthoredReviewRow | PlannerReview | InterpretationRequirement]
+
+
+class _ProposalReviewComponent(TypedDict, total=False):
+    options: _ProposalReviewOptions
+
+
+class _ProposalReviewNode(_ProposalReviewComponent):
+    id: str
+
+
+class ProposalReviews(TypedDict, total=False):
+    """Only the parts of a stored set_pipeline argument that can name a decision."""
+
+    source: _ProposalReviewComponent | None
+    sources: dict[str, _ProposalReviewComponent] | None
+    nodes: list[_ProposalReviewNode]
+
+
+def _proposal_decisions(component: _ProposalReviewComponent, *, component_id: str) -> tuple[StoredDecisionReviewRef, ...]:
+    """Proposal authority can contain compact authored rows, planner echoes or saved rows."""
+    if "options" not in component:
         return ()
-    components: list[tuple[str | None, object]] = []
-    nodes = pipeline["nodes"] if "nodes" in pipeline else None
-    if isinstance(nodes, (list, tuple)):
-        for node in nodes:
-            node_id = node["id"] if isinstance(node, Mapping) and "id" in node and isinstance(node["id"], str) else None
-            components.append((node_id, node))
-    if "source" in pipeline:
-        components.append((SOURCE_COMPONENT_ID, pipeline["source"]))
-    sources = pipeline["sources"] if "sources" in pipeline else None
-    if isinstance(sources, Mapping):
-        for name, spec in sources.items():
-            if isinstance(name, str):
-                components.append((source_component_id(name), spec))
+    options = component["options"]
+    if not isinstance(options, Mapping):
+        raise ValueError("Invalid stored component options")
+    if INTERPRETATION_REQUIREMENTS_KEY not in options:
+        return ()
+    rows = options[INTERPRETATION_REQUIREMENTS_KEY]
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError("Invalid stored interpretation requirements")
     refs: list[StoredDecisionReviewRef] = []
-    for component_id, component in components:
-        if isinstance(component, Mapping) and "options" in component:
-            refs.extend(stored_decision_review_refs(component["options"], component_id=component_id))
+    for row in rows:
+        if not isinstance(row, Mapping) or "kind" not in row or "user_term" not in row:
+            raise ValueError("Invalid stored interpretation requirement")
+        kind = row["kind"]
+        term = row["user_term"]
+        if not isinstance(kind, str) or not isinstance(term, str) or not term.strip():
+            raise ValueError("Invalid stored interpretation requirement")
+        if InterpretationKind(kind) is InterpretationKind.PIPELINE_DECISION:
+            refs.append(StoredDecisionReviewRef(component_id=component_id, user_term=term))
     return tuple(refs)
 
 
-def refuse_unregistered_stored_decision_pipeline(pipeline: object) -> None:
-    """Refuse stored pipeline JSON (a proposal, or a state record's raw nodes and sources) holding an unregistered decision term."""
-    refuse_unregistered_stored_decision_review_refs(_stored_pipeline_decision_review_refs(pipeline))
+def refuse_unregistered_stored_decision_pipeline(pipeline: ProposalReviews) -> None:
+    """Admit the parts of a stored set_pipeline argument that can name a decision, before the candidate builder reads it."""
+    try:
+        if not isinstance(pipeline, Mapping):
+            raise ValueError("Invalid stored pipeline")
+        if "nodes" in pipeline:
+            nodes = pipeline["nodes"]
+            if not isinstance(nodes, (list, tuple)):
+                raise ValueError("Invalid stored nodes")
+            for node in nodes:
+                if not isinstance(node, Mapping) or "id" not in node or not isinstance(node["id"], str):
+                    raise ValueError("Invalid stored node")
+                refuse_unregistered_stored_decision_review_refs(_proposal_decisions(node, component_id=node["id"]))
+        if "source" in pipeline and pipeline["source"] is not None:
+            source = pipeline["source"]
+            if not isinstance(source, Mapping):
+                raise ValueError("Invalid stored source")
+            refuse_unregistered_stored_decision_review_refs(_proposal_decisions(source, component_id=SOURCE_COMPONENT_ID))
+        if "sources" in pipeline and pipeline["sources"] is not None:
+            sources = pipeline["sources"]
+            if not isinstance(sources, Mapping):
+                raise ValueError("Invalid stored sources")
+            for name, spec in sources.items():
+                if not isinstance(name, str) or not isinstance(spec, Mapping):
+                    raise ValueError("Invalid stored named source")
+                refuse_unregistered_stored_decision_review_refs(_proposal_decisions(spec, component_id=source_component_id(name)))
+    except ValueError as exc:
+        raise AuditIntegrityError("Malformed stored proposal reviews", damaged_session_state=True) from exc
 
 
 def strip_authoring_options(options: Mapping[str, Any]) -> dict[str, Any]:
@@ -2257,9 +2292,9 @@ def _requirements_by_id(options: Mapping[str, Any]) -> dict[str, InterpretationR
     test_fingerprint="c545bfa9b28f31378cf25bc76e022cd8d17239dedbf922fb4b36892b1e60a4c7",
 )
 def _requirements(options: Mapping[str, Any]) -> tuple[InterpretationRequirement, ...] | None:
-    value = options[INTERPRETATION_REQUIREMENTS_KEY] if INTERPRETATION_REQUIREMENTS_KEY in options else None
-    if value is None:
+    if INTERPRETATION_REQUIREMENTS_KEY not in options:
         return None
+    value = options[INTERPRETATION_REQUIREMENTS_KEY]
     if not isinstance(value, (tuple, list)):
         raise TypeError("interpretation_requirements must be a list")
     requirements: list[InterpretationRequirement] = []
@@ -2270,10 +2305,12 @@ def _requirements(options: Mapping[str, Any]) -> tuple[InterpretationRequirement
     return tuple(requirements)
 
 
-def parse_interpretation_requirements(options: Mapping[str, Any]) -> tuple[InterpretationRequirement, ...] | None:
+def parse_interpretation_requirements(
+    options: Mapping[str, Any], *, refusal: type[ValueError] | None = None
+) -> tuple[InterpretationRequirement, ...] | None:
     """Public validated accessor for ``options.interpretation_requirements``.
 
-    Returns ``None`` when the key is absent or null; otherwise every row is
+    Returns ``None`` when the key is absent; otherwise every row is
     coerced through the same per-field validation this module applies before
     enumerating review sites (``KeyError`` / ``TypeError`` / ``ValueError``
     on any malformed row). External writers that need to read requirement
@@ -2282,7 +2319,12 @@ def parse_interpretation_requirements(options: Mapping[str, Any]) -> tuple[Inter
     hand-walking the raw list, so a row that this module would reject at the
     run gate can never be silently half-read upstream.
     """
-    return _requirements(options)
+    try:
+        return _requirements(options)
+    except (KeyError, ValueError, TypeError) as exc:
+        if refusal is None:
+            raise
+        raise refusal("Invalid stored interpretation requirements") from exc
 
 
 @trust_boundary(
@@ -2303,34 +2345,34 @@ def _coerce_requirement(value: Mapping[str, Any]) -> InterpretationRequirement:
     requirement_id = value["id"]
     user_term = value["user_term"]
     status = value["status"]
-    kind_value = value["kind"] if "kind" in value else InterpretationKind.VAGUE_TERM.value
     if not isinstance(requirement_id, str) or not requirement_id.strip():
         raise TypeError("interpretation requirement id must be a non-empty string")
     if not isinstance(user_term, str) or not user_term.strip():
         raise TypeError("interpretation requirement user_term must be a non-empty string")
     if status not in ("pending", "resolved"):
         raise ValueError(f"unknown interpretation requirement status {status!r}")
+    kind_value = value["kind"]
     if not isinstance(kind_value, str):
         raise TypeError("interpretation requirement kind must be a string")
     try:
         kind = InterpretationKind(kind_value)
     except ValueError as exc:
         raise ValueError(f"unknown interpretation requirement kind {kind_value!r}") from exc
-    accepted_value = value["accepted_value"] if "accepted_value" in value else None
+    accepted_value = value["accepted_value"]
     if status == "resolved" and not isinstance(accepted_value, str):
         raise TypeError("resolved interpretation requirement must carry accepted_value")
     if accepted_value is not None and not isinstance(accepted_value, str):
         raise TypeError("interpretation requirement accepted_value must be a string or None")
-    accepted_artifact_hash = value["accepted_artifact_hash"] if "accepted_artifact_hash" in value else None
+    accepted_artifact_hash = value["accepted_artifact_hash"]
     if accepted_artifact_hash is not None and not isinstance(accepted_artifact_hash, str):
         raise TypeError("interpretation requirement accepted_artifact_hash must be a string or None")
-    resolved_prompt_template_hash = value["resolved_prompt_template_hash"] if "resolved_prompt_template_hash" in value else None
+    resolved_prompt_template_hash = value["resolved_prompt_template_hash"]
     if resolved_prompt_template_hash is not None and not isinstance(resolved_prompt_template_hash, str):
         raise TypeError("interpretation requirement resolved_prompt_template_hash must be a string or None")
-    draft = value["draft"] if "draft" in value else None
+    draft = value["draft"]
     if draft is not None and not isinstance(draft, str):
         raise TypeError("interpretation requirement draft must be a string or None")
-    event_id = value["event_id"] if "event_id" in value else None
+    event_id = value["event_id"]
     if event_id is not None and not isinstance(event_id, str):
         raise TypeError("interpretation requirement event_id must be a string or None")
     requirement = InterpretationRequirement(
@@ -2358,6 +2400,8 @@ def _coerce_requirement(value: Mapping[str, Any]) -> InterpretationRequirement:
                 f"interpretation requirement display_title must be a non-empty string of at most {DISPLAY_TITLE_MAX_LENGTH} characters"
             )
         requirement["display_title"] = display_title
+    if len(requirement) != len(value):
+        raise ValueError("Unexpected interpretation requirement field")
     return requirement
 
 
@@ -2374,19 +2418,21 @@ def _coerce_requirement(value: Mapping[str, Any]) -> InterpretationRequirement:
     test_fingerprint="9c397610a6013437a0ba59a8e4f6fc8a53dfd24925a29b3f84e4f9b99b1b0f4e",
 )
 def _source_authoring_metadata(options: Mapping[str, Any]) -> SourceAuthoringMetadata | None:
-    value = options[SOURCE_AUTHORING_KEY] if SOURCE_AUTHORING_KEY in options else None
-    if value is None:
+    if SOURCE_AUTHORING_KEY not in options:
         return None
+    value = options[SOURCE_AUTHORING_KEY]
     if not isinstance(value, Mapping):
         raise TypeError("source_authoring must be a mapping")
     modality = value["modality"]
     content_hash = value["content_hash"]
-    review_event_id = value["review_event_id"] if "review_event_id" in value else None
-    resolved_kind = value["resolved_kind"] if "resolved_kind" in value else None
     if not isinstance(modality, str) or not modality:
         raise TypeError("source_authoring.modality must be a non-empty string")
-    if not isinstance(content_hash, str) or not content_hash:
-        raise TypeError("source_authoring.content_hash must be a non-empty string")
+    if not _is_llm_authored_modality(modality):
+        raise ValueError("source_authoring requires an authored source")
+    if not is_lower_sha256_hex(content_hash):
+        raise TypeError("source_authoring.content_hash must be a lowercase SHA-256 digest")
+    review_event_id = value["review_event_id"]
+    resolved_kind = value["resolved_kind"]
     if review_event_id is not None and not isinstance(review_event_id, str):
         raise TypeError("source_authoring.review_event_id must be a string or None")
     if resolved_kind is not None:
@@ -2563,7 +2609,7 @@ class _WebRequestIdentityMatter(TypedDict):
     node_id: str
     abuse_contact: str
     scraping_reason: str
-    allowed_hosts: JsonValue
+    allowed_hosts: str | tuple[str, ...]
 
 
 class _PromptShieldMatter(TypedDict):
@@ -2614,6 +2660,21 @@ def _web_scrape_http_identity_matter(node: NodeSpec) -> _WebRequestIdentityMatte
         raise ValueError("pipeline_decision_artifact_hash: web_scrape_http_identity requires http.abuse_contact")
     if not isinstance(scraping_reason, str) or not scraping_reason.strip():
         raise ValueError("pipeline_decision_artifact_hash: web_scrape_http_identity requires http.scraping_reason")
+    if isinstance(allowed_hosts, (list, tuple)):
+        if not allowed_hosts:
+            raise DecisionValuesMissingError(component_id=node.id, missing="allowed hosts for its web requests")
+        valid_hosts = all(isinstance(host, str) for host in allowed_hosts)
+        allowed_hosts = tuple(allowed_hosts)
+    else:
+        valid_hosts = isinstance(allowed_hosts, str) and allowed_hosts in ("public_only", "allow_private")
+    if not valid_hosts:
+        raise DecisionValuesMissingError(
+            component_id=node.id,
+            missing="allowed hosts for its web requests",
+            refusal=(
+                f"Step {node.id!r} has an invalid allowed_hosts value. Use public_only, allow_private or a non-empty list of CIDR strings."
+            ),
+        )
     return {
         "review_kind": "web_scrape_http_identity",
         "node_id": node.id,
@@ -2713,7 +2774,7 @@ class DecisionValuesMissingError(ValueError):
     """
 
     def __init__(self, *, component_id: str, missing: str, refusal: str | None = None) -> None:
-        super().__init__(f"step {component_id!r} has no {missing}")
+        super().__init__(refusal if refusal is not None else f"step {component_id!r} has no {missing}")
         self.component_id = component_id
         self.missing = missing
         self.refusal = refusal
@@ -2749,17 +2810,12 @@ def pipeline_decision_facts(
     if user_term == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
         try:
             identity = _web_scrape_http_identity_matter(node)
+        except DecisionValuesMissingError:
+            raise
         except ValueError as exc:
             raise DecisionValuesMissingError(component_id=node.id, missing="contact address and reason for its web requests") from exc
         allowed_hosts = identity["allowed_hosts"]
-        if isinstance(allowed_hosts, str):
-            hosts = [allowed_hosts]
-        elif isinstance(allowed_hosts, list | tuple):
-            hosts = [str(host) for host in allowed_hosts]
-        else:
-            hosts = []
-        if not hosts:
-            raise DecisionValuesMissingError(component_id=node.id, missing="allowed hosts for its web requests")
+        hosts = (allowed_hosts,) if isinstance(allowed_hosts, str) else allowed_hosts
         return (
             DecisionFact("abuse_contact", identity["abuse_contact"]),
             DecisionFact("scraping_reason", identity["scraping_reason"]),
@@ -4191,9 +4247,7 @@ def vague_term_wiring_count(options: Mapping[str, Any], *, user_term: str) -> in
                 continue
             if requirement["user_term"].strip() != normalized_user_term:
                 continue
-            if (
-                requirement["kind"] if "kind" in requirement else InterpretationKind.VAGUE_TERM.value
-            ) != InterpretationKind.VAGUE_TERM.value:
+            if "kind" not in requirement or requirement["kind"] != InterpretationKind.VAGUE_TERM.value:
                 continue
             if "id" not in requirement:
                 continue
@@ -4291,12 +4345,10 @@ def serialize_authoring_review_options(options: Mapping[str, Any]) -> dict[str, 
         ]
         serialized[INTERPRETATION_REQUIREMENTS_KEY] = compact_shells
         if parts is not None:
-            coerced_shells: dict[str, InterpretationRequirement] = {
-                str(shell["id"]): _coerce_requirement(shell) for shell in compact_shells
-            }
+            pending_by_id = {row["id"]: _pending_authoring_shell(row) for row in requirements}
             serialized["prompt_template"] = _render_prompt_parts(
                 parts,
-                coerced_shells,
+                pending_by_id,
                 unresolved_text=PENDING_INTERPRETATION_AUTHORING_TEXT,
             )
     return serialized
@@ -4759,7 +4811,7 @@ def _reconcile_node_options(
     options = dict(proposed.options)
     if "approved_prompt_artifact_hash" in options:
         del options["approved_prompt_artifact_hash"]
-    reconciled: list[Mapping[str, Any]] = []
+    reconciled: list[InterpretationRequirement] = []
     carried_prompt_review = False
     # Position in ``reconciled`` -> the pending shell to fall back to, for each
     # vague term carried although the wording around its slot changed.
@@ -4845,7 +4897,7 @@ def _reconcile_node_options(
             if unchanged and is_server_staged_review(proposed_requirement["kind"], proposed_requirement["user_term"]):
                 unchanged = _authored_options_hash(previous) == _authored_options_hash(proposed)
         if unchanged:
-            reconciled.append(dict(previous_requirement))
+            reconciled.append(previous_requirement.copy())
             carried_prompt_review = carried_prompt_review or kind in (
                 InterpretationKind.VAGUE_TERM,
                 InterpretationKind.LLM_PROMPT_TEMPLATE,
@@ -4865,7 +4917,7 @@ def _reconcile_node_options(
         )
 
     # Decision rows stand beside the prompt reviews and take no part in them.
-    reconciled.extend(dict(row) for row in left_out_decisions)
+    reconciled.extend(row.copy() for row in left_out_decisions)
     if reconciled:
         options[INTERPRETATION_REQUIREMENTS_KEY] = reconciled
     elif INTERPRETATION_REQUIREMENTS_KEY in options:
@@ -4958,7 +5010,7 @@ def _reconcile_source_options(
         if previous_invented is not None and previous_invented["draft"] != proposed_invented["draft"]:
             raise ValueError(f"LLM-authored source {component_id!r} cannot change its invented_source draft without rebinding")
     options = dict(proposed.options)
-    reconciled: list[Mapping[str, Any]] = []
+    reconciled: list[InterpretationRequirement] = []
     for identity, proposed_requirement in proposed_index.items():
         requirement_id, kind, _user_term = identity
         shell = _pending_authoring_shell(proposed_requirement)
@@ -4988,7 +5040,7 @@ def _reconcile_source_options(
             if proposed_guaranteed_fields is None or not frozenset(acknowledged_fields) <= proposed_guaranteed_fields:
                 reconciled.append(shell)
                 continue
-            reconciled.append(dict(previous_requirement))
+            reconciled.append(previous_requirement.copy())
             continue
         if kind is not InterpretationKind.INVENTED_SOURCE:
             if previous_requirement is not None and previous_requirement["status"] == "resolved":
@@ -4999,7 +5051,7 @@ def _reconcile_source_options(
             # Preserve the event link along with the exact pending draft. A
             # harmless options edit must not turn a requestable card into an
             # orphan while the source artifact is unchanged.
-            reconciled.append(dict(previous_requirement))
+            reconciled.append(previous_requirement.copy())
             continue
         if previous is None or previous_requirement is None or previous_requirement["status"] != "resolved":
             reconciled.append(shell)
@@ -5020,7 +5072,7 @@ def _reconcile_source_options(
         # this named source and plugin. Pending drafts still require the exact
         # blob/path binding above, because they have no accepted proof to carry.
         if same_reviewed_content:
-            reconciled.append(dict(previous_requirement))
+            reconciled.append(previous_requirement.copy())
             options[SOURCE_AUTHORING_KEY] = dict(previous_authoring)
         else:
             reconciled.append(shell)

@@ -191,7 +191,7 @@ async def test_import_refuses_hand_written_resolved_review_rows(tmp_path: Path) 
     assert await service.list_interpretation_events(session.id, status="all") == []
 
 
-_INVENTED_CONTENT_HASH = "deadbeefcafe"
+_INVENTED_CONTENT_HASH = stable_hash("invented rows")
 
 
 def _invented_source_yaml(*, status: str, event_id: str, accepted_value: str, accepted_artifact_hash: str) -> str:
@@ -218,6 +218,7 @@ sources:
         event_id: {event_id}
         accepted_value: {accepted_value}
         accepted_artifact_hash: {accepted_artifact_hash}
+        resolved_prompt_template_hash: null
 sinks:
   main:
     plugin: csv
