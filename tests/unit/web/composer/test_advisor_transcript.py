@@ -235,7 +235,7 @@ _READ_ORIGIN = ToolResultOrigin("get_blob_content", ToolResultVariant.COMPLETED)
 _STATE_ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
 
 
-def _read_history(*, offset=0, end=None, session_id=None, current_variant=True, body_suffix=""):
+def _read_history(*, offset=0, end=None, session_id=None, omit_companion=False, body_suffix=""):
     sid = session_id or uuid4()
     # Keep the fixture selector stable through the visible event's PII redaction.
     blob = "abcdefab-cdef-4abc-8def-abcdefabcdef"
@@ -279,21 +279,19 @@ def _read_history(*, offset=0, end=None, session_id=None, current_variant=True, 
         },
     }
     content = json.dumps(result)
-    tool_calls = None
-    if current_variant:
-        visible = VisibleToolEvent.capture(
-            context=context,
-            request_id=None,
-            tool_call_id="read-call",
-            tool_name="get_blob_content",
-            received_arguments=arguments,
-            effective_arguments=arguments,
-            selected_result=None,
-            result_variant=ToolResultVariant.COMPLETED,
-            display_arguments=arguments,
-            display_result=content,
-        ).with_parent(str(assistant.id))
-        tool_calls = [visible.to_envelope()]
+    visible = VisibleToolEvent.capture(
+        context=context,
+        request_id=None,
+        tool_call_id="read-call",
+        tool_name="get_blob_content",
+        received_arguments=arguments,
+        effective_arguments=arguments,
+        selected_result=None,
+        result_variant=ToolResultVariant.COMPLETED,
+        display_arguments=arguments,
+        display_result=content,
+    ).with_parent(str(assistant.id))
+    tool_calls = None if omit_companion else [visible.to_envelope()]
     tool = _row(
         sid,
         "tool",
@@ -324,12 +322,18 @@ def _read_history(*, offset=0, end=None, session_id=None, current_variant=True, 
     return history, metadata, raw, text
 
 
+def test_stored_read_without_its_visible_companion_is_refused_at_hydration():
+    with pytest.raises(AuditIntegrityError, match="unsupported provenance"):
+        _read_history(omit_companion=True)
+
+
 @pytest.mark.parametrize("representation", ["selected", "canonical"])
 @pytest.mark.parametrize("variant", ["missing", "invalid"])
 def test_historical_recovery_requires_read_variant(representation, variant):
-    history, metadata, raw, _ = _read_history(current_variant=False)
+    history, metadata, raw, _ = _read_history()
     events = json.loads(history.events_json)
     event = events[1]
+    del event["display_variant"]
     if representation == "canonical":
         call = events[0]["tool_calls"][0]
         result_record = {

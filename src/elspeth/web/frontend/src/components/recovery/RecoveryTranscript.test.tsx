@@ -75,6 +75,40 @@ function mockTranscript(rows: RecoveryTranscriptRow[]): ReturnType<typeof vi.spy
 }
 
 describe("RecoveryTranscript", () => {
+  it("reads a withheld tool result as a note and keeps the neighbouring response", async () => {
+    const fetchSpy = mockTranscript([
+      makeAssistantRow(),
+      makeToolRow({ content: '{"error_type":"tool_result_unavailable"}' }),
+      makeToolRow({ id: "tool-2", tool_call_id: "call-2", content: "Second result" }),
+    ]);
+    try {
+      render(<RecoveryTranscript sessionId="session-1" failedTurn={makeFailedTurn()} />);
+      expect(await screen.findByRole("note", { name: "Tool result unavailable" })).toHaveTextContent(
+        "The stored result for this call could not be read.",
+      );
+      expect(screen.queryByText(/tool_result_unavailable/)).not.toBeInTheDocument();
+      expect(screen.getByText("Second result")).toBeInTheDocument();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
+  it("explains an unavailable result even when the tool row is off the page", async () => {
+    const assistant = makeAssistantRow();
+    const fetchSpy = mockTranscript([
+      makeAssistantRow({
+        tool_calls: assistant.tool_calls?.map((call) => ({ ...call, result_unavailable: true })) ?? null,
+      }),
+    ]);
+    try {
+      render(<RecoveryTranscript sessionId="session-1" failedTurn={makeFailedTurn()} />);
+      expect(await screen.findAllByRole("note", { name: "Tool result unavailable" })).toHaveLength(2);
+      expect(screen.queryByText("Missing tool response")).not.toBeInTheDocument();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
+
   it("fetches transcript rows once per open using tool rows", async () => {
     const fetchSpy = mockTranscript([
       makeAssistantRow(),

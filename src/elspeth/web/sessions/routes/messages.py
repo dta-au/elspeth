@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import replace
 from types import MappingProxyType
 from typing import Annotated
 
@@ -12,7 +11,7 @@ from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError
 from elspeth.web.composer.stored_tool_invocation import UnexpectedInvocationFields
 from elspeth.web.composer.visible_tool_event import VISIBLE_RESPONSE_GAP_KIND, recorded_call_status, validate_visible_response_gap
 from elspeth.web.sessions.protocol import ChatMessageRecord, CompositionRejectionEventRecord
-from elspeth.web.sessions.schemas import ComposerOperationAcceptedResponse
+from elspeth.web.sessions.schemas import ChatMessageSegmentResponse, ComposerOperationAcceptedResponse
 
 from ._helpers import (
     AUDIT_GRADE_VIEW_QUERY_ARG_ALLOWLIST,
@@ -31,6 +30,7 @@ from ._helpers import (
     _composer_conversation_tool_or_llm_audit_messages,
     _message_response,
     _rejections_by_tool_call_id,
+    _tool_call_outcome,
     _tool_call_outcomes_by_call_id,
     _ToolCallOutcome,
     _verify_session_ownership,
@@ -62,14 +62,18 @@ def _require_listed_call_status(row: ChatMessageRecord) -> None:
 def _unavailable_result(row: ChatMessageRecord) -> ChatMessageResponse:
     # Keep the page position without publishing a result, receipt,
     # raw text, rejection or state link from the refused row.
-    return _message_response(
-        replace(
-            row,
-            content='{"error_type":"tool_result_unavailable"}',
-            tool_calls=None,
-            raw_content=None,
-            composition_state_id=None,
-        )
+    content = '{"error_type":"tool_result_unavailable"}'
+    return ChatMessageResponse(
+        id=str(row.id),
+        session_id=str(row.session_id),
+        operation_id=str(row.operation_id) if row.operation_id is not None else None,
+        role=row.role,
+        content=content,
+        segments=[ChatMessageSegmentResponse(kind="text", content=content)],
+        created_at=row.created_at,
+        tool_call_id=row.tool_call_id,
+        parent_assistant_id=str(row.parent_assistant_id) if row.parent_assistant_id is not None else None,
+        sequence_no=row.sequence_no,
     )
 
 
@@ -87,30 +91,37 @@ def _project_listing(
     tool rows first, using the same display admission for outcome-only reads.
     Failures of the underlying audit binding still propagate.
     """
-    from elspeth.web.composer.hint_projection import require_bound_tool_display, require_primary_tool_display
+    from elspeth.web.composer.hint_projection import read_tool_evidence, require_bound_tool_display
 
     assistant_ids = {row.id for row in page if row.role == "assistant"}
     tool_ids = {row.id for row in page if row.role == "tool"}
     tools: dict[UUID, ChatMessageResponse] = {}
-    outcomes: dict[str, _ToolCallOutcome] = {}
+    outcomes: dict[UUID, dict[str, _ToolCallOutcome]] = {}
+    unreadable: dict[UUID, set[str]] = {}
     unavailable = 0
     for row in messages:
         if row.role not in ("tool", "audit"):
             continue
         try:
-            if row.role == "tool":
-                if row.id not in tool_ids and row.parent_assistant_id not in assistant_ids:
-                    continue
-                if not row.tool_calls:
-                    require_primary_tool_display(row.content)
-                elif row.id not in tool_ids:
-                    require_bound_tool_display(row)
-                if row.id in tool_ids:
-                    tools[row.id] = _message_response(row, include_raw_content=include_raw_content, rejections=rejections)
-            if row.role == "audit" or row.parent_assistant_id in assistant_ids:
-                outcomes.update(_tool_call_outcomes_by_call_id((row,), state_versions_by_id=state_versions_by_id))
+            if row.role == "audit":
+                _tool_call_outcomes_by_call_id((row,), state_versions_by_id=state_versions_by_id)
+                continue
+            parent = row.parent_assistant_id
+            if row.id not in tool_ids and parent not in assistant_ids:
+                continue
+            evidence = read_tool_evidence(row)
+            if row.id in tool_ids:
+                tools[row.id] = _message_response(
+                    row, include_raw_content=include_raw_content, rejections=rejections, tool_evidence=evidence
+                )
+            else:
+                require_bound_tool_display(row.content, evidence)
+            if parent is not None and parent in assistant_ids and row.tool_call_id is not None:
+                outcomes.setdefault(parent, {})[row.tool_call_id] = _tool_call_outcome(row, evidence, state_versions_by_id)
         except (CorruptDiscoveryResultError, UnexpectedInvocationFields):
             unavailable += 1
+            if row.parent_assistant_id is not None and row.tool_call_id is not None:
+                unreadable.setdefault(row.parent_assistant_id, set()).add(row.tool_call_id)
             if row.id in tool_ids:
                 tools[row.id] = _unavailable_result(row)
     listing: list[ChatMessageResponse] = []
@@ -125,7 +136,15 @@ def _project_listing(
                 unavailable += 1
                 listing.append(_unavailable_result(row))
                 continue
-        listing.append(_message_response(row, include_raw_content=include_raw_content, tool_outcomes=outcomes, rejections=rejections))
+        listing.append(
+            _message_response(
+                row,
+                include_raw_content=include_raw_content,
+                tool_outcomes=outcomes.get(row.id),
+                unavailable_calls=unreadable.get(row.id),
+                rejections=rejections,
+            )
+        )
     return listing, unavailable
 
 

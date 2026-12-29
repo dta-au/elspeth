@@ -2491,9 +2491,6 @@ reasons:
   - reason: 'Reading step of a stored record: refuses anything but a known variant and returns it.'
     sites:
       - {file: src/elspeth/web/composer/stored_tool_invocation.py, context: 'parse_recorded_variant', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}
-  - reason: _tool_call_outcomes_by_call_id passes frozen ChatMessageRecord.tool_calls entries as mapping proxies.
-    sites:
-      - {file: src/elspeth/web/composer/stored_tool_invocation.py, context: 'read_stored_tool_outcome', position: 'param:envelope', form: 'erasure:object', boundary: false, count: 1}
   - reason: The options of one authored component; the plugin decides the keys.
     sites:
       - {file: src/elspeth/web/composer/tool_batch.py, context: '_ValidatedReviewComponent', position: 'annassign:options', form: 'mapping[str, JsonValue]', boundary: false, count: 1}

@@ -212,7 +212,7 @@ def _summarize_error_payload_for_llm(error_payload: RecordedNodeError | None) ->
         name: Literal["status_code", "http_status"]
         for name in ("status_code", "http_status"):
             status = error_payload[name] if name in error_payload else None
-            if type(status) is int:
+            if type(status) is int and 100 <= status <= 599:
                 summary[name] = status
                 valid_statuses.append(status)
         provider = error_payload["error_type"] if "error_type" in error_payload else None

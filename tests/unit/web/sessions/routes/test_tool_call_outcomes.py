@@ -4,7 +4,7 @@ The chat transcript labels every proposal-less tool call "Looked up", but in
 auto_commit mode mutations execute without proposal rows, so applied changes
 render as reads. The ground truth already exists in the Tier-1 tool rows:
 
-* primary writer (``persist_compose_turn``): ``tool_calls`` is NULL and
+* primary writer (``persist_compose_turn``): ``tool_calls`` holds the visible event and
   ``composition_state_id`` is set exactly when THAT call durably created a
   composition-state version;
 * fallback writer (``_persist_tool_invocations``): the row carries one
@@ -27,18 +27,20 @@ from uuid import uuid4
 import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.tools.generation import explain_validation_code
+from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from elspeth.web.sessions.routes._helpers import (
-    EarlierReleaseConversationError,
     _message_response,
     _tool_call_outcomes_by_call_id,
     _ToolCallOutcomeKind,
 )
 from tests.helpers.proposal_admission import admitted, stored_admission
+from tests.helpers.session_fences import make_compose_context
 
 _NOW = datetime(2026, 8, 6, 12, 0, 0, tzinfo=UTC)
 _SESSION = uuid4()
@@ -50,7 +52,23 @@ def _tool_row(
     content: str = '{"success": true}',
     tool_calls: list[dict[str, object]] | None = None,
     composition_state_id=None,
+    variant: ToolResultVariant = ToolResultVariant.COMPLETED,
 ):
+    parent = uuid4()
+    if tool_calls is None:
+        event = VisibleToolEvent.capture(
+            context=make_compose_context(_SESSION),
+            request_id=None,
+            tool_call_id=tool_call_id,
+            tool_name="set_metadata",
+            received_arguments="{}",
+            effective_arguments="{}",
+            display_arguments="{}",
+            display_result=content,
+            selected_result=None,
+            result_variant=variant,
+        ).with_parent(str(parent))
+        tool_calls = [event.to_envelope()]
     return ChatMessageRecord(
         id=uuid4(),
         session_id=_SESSION,
@@ -61,7 +79,7 @@ def _tool_row(
         tool_calls=tool_calls,
         composition_state_id=composition_state_id,
         tool_call_id=tool_call_id,
-        parent_assistant_id=uuid4(),
+        parent_assistant_id=parent,
     )
 
 
@@ -80,7 +98,7 @@ def _assistant_row(tool_call_ids: list[str]) -> ChatMessageRecord:
 
 
 class TestPrimaryWriterRows:
-    """Rows from persist_compose_turn: tool_calls NULL, per-call state id."""
+    """Rows from persist_compose_turn: visible companion, per-call state id."""
 
     def test_state_creating_call_is_applied_with_version(self) -> None:
         state_id = uuid4()
@@ -118,7 +136,7 @@ class TestPrimaryWriterRows:
     def test_failure_projection_is_failed(self) -> None:
         content = json.dumps({"_redaction_status": "plugin_crash", "error_class": "ValueError"})
         outcomes = _tool_call_outcomes_by_call_id(
-            [_tool_row(tool_call_id="call-1", content=content)],
+            [_tool_row(tool_call_id="call-1", content=content, variant=ToolResultVariant.SUBSTITUTION)],
             state_versions_by_id={},
         )
         assert outcomes["call-1"].outcome is _ToolCallOutcomeKind.FAILED
@@ -126,7 +144,7 @@ class TestPrimaryWriterRows:
     def test_cancelled_projection_is_cancelled(self) -> None:
         content = json.dumps({"_redaction_status": "cancelled", "error_class": "CancelledError", "error_message": "cancelled"})
         outcomes = _tool_call_outcomes_by_call_id(
-            [_tool_row(tool_call_id="call-1", content=content)],
+            [_tool_row(tool_call_id="call-1", content=content, variant=ToolResultVariant.SUBSTITUTION)],
             state_versions_by_id={},
         )
         assert outcomes["call-1"].outcome is _ToolCallOutcomeKind.CANCELLED
@@ -301,13 +319,13 @@ class TestFallbackWriterRows:
         outcomes = _tool_call_outcomes_by_call_id([row], state_versions_by_id={})
         assert outcomes["call-1"].outcome is _ToolCallOutcomeKind.CANCELLED
 
-    def test_earlier_release_success_envelope_with_refusal_is_not_projected(self) -> None:
+    def test_contradictory_success_envelope_with_refusal_is_not_projected(self) -> None:
         row = _tool_row(
             tool_call_id="call-1",
             content=json.dumps({"success": False}),
             tool_calls=[self._envelope(result_canonical=json.dumps({"success": False}))],
         )
-        with pytest.raises(EarlierReleaseConversationError):
+        with pytest.raises(AuditIntegrityError, match="contradicts"):
             _tool_call_outcomes_by_call_id([row], state_versions_by_id={})
 
 

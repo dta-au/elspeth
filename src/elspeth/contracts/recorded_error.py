@@ -269,9 +269,6 @@ class RecordedOmission(TypedDict):
     path: str | None
 
 
-type _HttpStatus = Annotated[int, Field(ge=100, le=599)]
-
-
 @with_config(extra="allow")
 class RecordedTransformError(TypedDict):
     """Only the discriminator is universal. The recorded evidence can include
@@ -279,8 +276,8 @@ class RecordedTransformError(TypedDict):
     """
 
     reason: TransformErrorCategory
-    status_code: NotRequired[_HttpStatus | RecordedOmission]
-    http_status: NotRequired[_HttpStatus | RecordedOmission]
+    status_code: NotRequired[int | RecordedOmission]
+    http_status: NotRequired[int | RecordedOmission]
     error_type: NotRequired[str | RecordedOmission]
     code: NotRequired[str | RecordedOmission]
     cause: NotRequired[str | RecordedOmission]

@@ -80,7 +80,6 @@ def _seed_compose_turn_with_outcomes(
     stored_contents: dict[str, dict[str, Any]] | None = None,
     read_envelope: StoredToolInvocationEnvelope | None = None,
     read_tool_name: str = "list_transforms",
-    with_visible_companions: bool = False,
     read_selected: tuple[str, ToolResultVariant] | None = None,
 ) -> dict[str, Any]:
     """One assistant round-trip: an applied mutation, a lookup, a rejection.
@@ -116,32 +115,31 @@ def _seed_compose_turn_with_outcomes(
     now = datetime.now(UTC)
     tools = {"call_mutate": "upsert_node", "call_read": read_tool_name, "call_reject": "upsert_node"}
     envelopes: dict[str, list[StoredToolInvocationEnvelope | dict[str, Any]]] = {}
-    if with_visible_companions:
-        assert read_envelope is None
-        context = make_compose_context(session_id)
-        for call_id, tool_name in tools.items():
-            selected_result, selected_variant = (
-                read_selected
-                if call_id == "call_read" and read_selected is not None
-                else (json.dumps(contents[call_id] | {"version": 999}), ToolResultVariant.COMPLETED)
-            )
-            event = VisibleToolEvent.capture(
-                context=context,
-                request_id=None,
-                tool_call_id=call_id,
-                tool_name=tool_name,
-                received_arguments="{}",
-                effective_arguments="{}",
-                # The selected version cannot establish that the tool applied a change.
-                selected_result=selected_result,
-                result_variant=selected_variant,
-                display_arguments="{}",
-                display_result=json.dumps(contents[call_id]),
-                display_result_variant=ToolResultVariant.COMPLETED,
-            ).with_parent(assistant_id)
-            envelopes[call_id] = [event.to_envelope()]
-    elif read_envelope is not None:
-        envelopes["call_read"] = [read_envelope]
+    context = make_compose_context(session_id)
+    for call_id, tool_name in tools.items():
+        if call_id == "call_read" and read_envelope is not None:
+            envelopes[call_id] = [read_envelope]
+            continue
+        selected_result, selected_variant = (
+            read_selected
+            if call_id == "call_read" and read_selected is not None
+            else (json.dumps(contents[call_id] | {"version": 999}), ToolResultVariant.COMPLETED)
+        )
+        event = VisibleToolEvent.capture(
+            context=context,
+            request_id=None,
+            tool_call_id=call_id,
+            tool_name=tool_name,
+            received_arguments="{}",
+            effective_arguments="{}",
+            # The selected version cannot establish that the tool applied a change.
+            selected_result=selected_result,
+            result_variant=selected_variant,
+            display_arguments="{}",
+            display_result=json.dumps(contents[call_id]),
+            display_result_variant=ToolResultVariant.COMPLETED,
+        ).with_parent(assistant_id)
+        envelopes[call_id] = [event.to_envelope()]
     with test_client.app.state.phase3_engine.begin() as conn:
         _make_session(conn, session_id=session_id, user_id="alice")
         conn.execute(
@@ -194,7 +192,7 @@ def _seed_compose_turn_with_outcomes(
                     "role": "tool",
                     "content": json.dumps(contents["call_mutate"]),
                     "raw_content": None,
-                    "tool_calls": envelopes.get("call_mutate"),
+                    "tool_calls": envelopes["call_mutate"],
                     "tool_call_id": "call_mutate",
                     "sequence_no": 3,
                     "writer_principal": "compose_loop",
@@ -209,7 +207,7 @@ def _seed_compose_turn_with_outcomes(
                     "role": "tool",
                     "content": canonical_json(contents["call_read"]) if read_envelope is not None else json.dumps(contents["call_read"]),
                     "raw_content": None,
-                    "tool_calls": envelopes.get("call_read"),
+                    "tool_calls": envelopes["call_read"],
                     "tool_call_id": "call_read",
                     "sequence_no": 4,
                     "writer_principal": "compose_loop",
@@ -223,7 +221,7 @@ def _seed_compose_turn_with_outcomes(
                     "role": "tool",
                     "content": json.dumps(contents["call_reject"]),
                     "raw_content": None,
-                    "tool_calls": envelopes.get("call_reject"),
+                    "tool_calls": envelopes["call_reject"],
                     "tool_call_id": "call_reject",
                     "sequence_no": 5,
                     "writer_principal": "compose_loop",
@@ -378,9 +376,7 @@ async def test_returned_composer_hints_are_text_on_every_path(test_client: TestC
             StoredToolInvocation.from_envelope(receipt)
         assert json.loads(receipt["invocation"]["result_canonical"])["data"]["composer_hints"] == expected
 
-        primary = _seed_compose_turn_with_outcomes(
-            test_client, stored_contents={"call_read": result}, read_tool_name="get_plugin_schema", with_visible_companions=True
-        )
+        primary = _seed_compose_turn_with_outcomes(test_client, stored_contents={"call_read": result}, read_tool_name="get_plugin_schema")
         response = await _get(test_client, f"/api/sessions/{primary['session_id']}/messages?{query}")
         assert response.status_code == 200, response.text
         returned_primary = response.json()
@@ -443,7 +439,7 @@ async def test_untouched_fallback_listing_keeps_stored_hashes(test_client: TestC
 @pytest.mark.asyncio
 @pytest.mark.parametrize("include_tool_rows", [False, True], ids=["conversation", "tool-opt-in"])
 async def test_visible_companions_preserve_api_outcomes_and_do_not_become_calls(test_client: TestClient, include_tool_rows: bool) -> None:
-    seeded = _seed_compose_turn_with_outcomes(test_client, with_visible_companions=True)
+    seeded = _seed_compose_turn_with_outcomes(test_client)
     session_id = seeded["session_id"]
 
     response = await _get(test_client, f"/api/sessions/{session_id}/messages?include_tool_rows={str(include_tool_rows).lower()}")
@@ -478,7 +474,7 @@ async def test_visible_companions_preserve_api_outcomes_and_do_not_become_calls(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("damage", ["payload_hash", "schema"])
 async def test_visible_companion_corruption_is_not_silently_treated_as_a_primary_row(test_client: TestClient, damage: str) -> None:
-    seeded = _seed_compose_turn_with_outcomes(test_client, with_visible_companions=True)
+    seeded = _seed_compose_turn_with_outcomes(test_client)
     rows = await test_client.app.state.session_service.get_messages(UUID(seeded["session_id"]), limit=None)
     row = next(row for row in rows if row.tool_call_id == "call_read")
     assert row.tool_calls is not None
@@ -489,7 +485,7 @@ async def test_visible_companion_corruption_is_not_silently_treated_as_a_primary
 
 
 @pytest.mark.asyncio
-async def test_malformed_legacy_invocation_still_fails_closed_with_a_state_id(test_client: TestClient) -> None:
+async def test_malformed_stored_invocation_still_fails_closed_with_a_state_id(test_client: TestClient) -> None:
     seeded = _seed_compose_turn_with_outcomes(test_client)
     rows = await test_client.app.state.session_service.get_messages(UUID(seeded["session_id"]), limit=None)
     row = next(row for row in rows if row.tool_call_id == "call_mutate")
@@ -508,7 +504,6 @@ async def test_tool_row_listing_refuses_an_incomplete_stored_planner_schema(test
         test_client,
         stored_contents={"call_read": _completed(success=True, data=_stored_csv_schema())},
         read_tool_name="get_plugin_schema",
-        with_visible_companions=True,
         read_selected=(json.dumps(_completed(success=True, data=_incomplete_planner_card())), ToolResultVariant.PLANNER_SCHEMA),
     )
     path = f"/api/sessions/{seeded['session_id']}/messages"
@@ -940,6 +935,7 @@ async def test_only_the_unreadable_tool_result_is_withheld(test_client: TestClie
     applied, unreadable, rejected = assistant["tool_calls"]
     assert applied["outcome"] == "applied"
     assert rejected["outcome"] == "rejected"
+    assert unreadable["result_unavailable"] is True
     assert "outcome" not in unreadable
     assert "applied_state_version" not in unreadable
     if include_tool_rows:
@@ -950,8 +946,9 @@ async def test_only_the_unreadable_tool_result_is_withheld(test_client: TestClie
         assert tool_rows[1]["rejection"] is None
 
 
-@pytest.mark.parametrize("paired", [False, True])
-def test_listing_withholds_only_the_corrupt_call_status(paired: bool) -> None:
+@pytest.mark.parametrize("damage", ["bare", "paired", "detached", "missing"])
+def test_listing_withholds_only_the_corrupt_call_status(damage: str) -> None:
+    paired = damage in ("paired", "detached")
     from elspeth.web.composer.audit import llm_call_audit_envelope
     from elspeth.web.composer.visible_tool_event import visible_response_gap
     from elspeth.web.sessions.protocol import ChatMessageRecord
@@ -972,13 +969,52 @@ def test_listing_withholds_only_the_corrupt_call_status(paired: bool) -> None:
         tool_calls=[public, gap] if paired else [public],
     )
     damaged = deep_thaw(good.tool_calls)
-    damaged[0]["call"]["status"] = False
-    if paired:
+    if damage == "detached":
+        damaged = [damaged[1]]
+    elif damage == "missing":
+        del damaged[0]["call"]["status"]
+    else:
+        damaged[0]["call"]["status"] = False
+    if damage == "paired":
         damaged[1]["status"] = False
         damaged[1]["public_call_hash"] = hashlib.sha256(json.dumps(damaged[0], ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    rows = [good, replace(good, id=uuid4(), sequence_no=2, tool_calls=damaged)]
+    from elspeth.web.sessions.routes.messages import _require_listed_call_status
+
+    broken = replace(good, id=uuid4(), sequence_no=2, tool_calls=damaged)
+    if damage in ("detached", "missing"):
+        with pytest.raises(
+            AuditIntegrityError, match="Detached visible response gap" if damage == "detached" else "Public call lacks a status"
+        ):
+            _require_listed_call_status(broken)
+    rows = [good, broken]
     listing, count = _project_listing(rows, rows, state_versions_by_id={}, include_raw_content=True, rejections=None)
     assert count == 1
     assert listing[0] == _message_response(good)
     assert listing[1].tool_calls is None
     assert json.loads(listing[1].content) == {"error_type": "tool_result_unavailable"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damage", ["display", "absent"])
+async def test_off_page_tool_still_requires_bound_display(test_client: TestClient, damage: str) -> None:
+    seeded = _seed_compose_turn_with_outcomes(test_client)
+    rows = await test_client.app.state.session_service.get_messages(UUID(seeded["session_id"]), limit=None)
+    assistant = next(row for row in rows if row.role == "assistant")
+    target = next(row for row in rows if row.tool_call_id == "call_read")
+    broken = replace(target, content=target.content + " ") if damage == "display" else replace(target, tool_calls=None)
+    with pytest.raises(AuditIntegrityError):
+        _message_response(broken)
+    listing, count = _project_listing(
+        [broken if row.id == target.id else row for row in rows],
+        [assistant],
+        state_versions_by_id={},
+        include_raw_content=False,
+        rejections=None,
+    )
+    assert count == 1
+    assert listing[0].tool_calls is not None
+    applied, unavailable, rejected = listing[0].tool_calls
+    assert applied["outcome"] == "applied"
+    assert rejected["outcome"] == "rejected"
+    assert unavailable["result_unavailable"] is True
+    assert "outcome" not in unavailable

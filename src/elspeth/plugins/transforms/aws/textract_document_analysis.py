@@ -36,7 +36,6 @@ from elspeth.contracts.errors import (
     BatchDeliveryTimeout,
     BucketRegionRetryableError,
     BucketRegionVerificationEvidence,
-    EarlierReleaseTransformVerdictError,
     FrameworkBugError,
     LimiterWaitExceeded,
     PluginRetryableError,
@@ -366,7 +365,7 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:0d2d16188d950615"
+    source_file_hash: str | None = "sha256:580d5d04b77b2da4"
     config_model = AWSTextractDocumentAnalysisConfig
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
@@ -948,8 +947,6 @@ class AWSTextractDocumentAnalysis(BaseTransform, BatchTransformMixin):
         elif type(state) is NodeStateFailed and state.error_json is not None:
             try:
                 reason = read_node_error(state.error_json)
-            except EarlierReleaseTransformVerdictError:
-                raise
             except AuditIntegrityError as error:
                 raise AuditIntegrityError("Source Textract flight binding is malformed") from error
         else:

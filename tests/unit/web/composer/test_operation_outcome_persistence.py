@@ -69,7 +69,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_lifecycle_probe import _probe_result as _embedded_probe_result
 from tests.helpers.composer_stdio_probe import _probe_result as _stdio_probe_result
-from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.session_fences import fenced_operation_context, make_compose_context
 from tests.helpers.tool_calls import begin_dispatch, execute_tool
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -358,20 +358,41 @@ async def test_failed_dispatch_projects_as_rejected_in_conversation_and_eval(sha
     result, envelope = redacted_tool_invocation_content_and_envelope(invocation)
     if shape == "contradictory-delta":
         envelope["invocation"]["version_after"] = 2
-    content = "{}" if shape in {"envelope", "contradictory-delta"} else result
-    envelopes = None if shape == "primary" else [envelope]
     call_id = invocation.tool_call_id
+    session, parent = uuid4(), uuid4()
+    if shape == "primary":
+        event = VisibleToolEvent.capture(
+            context=make_compose_context(session),
+            request_id=None,
+            tool_call_id=call_id,
+            tool_name=invocation.tool_name,
+            received_arguments=None,
+            effective_arguments=invocation.arguments_canonical,
+            selected_result=invocation.result_canonical,
+            result_variant=ToolResultVariant.COMPLETED,
+            display_arguments=envelope["invocation"]["arguments_canonical"],
+            display_result=result,
+        ).with_parent(str(parent))
+        envelopes = [event.to_envelope()]
+    else:
+        envelopes = [envelope]
     row = ChatMessageRecord(
         id=uuid4(),
-        session_id=uuid4(),
+        session_id=session,
+        parent_assistant_id=parent,
         role="tool",
-        content=content,
+        content=result,
         created_at=datetime.now(UTC),
         writer_principal="compose_loop",
         sequence_no=1,
         tool_call_id=call_id,
         tool_calls=envelopes,
     )
+    if shape in {"envelope", "contradictory-delta"}:
+        mismatched = replace(row, content="{}")
+        assert _tool_call_outcomes_by_call_id([mismatched], state_versions_by_id={})[call_id].outcome.value == "rejected"
+        with pytest.raises(AuditIntegrityError, match="unreadable"):
+            _message_response(mismatched)
     [projected] = _tool_call_outcomes_by_call_id([row], state_versions_by_id={}).values()
     assert projected.outcome.value == "rejected"
     assert projected.applied_state_version is None

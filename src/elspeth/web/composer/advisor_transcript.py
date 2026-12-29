@@ -749,7 +749,7 @@ class AdvisorTranscriptHistory:
                         event["selected_result_retained"] = payload["selected_result"] is not None
                         event["visible_event_availability"] = payload["availability_gaps"]
                         event["history_availability"] = "ordinary_visible_event_secret_redacted"
-                elif not invocation_envelopes and row.tool_calls is not None:
+                elif not invocation_envelopes:
                     raise AuditIntegrityError("Historical tool row has unsupported provenance")
             events.append(event)
         row_being_read.clear()

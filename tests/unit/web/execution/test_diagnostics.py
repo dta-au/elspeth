@@ -20,7 +20,7 @@ from elspeth.contracts import ExecutionError, NodeStateStatus, NodeType, RunStat
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.errors import AuditIntegrityError, CoalesceFailureReason, RowUnionFailureReason
 from elspeth.contracts.schema import SchemaConfig
-from elspeth.core.landscape.data_flow.serialization import record_transform_reason
+from elspeth.core.landscape.data_flow.serialization import read_node_error, record_transform_reason
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
@@ -194,17 +194,25 @@ def test_llm_safe_diagnostics_retains_only_exact_valid_http_statuses(field: str,
     assert summary[field] == value
 
 
+@pytest.mark.parametrize("field", ["status_code", "http_status"])
+@pytest.mark.parametrize("value", [-1, 99, 600, 999, 1000])
+def test_provider_integer_is_evidence_but_not_an_http_fact(field: str, value: int) -> None:
+    record = record_transform_reason({"reason": "api_error", field: value})
+    diagnostics = _diagnostics_with_state_error(read_node_error(record.text))
+    assert diagnostics.model_dump(mode="json")["tokens"][0]["states"][0]["error"][field] == value
+    summary = llm_safe_diagnostics_snapshot(diagnostics)["tokens"][0]["states"][0]["error"]
+    assert summary["reason"] == "api_error"
+    assert field not in summary
+    assert "failure_classification" not in summary
+
+
 @pytest.mark.parametrize(
     ("field", "value"),
     [
         ("status_code", True),
-        ("status_code", 99),
-        ("status_code", 600),
         ("status_code", 403.0),
         ("status_code", "403"),
         ("http_status", False),
-        ("http_status", -1),
-        ("http_status", 1000),
     ],
 )
 def test_llm_safe_diagnostics_refuses_invalid_http_statuses(field: str, value: object) -> None:

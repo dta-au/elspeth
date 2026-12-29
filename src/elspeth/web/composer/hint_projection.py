@@ -19,7 +19,6 @@ from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.plugin_assistance import ComposerHint, admit_composer_hint
 from elspeth.web.composer.advisor_transcript import AdvisorVisibleTranscript, _CurrentEvent, _StoredEvent, _TranscriptInvocation
 from elspeth.web.composer.call_arguments import UNKNOWN_TOOL_REDACTION_STATUS
-from elspeth.web.composer.context_budget import CONTEXT_BUDGET_TOOL_RESULT_STUB
 from elspeth.web.composer.discovery_response import BOUNDED_READS_WITHOUT_VALIDATION, PLUGIN_DISCOVERY_RESPONSE_CONTRACTS
 from elspeth.web.composer.discovery_response import CorruptDiscoveryResultError as CorruptDiscoveryResultError
 from elspeth.web.composer.hint_requirements import COMPOSER_TOOL_NAMES, validate_hint_requirements
@@ -201,40 +200,41 @@ def _project_post_call_hints(result: dict[str, JsonValue], select_hints: _Select
 
 def _project_result(
     content: str,
-    tool_name: str | None,
+    tool_name: str,
     variant: ToolResultVariant,
     select_hints: _SelectHints,
     record: str,
     *,
-    stored: bool,
     display: bool = False,
     status: ComposerToolStatus | None = None,
 ) -> str | None:
     """Decode one body, returning new text only when rendering changed it.
 
-    Stored display and selected bytes come from different writers. Only live
-    substitutions can be arbitrary provider feedback without a result envelope.
+    A display must match its writer. The selected text is already bound by
+    the event and may have been redacted as text. Read it only for rendering.
     """
-    if stored:
-        if not display and variant is ToolResultVariant.SUBSTITUTION and content == CONTEXT_BUDGET_TOOL_RESULT_STUB:
-            return None
+    if display:
         result, error = parse_json_strict(content)
         if error is not None:
             raise CorruptDiscoveryResultError(f"{record} contains invalid JSON")
     else:
+        if variant is ToolResultVariant.SUBSTITUTION:
+            return None
         try:
             result = json.loads(content)
         except json.JSONDecodeError:
-            if tool_name is not None and not _card_tool(tool_name):
+            if not _card_tool(tool_name):
                 return None
             raise CorruptDiscoveryResultError(f"{record} contains invalid JSON") from None
-    card = tool_name is not None and _card_tool(tool_name)
+    card = _card_tool(tool_name)
     if type(result) is not dict:
-        if not stored and not card:
+        if not display and not card:
             return None
         raise CorruptDiscoveryResultError(f"{record} requires a JSON object")
 
-    if stored and variant is ToolResultVariant.TERMINAL_FEEDBACK:
+    if not display and not card and (variant is not ToolResultVariant.COMPLETED or "post_call_hints" not in result):
+        return None
+    if display and variant is ToolResultVariant.TERMINAL_FEEDBACK:
         raise CorruptDiscoveryResultError(f"{record} has a live-only terminal result")
     if (
         display
@@ -261,11 +261,7 @@ def _project_result(
             return None
         if disposition in ("arg_error", "plugin_crash", "cancelled", "failure"):
             argument = disposition == "arg_error"
-            if (
-                stored
-                and tool_name is not None
-                and variant is not (ToolResultVariant.ARGUMENT_ERROR if argument else ToolResultVariant.SUBSTITUTION)
-            ):
+            if display and variant is not (ToolResultVariant.ARGUMENT_ERROR if argument else ToolResultVariant.SUBSTITUTION):
                 raise CorruptDiscoveryResultError(f"{record} has an inconsistent disposition")
             del result["_redaction_status"]
             try:
@@ -291,13 +287,18 @@ def _project_result(
         ):
             raise CorruptDiscoveryResultError(f"{record} has an invalid discovery argument envelope")
         return None
-    if not stored and variant is ToolResultVariant.SUBSTITUTION:
-        return None
     if variant is ToolResultVariant.TERMINAL_FEEDBACK:
         changed = _project_feedback(result, select_hints, record)
         return json.dumps(result, ensure_ascii=False) if changed else None
 
-    if stored and (tool_name == "request_advisor_hint" or (tool_name is None and "status" in result)):
+    if display and tool_name == "request_advisor_hint":
+        # A prompt guard refusal ends dispatch before an Advisor disposition.
+        if (
+            result.keys() == {"success", REDACTED_UNKNOWN_RESPONSE_FIELD}
+            and result["success"] is False
+            and result[REDACTED_UNKNOWN_RESPONSE_FIELD] == REDACTED_UNKNOWN_RESPONSE_KEY
+        ):
+            return None
         if (
             result.get("status") not in ("ADVISOR_ERROR", "SUCCESS", "BUDGET_EXHAUSTED", "COMPOSE_TIMEOUT", "DEADLINE_TOO_CLOSE")
             or type(result.get("budget_used")) is not int
@@ -305,7 +306,7 @@ def _project_result(
         ):
             raise CorruptDiscoveryResultError(f"{record} has an invalid advisor disposition")
         return None
-    if card or stored:
+    if card or display:
         success = result.get("success")
         if type(success) is not bool or (status is not None and success != (status is ComposerToolStatus.SUCCESS)):
             raise CorruptDiscoveryResultError(f"{record} lacks its completed discovery outcome")
@@ -317,14 +318,14 @@ def _project_result(
             or type(result.get("version")) is not int
         ):
             raise CorruptDiscoveryResultError(invalid)
-        if stored:
-            keys = _FRAMING_KEYS | set(TOOL_RESULT_POST_DISPATCH_KEYS) if tool_name in ("set_pipeline", None) else _FRAMING_KEYS
+        if display:
+            keys = _FRAMING_KEYS | set(TOOL_RESULT_POST_DISPATCH_KEYS) if tool_name == "set_pipeline" else _FRAMING_KEYS
             if not result.keys() <= keys or (
                 REDACTED_UNKNOWN_RESPONSE_FIELD in result and result[REDACTED_UNKNOWN_RESPONSE_FIELD] != REDACTED_UNKNOWN_RESPONSE_KEY
             ):
                 raise CorruptDiscoveryResultError(invalid)
             if "validation" not in result:
-                if not success or (tool_name is not None and tool_name not in BOUNDED_READS_WITHOUT_VALIDATION) or "data" not in result:
+                if not success or tool_name not in BOUNDED_READS_WITHOUT_VALIDATION or "data" not in result:
                     raise CorruptDiscoveryResultError(invalid)
             elif not is_withheld_response_mapping(validation):
                 try:
@@ -383,7 +384,7 @@ def _project_result(
     if variant is ToolResultVariant.COMPLETED and tool_name in COMPOSER_TOOL_NAMES and "post_call_hints" in result:
         _project_post_call_hints(result, select_hints, record)
         changed = True
-    if card and tool_name is not None:
+    if card:
         changed = project_cards(tool_name, result["success"]) or changed
     if not changed:
         return None
@@ -391,7 +392,7 @@ def _project_result(
 
 
 def _project_offered_result(
-    content: str, tool_name: str, variant: ToolResultVariant, offered: frozenset[str], record: str, *, stored: bool, display: bool = False
+    content: str, tool_name: str, variant: ToolResultVariant, offered: frozenset[str], record: str, *, display: bool = False
 ) -> str | None:
     """Project a delivery using its concrete tool offer."""
 
@@ -400,7 +401,7 @@ def _project_offered_result(
             raise TypeError("offered Composer tools must be a frozenset")
         return (hint for hint in hints if hint.requires_tools <= offered)
 
-    return _project_result(content, tool_name, variant, select_offered_hints, record, stored=stored, display=display)
+    return _project_result(content, tool_name, variant, select_offered_hints, record, display=display)
 
 
 def project_request_messages(messages: Sequence[ComposerMessage], offered: frozenset[str]) -> list[ComposerMessage]:
@@ -415,7 +416,7 @@ def project_request_messages(messages: Sequence[ComposerMessage], offered: froze
         if origin.variant is ToolResultVariant.SUBSTITUTION:
             continue
         record = f"request messages[{index}] result for tool {_record_tool_name(origin.tool_name)}"
-        rendered = _project_offered_result(message.content, origin.tool_name, origin.variant, offered, record, stored=False)
+        rendered = _project_offered_result(message.content, origin.tool_name, origin.variant, offered, record)
         if rendered is not None:
             projected = json.loads(rendered)
             projected_messages[index] = ToolResultMessage(
@@ -456,7 +457,7 @@ def project_wire_result(
     ToolResultOrigin(tool_name, variant)
     record = f"MCP result for tool {_record_tool_name(tool_name)}"
     wire = json.dumps(result, ensure_ascii=False)
-    projected = _project_offered_result(wire, tool_name, variant, offered, record, stored=False)
+    projected = _project_offered_result(wire, tool_name, variant, offered, record)
     decoded = json.loads(projected if projected is not None else wire)
     if type(decoded) is not dict:
         raise CorruptDiscoveryResultError(f"{record} requires a JSON object")
@@ -468,16 +469,8 @@ def _select_all_stored_hints(hints: tuple[ComposerHint, ...]) -> tuple[ComposerH
 
 
 def _project_listed_content(content: str, tool_name: str, variant: ToolResultVariant) -> str:
-    shown = _project_result(content, tool_name, variant, _select_all_stored_hints, "Listed tool result", stored=True)
+    shown = _project_result(content, tool_name, variant, _select_all_stored_hints, "Listed tool result")
     return content if shown is None else shown
-
-
-def require_primary_tool_display(content: str) -> None:
-    """A primary row without an operation companion has no tool attribution."""
-    try:
-        _project_result(content, None, ToolResultVariant.COMPLETED, _select_all_stored_hints, "Primary tool result", stored=True)
-    except CorruptDiscoveryResultError as exc:
-        raise UnreadableToolDisplay(str(exc)) from exc
 
 
 def _bound_display(content: str, evidence: VisibleToolEvent | StoredToolInvocation, variant: ToolResultVariant) -> str:
@@ -491,31 +484,39 @@ def _bound_display(content: str, evidence: VisibleToolEvent | StoredToolInvocati
             require_invocation_display(content, evidence)
             status = evidence.status
         projected = _project_result(
-            content, evidence.tool_name, variant, _select_all_stored_hints, "Listed tool result", stored=True, display=True, status=status
+            content, evidence.tool_name, variant, _select_all_stored_hints, "Listed tool result", display=True, status=status
         )
         return content if projected is None else projected
     except (AuditIntegrityError, UnicodeEncodeError) as exc:
         raise UnreadableToolDisplay("The stored tool display is unreadable") from exc
 
 
-def require_bound_tool_display(row: ChatMessageRecord) -> None:
-    """Check a display for outcome classification without rendering selected evidence."""
+def read_tool_evidence(row: ChatMessageRecord) -> VisibleToolEvent | StoredToolInvocation:
+    """Admit the one companion shared by listing and outcome classification."""
     if not row.tool_calls or len(row.tool_calls) != 1:
-        raise AuditIntegrityError("Tool display requires one stored envelope")
+        raise UnreadableToolDisplay("Tool display requires one stored envelope")
     envelope = row.tool_calls[0]
     if is_stored_tool_invocation_envelope(envelope):
-        invocation = StoredToolInvocation.from_envelope(envelope)
-        _bound_display(row.content, invocation, invocation.display_variant)
-    else:
-        visible = VisibleToolEvent.from_envelope(envelope)
-        _bound_display(row.content, visible, ToolResultVariant(json.loads(visible.payload_json)["display_result_variant"]))
+        return StoredToolInvocation.from_envelope(envelope)
+    return VisibleToolEvent.from_envelope(envelope)
 
 
-def project_listed_tool_result(content: str, envelope: object, visible: VisibleToolEvent | None) -> str:
+def require_bound_tool_display(content: str, evidence: VisibleToolEvent | StoredToolInvocation) -> None:
+    """Check an off-page display before attributing a result to its assistant."""
+    variant = (
+        evidence.display_variant
+        if type(evidence) is StoredToolInvocation
+        else ToolResultVariant(json.loads(evidence.payload_json)["display_result_variant"])
+    )
+    _bound_display(content, evidence, variant)
+
+
+def project_listed_tool_result(content: str, envelope: object, evidence: VisibleToolEvent | StoredToolInvocation | None) -> str:
     """Replace the detached storage object only after admitting the entire record."""
     if type(envelope) is not dict:
         raise AuditIntegrityError("A listing requires a detached tool envelope")
-    if visible is not None:
+    if type(evidence) is VisibleToolEvent:
+        visible = evidence
         payload: VisibleToolEventContent = json.loads(visible.payload_json)
         rendered_content = _bound_display(content, visible, ToolResultVariant(payload["display_result_variant"]))
         selected = payload["selected_result"]
@@ -540,7 +541,7 @@ def project_listed_tool_result(content: str, envelope: object, visible: VisibleT
         envelope.clear()
         envelope.update(listed)
         return rendered_content
-    invocation = StoredToolInvocation.from_envelope(envelope)
+    invocation = StoredToolInvocation.from_envelope(envelope) if evidence is None else evidence
     rendered_content = _bound_display(content, invocation, invocation.display_variant)
     listed_invocation = project_tool_invocation_listing(invocation, rendered_content if invocation.result_canonical is not None else None)
     envelope.clear()
@@ -645,6 +646,4 @@ def _project_event_result(
     if not persisted and (tool_name not in COMPOSER_TOOL_NAMES or variant is ToolResultVariant.SUBSTITUTION):
         return None
     # Selected text has its own producer variant, independent of the public copy.
-    return _project_offered_result(
-        content, tool_name, variant, offered, record, stored=persisted, display=persisted and variant_key != "selected_variant"
-    )
+    return _project_offered_result(content, tool_name, variant, offered, record, display=persisted and variant_key != "selected_variant")

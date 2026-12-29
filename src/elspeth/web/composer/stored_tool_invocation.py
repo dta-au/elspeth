@@ -126,35 +126,22 @@ def indexed_invocation_call_id(envelope: JsonValue) -> str | None:
     return None
 
 
-@dataclass(frozen=True, slots=True)
-class StoredToolOutcome:
-    status: ComposerToolStatus
-    version_before: int
-    version_after: int | None
-
-
-def read_stored_tool_outcome(envelope: object) -> StoredToolOutcome:
-    """Read listing metadata from a fully verified invocation.
-
-    Stored bytes that no longer match their hashes are corruption, so the
-    listing refuses them like any other unreadable row.
-    """
-    invocation = StoredToolInvocation.from_envelope(envelope)
-    return StoredToolOutcome(invocation.status, invocation.version_before, invocation.version_after)
-
-
 def require_readable_stored_tool_invocations(messages: Iterable[ChatMessageRecord], *, before: UUID | None = None) -> None:
     """Check audit invocations in ordered transcript rows, stopping at the fork target.
 
     The transcript read already admits ordinary visible companions. Audit
-    invocations use the turn's decoder to verify both canonical hashes.
+    invocations must match both canonical hashes and their stored display.
     """
+    from elspeth.web.composer.stored_result import require_invocation_display
+
     for row in messages:
         if row.id == before:
             break
+        if row.role == "tool" and (not row.tool_calls or len(row.tool_calls) != 1):
+            raise AuditIntegrityError("Tool display requires one stored envelope")
         for envelope in row.tool_calls or ():
             if is_stored_tool_invocation_envelope(envelope):
-                StoredToolInvocation.from_envelope(envelope)
+                require_invocation_display(row.content, StoredToolInvocation.from_envelope(envelope))
 
 
 def _verified_reference(reference: str | None, status: ComposerToolStatus) -> str | None:

@@ -183,6 +183,20 @@ describe("ToolCallCard", () => {
     ).not.toBeInTheDocument();
   });
 
+  it.each(["get_pipeline_state", "upsert_node"])("explains an unreadable %s result without an action claim", (name) => {
+    render(
+      <ToolCallCard
+        toolCall={{ id: "call-1", type: "function", function: { name, arguments: "{}" }, result_unavailable: true }}
+        proposal={null}
+      />,
+    );
+    expect(screen.getByRole("note", { name: "Tool result unavailable" })).toHaveTextContent(
+      "The stored result for this call could not be read.",
+    );
+    expect(screen.getByText(name)).toBeInTheDocument();
+    expect(screen.queryByText(/Ran|Looked up/)).not.toBeInTheDocument();
+  });
+
   it("renders read-only tools as ribbons", () => {
     render(
       <ToolCallCard
