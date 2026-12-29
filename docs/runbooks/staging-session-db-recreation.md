@@ -26,6 +26,25 @@ effect receipts from epoch 80 and the private replay indexes from epoch 81.
 Finish pending exports and imports with the earlier application. Preserve
 it with its databases and files. Provision a new epoch-87 Sessions store,
 epoch-58 Landscape database and empty payload directory together.
+
+Before importing an exported pipeline, check each inline LLM prompt, including
+system and query prompts. Public YAML contains the rendered wording of approved
+definitions. If a prompt exceeds 100 words or 1,000 prose characters, copy its
+complete text into a UTF-8 text file. Remove just that option from the YAML.
+Upload the file to the destination session and bind it during import. For
+example, for the step `classify` and option `prompt_template`, include
+`"inline_blob_bindings": {"node:classify.options.prompt_template": {"blob_id": "<uploaded file ID>"}}`
+in the import request alongside `yaml`. Replace the example ID with the upload's
+ID. Use `system_prompt` for a system prompt. For a query use
+`queries.<query name>.template` in a mapping or its zero-based position
+in a list, such as `queries.0.template` for the first query.
+Review the file on the new draft before running it.
+
+An existing inline prompt can stay in place when you edit other settings
+or fork your own session. You can share a review for reading. If the
+rendered prompt exceeds the import limit, bind the text file before
+publishing to the library or sharing a copy intended for import.
+
 There is no migration. Reissue review links in version 3.
 Drain and isolate old and new deployments.
 They must not share either store, and compatibility keys do not automatically

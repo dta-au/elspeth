@@ -488,6 +488,9 @@ async def test_turn_reset_restores_the_older_draft_with_any_note_from_the_unread
     )
     warning = "The decision note on the draft you left could not be read. Only the restored draft's own note was kept."
     assert (warning in reply.json()["recovery_notice"]["content"]) == (damage == "unreadable_note")
+    if damage in ("unreadable_nodes", "safe_reset_nodes", "unreadable_note"):
+        # A metadata-only reset cannot certify that it preserved all the answers.
+        assert "We could not check which of your answers the reset left behind." in reply.json()["recovery_notice"]["content"]
     if damage == "safe_reset_nodes":
         assert await _noted(harness) == {GATE_CONDITION_AUTHORED_USER_TERM: ["g"]}
     elif damage == "unreadable_nodes":

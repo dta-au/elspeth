@@ -330,6 +330,7 @@ async def _damage_the_note(harness: _Harness) -> None:
 
 @pytest.mark.asyncio
 async def test_restore_over_a_head_whose_note_is_damaged_goes_through(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raising prevents the restore, silent fallback loses the notice."""
     harness = await _gate_session(tmp_path, monkeypatch)
     target = await harness.service.get_current_state(harness.session_id)
     await _write(harness, REMOVE)
@@ -337,6 +338,19 @@ async def test_restore_over_a_head_whose_note_is_damaged_goes_through(tmp_path: 
 
     await _post(harness, "/state/revert", {"operation_id": str(uuid4()), "state_id": str(target.id)})
 
+    assert await _noted(harness) == {}
+    messages = await harness.service.get_messages(harness.session_id, limit=None)
+    assert any("The decision note on the draft you left could not be read." in m.content for m in messages if m.role == "system")
+
+
+@pytest.mark.asyncio
+async def test_import_over_an_unreadable_note_warns_in_the_response(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Raising blocks the import, silent fallback omits the warning from the import response."""
+    harness = await _gate_session(tmp_path, monkeypatch)
+    await _write(harness, REMOVE)
+    await _damage_the_note(harness)
+    reply = await _post(harness, "/state/yaml", {"yaml": GATE_YAML})
+    assert any("The decision note on the draft you left could not be read." in w["message"] for w in reply["validation_warnings"])
     assert await _noted(harness) == {}
 
 

@@ -131,6 +131,16 @@ async def _writer_pass(sessions: _Sessions, *, session_id: str, state_id: str, o
     )
 
 
+def test_review_card_guidance_retains_the_promise_and_the_unavailable_card_notice() -> None:
+    """Removing the qualification would hide the writer refusal covered below."""
+    from pathlib import Path
+
+    guidance = (Path(__file__).resolve().parents[4] / "docs/reference/composer-tools.md").read_text(encoding="utf-8")
+    assert "their cards are raised when the user accepts the proposal" in guidance
+    assert "**Not yet met in 0.8.22:** even with reviews enabled, a card can be delayed or absent after acceptance." in guidance
+    assert "A card can be delayed or unavailable, even when approval is required." in guidance
+
+
 def _skips(events: list[dict[str, object]]) -> list[dict[str, object]]:
     return [event for event in events if event["event"] == SKIP_EVENT]
 

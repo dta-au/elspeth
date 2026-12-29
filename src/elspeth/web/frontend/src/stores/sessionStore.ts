@@ -51,6 +51,7 @@ function getExecutionStore() {
 }
 
 const COMPOSER_PROGRESS_POLL_INTERVAL_MS = 1500;
+const ACCEPT_REFRESH_ERROR = "Proposal accepted, but the updated pipeline could not be loaded. Choose Reload draft.";
 const LLM_UNAVAILABLE_MESSAGE =
   "The AI service is temporarily unavailable. Please try again in a moment.";
 const LLM_AUTH_ERROR_MESSAGE =
@@ -996,6 +997,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     if (next?.id !== compositionState?.id) getExecutionStore().clearValidation();
     const { selectedNodeId } = get();
     set({ ...snapshot, compositionStateLoaded: true,
+      ...(get().error === ACCEPT_REFRESH_ERROR ? { error: null } : {}),
       ...(selectedNodeId && componentOptionsById(next, selectedNodeId) === null ? { selectedNodeId: null } : {}),
     });
   },
@@ -1516,7 +1518,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         ]);
       } catch {
         if (isCurrent()) {
-          set({ error: "Proposal accepted, but the updated pipeline could not be loaded. Reload the session to refresh it." });
+          if (!get().compositionStateLoaded) set({ draftRefreshFailed: true, error: ACCEPT_REFRESH_ERROR });
         }
         return;
       }
@@ -1527,6 +1529,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         ) ? state.compositionState : compositionState,
         unavailableCompositionHead: null,
         compositionStateLoaded: true,
+        draftRefreshFailed: false,
         compositionProposals: mergeCompositionProposals(
           snapshot.reconcile(state.compositionProposals, proposals ?? []),
           [proposal],

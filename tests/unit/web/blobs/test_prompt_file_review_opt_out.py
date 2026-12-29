@@ -9,6 +9,7 @@ before a run admits it; other kinds keep following the opt-out.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -65,7 +66,7 @@ _RENDERED = "Rate pending interpretation this is."
 
 
 def _prompt_session(
-    tmp_path: Path, *, vague_term: bool, opt_out: bool = True, inline: bool = False, mixed: bool = False
+    tmp_path: Path, *, vague_term: bool, opt_out: bool = True, inline: bool = False, mixed: bool = False, prefix: str = ""
 ) -> tuple[SyncASGITestClient, SessionServiceImpl, BlobServiceImpl, str, CompositionStateRecord, str]:
     app, service, blob_service = _make_app(tmp_path)
     client = SyncASGITestClient(app)
@@ -90,9 +91,9 @@ def _prompt_session(
     if vague_term:
         if not inline:
             options["system_prompt"] = marker
-        options["prompt_template"] = _RENDERED
+        options["prompt_template"] = prefix + _RENDERED
         options[PROMPT_TEMPLATE_PARTS_KEY] = [
-            {"kind": "text", "text": "Rate "},
+            {"kind": "text", "text": prefix + "Rate "},
             {"kind": "interpretation_ref", "requirement_id": "cool"},
             {"kind": "text", "text": " this is."},
         ]
@@ -334,6 +335,13 @@ def _parent_reviews(engine: Engine, parent: str) -> tuple[object, ...]:
         )
 
 
+def test_session_fork_copies_an_existing_long_prompt(tmp_path: Path) -> None:
+    """Applying import limits to a copy would prevent the user opening this fork."""
+    client, service, blobs, parent, _, _ = _prompt_session(tmp_path, vague_term=True, inline=True, opt_out=False, prefix="word " * 101)
+    child = _fork(client, service, blobs._engine, parent)
+    assert state_from_record(_current(service, child)).nodes[0].options["prompt_template"] == "word " * 101 + _RENDERED
+
+
 @pytest.mark.parametrize("case", ["opt_out", "accepted", "amended", "mixed"])
 @pytest.mark.parametrize("inline", [False, True])
 def test_forked_session_reviews_its_prompt_and_terms(tmp_path: Path, case: str, inline: bool) -> None:
@@ -387,11 +395,17 @@ def test_forked_session_reviews_its_prompt_and_terms(tmp_path: Path, case: str, 
 
     _surface(service, engine, child)
     events = [event for event in _pending(client, child) if event.kind is InterpretationKind.VAGUE_TERM]
+    child_record = asyncio.run(service.get_session(UUID(child)))
+    assert asyncio.run(service.fork_term_answers(replace(child_record, user_id="another-owner"))) == {}
+    assert asyncio.run(service.fork_term_answers(replace(child_record, forked_from_session_id=None, forked_from_message_id=None))) == {}
     assert len(events) == len(terms)
     assert {event.user_term for event in events} == terms.keys()
     for event in events:
         assert event.session_id == UUID(child) and event.user_term is not None
         assert event.llm_draft == terms[event.user_term]["draft"]
+        # Replacing the draft loses attribution. Omitting the prior answer loses the user's amendment.
+        expected_answer = old[event.user_term]["accepted_value"] if case != "opt_out" else None
+        assert event.earlier_answer == expected_answer
         _answer(client, event, amend=case == "amended")
     _surface(service, engine, child)
     (card,) = _pending(client, child)

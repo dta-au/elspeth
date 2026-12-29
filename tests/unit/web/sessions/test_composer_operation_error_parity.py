@@ -18,7 +18,7 @@ from elspeth.contracts.secrets import FingerprintKeyMissingError, SecretDecrypti
 from elspeth.web.app import create_app
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.config import WebSettings
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError, UnregisteredStoredDecisionReviewError
+from elspeth.web.interpretation_state import InconsistentSessionDataError, UnregisteredStoredDecisionReviewError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error, request_cancelled_error
 from elspeth.web.sessions.protocol import StaleComposeStateError
@@ -115,7 +115,7 @@ async def test_earlier_release_review_answers_the_earlier_release_conversation_4
         }
     )
     exc = UnregisteredStoredDecisionReviewError(component_id="node", user_term="term")
-    response = await parity_app.exception_handlers[EarlierReleaseStoredDataError](request, exc)
+    response = await parity_app.exception_handlers[InconsistentSessionDataError](request, exc)
     assert response.status_code == 409
     assert json.loads(response.body) == {
         "detail": {
@@ -261,7 +261,7 @@ def test_group_integrity_priority_is_independent_of_leaf_order(reverse: bool) ->
         OperationalError("statement", {}, RuntimeError("private")),
         OSError(errno.ENOSPC, "private"),
         AuditIntegrityError("private"),
-        EarlierReleaseStoredDataError(),
+        InconsistentSessionDataError(),
         RuntimeError("private"),
     ]
     if reverse:

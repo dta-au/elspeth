@@ -100,6 +100,8 @@ def test_unchanged_long_prompt_is_not_new(tmp_path: Path) -> None:
         nodes=(replace(short_node, options={**short_node.options, "prompt_template": "word " * 101}),),
     )
     assert new_long_inline_prompt(prior, prior) is None
+    unrelated = replace(prior, nodes=(replace(prior.nodes[0], description="Different description"),))
+    assert new_long_inline_prompt(prior, unrelated) is None
     repeated = _structured_llm_args(tmp_path)
     repeated["nodes"][0]["options"]["prompt_template"] = "word " * 101
     resent = build_set_pipeline_candidate(repeated, prior, _trained_context(data_dir=tmp_path))
@@ -145,6 +147,22 @@ def test_unnamed_list_query_uses_its_index_in_comparison(tmp_path: Path) -> None
     query["template"] = "word " * 101
     proposed = replace(state, nodes=(replace(node, options={**node.options, "queries": [query]}),))
     assert new_long_inline_prompt(state, proposed) == ("classify", "queries.0.template", 101, 504)
+
+
+def test_moved_list_prompt_matches_once_and_advice_uses_the_destination_index(tmp_path: Path) -> None:
+    args = _structured_llm_args(tmp_path)
+    state = build_set_pipeline_candidate(args, _empty_state(), _trained_context(data_dir=tmp_path)).result.updated_state
+    node = state.nodes[0]
+    long_text = "word " * 101
+
+    def with_queries(*texts: str):
+        queries = [{"name": f"q{index}", "template": text} for index, text in enumerate(texts)]
+        return replace(state, nodes=(replace(node, options={**node.options, "queries": queries}),))
+
+    prior = with_queries("short", long_text)
+    assert new_long_inline_prompt(prior, with_queries(long_text, "short")) is None
+    assert new_long_inline_prompt(prior, with_queries(long_text, long_text)) == ("classify", "queries.1.template", 101, 504)
+    assert new_long_inline_prompt(prior, with_queries(long_text + "more", "short")) == ("classify", "queries.0.template", 102, 509)
 
 
 @pytest.mark.parametrize("text", ["word " * 100, "x" * 1_000])

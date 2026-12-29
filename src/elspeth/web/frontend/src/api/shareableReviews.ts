@@ -327,7 +327,7 @@ export async function importSharedSnapshot(
 
 async function parseSharedResponse(response: Response): Promise<unknown> {
   // This is the backend's bare challenge, not a general challenge parser.
-  // Older servers and capability refusals retain the existing no-logout path.
+  // A capability refusal leaves the user signed in.
   const authenticationRefused = response.status === 401 &&
     response.headers.get("WWW-Authenticate")?.trim().toLowerCase() === "bearer";
   let body: unknown;

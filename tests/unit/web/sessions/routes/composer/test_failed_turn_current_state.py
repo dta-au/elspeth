@@ -17,9 +17,11 @@ from tests.unit.web.coordination.test_approval_authority import BINDING, NOW
 from tests.unit.web.sessions.routes.composer.test_automatic_decisions_in_a_turn import (
     RENAME,
     _client,
+    _make_llm_response,
     _message,
     _session,
     _session_with_a_decision,
+    _settled_composer_response_async,
     _stop_asking,
 )
 from tests.unit.web.sessions.routes.composer.test_block_outlasts_a_failed_change import WAYS_TO_END, _origins, _user_stops
@@ -42,6 +44,32 @@ from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.schema import initialize_session_schema
 
 execution_fixture = execution_custody.execution_fixture
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("closing", [None, ""])
+async def test_empty_final_reply_publishes_the_saved_edit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, closing: str | None) -> None:
+    """Treating silence as a rejected tool batch loses the edited head or buys another provider call."""
+    harness = await _session(tmp_path, monkeypatch)
+    harness.composer._max_composition_turns = 1
+    name, args = RENAME
+    harness.provider.load(
+        lambda _: _make_llm_response(tool_calls=[{"id": "call-1", "name": name, "arguments": args}]),
+        lambda _: _make_llm_response(content=closing),
+    )
+    before = await harness.service.get_current_state(harness.session_id)
+    async with _client(harness) as client:
+        reply = await _settled_composer_response_async(
+            client,
+            harness.app,
+            path=f"/api/sessions/{harness.session_id}/messages",
+            body=message_body("rename it", state_id=str(before.id), operation_id=str(uuid4())),
+        )
+    assert reply.status_code == 200, reply.text
+    after = await harness.service.get_current_state(harness.session_id)
+    assert after.version > before.version and after.metadata_["name"] == "Rated rows"
+    assert reply.json()["state"]["id"] == str(after.id)
+    assert harness.provider.calls == 2
 
 
 @pytest.mark.asyncio

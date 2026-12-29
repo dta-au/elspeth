@@ -9124,7 +9124,7 @@ def _reserve_selected_origin_effect_failures(
             return ast.dump(producers[0].value, include_attributes=False) == ast.dump(
                 ast.parse(
                     "(SessionOperationFenceLost, SessionOperationConflictError, StaleComposeStateError, "
-                    "FingerprintKeyMissingError, SecretDecryptionError, HTTPException, EarlierReleaseStoredDataError)",
+                    "FingerprintKeyMissingError, SecretDecryptionError, HTTPException, InconsistentSessionDataError)",
                     mode="eval",
                 ).body,
                 include_attributes=False,

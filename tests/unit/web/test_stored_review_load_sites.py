@@ -267,7 +267,7 @@ def _function_facts(module: str, qualname: str, node: ast.FunctionDef | ast.Asyn
                 facts.target_lines.append(own.lineno)
         elif isinstance(own, (ast.Try, ast.TryStar)):
             facts.broad_arms.extend(_broad_arms(own))
-        elif isinstance(own, ast.ExceptHandler) and own.type is not None and _callee(own.type) == "EarlierReleaseStoredDataError":
+        elif isinstance(own, ast.ExceptHandler) and own.type is not None and _callee(own.type) == "InconsistentSessionDataError":
             facts.exceptional_prechecks.update(
                 call.lineno for call in _own_nodes(own) if isinstance(call, ast.Call) and _callee(call.func) == _PENDING_EVENT_REFUSAL
             )
@@ -769,6 +769,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
     "web/sessions/service.py:SessionServiceImpl.get_last_validated_state": (
         frozenset({"_row_to_state_record"}),
         Producer("returns a stored record to its caller"),
+    ),
+    "web/sessions/service.py:SessionServiceImpl.fork_term_answers._sync": (
+        frozenset({_EVENT_TARGET}),
+        OtherEvents("reads only this owner's accepted or amended vague terms at the parent checkpoint"),
     ),
     "web/sessions/service.py:SessionServiceImpl.get_prompt_review_snapshot._sync": (
         frozenset({_EVENT_TARGET}),

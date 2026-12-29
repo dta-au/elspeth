@@ -198,7 +198,7 @@ from elspeth.web.credential_guard import (
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
-    EarlierReleaseStoredDataError,
+    InconsistentSessionDataError,
     interpretation_sites,
     server_staged_review_preservation_error,
 )
@@ -3145,7 +3145,7 @@ async def run_tool_batch(
                 # handler below: interpreter/Tier-1 invariant states must
                 # unwind, never be laundered into a recoverable envelope.
                 raise
-            except (AuditIntegrityError, EarlierReleaseStoredDataError, StaleComposeStateError):
+            except (AuditIntegrityError, InconsistentSessionDataError, StaleComposeStateError):
                 # Stored-data failures and a head another writer changed keep
                 # their own session-level response.
                 raise
@@ -3680,7 +3680,7 @@ async def run_tool_batch(
                 llm_calls=recorder.llm_calls,
                 failed_turn=preflight_exc.failed_turn,
             ) from preflight_exc.original_exc
-        except (AuditIntegrityError, EarlierReleaseStoredDataError):
+        except (AuditIntegrityError, InconsistentSessionDataError):
             # Stored-data failures keep their own session-level response.
             raise
         except SessionOperationFenceLost:

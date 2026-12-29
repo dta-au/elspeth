@@ -160,6 +160,19 @@ def _persist_state(client: SyncASGITestClient, session_id: UUID, state: Any) -> 
     )
 
 
+def test_library_owner_is_told_to_bind_a_long_export_before_publication(library_client):
+    """Without the owner check the first refusal would arrive at the recipient's fork."""
+    from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
+
+    client, _, _ = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    state = _amended_approved_state(amendments={"category": "many words " * 60, "audience": "new users"})
+    _persist_state(client, session_id, state)
+    response = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "shared pipeline"})
+    assert response.status_code == 400, response.text
+    assert all(word in response.json()["detail"] for word in ("code_themes", "prompt_template", "UTF-8 text file", "bind"))
+
+
 def _pending_requirement(kind: InterpretationKind, *, component_id: str) -> dict[str, object]:
     if kind is InterpretationKind.VAGUE_TERM:
         user_term = "ambiguous"
@@ -869,7 +882,7 @@ def test_fork_passes_exact_frozen_yaml_and_provenance_to_seed_seam(
 
 @pytest.mark.parametrize("kind", ["transforms", "aggregations", "sinks"])
 @pytest.mark.parametrize("route", ["discard", " discard "])
-def test_fork_accepts_explicit_trimmed_ordinary_failure_choices(library_client, monkeypatch, kind, route):
+def test_fork_requires_exact_ordinary_failure_choices(library_client, monkeypatch, kind, route):
     client, actor, _events = library_client
     _, published = _publish(client)
     actor.identity_id = "carol"
@@ -893,6 +906,13 @@ def test_fork_accepts_explicit_trimmed_ordinary_failure_choices(library_client, 
     with engine.connect() as conn:
         before = conn.execute(select(func.count()).select_from(sessions_table)).scalar_one()
     response = client.post(f"/api/library/{published['entry_id']}/fork")
+    if route != route.strip():
+        assert response.status_code == 400 and "leading or trailing whitespace" in response.text
+        assert "Ask its publisher" in response.text and not received
+        with engine.connect() as conn:
+            assert conn.execute(select(func.count()).select_from(sessions_table)).scalar_one() == before
+        document = _ordinary_failure_yaml(kind, route.strip())
+        response = client.post(f"/api/library/{published['entry_id']}/fork")
     assert response.status_code == 201, response.text
     assert len(received) == 1
     assert received[0]["body"].yaml == document

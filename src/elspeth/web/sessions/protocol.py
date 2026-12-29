@@ -1253,6 +1253,8 @@ class CompositionStateRecord:
     # version-list reads leave this unset and return the original snapshot.
     review_projection: CompositionStateReviewProjection | None = None
     is_unfinished: bool = False
+    # Transient outcome of the import transaction, never a stored property.
+    import_warning: str | None = None
 
     def __post_init__(self, source: object) -> None:
         require_empty_source_column(source)
@@ -3240,6 +3242,8 @@ class SessionServiceProtocol(Protocol):
         or any prompt-template patch failure.
         """
         ...
+
+    async def fork_term_answers(self, child: SessionRecord) -> dict[tuple[str, str, str], str]: ...
 
     async def list_interpretation_events(
         self,

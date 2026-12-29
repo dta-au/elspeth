@@ -218,7 +218,7 @@ from elspeth.web.execution.runtime_preflight import RuntimePreflightCoordinator
 from elspeth.web.execution.schemas import (
     ValidationResult,
 )
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+from elspeth.web.interpretation_state import InconsistentSessionDataError
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.required_work import RequiredWorkBinding
@@ -2062,6 +2062,11 @@ class ComposerServiceImpl:
                 )
                 await self._require_unused_tool_call_ids(completion, session_id, recorder)
             except _MalformedLLMResponseError as unusable:
+                if last_chance and unusable.empty_reply is not None:
+                    # The final editing round can close without prose. Keep the
+                    # admitted reply for normal qualification and publication.
+                    completion = unusable.empty_reply
+                    break
                 if last_chance and unusable.rejected_reply_calls:
                     # An unoffered edit never reaches dispatch. Account for its
                     # batch against the same cap and preserve the saved draft.
@@ -3663,7 +3668,7 @@ class ComposerServiceImpl:
                     RecursionError,
                     SystemError,
                     AuditIntegrityError,
-                    EarlierReleaseStoredDataError,
+                    InconsistentSessionDataError,
                     BaseExceptionGroup,
                 ) as fatal_failure:
                     from elspeth.web.composer.tool_batch import requires_tool_integrity_drain

@@ -152,7 +152,7 @@ from elspeth.web.coordination.run_diagnostics_authority import RepositoryRunDiag
 from elspeth.web.coordination.run_recovery_authority import RepositoryGlobalRunRecoveryAuthority
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.interpretation_state import (
-    EarlierReleaseStoredDataError,
+    InconsistentSessionDataError,
     StoredDecisionReviewRef,
     _decisions_left_out,
     _validated_review_index,
@@ -896,6 +896,9 @@ class _PendingInterpretationPublication:
         if type(validator) is not _SessionPendingInterpretationValidator or self._validator is not None:
             raise AuditIntegrityError("pending interpretation publication validator is prepared exactly once")
         self._validator = validator
+
+
+_UNREADABLE_DECISION_NOTE = "The decision note on the draft you left could not be read. Only the restored draft's own note was kept."
 
 
 class SessionServiceImpl:
@@ -6140,6 +6143,72 @@ class SessionServiceImpl:
             await self._run_sync(_sync),
         )
 
+    async def fork_term_answers(self, child: SessionRecord) -> dict[tuple[str, str, str], str]:
+        """User answers at this owner's exact fork point, keyed by step, term and model draft."""
+        from elspeth.web.interpretation_state import parse_interpretation_requirements
+
+        if child.forked_from_session_id is None or child.forked_from_message_id is None:
+            return {}
+        parent = str(child.forked_from_session_id)
+
+        def _sync() -> dict[tuple[str, str, str], str]:
+            messages = chat_messages_table.c
+            states = composition_states_table.c
+            owners = sessions_table.c
+            with self._engine.connect() as conn:
+                row = conn.execute(
+                    select(states.nodes).where(
+                        owners.id == parent,
+                        owners.user_id == child.user_id,
+                        owners.auth_provider_type == child.auth_provider_type,
+                        messages.id == str(child.forked_from_message_id),
+                        messages.role == "user",
+                        messages.session_id == owners.id,
+                        states.id == messages.composition_state_id,
+                        states.session_id == owners.id,
+                    )
+                ).one_or_none()
+                if row is None or row.nodes is None:
+                    return {}
+                candidates: dict[str, tuple[str, str, str]] = {}
+                for node in self._unwrap_envelope(row.nodes):
+                    if node["plugin"] != "llm":
+                        continue
+                    for term in parse_interpretation_requirements(node["options"]) or ():
+                        if (
+                            term["kind"] == "vague_term"
+                            and term["status"] == "resolved"
+                            and term["event_id"] is not None
+                            and term["draft"] is not None
+                        ):
+                            candidates[term["event_id"]] = (node["id"], term["user_term"], term["draft"])
+                if not candidates:
+                    return {}
+                answers = conn.execute(
+                    select(
+                        interpretation_events_table.c.id,
+                        interpretation_events_table.c.affected_node_id,
+                        interpretation_events_table.c.user_term,
+                        interpretation_events_table.c.llm_draft,
+                        interpretation_events_table.c.accepted_value,
+                    ).where(
+                        interpretation_events_table.c.session_id == parent,
+                        interpretation_events_table.c.id.in_(tuple(candidates)),
+                        interpretation_events_table.c.kind == InterpretationKind.VAGUE_TERM.value,
+                        interpretation_events_table.c.choice.in_(
+                            (InterpretationChoice.ACCEPTED_AS_DRAFTED.value, InterpretationChoice.AMENDED.value)
+                        ),
+                    )
+                )
+                return {
+                    candidates[event.id]: event.accepted_value
+                    for event in answers
+                    if candidates[event.id] == (event.affected_node_id, event.user_term, event.llm_draft)
+                    and type(event.accepted_value) is str
+                }
+
+        return cast(dict[tuple[str, str, str], str], await self._run_sync(_sync))
+
     async def list_interpretation_events(
         self,
         session_id: UUID,
@@ -7248,18 +7317,15 @@ class SessionServiceImpl:
                     expected_kind=SessionOperationKind.COMPOSE,
                     now=db_now,
                 )
-                imported = state
+                imported: CompositionStateData | None = state
                 if provenance == "session_seed":
-                    imported = (
-                        self._with_owed_decisions_from_left_version(
-                            conn, sid, state, left_state_id=selected_state_id(sid, session_operation_context)
-                        )
-                        or state
+                    imported = self._with_owed_decisions_from_left_version(
+                        conn, sid, state, left_state_id=selected_state_id(sid, session_operation_context)
                     )
                 self._insert_composition_checkpoint(
                     conn,
                     session_id=sid,
-                    state=imported,
+                    state=state if imported is None else imported,
                     provenance=provenance,
                     created_at=now,
                     state_id=state_id,
@@ -7287,7 +7353,8 @@ class SessionServiceImpl:
                 ).one()
                 if provenance == "session_seed" and state.composer_meta is not None and "shared_import" in state.composer_meta:
                     publish_import_on(conn, session_id=sid, seed_id=str(state_id), result_id=result_row.id)
-                return self._row_to_state_record(result_row)
+                result = self._row_to_state_record(result_row)
+                return replace(result, import_warning=_UNREADABLE_DECISION_NOTE) if imported is None else result
 
         return cast(CompositionStateRecord, await self._run_sync(_sync))
 
@@ -7659,6 +7726,7 @@ class SessionServiceImpl:
 
                 data = checkpoint_data(state)
                 left_decision_note_unreadable = False
+                displaced_answers_unchecked = False
                 resetting = intent.action in ("reset_to_turn_start", "reset_to_safe_checkpoint")
                 if resetting and expected_id is not None and target_id != expected_id:
                     # A readable draft can be ineligible for editing. Count decisions
@@ -7674,6 +7742,7 @@ class SessionServiceImpl:
                         )
                         displaced = _answers_displaced_by_reset(current, state)
                     except (ValueError, TypeError, KeyError, RecursionError, AuditIntegrityError):
+                        displaced_answers_unchecked = True
                         carried = self._with_owed_decisions_from_left_version(conn, sid, data, left_state_id=str(expected_id))
                         if carried is None:
                             left_decision_note_unreadable = True
@@ -7744,6 +7813,7 @@ class SessionServiceImpl:
                     park_id=uuid.uuid4() if intent.action == "park" else None,
                     empty_fallback=empty_fallback,
                     left_decision_note_unreadable=left_decision_note_unreadable,
+                    displaced_answers_unchecked=displaced_answers_unchecked,
                     receipt_id=uuid.uuid4(),
                 )
 
@@ -7881,7 +7951,7 @@ class SessionServiceImpl:
                                 recovery_identity(row.derived_from_state_id)
                             record = self._row_to_state_record(row)
                             require_editable_stored_graph(record)
-                        except (EarlierReleaseStoredDataError, AuditIntegrityError, GraphRecoveryTargetUnavailable, RecursionError):
+                        except (InconsistentSessionDataError, AuditIntegrityError, GraphRecoveryTargetUnavailable, RecursionError):
                             # Use the same unavailable entry as for an undecodable row.
                             row = None
                         else:
@@ -9074,7 +9144,7 @@ class SessionServiceImpl:
             state_id = recovery_identity(candidate)
             try:
                 record = self._read_revert_target_on_connection(conn, session_id, state_id)
-            except (AuditIntegrityError, EarlierReleaseStoredDataError, GraphRecoveryTargetUnavailable):
+            except (AuditIntegrityError, InconsistentSessionDataError, GraphRecoveryTargetUnavailable):
                 continue
             return CompositionStateHead(record.id, record.version)
         return None
@@ -9196,10 +9266,13 @@ class SessionServiceImpl:
                         raise OperationReceiptSettlementConflictError()
 
                 restored = data
+                warning = ""
                 if expected_current_state_id is not None:
-                    restored = (
-                        self._with_owed_decisions_from_left_version(conn, sid, data, left_state_id=str(expected_current_state_id)) or data
-                    )
+                    carried = self._with_owed_decisions_from_left_version(conn, sid, data, left_state_id=str(expected_current_state_id))
+                    if carried is None:
+                        warning = " " + _UNREADABLE_DECISION_NOTE
+                    else:
+                        restored = carried
                 new_state_id = self._insert_composition_state(
                     conn,
                     session_id=sid,
@@ -9219,7 +9292,7 @@ class SessionServiceImpl:
                     if expected_current_state_id is None
                     else (
                         f"Pipeline reverted to {destination}. "
-                        f"Replaced version {expected_current_state_version} ({expected_current_state_id}) remains in history."
+                        f"Replaced version {expected_current_state_version} ({expected_current_state_id}) remains in history.{warning}"
                     ),
                     raw_content=None,
                     tool_calls=None,
@@ -10460,7 +10533,9 @@ class SessionServiceImpl:
                 "The abandoned working candidate was not captured. Uploads and history remain."
             )
         if recovery.left_decision_note_unreadable:
-            notice += " The decision note on the draft you left could not be read. Only the restored draft's own note was kept."
+            notice += " " + _UNREADABLE_DECISION_NOTE
+        if recovery.displaced_answers_unchecked:
+            notice += " We could not check which of your answers the reset left behind. Review the restored draft before running it."
         self._insert_chat_message(
             conn,
             session_id=sid,

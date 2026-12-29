@@ -35,6 +35,7 @@ export interface DiffEntry {
   beforeSummary: string;
   afterSummary: string;
   orderChange?: OrderChange | null;
+  settingsChanged?: boolean;
 }
 
 interface DiffGroup {
@@ -52,6 +53,17 @@ const LARGE_DIFF_ROW_THRESHOLD = 50;
 
 export function stableStringify(value: unknown): string {
   return JSON.stringify(sortJson(value));
+}
+
+export function unorderedBranches(value: unknown): unknown {
+  return Array.isArray(value) ? [...value].sort(compareNames) : value;
+}
+
+function withoutBranchOrder(node: unknown): unknown {
+  if (node && typeof node === "object" && "branches" in node) {
+    return { ...node, branches: unorderedBranches(node.branches) };
+  }
+  return node;
 }
 
 function sortJson(value: unknown): unknown {
@@ -174,6 +186,7 @@ function addCollectionDiff<T>(
         beforeSummary: summarize(before),
         afterSummary: summarize(after),
         orderChange,
+        settingsChanged: !!orderChange && stableStringify(withoutBranchOrder(before)) !== stableStringify(withoutBranchOrder(after)),
       });
     }
   }
@@ -265,7 +278,7 @@ export function DiffEntryRow({ entry, label }: { entry: DiffEntry; label?: strin
   return (
     <li className={`recovery-diff-row recovery-diff-row--${entry.kind}`}>
       <div className="recovery-diff-row-title">
-        <span>{order ? "Order changed" : label ?? labelForEntry(entry)}</span>
+        <span>{order ? (entry.settingsChanged ? "Order and settings changed" : "Order changed") : label ?? labelForEntry(entry)}</span>
         <code>{order && entry.section === "node" ? "Branches of " : ""}{entry.identity}</code>
       </div>
       {order ? (

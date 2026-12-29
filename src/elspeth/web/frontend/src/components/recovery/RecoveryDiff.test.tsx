@@ -107,6 +107,14 @@ describe("RecoveryDiff order", () => {
     ]);
   });
 
+  it("names both order and settings when a merge policy changes with its branches", () => {
+    render(<RecoveryDiff
+      currentState={makeState({ nodes: [{ ...merge(["a", "b"]), policy: "require_all" }] })}
+      recoveredState={makeState({ nodes: [{ ...merge(["b", "a"]), policy: "first" }] })}
+    />);
+    expect(rowTexts()).toEqual(["Order and settings changedBranches of joinBefore: a, bAfter: b, a"]);
+  });
+
   it("shows no row for the same order, whatever the order of the options", () => {
     render(
       <RecoveryDiff

@@ -586,7 +586,9 @@ _PLAIN_HEADER_SUGGESTIONS = {
 def _plain_header_suggestion(char: str) -> str:
     if char in _PLAIN_HEADER_SUGGESTIONS:
         return _PLAIN_HEADER_SUGGESTIONS[char]
-    if unicodedata.category(char).startswith("M"):
+    if char.isspace():
+        return " "
+    if unicodedata.category(char) == "Cf" or unicodedata.category(char).startswith("M"):
         return ""
     if char.isalpha():
         letters = "".join(
@@ -648,7 +650,8 @@ def scrape_header_refusal(node_id: str, plugin: str | None, options: PluginOptio
     if suggestion_chars > MAX_IMPORT_ERROR_CHARS or len(message) > MAX_IMPORT_ERROR_CHARS:
         return (
             prefix + "In " + " and ".join(fields) + ", use plain letters wherever possible (replace U+00E9 with 'e', U+00DF with 'ss'). "
-            "Remove combining marks, use plain ASCII punctuation and replace remaining non-ASCII or control characters with '-'." + suffix
+            "Remove format characters and combining marks. Replace tabs and other whitespace with plain spaces. "
+            "Use plain ASCII punctuation and replace remaining non-ASCII or control characters with '-'." + suffix
         )
     return message
 
@@ -2128,8 +2131,11 @@ def resolve_failure_route_choice(
             f"{field} requires an explicit non-empty failure choice. "
             "Supply 'discard' or an eligible named route; null and empty values are not choices."
         )
-    destination = route.strip()
-    return DiscardFailureRoute() if destination == "discard" else NamedFailureRoute(destination)
+    if route != route.strip():
+        raise FailureRouteChoiceError(
+            f"{field} has leading or trailing whitespace. Remove it and retry with 'discard' or an eligible named route."
+        )
+    return DiscardFailureRoute() if route == "discard" else NamedFailureRoute(route)
 
 
 def _build_credential_wiring_contract_failure(

@@ -80,7 +80,7 @@ from elspeth.web.execution._validation_materialization import (
 )
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
-    EarlierReleaseStoredDataError,
+    InconsistentSessionDataError,
     InterpretationReviewCapacityError,
     InterpretationReviewIntegrityError,
     InterpretationReviewSite,
@@ -1677,7 +1677,7 @@ async def revert_state(
             try:
                 revert_target = await service.get_state(body.state_id, visible_session_id=session.id)
                 require_editable_stored_graph(revert_target)
-            except EarlierReleaseStoredDataError:
+            except InconsistentSessionDataError:
                 # Corrupt pending evidence must still stop the operation.
                 await service.refuse_unregistered_pending_decision_events(session.id)
                 raise
@@ -1865,7 +1865,11 @@ async def list_files_missing_from_import(
 
 
 def require_draft_that_can_be_opened(
-    state: CompositionState, *, dialect: Dialect, remedy: str = "Correct the YAML file and import it again."
+    state: CompositionState,
+    *,
+    dialect: Dialect,
+    remedy: str = "Correct the YAML file and import it again.",
+    prompt_remedy: str | None = None,
 ) -> CompositionState:
     """Return the draft as it will open, or refuse it before anything is stored.
 
@@ -1881,13 +1885,16 @@ def require_draft_that_can_be_opened(
             excess = new_long_inline_prompt(None, stored)
             if excess is not None:
                 node_id, field, words, characters = excess
+                advice = prompt_remedy or (
+                    f"Shorten the inline prompt to at most {INLINE_PROMPT_MAX_WORDS} words and "
+                    f"{INLINE_PROMPT_MAX_CHARACTERS} prose characters. Alternatively, save the complete text "
+                    f"in a UTF-8 text file, remove {field} from the step's YAML options and upload the file "
+                    f'to the session. In the import request set inline_blob_bindings["node:{node_id}.options.{field}"] '
+                    f'to {{"blob_id": "the uploaded file ID"}}. {remedy}'
+                )
                 raise HTTPException(
                     status_code=400,
-                    detail=(
-                        f"Step {node_id}, {field} has {words} words and {characters} prose characters. "
-                        f"Shorten the inline prompt to at most {INLINE_PROMPT_MAX_WORDS} words and "
-                        f"{INLINE_PROMPT_MAX_CHARACTERS} prose characters. {remedy}"
-                    ),
+                    detail=f"Step {node_id}, {field} has {words} words and {characters} prose characters. {advice}",
                 )
             return stored
         problems = [f"{sentence.removesuffix('.')}." for _, sentence in checkpoint_identity_problems(stored)]

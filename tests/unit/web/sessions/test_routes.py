@@ -1578,7 +1578,7 @@ def _install_stored_review_handlers(app: FastAPI, tmp_path: Path) -> None:
     from contextlib import ExitStack
 
     from elspeth.web.app import create_app
-    from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+    from elspeth.web.interpretation_state import InconsistentSessionDataError
     from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 
     handler_settings = app.state.settings.model_copy(update={"data_dir": tmp_path / "handler-owner", "composer_boot_probe_enabled": False})
@@ -1587,7 +1587,7 @@ def _install_stored_review_handlers(app: FastAPI, tmp_path: Path) -> None:
         cleanup.callback(handler_app.state.readiness_probe_runner.close)
         cleanup.callback(handler_app.state._session_engine_finalizer)
         cleanup.callback(handler_app.state._auth_audit_finalizer)
-        app.add_exception_handler(EarlierReleaseStoredDataError, handler_app.exception_handlers[EarlierReleaseStoredDataError])
+        app.add_exception_handler(InconsistentSessionDataError, handler_app.exception_handlers[InconsistentSessionDataError])
         app.add_exception_handler(AuditIntegrityError, handler_app.exception_handlers[AuditIntegrityError])
 
 

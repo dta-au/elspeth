@@ -108,7 +108,7 @@ from elspeth.web.execution.completion_gates import (
     project_committed_graph_review,
     resolve_completion_gate_facts,
 )
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
+from elspeth.web.interpretation_state import InconsistentSessionDataError
 from elspeth.web.required_sql_outcomes import RequiredSQLRaised
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
@@ -601,7 +601,7 @@ async def _required_audit[T](observation: ComposerTurnObservation, work: Corouti
         raise
     except (
         AuditIntegrityError,
-        EarlierReleaseStoredDataError,
+        InconsistentSessionDataError,
         SQLAlchemyError,
         HTTPException,
         ComposerOperationCancelledDuringTurn,
@@ -1536,7 +1536,7 @@ async def _run_composer_turn(
                 receipt = _freeform_child_result(outcome)
             except (
                 AuditIntegrityError,
-                EarlierReleaseStoredDataError,
+                InconsistentSessionDataError,
                 SQLAlchemyError,
                 HTTPException,
                 InvariantError,

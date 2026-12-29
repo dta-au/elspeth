@@ -172,6 +172,29 @@ async def test_import_inline_prompt_limits(tmp_path: Path, preview: bool, field:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("listed", [False, True])
+async def test_import_long_prompt_using_the_named_file_binding(tmp_path: Path, listed: bool) -> None:
+    """A missing or inaccurate binding instruction strands the refused import."""
+    env = _env(tmp_path)
+    session_id = await env.session()
+    text = "word " * 101 + "{{ row['review'] }}"
+    corrected = LISTED + COMMON if listed else ""
+    original = (
+        corrected.replace("name: q01,", f'name: q01, template: "{text}",') if listed else COMMON.replace("COMMON {{ row['review'] }}", text)
+    )
+    refused = await _import(env, session_id, _yaml(original, marker=""))
+    assert refused.status_code == 400
+    field = "queries.0.template" if listed else "prompt_template"
+    slot = f"node:{NODE}.options.{field}"
+    detail = refused.json()["detail"]
+    assert all(word in detail for word in ("UTF-8", f"remove {field}", "upload", "inline_blob_bindings", slot, "blob_id"))
+    blob = await env.upload(session_id, "prompt.txt", text.encode(), "text/plain")
+    result = await _import(env, session_id, _yaml(corrected, marker=""), inline_blob_bindings={slot: {"blob_id": str(blob.id)}})
+    assert result.status_code == 200, result.text
+    assert _error_codes(result) == ["interpretation_review_pending"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("preview", [True, False])
 async def test_scrape_header_import_keeps_the_draft_until_corrected(tmp_path: Path, preview: bool) -> None:
     env = _Env(tmp_path)

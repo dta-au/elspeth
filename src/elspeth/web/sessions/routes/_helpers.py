@@ -141,7 +141,7 @@ from elspeth.web.execution.validation import validate_pipeline
 from elspeth.web.interpretation_state import (
     NO_LLM_TEXT_DRAFT,
     DecisionValuesMissingError,
-    EarlierReleaseStoredDataError,
+    InconsistentSessionDataError,
     is_registered_decision_term,
     pipeline_decision_facts,
 )
@@ -452,7 +452,7 @@ class _ToolCallOutcomeKind(StrEnum):
     """Everything else (lookups, advisor hints)."""
 
 
-class EarlierReleaseConversationError(EarlierReleaseStoredDataError):
+class InconsistentConversationError(InconsistentSessionDataError):
     """The tool receipt contradicts the recorded result."""
 
 
@@ -583,7 +583,7 @@ def _tool_call_outcomes_by_call_id(
         if type(content) is dict:
             refused = "success" in content and content["success"] is False
             if status is ComposerToolStatus.SUCCESS and refused:
-                raise EarlierReleaseConversationError
+                raise InconsistentConversationError
             if "error_class" in content and content["error_class"]:
                 cancelled = "_redaction_status" in content and content["_redaction_status"] == ComposerToolStatus.CANCELLED.value
                 outcomes[row.tool_call_id] = _ToolCallOutcome(
@@ -1072,6 +1072,9 @@ def _state_response(
         del metadata["owed_decisions"]
 
     nodes = deep_thaw(state.nodes)
+    warnings = _validation_entry_responses(live_validation.warnings) if live_validation is not None else None
+    if state.import_warning is not None:
+        warnings = [*(warnings or []), ValidationEntryResponse(component="pipeline", message=state.import_warning, severity="warning")]
     return CompositionStateResponse(
         id=str(state.id),
         session_id=str(state.session_id),
@@ -1084,7 +1087,7 @@ def _state_response(
         metadata=metadata,
         is_valid=state.is_valid,
         validation_errors=composition_validation_error_responses(state.validation_errors),
-        validation_warnings=_validation_entry_responses(live_validation.warnings) if live_validation is not None else None,
+        validation_warnings=warnings,
         validation_suggestions=_validation_entry_responses(live_validation.suggestions) if live_validation is not None else None,
         derived_from_state_id=str(state.derived_from_state_id) if state.derived_from_state_id is not None else None,
         created_at=state.created_at,

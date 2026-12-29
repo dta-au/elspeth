@@ -707,6 +707,17 @@ describe("the declared order in a proposal", () => {
     expect(rows(merge(after), state, "upsert_node")).toEqual([row]);
   });
 
+  it.each(["upsert_node", "set_pipeline"])("shows a changed policy alongside the new order in %s", (tool) => {
+    const state = makeState({ ...same, sources: {}, nodes: [{ ...merge(map), policy: "require_all" }] });
+    const edit = { ...merge(mapReversed), policy: "first" };
+    const args = tool === "set_pipeline" ? { ...same, sources: {}, nodes: [edit] } : edit;
+    const diff = buildProposalDiff(tool, args, state);
+    render(<ProposalChanges diff={diff!} />);
+    expect(screen.getByText("Order and settings changed")).toBeVisible();
+    expect(screen.getByText("Before: a, b")).toBeVisible();
+    expect(screen.getByText("After: b, a")).toBeVisible();
+  });
+
   it("shows no row for the same order", () => {
     const parts = { ...same, sources: { first: source(), second: source() }, nodes: [merge(map)] };
     expect(rows(parts, makeState(parts))).toEqual([]);

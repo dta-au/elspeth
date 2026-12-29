@@ -247,6 +247,10 @@ class RuntimeYamlImportError(ValueError):
         self.error_code = error_code
 
 
+class FailureRouteImportError(RuntimeYamlImportError):
+    """A field-only correction safe to show at the library boundary."""
+
+
 class ScrapeHeaderImportError(RuntimeYamlImportError):
     """Header correction advice that can also be shown to a library reader."""
 
@@ -570,7 +574,7 @@ def _require_str(entry: Mapping[str, Any], key: str, path: str) -> str:
     source="web-authored pipeline YAML ordinary failure-choice entry (untrusted import payload)",
     source_param="entry",
     suppresses=("R1", "R5"),
-    invariant="raises RuntimeYamlImportError on missing/null/non-string/blank failure choices and returns a trimmed explicit route without echoing values",
+    invariant="raises RuntimeYamlImportError on missing/null/non-string/blank or padded failure choices and returns an explicit route unchanged without echoing values",
     test_ref="tests/unit/web/composer/test_explicit_failure_choices.py::test_ordinary_yaml_failure_choice_is_nonblank_private_safe",
     test_fingerprint="20e3814a5e27953ca786324614f3b1e80d2aed326e8e79a3dd1e726b2b0d6d42",
 )
@@ -591,6 +595,8 @@ def _require_ordinary_failure_choice(
     try:
         return resolve_failure_route_choice(SuppliedFailureRoute(value), field=field).value
     except FailureRouteChoiceError as exc:
+        if value.strip():
+            raise FailureRouteImportError(f"{location}.{exc}") from exc
         raise RuntimeYamlImportError(message) from exc
 
 
@@ -784,7 +790,7 @@ def _source_from_runtime_entry(source_name: str, entry: Any) -> SourceSpec:
         try:
             routes.append(resolve_failure_route_choice(SuppliedFailureRoute(value), field="on_validation_failure"))
         except FailureRouteChoiceError as exc:
-            raise RuntimeYamlImportError(f"sources.item: {exc}") from exc
+            raise FailureRouteImportError(f"sources.item: {exc}") from exc
     if not routes:
         raise RuntimeYamlImportError("sources.item.on_validation_failure requires an explicit non-empty string")
     if len(routes) == 2 and routes[0] != routes[1]:

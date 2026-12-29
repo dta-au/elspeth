@@ -239,6 +239,7 @@ export interface UseInterpretationResolverResult {
 
   // ── Handlers ─────────────────────────────────────────────────────────────
   handleUseMine: () => Promise<void>;
+  handleEarlierAnswer: () => Promise<void>;
   handleOpenAmend: () => void;
   handleCancelAmend: () => void;
   handleSubmitAmend: () => Promise<void>;
@@ -333,6 +334,11 @@ export function useInterpretationResolver({
     }
   }
 
+  async function handleEarlierAnswer(): Promise<void> {
+    if (primaryButtonsDisabled || useSessionStore.getState().isComposing || event.kind !== "vague_term" || !event.earlier_answer) return;
+    await submit({ choice: "amended", amended_value: event.earlier_answer });
+  }
+
   async function handleUseMine(): Promise<void> {
     if (primaryButtonsDisabled || useSessionStore.getState().isComposing) return;
     await submit({ choice: "accepted_as_drafted" });
@@ -413,6 +419,7 @@ export function useInterpretationResolver({
     submitDisabled,
     primaryButtonsDisabled,
     handleUseMine,
+    handleEarlierAnswer,
     handleOpenAmend,
     handleCancelAmend,
     handleSubmitAmend,

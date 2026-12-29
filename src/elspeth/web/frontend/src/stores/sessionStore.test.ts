@@ -2727,6 +2727,13 @@ describe("sessionStore", () => {
       if (action === "accept") {
         expect(useSessionStore.getState().compositionStateLoaded).toBe(false);
         expect(useSessionStore.getState().compositionState).toBeNull();
+        expect(useSessionStore.getState().draftRefreshFailed).toBe(true);
+        expect(useSessionStore.getState().error).toContain("Choose Reload draft");
+        vi.mocked(api.fetchCompositionState).mockResolvedValue(makeCompositionState(2));
+        await useSessionStore.getState().retryDraftRefresh();
+        expect(useSessionStore.getState().compositionState?.version).toBe(2);
+        expect(useSessionStore.getState().draftRefreshFailed).toBe(false);
+        expect(useSessionStore.getState().error).toBeNull();
       }
       vi.mocked(api.fetchCompositionProposals).mockResolvedValue([receipt]);
       await useSessionStore.getState().loadCompositionProposals("20000000-0000-4000-8000-000000000001");

@@ -39,6 +39,7 @@ import {
   sourceEntrySummary,
   sourceOrderEntries,
   stableStringify,
+  unorderedBranches,
   type DiffEntry,
   type DiffSection,
 } from "@/components/recovery/RecoveryDiff";
@@ -428,6 +429,7 @@ function providedKeysDiffer(
   provided: Record<string, unknown>,
   keyAliases: Map<string, string>,
   ledger: ComparisonLedger,
+  ignoreBranchOrder = false,
 ): boolean {
   // PASS 1 — record what cannot be compared, and collect what can.
   // This pass completes before any difference is examined, so the ledger is
@@ -448,7 +450,10 @@ function providedKeysDiffer(
 
   // PASS 2 — the ledger is already complete, so short-circuiting here cannot
   // suppress a skip. That safety is the whole reason for the split.
-  return comparable.some(([beforeKey, value]) => stableStringify(before[beforeKey]) !== stableStringify(value));
+  return comparable.some(([beforeKey, value]) => {
+    const compare = (item: unknown) => stableStringify(ignoreBranchOrder && beforeKey === "branches" ? unorderedBranches(item) : item);
+    return compare(before[beforeKey]) !== compare(value);
+  });
 }
 
 function replaceCollectionEntries<T>(
@@ -492,10 +497,12 @@ function replaceCollectionEntries<T>(
       continue;
     }
     const orderChange = orderFor?.(identity, after);
-    if (providedKeysDiffer(before as Record<string, unknown>, after, keyAliases, ledger) || orderChange) {
+    const settingsChanged = providedKeysDiffer(before as Record<string, unknown>, after, keyAliases, ledger, !!orderChange);
+    if (settingsChanged || orderChange) {
       entries.push({
         ...upsertEntry(section, identity, before, summarize(before), proposedSummarize(after), after),
         orderChange,
+        settingsChanged,
       });
     }
   }
@@ -609,9 +616,11 @@ export const TOOL_PROJECTORS = {
     if (id === null || afterSummary === null) return null;
     const before = currentState.nodes.find((node) => node.id === id);
     if (before === undefined) return [upsertEntry("node", id, undefined, null, afterSummary, args)];
+    const orderChange = branchChange(currentState.declared_order, ledger.order, id, args.node_type);
     return [{
       ...upsertEntry("node", id, before, nodeSummary(before), afterSummary, args),
-      orderChange: branchChange(currentState.declared_order, ledger.order, id, args.node_type),
+      orderChange,
+      settingsChanged: !!orderChange && providedKeysDiffer({ ...before }, args, new Map(), ledger, true),
     }];
   },
   remove_node: (args, currentState) => {

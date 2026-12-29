@@ -504,15 +504,15 @@ class InterpretationReviewCapacityError(ValueError):
 
 
 # Refuse only the affected session when its stored evidence is inconsistent.
-EARLIER_RELEASE_SESSION_CODE: Final = "session_conversation_inconsistent"
-EARLIER_RELEASE_SESSION_MESSAGE: Final = "This session contains inconsistent records. Start a new session to continue."
+INCONSISTENT_SESSION_CODE: Final = "session_conversation_inconsistent"
+INCONSISTENT_SESSION_MESSAGE: Final = "This session contains inconsistent records. Start a new session to continue."
 
 
-class EarlierReleaseStoredDataError(Exception):
+class InconsistentSessionDataError(Exception):
     """Inconsistent stored evidence has its own session-level refusal."""
 
-    code: ClassVar[str] = EARLIER_RELEASE_SESSION_CODE
-    public_message: ClassVar[str] = EARLIER_RELEASE_SESSION_MESSAGE
+    code: ClassVar[str] = INCONSISTENT_SESSION_CODE
+    public_message: ClassVar[str] = INCONSISTENT_SESSION_MESSAGE
 
     @classmethod
     def http_detail(cls) -> dict[str, str]:
@@ -520,7 +520,7 @@ class EarlierReleaseStoredDataError(Exception):
         return {"code": cls.code, "message": cls.public_message}
 
 
-class UnregisteredStoredDecisionReviewError(EarlierReleaseStoredDataError):
+class UnregisteredStoredDecisionReviewError(InconsistentSessionDataError):
     """A STORED pipeline-decision review names a user term this release does not register.
 
     A stored decision term must belong to :data:`REGISTERED_PIPELINE_DECISION_USER_TERMS`.
@@ -4079,6 +4079,30 @@ def _render_prompt_parts(
             raise TypeError(f"resolved interpretation requirement {requirement_id!r} has no accepted value")
         rendered.append(accepted)
     return "".join(rendered)
+
+
+def structured_prompt_segments(node: NodeSpec) -> tuple[tuple[str, str], ...]:
+    """Return (rendered text, authoring text) for each exact stored part.
+
+    Only a complete rendering identical to the scalar can establish its
+    boundaries. Otherwise the scalar must be counted and inspected whole.
+    """
+    options = node.options
+    if node.plugin != "llm" or PROMPT_TEMPLATE_PARTS_KEY not in options or "prompt_template" not in options:
+        return ()
+    try:
+        parts = _prompt_parts(options)
+        if not parts:
+            return ()
+        requirements = _requirements_by_id(options)
+        segments = []
+        for part in parts:
+            rendered = _render_prompt_parts((part,), requirements, unresolved_text=PENDING_INTERPRETATION_AUTHORING_TEXT)
+            authored = rendered if part["kind"] == "text" else PENDING_INTERPRETATION_AUTHORING_TEXT
+            segments.append((rendered, authored))
+    except (KeyError, ValueError, TypeError):
+        return ()
+    return tuple(segments) if "".join(text for text, _ in segments) == options["prompt_template"] else ()
 
 
 def _legacy_terms(prompt_template: str) -> tuple[str, ...]:

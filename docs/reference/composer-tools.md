@@ -744,7 +744,7 @@ Wire a ready blob into a plugin option as audited inline content.
 
 Binary MIME, `model`, whole `queries` and malformed markers are refused. `wire_blob_inline_ref` onto `prompt_template` replaces the whole prompt, including a structured one: its `prompt_template_parts` and every vague-term review of the old text (pending or accepted) are removed, and the file gets its own review card, which supersedes them. Onto `system_prompt` or one query template it replaces only that text and removes no term review. A query template is refused with `vague_term_query_override` while the node-level prompt has a pending term review; approve that review first, then wire again. Bind the file to `prompt_template` instead only if it is meant to be the prompt for every query: that replaces the whole node-level prompt and retires its term reviews. To keep a structured prompt, edit its text parts in place with `change_substring` or `patch_node_options`, preserving `interpretation_ref` entries; the prompt review card reopens, and a term whose row is still `resolved` kept its definition. To replace it with new text rather than a file, see `patch_node_options`. A file marker written straight onto a structured prompt by `patch_node_options`, `upsert_node`, `set_pipeline` or imported YAML is refused (`prompt_template_parts_required`) and the refusal points at `wire_blob_inline_ref`. `change_substring` accepts only inline prompt options (`node_option`) and structured prompt text parts (`prompt_part`), not files.
 
-**Not yet met in 0.8.22:** one card can cover several files.
+**Not yet met in 0.8.22:** one card can cover several files. A card can be delayed or unavailable, even when approval is required.
 
 YAML import (`POST /api/sessions/{id}/state/yaml`) imports nothing when a prompt file's review card cannot be prepared. `malformed_inline_blob_content` (400, the validation code, here raised before anything is saved) names the option fields whose `blob_ref` mapping is not a complete file marker: at most five field paths, each shown whole with characters outside letters, digits and `_ . : -` shown as `?`, then the exact count of the rest (import again after fixing those to see the next); values are never echoed. `import_prompt_file_unverified` (409) means a referenced prompt file is missing, not ready, or differs from the `sha256` in the YAML; it names the file-backed prompt fields of the first step that could not be verified: remove the reference and import again, then attach the file in the session, or bind it by id in `inline_blob_bindings`.
 
@@ -1007,6 +1007,8 @@ Return one complete pipeline proposal for validation by the server. Offered to t
 **Not yet met in 0.8.22:** the graph waits for acceptance, but files and evidence can persist after rejection or replacement.
 
 The rows you staged ride inside the proposal and their cards are raised when the user accepts the proposal.
+
+**Not yet met in 0.8.22:** even with reviews enabled, a card can be delayed or absent after acceptance.
 
 Check `validation.errors` for candidate or schema issues, `error_code` with `error` for arguments or `message` for mixed calls. Resubmit in full.
 

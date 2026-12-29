@@ -32,7 +32,8 @@ GRAMMARS = {
 # _listed_session: the condition of list_sessions as a function; it executes nothing.
 # list_user_blob_content_hashes: one read on its own connection; it writes nothing.
 # Graph recovery returns the proposal notice with the state ID and passes it to the receipt writer.
-NAMESPACE_GRAMMAR = "832b820fd21a2838a3aa5476a331cf21e34065b1abc831f38b842e9d0dbcf597"
+# fork_term_answers reads the owner's fork point and its user resolutions.
+NAMESPACE_GRAMMAR = "ed518b9bbbf87d2b217bff02e2c853e3a7075f70ed4fc8f1356bcd462f13f3d0"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal
 
+from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.sessions.http_group_reduction import http_route_template, route_session_operation
@@ -322,13 +323,27 @@ def register_interpretation_routes(router: APIRouter) -> None:
         Used by the frontend on session reload to rehydrate pending
         review affordances, and by the audit-readiness panel for counts.
         """
-        await _verify_session_ownership(session_id, user, raw_request)  # 404 on IDOR
+        session = await _verify_session_ownership(session_id, user, raw_request)  # 404 on IDOR
         service: SessionServiceProtocol = raw_request.app.state.session_service
         events = await service.list_interpretation_events(session_id, status=status, published_only=True)
         matters = await _open_decision_matters(service, session_id, events)
-        return ListInterpretationEventsResponse(
-            events=[_interpretation_event_response(e, matters[e.id] if e.id in matters else None) for e in events],
-        )
+        cards = [_interpretation_event_response(e, matters[e.id] if e.id in matters else None) for e in events]
+        if session.forked_from_session_id is not None and any(
+            e.choice is InterpretationChoice.PENDING and e.kind is InterpretationKind.VAGUE_TERM for e in events
+        ):
+            answers = await service.fork_term_answers(session)
+            for index, event in enumerate(events):
+                if (
+                    event.choice is InterpretationChoice.PENDING
+                    and event.kind is InterpretationKind.VAGUE_TERM
+                    and event.affected_node_id is not None
+                    and event.user_term is not None
+                    and event.llm_draft is not None
+                ):
+                    key = (event.affected_node_id, event.user_term, event.llm_draft)
+                    if key in answers:
+                        cards[index] = cards[index].model_copy(update={"earlier_answer": answers[key]})
+        return ListInterpretationEventsResponse(events=cards)
 
     @router.post(
         "/{session_id}/interpretations/opt_out",

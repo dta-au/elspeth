@@ -57,7 +57,7 @@ def test_refuse_then_repeat_with_the_suggested_characters(tool: str) -> None:
     else:
         args = node
     http = options["http"]
-    http.update(scraping_reason="Demo — “pages”… café", abuse_contact="ops\u2019straße@dta.gov.au")
+    http.update(scraping_reason="Demo\t—\u2003“pages”… café", abuse_contact="ops\u2019straße\u200b@dta.gov.au")
     original = deepcopy(args)
 
     def imported():
@@ -93,8 +93,8 @@ def test_refuse_then_repeat_with_the_suggested_characters(tool: str) -> None:
     assert "http.scraping_reason" in message and "http.abuse_contact" in message
     assert "ops" not in message and "Demo" not in message
     for field, replacements in (
-        ("scraping_reason", [("—", "-"), ("“", '"'), ("”", '"'), ("…", "..."), ("é", "e")]),
-        ("abuse_contact", [("\u2019", "'"), ("ß", "ss")]),
+        ("scraping_reason", [("—", "-"), ("“", '"'), ("”", '"'), ("…", "..."), ("é", "e"), ("\t", " "), ("\u2003", " ")]),
+        ("abuse_contact", [("\u2019", "'"), ("ß", "ss"), ("\u200b", "")]),
     ):
         for bad, plain in replacements:
             assert f"U+{ord(bad):04X} with {plain!r}" in message
@@ -107,6 +107,7 @@ def test_refuse_then_repeat_with_the_suggested_characters(tool: str) -> None:
         saved = retried.updated_state
     actual = next(n for n in saved.nodes if n.id == step)
     assert actual.options["http"] == http
+    assert http["abuse_contact"] == "ops'strasse@dta.gov.au"
     if tool == "splice_transform":
         refused = execute_tool(tool, original, saved, catalog)
         assert not refused.success and refused.updated_state is saved
@@ -134,6 +135,7 @@ def test_long_header_advice_survives_yaml_error_limit() -> None:
     assert str(RuntimeYamlImportError(message)) == message
     assert "Step fetch" in message and "http.scraping_reason" in message and "http.abuse_contact" in message
     assert "plain letters" in message and "U+00DF with 'ss'" in message
+    assert "Remove format characters" in message and "Replace tabs and other whitespace with plain spaces" in message
     assert "remaining non-ASCII or control characters" in message
 
 

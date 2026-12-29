@@ -194,7 +194,7 @@ from elspeth.web.composer.prompt_guard_rendering import json_argument_content_pa
 # context message and this planner must not disagree about which referenced
 # identity closes a gap. (Runtime-safe: prompts reaches this module only
 # through protocol's TYPE_CHECKING block.)
-from elspeth.web.composer.prompts import _state_referenced_plugins
+from elspeth.web.composer.prompts import _state_referenced_plugins, state_prompt_parts
 from elspeth.web.composer.protocol import (
     ComposerAdmissionRefused,
     RetainedOperationContext,
@@ -291,7 +291,7 @@ from elspeth.web.credential_guard import (
     require_no_credential_material_for_tool,
     require_no_credential_material_in_tool_wire,
 )
-from elspeth.web.interpretation_state import EarlierReleaseStoredDataError, server_staged_review_preservation_error
+from elspeth.web.interpretation_state import InconsistentSessionDataError, server_staged_review_preservation_error
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.required_work import required_failure_leaves
 from elspeth.web.resource_identity import canonical_resource_uuid
@@ -379,9 +379,10 @@ class _PlannerRequest(TypedDict):
 
 
 class _RenderedPlannerRequest(TypedDict):
-    """A rendered request read back to exchange its conversation context; every other key passes through unread."""
+    """History refit changes only conversation context and retains the projected graph when present."""
 
     conversation_context: PlannerConversationContextDict
+    current_state: NotRequired[CompositionStatePayload]
 
 
 @dataclass(frozen=True, slots=True)
@@ -981,7 +982,7 @@ def _carries_hatch_passthrough_failure(exc: BaseException) -> bool:
         exc,
         (
             AuditIntegrityError,
-            EarlierReleaseStoredDataError,
+            InconsistentSessionDataError,
             ComposerAdmissionRefused,
             SessionOperationFenceLost,
             ComposerOperationFenceLost,
@@ -991,7 +992,7 @@ def _carries_hatch_passthrough_failure(exc: BaseException) -> bool:
             leaf,
             (
                 AuditIntegrityError,
-                EarlierReleaseStoredDataError,
+                InconsistentSessionDataError,
                 ComposerAdmissionRefused,
                 SessionOperationFenceLost,
                 ComposerOperationFenceLost,
@@ -3381,13 +3382,17 @@ async def _complete_planner_provider(
 _PLANNER_REQUEST_INDEX: Final[int] = 2
 
 
-def _planner_request_message(payload: _PlannerRequest | _RenderedPlannerRequest) -> UserMessage:
+def _planner_request_message(payload: _PlannerRequest | _RenderedPlannerRequest, state: CompositionState | None = None) -> UserMessage:
     """Render the planner request message with the prompt-guard content parts of its canonical JSON."""
     request_text = canonical_json(payload)
+    projected = payload.get("current_state")
     return UserMessage(
         content=request_text,
         content_parts=json_content_parts(
             request_text,
+            string_parts=state_prompt_parts(state, projected.get("nodes"))
+            if state is not None and isinstance(projected, Mapping)
+            else None,
             ensure_ascii=False,
             sort_keys=True,
             separators=(",", ":"),
@@ -3479,6 +3484,7 @@ def _planner_mutable_positions(
 
 def _fit_planner_context_budget(
     *,
+    current_state: CompositionState | None = None,
     messages: list[ComposerMessage],
     tools: list[FunctionTool],
     request_conversation_context: PlannerConversationContext | None,
@@ -3681,7 +3687,7 @@ def _fit_planner_context_budget(
     if request_conversation_context is not None and shed_history and request_payload is not None:
         fitted_request = request_payload.copy()
         fitted_request["conversation_context"] = request_conversation_context.without(shed_history).to_dict()
-        applied[_PLANNER_REQUEST_INDEX] = _planner_request_message(fitted_request)
+        applied[_PLANNER_REQUEST_INDEX] = _planner_request_message(fitted_request, current_state)
     shed_events = frozenset(index for key, index in hatch_index_by_key.items() if key in shed)
     if hatch_transcript is not None and hatch_transcript_index is not None and shed_events:
         applied[hatch_transcript_index] = _hatch_transcript_message(hatch_transcript.without_events(shed_events))
@@ -4002,7 +4008,7 @@ async def _plan_pipeline_inner(
             canonical_json({"authoring_aids": authoring_aids, "schema_contract_evidence": catalog_schema_reference}),
             trust=PromptGuardTrust.REFERENCE,
         ),
-        _planner_request_message(provider_request),
+        _planner_request_message(provider_request, current_state),
     ]
     transcript_owner.begin_messages(messages)
     # The owned conversation context rendered in the request message, which
@@ -4106,6 +4112,7 @@ async def _plan_pipeline_inner(
             frozenset(tool["function"]["name"] for tool in active_tools),
         )
         budget_messages, context_budget = _fit_planner_context_budget(
+            current_state=current_state,
             messages=request_messages,
             tools=active_tools,
             request_conversation_context=request_conversation_context,
@@ -4901,7 +4908,7 @@ async def _plan_pipeline_inner(
         hatch_transcript_index = len(initial_hatch_setup) + 1
         messages = [
             *initial_hatch_setup,
-            _planner_request_message(hatch_request),
+            _planner_request_message(hatch_request, current_state),
             _hatch_transcript_message(transcript),
         ]
         # The new handoff is an owned representation of the existing events,

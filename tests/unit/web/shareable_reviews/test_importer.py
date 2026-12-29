@@ -895,6 +895,29 @@ def test_shared_import_keeps_one_emoji_in_the_opened_draft(client: SyncASGITestC
     assert opened.json()["outputs"][0]["options"]["note"] == "😀"
 
 
+def test_long_prompt_can_be_read_but_import_names_the_sharers_file_remedy(
+    client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID]
+) -> None:
+    from elspeth.web.composer.yaml_generator import generate_public_composition_dict
+    from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
+
+    shared = _tom_shares(client, actor)
+    saved = _snapshot(client, shared)
+    state = _amended_approved_state(amendments={"category": "many words " * 60, "audience": "new users"})
+    (review_node,) = generate_public_composition_dict(state)["nodes"]
+    nodes = saved["composition_snapshot"]["nodes"]
+    nodes[0]["on_success"] = review_node["input"]
+    nodes.append(review_node)
+    token = _issue_snapshot(client, shared, saved)
+    created_sessions.clear()
+    response = _import(client, actor, token)
+    assert response.status_code == 400, response.text
+    detail = response.json()["detail"]
+    assert all(word in detail for word in ("code_themes", "prompt_template", "person who shared it", "UTF-8 text file", "bind"))
+    assert "inline_blob_bindings" not in detail and created_sessions == []
+    assert client.get(f"/api/sessions/shared/{token}").status_code == 200
+
+
 def test_a_shared_pipeline_that_could_not_be_opened_is_refused_and_creates_nothing(
     client: SyncASGITestClient, actor: _Actor, created_sessions: list[UUID]
 ) -> None:

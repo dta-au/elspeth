@@ -101,13 +101,13 @@ def test_successful_source_mutation_echoes_the_applied_component(tmp_path: Path)
     assert "metadata" not in echo
 
 
-def test_echo_reports_the_canonical_explicit_route(tmp_path: Path) -> None:
-    """The echo shows a server-canonicalized field, not the authored bytes.
-
-    An explicitly authored route is trimmed before persistence. The echo
-    reports that admitted value without supplying an unchosen policy.
-    """
-    result = _run("set_source", _csv_source_arguments(tmp_path / "in.csv", on_validation_failure=" discard "), _empty_state())
+def test_echo_reports_the_explicit_route_after_the_author_removes_spaces(tmp_path: Path) -> None:
+    """A padded route must not be silently changed in the echo or the saved state."""
+    state = _empty_state()
+    refused = _run("set_source", _csv_source_arguments(tmp_path / "in.csv", on_validation_failure=" discard "), state)
+    assert not refused.success and refused.updated_state is state
+    assert "on_validation_failure has leading or trailing whitespace" in refused.validation.errors[0].message
+    result = _run("set_source", _csv_source_arguments(tmp_path / "in.csv", on_validation_failure="discard"), state)
 
     assert result.success is True
     assert result.updated_state.sources["source"].on_validation_failure == "discard"
