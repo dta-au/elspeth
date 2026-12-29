@@ -58,14 +58,17 @@ def _options() -> dict[str, Any]:
         pytest.param(None, {"on_write_failure": None}, None, id="new-null"),
         pytest.param(None, {"on_write_failure": "   "}, None, id="new-blank"),
         pytest.param(None, {"on_write_failure": "discard"}, "discard", id="new-explicit"),
-        pytest.param(None, {"on_write_failure": " failures "}, "failures", id="new-named"),
+        pytest.param(None, {"on_write_failure": "failures"}, "failures", id="new-named"),
+        pytest.param(None, {"on_write_failure": " failures "}, None, id="new-padded"),
         pytest.param("failures", {}, "failures", id="existing-omitted"),
-        pytest.param(" failures ", {}, "failures", id="existing-padded"),
+        pytest.param(" failures ", {}, None, id="existing-padded"),
+        pytest.param(" failures ", {"on_write_failure": "failures"}, "failures", id="replace-padded"),
         pytest.param("   ", {}, None, id="existing-blank-prior"),
         pytest.param("failures", {"on_write_failure": None}, None, id="existing-null"),
         pytest.param("failures", {"on_write_failure": ""}, None, id="existing-blank"),
         pytest.param("failures", {"on_write_failure": "discard"}, "discard", id="existing-replaced"),
-        pytest.param("discard", {"on_write_failure": " failures "}, "failures", id="existing-named"),
+        pytest.param("discard", {"on_write_failure": "failures"}, "failures", id="existing-named"),
+        pytest.param("discard", {"on_write_failure": " failures "}, None, id="existing-supplied-padded"),
     ],
 )
 @pytest.mark.parametrize("dialect", list(ToolContractDialect))
@@ -103,10 +106,15 @@ def test_set_output_failure_choice_on_web_and_mcp(
         assert real_web.updated_state is state
         web_error = real_web.validation.errors[0]
         assert web_error.error_code == "failure_route_required"
-        assert web_error.message == (
-            "on_write_failure requires an explicit non-empty failure choice. "
-            "Supply 'discard' or an eligible named route; null and empty values are not choices."
-        )
+        if choice.get("on_write_failure", prior) == " failures ":
+            assert web_error.message == (
+                "on_write_failure has leading or trailing whitespace. Remove it and retry with 'discard' or an eligible named route."
+            )
+        else:
+            assert web_error.message == (
+                "on_write_failure requires an explicit non-empty failure choice. "
+                "Supply 'discard' or an eligible named route; null and empty values are not choices."
+            )
         assert mcp["validation"]["errors"][0] == web_error.to_dict()
 
 

@@ -267,7 +267,7 @@ async def test_full_schema_fallback_does_not_bypass_credential_refusal(
                 name="csv",
                 plugin_type="source",
                 description="Schema from the admitted producer.",
-                json_schema={"type": "object", "description": "x" * (49 * 1024) + credential},
+                json_schema={"type": "object", "description": "x" * (49 * 1024) + " " + credential},
                 knob_schema={"fields": []},
             ),
         )

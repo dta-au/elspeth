@@ -803,6 +803,32 @@ def test_frozen_entry_and_exception_instance_codes_are_censused(instance: bool) 
     assert (protocol, "__init__" if instance else "project", "zz_instance_override") in missing
 
 
+def test_inherited_error_constructor_tracks_calls_but_the_base_is_not_a_call() -> None:
+    source = """
+class ImportFailure(ValueError):
+    def __init__(self, message, error_code=None):
+        self.error_code = error_code
+class FieldFailure(ImportFailure): pass
+class HeaderFailure(ImportFailure): pass
+def load(exc):
+    assert isinstance(exc, FieldFailure | HeaderFailure)
+    FieldFailure('field')
+    HeaderFailure('header', error_code='plugin_options_invalid')
+    FieldFailure('field', 'zz_inherited')
+"""
+    census = _census({"planted.py": source})
+    sites = census.sites()
+    assert not _unreviewed_forwarders(sites)
+    assert _unregistered_literals(sites) == {("planted.py", "load", "zz_inherited")}
+    inputs = census.source_sites[CodeSlot("planted.py", "ImportFailure")]
+    assert {code for site in inputs for code in site.literals} == {"plugin_options_invalid", "zz_inherited"}
+    shadowed = source.replace("load(exc)", "load(exc, isinstance)")
+    assert {site.expression for site in _code_sites("planted.py", shadowed) if site.issue == "ambiguous callee"} == {
+        "FieldFailure",
+        "HeaderFailure",
+    }
+
+
 @pytest.mark.parametrize(
     ("header", "constructor"),
     [

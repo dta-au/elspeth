@@ -751,7 +751,7 @@ For pipelines with many runs, consider:
 
 2. **Cache in environment:** For settings files using `secrets.source: env`,
    pre-load the required values, including the fingerprint key, before running
-   multiple pipelines. This omits Key Vault resolution records.
+   multiple pipelines.
 
    ```bash
    # Load once

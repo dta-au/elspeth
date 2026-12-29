@@ -1872,12 +1872,12 @@ async def test_staged_review_over_unwired_draft_adds_only_reply_turn(
 
 
 @pytest.mark.asyncio
-async def test_staged_review_with_spent_budget_withholds_cards_for_invalid_graph(
+async def test_staged_review_with_spent_budget_shows_cards_beside_graph_findings(
     tmp_path: Path,
     sessions_service: SessionServiceImpl,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A spent repair budget cannot turn a broken graph into review cards."""
+    """The saved draft gets its cards while the structural finding blocks handoff."""
     from elspeth.web.composer import composer_preflight as preflight_module
     from elspeth.web.composer import composition_completion as completion_module
 
@@ -1899,7 +1899,16 @@ async def test_staged_review_with_spent_budget_withholds_cards_for_invalid_graph
 
     assert _HANDOFF_SUFFIX not in result.assistant_message
     assert "producer emits 'Any'" in result.assistant_message
-    assert await sessions_service.list_interpretation_events(session_id, status="pending") == []
+    current = await sessions_service.get_current_state(session_id)
+    assert current is not None
+    events = await sessions_service.list_interpretation_events(session_id, status="pending")
+    assert len(events) == 2
+    assert all(event.composition_state_id == current.id and event.affected_node_id == "rate_node" for event in events)
+    assert {event.kind: event.llm_draft for event in events} == {
+        InterpretationKind.LLM_MODEL_CHOICE: "openai/gpt-4o",
+        InterpretationKind.LLM_PROMPT_TEMPLATE: "Rate how {{interpretation:cool}} this row is.",
+    }
+    assert all(event.tool_call_id.startswith("backend_auto_surface:") for event in events)
 
 
 @pytest.mark.asyncio
