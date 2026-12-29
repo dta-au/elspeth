@@ -18,7 +18,7 @@ import re
 from collections.abc import Collection, Mapping, Set
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Final, Literal, cast
+from typing import Any, Final, Literal, NamedTuple, cast
 from urllib.parse import ParseResult, parse_qs, urlparse
 
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -90,9 +90,13 @@ _SECRET_REFERENCE_NAME_MAX_BYTES = 256
 _URL_PARSE_ERROR: Final[Literal["invalid-url"]] = "invalid-url"
 
 
-@dataclass(frozen=True, slots=True)
-class CredentialPattern:
-    """One maker-marked credential format and its candidate-free description."""
+class CredentialPattern(NamedTuple):
+    """One maker-marked credential format and its candidate-free description.
+
+    A tuple type, because the runtime VAL manifest reaches the whole table
+    below from every redaction caller. It records a tuple's values, but would
+    hash every method of an object again for each row and caller.
+    """
 
     name: str
     pattern: re.Pattern[str]
