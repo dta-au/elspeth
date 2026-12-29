@@ -178,19 +178,12 @@ def create_secrets_router() -> APIRouter:
         name = _validated_path_secret_name(name)
         service = _get_service(request)
         settings = _get_settings(request)
-
-        def _check_with_audit() -> bool:
-            from elspeth.web.landscape_access import web_secret_access_recorder
-
-            with web_secret_access_recorder(settings, "web_validate") as recorder:
-                return service.check_user_ref_resolvable(
-                    user.user_id,
-                    name,
-                    auth_provider_type=settings.auth_provider,
-                    recorder=recorder,
-                )
-
-        available = await run_sync_in_worker(_check_with_audit)
+        available = await run_sync_in_worker(
+            service.check_user_ref_resolvable,
+            user.user_id,
+            name,
+            auth_provider_type=settings.auth_provider,
+        )
         return ValidateSecretResponse(name=name, available=available)
 
     return router

@@ -78,10 +78,9 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
 
     name = "power_automate"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ee85e86efa3fb031"
+    source_file_hash: str | None = "sha256:0e2d1187e5ef3b5b"
     determinism = Determinism.EXTERNAL_CALL
     config_model = PowerAutomateSinkConfig
-    secret_config_paths = frozenset({("auth", "trigger_url_secret"), ("auth", "client_secret")})
     idempotent = True
     supports_resume = True
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION

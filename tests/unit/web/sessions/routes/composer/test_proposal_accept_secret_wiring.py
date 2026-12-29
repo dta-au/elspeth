@@ -9,6 +9,7 @@ from unittest.mock import create_autospec
 
 import pytest
 from tests.fixtures.audit_hashing import fake_sha256
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.test_routes import (
     _close_app_session_engines as _close_app_session_engines,
@@ -61,7 +62,11 @@ def _prepare_accept(
     secrets.resolve.side_effect = lambda _user_id, name, *, auth_provider_type: resolved[name]
     secrets.has_ref_scoped.side_effect = lambda _user_id, name, scope, *, auth_provider_type: name in resolved
     secrets.resolve_scoped.side_effect = lambda _user_id, name, scope, *, auth_provider_type: resolved[name]
-    app.state.scoped_secret_resolver = ScopedSecretResolver(secrets, auth_provider_type=app.state.settings.auth_provider)
+    app.state.scoped_secret_resolver = ScopedSecretResolver(
+        secrets,
+        auth_provider_type=app.state.settings.auth_provider,
+        secret_recorder_factory=recorded_scoped_secret_accesses,
+    )
     client = TestClient(app)
     session_id = uuid.UUID(client.post("/api/sessions", json={"title": "Accept secret wiring"}).json()["id"])
     input_path = tmp_path / "blobs" / str(session_id) / "input.csv"

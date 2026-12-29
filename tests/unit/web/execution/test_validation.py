@@ -69,7 +69,7 @@ from elspeth.web.plugin_policy.models import (
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
 from elspeth.web.secrets.wiring_policy import SecretWiringComponentType, SecretWiringPolicy, SecretWiringRule
-from tests.helpers.secret_audit import recorded_web_secret_accesses
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses, recorded_web_secret_accesses
 
 
 @pytest.fixture(autouse=True)
@@ -5376,7 +5376,11 @@ class TestReservedNameSecretRefPreflight:
         # but keeping it empty focuses the test on the reserved-name branch.
         server_store = ServerSecretStore(allowlist=())
         service = WebSecretService(user_store=user_store, server_store=server_store)
-        resolver = ScopedSecretResolver(service, auth_provider_type="local")
+        resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
 
         state = _make_state(
             source_options={"api_key": {"secret_ref": "ELSPETH_FINGERPRINT_KEY"}},

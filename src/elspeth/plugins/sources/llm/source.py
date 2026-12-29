@@ -126,22 +126,11 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7d3b2bae9f1fb936"
+    source_file_hash: str | None = "sha256:fd66cefaefccc2fc"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
     config_model = LLMSourceConfig
-    secret_config_paths = frozenset(
-        {
-            ("api_key",),
-            ("aws_access_key_id",),
-            ("aws_secret_access_key",),
-            ("aws_session_token",),
-            ("tracing", "connection_string"),
-            ("tracing", "public_key"),
-            ("tracing", "secret_key"),
-        }
-    )
 
     usage_when_to_use: str | None = (
         "Use an operator-approved LLM profile when a pipeline should begin with one authored prompt and one generated row, "

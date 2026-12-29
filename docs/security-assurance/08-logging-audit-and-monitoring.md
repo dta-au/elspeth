@@ -59,7 +59,7 @@ and the audit-write flow in
 | Authentication success / failure | Landscape: `auth_events` | Event type, outcome, provider, principal, failure category, request id, client host, user agent, metadata (§ 1.3) | `SELECT event_type, outcome, failure_category, occurred_at FROM auth_events WHERE username = :u ORDER BY occurred_at` |
 | Session mutation | Sessions database: `composition_states`, `chat_messages`, `session_operation_receipts` and `_events`, `proposal_events` (§ 1.4) | Session owner, writer principal, version and provenance, request and result hashes | [Tier-1 runbook triage queries](../runbooks/audit-tier1-violation.md#triage-queries) |
 | Administrative actions | Landscape: `auth_events` (identity, role, relationship, quota, pending-identity purge and workflow-governance events) | Actor identity, target identity, role and scope, note, `on_behalf_of`, `console_request_id`; purge summary fields and exact deleted identity IDs | `SELECT * FROM auth_events WHERE event_type IN ('role_granted','role_revoked','identity_disabled','pending_identities_purged')` |
-| Secret access | Landscape: `secret_resolutions`; structured operational log when no writable Landscape exists | Occurrence, optional run, source, trusted reference identity, begin, outcome, closed failure class, optional keyed fingerprint and latency; never the value, length or provider error text (§ 1.5) | MCP `query` on `secret_resolutions` by `run_id` or `occurrence_id` |
+| Secret access | Landscape: `secret_resolutions`; structured operational log when no writable Landscape exists | Occurrence, optional run, requesting Web principal, source, trusted reference identity, begin, outcome, closed failure class, optional keyed fingerprint and latency; never the value, length or provider error text (§ 1.5) | MCP `query` on `secret_resolutions` by `run_id` or `occurrence_id` |
 | Application errors | Pipeline: Landscape `validation_errors`, `transform_errors`, `node_states.error_json`. Web: structured log events keyed by request id | Error class and reason; for web, the `X-Request-ID` every response carries | [Tier-1 runbook § Correlating a reported error](../runbooks/audit-tier1-violation.md#correlating-a-reported-error-to-its-server-log) |
 
 ### 1.2 Landscape inventory
@@ -278,8 +278,9 @@ Record deployment-specific residual-risk acceptance in
 Every access resolved from a trusted ELSPETH secret declaration is recorded
 ([guarantees § 12.2](../release/guarantees.md#122-resolution-is-audited)). With
 a writable Landscape, `secret_resolutions` records the `env`, `keyvault` or
-`user` source, committed begin, optional run, and one success or closed failure
-outcome. A row left pending has no terminal outcome. A successful row may
+`user` source, committed begin, optional run, requesting Web principal, and
+one success or closed failure outcome. A row left pending has no terminal
+outcome. A successful row may
 carry a keyed HMAC fingerprint, never the value; the database accepts only a
 64-character lower-case hexadecimal fingerprint
 (`ck_secret_resolutions_fingerprint_hex`). Repeating a prepared Web start
@@ -288,6 +289,11 @@ Where no writable Landscape exists, one structured `secret_access` log entry
 records the trusted name, occurrence kind and outcome, without a value, value
 length or provider error text. Key handling is in
 [07](07-secrets-and-key-management.md) [EV-309].
+A check whether a declared name is available returns metadata and creates no
+`secret_resolutions` row.
+Loading secrets from Azure Key Vault is refused before any vault call unless
+the fingerprint key is available, so a writable-Landscape access cannot fetch
+a value without recording its keyed fingerprint.
 
 ### 1.6 External calls
 

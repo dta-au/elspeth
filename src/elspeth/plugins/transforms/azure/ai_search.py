@@ -39,7 +39,12 @@ class AzureAISearchConfig(RetrievalOutputConfig):
 
     endpoint: str = Field(description="Azure AI Search service URL supplied by the user for this deployment.", repr=False)
     index: str = Field(description="Name of the existing index to query.")
-    api_key: str | None = Field(default=None, description="Query key. Mutually exclusive with use_managed_identity.", repr=False)
+    api_key: str | None = Field(
+        default=None,
+        description="Query key. Mutually exclusive with use_managed_identity.",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
+    )
     use_managed_identity: bool = Field(default=False, description="Authenticate with the host's managed identity.")
     client_id: str | None = Field(default=None, description="Client id of a user-assigned managed identity.")
     api_version: str = Field(default="2024-07-01", description="Azure AI Search REST API version.")
@@ -105,10 +110,9 @@ class AzureAISearchTransform(RetrievalTransformBase, TimeBoundedCall):
     name = "azure_ai_search"
     declares_all_new_fields = True
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:ced451b49e15c550"
+    source_file_hash: str | None = "sha256:9a2f2e97d6856709"
     determinism: Determinism = Determinism.EXTERNAL_CALL
     config_model = AzureAISearchConfig
-    secret_config_paths = frozenset({("api_key",)})
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
     # A web author never chooses where a server credential is sent: the web

@@ -682,6 +682,7 @@ SELECT
   occurrence_id,
   occurrence_kind,
   run_id,
+  principal_id,
   env_var_name,
   source,
   vault_url,
@@ -703,6 +704,7 @@ ORDER BY timestamp, resolution_id;
 |-------|------------------|-----|
 | `occurrence_id`, `occurrence_kind` | The command, request, server or worker occurrence | Keeps independent resolvers distinct |
 | `run_id` | The pipeline run ID, when a run exists | Links an access to its run without requiring one |
+| `principal_id` | The requesting Web principal, for Web accesses | Keeps accesses attributable without storing a value |
 | `env_var_name`, `source` | Trusted declaration name and `env`, `keyvault` or `user` | Identifies the ELSPETH access and source |
 | `vault_url`, `secret_name` | Key Vault identity, only for `keyvault` | Identifies the requested vault entry |
 | `timestamp`, `settled_at` | Begin and terminal time | A missing settlement leaves the access pending |
@@ -729,6 +731,7 @@ fingerprint = hmac.new(
 
 **Benefits:**
 - Auditors can compare successful accesses under the same fingerprint key.
+- An operator can identify every recorded use of a selected fingerprint.
 - Pending, successful and failed accesses remain distinguishable.
 - The resolution record stores no secret value or value length.
 

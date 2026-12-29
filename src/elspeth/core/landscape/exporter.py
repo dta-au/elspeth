@@ -287,7 +287,7 @@ class LandscapeExporter:
 
     Record types:
     - run: Run metadata (one per export)
-    - secret_resolution: Key Vault secret provenance (run-level)
+    - secret_resolution: Declared secret-access begin and outcome (run-level)
     - node: Registered plugins
     - edge: Graph edges
     - operation: Source/sink I/O operations
@@ -787,6 +787,7 @@ class LandscapeExporter:
                 "timestamp": resolution.timestamp,
                 "settled_at": resolution.settled_at,
                 "env_var_name": resolution.env_var_name,
+                "principal_id": resolution.principal_id,
                 "source": resolution.source,
                 "outcome": resolution.outcome,
                 "failure_class": resolution.failure_class,

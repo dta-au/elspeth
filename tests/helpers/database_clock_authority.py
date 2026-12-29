@@ -177,8 +177,7 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # Scheduler discovery and rotation preparation use their own decision clocks.
 # SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction, +1 identity.
 # RunCoordinationRepository.leader_gone reads its own decision time under the seat lock.
-# SecretUseRepository.begin_many writes the pending accesses of one group in one transaction, with the
-# recording time of the single begin, which now calls it: +1 identity.
+# SecretUseRepository.begin writes the pending access and its recording time: +1 identity.
 # Re-derived by RUNNING the gate.
 _CLOCK_BOUNDARY_DIGEST = "e68b0b7aa559f25efeff4dee7746dc359d24c4e7f6f97c496bce6030b51b425a"
 

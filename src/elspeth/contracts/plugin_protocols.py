@@ -105,7 +105,6 @@ class _PluginReferenceContent(Protocol):
     web_config_authority: WebConfigAuthority
     policy_capabilities: frozenset[CapabilityDeclaration]
     audit_characteristics: DeclaredAuditCharacteristics
-    secret_config_paths: frozenset[tuple[str, ...]]
     discovery_secret_requirements: Mapping[str, tuple[str, ...]]
 
 

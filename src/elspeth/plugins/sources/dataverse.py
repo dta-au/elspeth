@@ -319,10 +319,9 @@ class DataverseSource(BaseSource):
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:75cd9ca84711e471"
+    source_file_hash: str | None = "sha256:faacb3bdad5635eb"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
-    secret_config_paths = frozenset({("auth", "client_secret")})
 
     usage_when_to_use: str = (
         "Use for an operator-approved, known Microsoft Dataverse deployment when a paginated, audited read should use an "

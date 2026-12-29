@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
 
 from elspeth.contracts.emitted_option import emitted_option_fields, emitted_option_values, env_placeholders_in
 from elspeth.contracts.enums import RunMode
@@ -131,7 +131,11 @@ def _section_value(key: object, value: object) -> object:
     return value if str(key).lower() in ElspethSettings.model_fields else None
 
 
-def _refuse_two_variables_for_one_setting(dynaconf_settings: Settings) -> None:
+def _refuse_two_variables_for_one_setting(
+    dynaconf_settings: Settings,
+    *,
+    deferred_plugin_option_overrides: frozenset[str] = frozenset(),
+) -> None:
     """Refuse names in the ELSPETH_ variables that Dynaconf would join before the settings are compared.
 
     They stand in the names of two variables, or both in the value of one.
@@ -149,7 +153,8 @@ def _refuse_two_variables_for_one_setting(dynaconf_settings: Settings) -> None:
         if setting in variables:
             raise ValueError(f"The environment variables {variables[setting]!r} and {variable!r} name the same setting; remove one of them")
         variables[setting] = variable
-        value = parse_conf_data(boolean_fix(os.environ[variable]), tomlfy=True, box_settings=dynaconf_settings)
+        raw_value = "__ELSPETH_DEFERRED_PLUGIN_OPTION__" if variable in deferred_plugin_option_overrides else os.environ[variable]
+        value = parse_conf_data(boolean_fix(raw_value), tomlfy=True, box_settings=dynaconf_settings)
         if isinstance(value, Merge):
             value = value.value
         for part in reversed(parts):
@@ -440,6 +445,23 @@ def _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config: Mappi
                             )
 
 
+def _plugin_option_override_names() -> frozenset[str]:
+    """Return option overrides whose values must wait for model declarations."""
+    plugin_sections = frozenset(name.upper() for name in _plugin_bearing_sections())
+    names: set[str] = set()
+    for variable in os.environ:
+        if not variable.startswith("ELSPETH_"):
+            continue
+        parts = variable.removeprefix("ELSPETH_").replace("__", ".").split(".")
+        if (
+            parts
+            and (parts[0].upper() in plugin_sections or parts[0].upper() == "TELEMETRY")
+            and any(part.upper() == "OPTIONS" for part in parts[1:])
+        ):
+            names.add(variable)
+    return frozenset(names)
+
+
 @trust_boundary(
     tier=3,
     source=(
@@ -455,7 +477,11 @@ def _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config: Mappi
     test_ref="tests/unit/core/test_config.py::TestLoadSettingsYamlDocumentShape::test_falsy_non_mapping_yaml_file_rejected",
     test_fingerprint="c30d16246c0b43218ae510eacd3a69f39a2d3417fd3f8ddbe41d4deb07c8dcf6",
 )
-def _merge_file_and_variables(config_path: Path) -> Settings:
+def _merge_file_and_variables(
+    config_path: Path,
+    *,
+    defer_plugin_option_overrides: bool = False,
+) -> Settings:
     """Read the settings file and lay the ``ELSPETH_*`` variables over it. Nothing is expanded yet."""
     from dynaconf.base import Settings
     from dynaconf.loaders import env_loader
@@ -516,8 +542,23 @@ def _merge_file_and_variables(config_path: Path) -> Settings:
         normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in document.items()})
         sections = {key.upper(): value for key, value in normalized.items() if key in known_fields}
         dynaconf_settings.update(sections, loader_identifier=str(config_path))
-    _refuse_two_variables_for_one_setting(dynaconf_settings)
-    env_loader.load_from_env(dynaconf_settings, prefix="ELSPETH")
+    deferred_overrides = _plugin_option_override_names() if defer_plugin_option_overrides else frozenset()
+    _refuse_two_variables_for_one_setting(
+        dynaconf_settings,
+        deferred_plugin_option_overrides=deferred_overrides,
+    )
+    # Dynaconf's bulk loader iterates ``os.environ.items()``, which reads every
+    # process value before filtering by prefix. Load only the named ELSPETH
+    # controls so an unrelated declared secret is not accessed at this parse.
+    for variable in os.environ:
+        if variable.startswith("ELSPETH_"):
+            if variable in deferred_overrides:
+                continue
+            env_loader.load_from_env(
+                dynaconf_settings,
+                prefix="ELSPETH",
+                key=variable.removeprefix("ELSPETH_"),
+            )
     normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in dynaconf_settings.as_dict().items()})
     return {key: value for key, value in normalized.items() if key in known_fields}
 
@@ -531,7 +572,7 @@ def load_store_settings(
 
     A ``${VAR}`` in a value is still text here.
     """
-    document = _StoreSettingsDocument.model_validate(_merge_file_and_variables(config_path))
+    document = _StoreSettingsDocument.model_validate(_merge_file_and_variables(config_path, defer_plugin_option_overrides=True))
     landscape_value = document.landscape
     if type(landscape_value) is dict and landscape_secret_reader is not None and "url" in landscape_value:
         raw_url = landscape_value["url"]
@@ -551,7 +592,11 @@ def declared_cli_secret_env_paths(config_path: Path) -> frozenset[tuple[str | in
     """
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 
-    document = _DeclaredSecretSettingsDocument.model_validate(_lowercase_schema_keys(_merge_file_and_variables(config_path)))
+    raw_document = _lowercase_schema_keys(_merge_file_and_variables(config_path, defer_plugin_option_overrides=True))
+    try:
+        document = _DeclaredSecretSettingsDocument.model_validate(raw_document)
+    except ValidationError:
+        raise ValueError("Plugin configuration sections must be mappings or lists of plugin entries") from None
     manager = get_shared_plugin_manager()
     paths: set[tuple[str | int, ...]] = {("landscape", "url")}
     from elspeth.plugins.infrastructure.secret_declarations import declared_plugin_secret_config_paths
@@ -570,7 +615,70 @@ def declared_cli_secret_env_paths(config_path: Path) -> frozenset[tuple[str | in
             plugin_class = lookup(entry.plugin)
             for secret_path in declared_plugin_secret_config_paths(plugin_class):
                 paths.add((section, entry_position, "options", *secret_path))
+    telemetry = raw_document["telemetry"] if "telemetry" in raw_document else None
+    if type(telemetry) is dict:
+        exporters = telemetry["exporters"] if "exporters" in telemetry else None
+        if type(exporters) is list:
+            from elspeth.telemetry.exporters import declared_exporter_secret_option_paths
+
+            for index, exporter in enumerate(exporters):
+                if type(exporter) is not dict:
+                    continue
+                name = exporter["name"] if "name" in exporter else None
+                options = exporter["options"] if "options" in exporter else None
+                if type(name) is not str or type(options) is not dict:
+                    continue
+                option_paths: set[tuple[str, ...]] = {(key,) for key in options if type(key) is str}
+                for key, value in options.items():
+                    if type(key) is str and type(value) is dict:
+                        option_paths.update((key, child) for child in value if type(child) is str)
+                for secret_path in declared_exporter_secret_option_paths(name, frozenset(option_paths)):
+                    paths.add(("telemetry", "exporters", index, "options", *secret_path))
     return frozenset(paths)
+
+
+def declared_cli_secret_override_env_names(
+    declared_paths: frozenset[tuple[str | int, ...]],
+) -> frozenset[str]:
+    """Return exact ELSPETH option overrides that carry declared fields."""
+    names: set[str] = set()
+    for variable in _plugin_option_override_names():
+        override_path = tuple(part.casefold() for part in variable.removeprefix("ELSPETH_").replace("__", ".").split("."))
+        for declared_path in declared_paths:
+            normalized = tuple(str(part).casefold() for part in declared_path)
+            if len(override_path) <= len(normalized) and override_path == normalized[: len(override_path)]:
+                names.add(variable)
+                break
+    return frozenset(names)
+
+
+def declared_cli_secret_env_names(config_path: Path) -> frozenset[str]:
+    """Return environment names referenced at exact owned secret positions."""
+    from elspeth.core.config import _ENV_VAR_PATTERN
+
+    document: object = _lowercase_schema_keys(_merge_file_and_variables(config_path, defer_plugin_option_overrides=True))
+    paths = declared_cli_secret_env_paths(config_path)
+    names: set[str] = set(declared_cli_secret_override_env_names(paths))
+    for path in paths:
+        value = document
+        try:
+            for part in path:
+                if type(part) is int:
+                    if type(value) is not list:
+                        value = None
+                        break
+                    value = value[part]
+                    continue
+                if type(part) is str and isinstance(value, dict):
+                    value = value[part]
+                    continue
+                value = None
+                break
+        except (IndexError, KeyError):
+            continue
+        if type(value) is str:
+            names.update(match.group(1) for match in _ENV_VAR_PATTERN.finditer(value))
+    return frozenset(names)
 
 
 def load_settings(

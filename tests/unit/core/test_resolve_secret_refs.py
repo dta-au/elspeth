@@ -65,12 +65,9 @@ class _SecretRecorderDouble:
         self.begun += 1
         return _SecretAttemptDouble(self)
 
-    def begin_many(self, declarations: tuple[object, ...]) -> tuple[_SecretAttemptDouble, ...]:
-        return tuple(self.begin(declaration) for declaration in declarations)
-
 
 @pytest.fixture(autouse=True)
-def _record_resolver_accesses(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _record_resolver_accesses(monkeypatch: pytest.MonkeyPatch) -> Iterator[_SecretRecorderDouble]:
     """Keep the resolver unit tests on the mandatory audited call contract."""
     recorder = _SecretRecorderDouble()
     implementation = resolve_secret_refs
@@ -81,7 +78,7 @@ def _record_resolver_accesses(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]
         return implementation(config, resolver, user_id, sites=sites, recorder=cast("SecretAccessRecorder", recorder))
 
     monkeypatch.setitem(globals(), "resolve_secret_refs", audited)
-    yield
+    yield recorder
     assert recorder.settled == recorder.begun
 
 
@@ -263,6 +260,12 @@ class _NominalScopedResolver(FakeResolver, ScopedSecretResolverContract):
         return self.resolve(user_id, name)
 
 
+class _DeclaredScopedResolver(_NominalScopedResolver):
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        del user_id, scope
+        return name in self._secrets
+
+
 def _marker(*path: DocumentPathSegment, name: str, scope: SecretScope | None = None) -> AdmittedSecretSite:
     return AdmittedSecretSite(path, name, scope, "marker", "authored")
 
@@ -291,6 +294,20 @@ def test_scoped_marker_admits_nominal_inheritor() -> None:
     result, resolutions = resolve_secret_refs(config, resolver, "user1", sites=_sites(_marker("api_key", name="PINNED", scope="server")))
     assert result == {"api_key": "sk-1"}
     assert len(resolutions) == 1
+
+
+@pytest.mark.parametrize("name", ("not-declared", "x" * 408))
+def test_undeclared_reference_starts_no_access_record(
+    name: str,
+    _record_resolver_accesses: _SecretRecorderDouble,
+) -> None:
+    resolver = _DeclaredScopedResolver({})
+    config = {"api_key": {"secret_ref": name, "secret_scope": "server"}}
+
+    with pytest.raises(SecretResolutionError, match="Cannot resolve secret references"):
+        resolve_secret_refs(config, resolver, "user1", sites=_sites(_marker("api_key", name=name, scope="server")))
+
+    assert _record_resolver_accesses.begun == 0
 
 
 def test_replaces_secret_ref_at_its_admitted_site() -> None:

@@ -127,6 +127,7 @@ def test_registered_plugins_have_exact_reviewed_secret_path_declarations() -> No
 
     assert frozenset(registered) == EXPECTED_PLUGIN_IDS
     for plugin_id, plugin in registered.items():
+        assert "secret_config_paths" not in vars(plugin), plugin_id
         declared = declared_plugin_secret_config_paths(plugin)
         assert declared == EXPECTED_SECRET_PATHS.get(plugin_id, frozenset()), plugin_id
         model = plugin.get_config_model()

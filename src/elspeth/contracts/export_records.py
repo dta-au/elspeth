@@ -87,6 +87,7 @@ class SecretResolutionExportRecord(TypedDict):
     timestamp: float  # Epoch seconds — not ISO-formatted, stored raw
     settled_at: float | None
     env_var_name: str
+    principal_id: str | None
     source: str | None
     outcome: str
     failure_class: str | None

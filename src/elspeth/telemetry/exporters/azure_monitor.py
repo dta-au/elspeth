@@ -18,6 +18,7 @@ from opentelemetry.sdk.trace.export import SpanExportResult
 
 from elspeth.contracts.events import EngineSpanCompleted, EngineSpanName, EngineSpanStatus, RunFinished, RunStarted
 from elspeth.telemetry.errors import TELEMETRY_TRANSPORT_ERRORS, TelemetryExporterError
+from elspeth.telemetry.exporter_secrets import ExporterSecretDeclaration
 from elspeth.telemetry.serialization import (
     SyntheticReadableSpan,
     derive_trace_id,
@@ -35,7 +36,7 @@ logger = structlog.get_logger(__name__)
 _MAX_TRACKED_TRACE_RUNS = 10_000
 
 
-class AzureMonitorExporter:
+class AzureMonitorExporter(ExporterSecretDeclaration):
     """Export telemetry events to Azure Monitor / Application Insights.
 
     Uses azure-monitor-opentelemetry-exporter for native integration with
@@ -75,6 +76,7 @@ class AzureMonitorExporter:
     """
 
     _name = "azure_monitor"
+    secret_option_fields = frozenset({"connection_string"})
 
     def __init__(self) -> None:
         """Initialize unconfigured exporter."""

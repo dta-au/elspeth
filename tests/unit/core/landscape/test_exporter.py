@@ -175,6 +175,7 @@ _SECRET = SecretResolution(
     vault_url="https://vault.example.com",
     secret_name="api-key",
     resolution_latency_ms=150.0,
+    principal_id="user-17",
 )
 
 _OPERATION = Operation(
@@ -1644,6 +1645,7 @@ class TestSecretResolutionRecords:
         assert len(sec) == 1
         assert sec[0]["resolution_id"] == "sec-1"
         assert sec[0]["env_var_name"] == "API_KEY"
+        assert sec[0]["principal_id"] == "user-17"
         assert sec[0]["source"] == "keyvault"
         assert sec[0]["vault_url"] == "https://vault.example.com"
         assert sec[0]["fingerprint"] == "a" * 64

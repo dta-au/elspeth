@@ -385,7 +385,7 @@ class DataverseAuthConfig(BaseModel):
     # repr=False on client_secret prevents credential exposure in stack traces
     tenant_id: str | None = None
     client_id: str | None = None
-    client_secret: str | None = Field(default=None, repr=False)
+    client_secret: str | None = Field(default=None, repr=False, json_schema_extra={"elspeth_secret_config": True})
 
     @model_validator(mode="after")
     def validate_auth_fields(self) -> Self:

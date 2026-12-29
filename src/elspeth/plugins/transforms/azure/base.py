@@ -113,7 +113,12 @@ class BaseAzureSafetyConfig(TransformDataConfig):
     """
 
     endpoint: str = Field(..., description="Azure Content Safety endpoint URL", repr=False)
-    api_key: str = Field(..., description="Azure Content Safety API key", repr=False)
+    api_key: str = Field(
+        ...,
+        description="Azure Content Safety API key",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
+    )
     fields: str | list[str] = Field(
         ...,
         description=(

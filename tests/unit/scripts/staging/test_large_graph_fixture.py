@@ -41,6 +41,7 @@ from elspeth.web.secrets.service import ScopedSecretResolver, WebSecretService
 from elspeth.web.secrets.user_store import UserSecretStore
 from elspeth.web.sessions.converters import state_from_record
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.sessions.test_routes import _make_app
 
@@ -92,7 +93,11 @@ def _server(tmp_path: Path, *, raise_server_exceptions: bool = True) -> SyncASGI
         user_store=UserSecretStore(engine=service._engine, master_key="fixture-master-key-32-chars-min!"),
         server_store=ServerSecretStore(allowlist=(SECRET_NAME,)),
     )
-    app.state.scoped_secret_resolver = ScopedSecretResolver(secrets, auth_provider_type=app.state.settings.auth_provider)
+    app.state.scoped_secret_resolver = ScopedSecretResolver(
+        secrets,
+        auth_provider_type=app.state.settings.auth_provider,
+        secret_recorder_factory=recorded_scoped_secret_accesses,
+    )
     blobs = BlobServiceImpl(service._engine, tmp_path, session_operation_authority=service.session_operation_authority)
     app.state.blob_service = blobs
     service._inline_blob_read = lambda context, blob_id: blobs.read_blob_content_sync(blob_id, context)

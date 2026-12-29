@@ -112,6 +112,7 @@ class AWSTextractInlineAnalysisConfig(TransformDataConfig):
         max_length=256,
         repr=False,
         description="Resolved AWS access-key identifier; accepted only with auth_mode secret_refs.",
+        json_schema_extra={"elspeth_secret_config": True},
     )
     aws_secret_access_key: str | None = Field(
         default=None,
@@ -119,6 +120,7 @@ class AWSTextractInlineAnalysisConfig(TransformDataConfig):
         max_length=4096,
         repr=False,
         description="Resolved AWS secret access key; accepted only with auth_mode secret_refs.",
+        json_schema_extra={"elspeth_secret_config": True},
     )
     aws_session_token: str | None = Field(
         default=None,
@@ -126,6 +128,7 @@ class AWSTextractInlineAnalysisConfig(TransformDataConfig):
         max_length=16384,
         repr=False,
         description="Optional resolved AWS session token for temporary secret_refs credentials.",
+        json_schema_extra={"elspeth_secret_config": True},
     )
 
     blob_ref_field: str = Field(
@@ -277,9 +280,8 @@ class AWSTextractInlineAnalysis(BaseTransform, BatchTransformMixin):
     declares_all_new_fields = True
     determinism = Determinism.EXTERNAL_CALL
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:f26d98d2df785a8f"
+    source_file_hash: str | None = "sha256:08154eb03f1db434"
     config_model = AWSTextractInlineAnalysisConfig
-    secret_config_paths = frozenset({("aws_access_key_id",), ("aws_secret_access_key",), ("aws_session_token",)})
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
     creates_tokens = False

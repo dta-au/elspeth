@@ -6225,6 +6225,7 @@ async def test_expired_execute_lease_takeover_stops_queued_real_worker_before_an
         frozen_run_settings=cast(Any, None),
         user_id=None,
         auth_provider_type=None,
+        launch_secret_occurrence_id=None,
     )
     canonical_output = tmp_path / "stale-output.jsonl"
 

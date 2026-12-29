@@ -495,13 +495,45 @@ optional group-claim assertion no longer exist.
 
 **Promise:** Every secret resolution writes a record to the `secret_resolutions` audit table.
 
+**Not yet met in 0.8.22:** A check whether a stored name is available creates no record.
+
 **Not yet met in 0.8.22:** An access without a writable Landscape is recorded
 in the structured operational log rather than the `secret_resolutions` table.
+
+**Not yet met in 0.8.22:** Web process bootstrap does not record its access to
+the Web signing key.
+
+**Not yet met in 0.8.22:** Web process bootstrap does not record its access to
+SSO credentials.
+
+**Not yet met in 0.8.22:** Web process bootstrap does not record its access to
+the Sessions database URL.
+
+**Not yet met in 0.8.22:** Web process bootstrap does not record its access to
+the Landscape passphrase.
+
+**Not yet met in 0.8.22:** Web process bootstrap does not record its access to
+Composer provider credentials.
+
+**Not yet met in 0.8.22:** Fingerprint-key reads used to fingerprint individual
+values do not each create a secret-access record.
+
+**Not yet met in 0.8.22:** Health checks do not record their `DATABASE_URL`
+access.
+
+**Not yet met in 0.8.22:** MCP database-address reads do not create a
+Landscape row.
+
+**Not yet met in 0.8.22:** The Composer user command's Landscape passphrase
+access is not recorded here.
+
+**Not yet met in 0.8.22:** Deployment doctor secret accesses are not recorded
+here.
 
 | Recorded | Detail |
 |----------|--------|
 | Source | `env`, `keyvault` or `user`; Key Vault rows also carry the vault URL and provider secret name |
-| Trusted reference | The ELSPETH declaration used to look up the secret |
+| Trusted reference | The ELSPETH declaration used to look up the secret; Web rows also identify the requesting principal |
 | Occurrence and run | The command, request, server or worker occurrence; the run when one exists |
 | Begin and outcome | The begin is committed before access; the row is then pending, successful, or settled with one closed failure class |
 | HMAC fingerprint | Optional keyed hash on success (NOT the value itself) |
@@ -517,6 +549,8 @@ obtains through its own default credential chain are not resolved by ELSPETH.
 When present, the HMAC fingerprint allows an auditor to compare successful
 resolutions under the same fingerprint key without recording or transmitting
 the value itself.
+Every successful Key Vault Landscape row carries that fingerprint; ELSPETH
+checks the fingerprint key before asking Key Vault for the value.
 
 ### 12.3 Failed Resolution Fails the Run
 

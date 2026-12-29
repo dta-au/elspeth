@@ -2,22 +2,16 @@
 
 from __future__ import annotations
 
-import threading
-import time
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING
 
-import structlog
-
-from elspeth.contracts.audit import SecretDeclaration
+from elspeth.contracts.audit import SecretResolutionOccurrenceKind
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.secrets import (
     CreateSecretResult,
-    FingerprintKeyMissingError,
     ResolvedSecret,
     ScopedSecretResolverContract,
-    SecretDecryptionError,
     SecretInventoryItem,
     SecretScope,
 )
@@ -27,107 +21,6 @@ from elspeth.web.secrets.user_store import UserSecretStore
 
 if TYPE_CHECKING:
     from elspeth.core.security.secret_audit import SecretAccessRecorder
-
-_slog = structlog.get_logger()
-
-# Rate-limit deployment-error breadcrumbs so an unconfigured environment
-# remains visible to operators without flooding logs on every secret
-# lookup. The resolve path intentionally swallows
-# ``FingerprintKeyMissingError`` to preserve its "secret absent"
-# contract, so this emission is the operator-visible signal.
-_FINGERPRINT_MISSING_LOG_INTERVAL_SECONDS = 60.0
-_fingerprint_missing_last_logged_at: float | None = None
-_fingerprint_missing_suppressed = 0
-_fingerprint_missing_state_lock = threading.Lock()
-_SECRET_DECRYPTION_LOG_INTERVAL_SECONDS = 60.0
-_secret_decryption_last_logged_at: float | None = None
-_secret_decryption_suppressed = 0
-_secret_decryption_state_lock = threading.Lock()
-
-
-def _rate_limit_monotonic() -> float:
-    """Return the monotonic clock used by rate-limited secret breadcrumbs."""
-    return time.monotonic()
-
-
-def _log_fingerprint_missing_rate_limited() -> None:
-    """Emit a rate-limited breadcrumb when the resolve path swallows
-    FingerprintKeyMissingError.
-
-    This is a web-layer deployment-error slog emission, matching the
-    precedent set by the app-level ``FingerprintKeyMissingError`` HTTP
-    handler in :mod:`elspeth.web.app` (``http_fingerprint_key_missing``).
-    The resolve path cannot raise — it supports the pipeline-validation
-    aggregation invariant (all misses bucketed into a single
-    ``SecretResolutionError``) — so the typed signal is converted into an
-    operational breadcrumb instead of a per-request 503.
-
-    Per the logging-telemetry-policy skill §Logging Policy: this is a deployment
-    misconfiguration event, not pipeline activity.  The audit trail
-    (Landscape) records WHAT the pipeline did; it does not have a slot
-    for "server-wide secrets subsystem is misconfigured."  Telemetry
-    would be preferred but the web layer does not yet have an
-    operational-metric emitter distinct from slog.
-    """
-    global _fingerprint_missing_last_logged_at, _fingerprint_missing_suppressed
-
-    with _fingerprint_missing_state_lock:
-        now_monotonic = _rate_limit_monotonic()
-        if (
-            _fingerprint_missing_last_logged_at is not None
-            and now_monotonic - _fingerprint_missing_last_logged_at < _FINGERPRINT_MISSING_LOG_INTERVAL_SECONDS
-        ):
-            _fingerprint_missing_suppressed += 1
-            return
-
-        suppressed_since_last_emit = _fingerprint_missing_suppressed
-        _fingerprint_missing_last_logged_at = now_monotonic
-        _fingerprint_missing_suppressed = 0
-    _slog.error(
-        "secret_resolve_fingerprint_key_missing",
-        detail=(
-            "ELSPETH_FINGERPRINT_KEY is unset or misconfigured; every "
-            "call to WebSecretService.resolve() / resolve_scoped() will "
-            "return None until the deployment environment is fixed."
-        ),
-        emit_interval_seconds=_FINGERPRINT_MISSING_LOG_INTERVAL_SECONDS,
-        suppressed_since_last_emit=suppressed_since_last_emit,
-    )
-
-
-def _log_secret_decryption_rate_limited() -> None:
-    """Emit a rate-limited breadcrumb when resolve() swallows SecretDecryptionError.
-
-    Mirrors ``_log_fingerprint_missing_rate_limited``: the pipeline-path
-    contract still requires ``resolve()`` to collapse unresolvable refs
-    into ``None``, but operators need a deployment-visible signal when
-    stored secrets have become unreadable after key rotation or corruption.
-    """
-    global _secret_decryption_last_logged_at, _secret_decryption_suppressed
-
-    with _secret_decryption_state_lock:
-        now_monotonic = _rate_limit_monotonic()
-        if (
-            _secret_decryption_last_logged_at is not None
-            and now_monotonic - _secret_decryption_last_logged_at < _SECRET_DECRYPTION_LOG_INTERVAL_SECONDS
-        ):
-            _secret_decryption_suppressed += 1
-            return
-
-        suppressed_since_last_emit = _secret_decryption_suppressed
-        _secret_decryption_last_logged_at = now_monotonic
-        _secret_decryption_suppressed = 0
-    _slog.error(
-        "secret_resolve_decryption_failed",
-        detail=(
-            "A stored web secret exists but cannot be decrypted with the current "
-            "server key material; affected calls to WebSecretService.resolve() / "
-            "resolve_scoped() will return None until the secret is re-saved or the deployment "
-            "key configuration is restored."
-        ),
-        emit_interval_seconds=_SECRET_DECRYPTION_LOG_INTERVAL_SECONDS,
-        suppressed_since_last_emit=suppressed_since_last_emit,
-    )
 
 
 class UserSecretsDisabledError(Exception):
@@ -171,33 +64,37 @@ class WebSecretService:
             return False
         return self._user_store.has_secret_record(name, user_id=user_id, auth_provider_type=auth_provider_type)
 
-    # -- Resolution methods ------------------------------------------------
-
-    def list_refs(
+    def declares_ref(
         self,
         user_id: str,
+        name: str,
+        scope: SecretScope | None,
         *,
         auth_provider_type: AuthProviderType,
-        recorder: SecretAccessRecorder | None = None,
-    ) -> list[SecretInventoryItem]:
+    ) -> bool:
+        """Decide from owned store declarations, without reading a secret value."""
+        if scope == "org":
+            raise ValueError("Organization-scoped secret references have no configured store")
+        if scope == "user":
+            return self._user_secrets_enabled and self._has_user_record(user_id, name, auth_provider_type=auth_provider_type)
+        if scope == "server":
+            return self._server_store.declares_secret(name)
+        return self._has_user_record(user_id, name, auth_provider_type=auth_provider_type) or self._server_store.declares_secret(name)
+
+    # -- Resolution methods ------------------------------------------------
+
+    def list_refs(self, user_id: str, *, auth_provider_type: AuthProviderType) -> list[SecretInventoryItem]:
         """Merge user and server inventories; user scope wins on name clash."""
         user_items = (
             {item.name: item for item in self._user_store.list_secrets(user_id=user_id, auth_provider_type=auth_provider_type)}
             if self._user_secrets_enabled
             else {}
         )
-        server_items = {item.name: item for item in self._server_store.list_secrets(recorder=recorder)}
+        server_items = {item.name: item for item in self._server_store.list_secrets()}
         merged = {**server_items, **user_items}  # user scope wins
         return sorted(merged.values(), key=lambda x: x.name)
 
-    def has_ref(
-        self,
-        user_id: str,
-        name: str,
-        *,
-        auth_provider_type: AuthProviderType,
-        recorder: SecretAccessRecorder | None = None,
-    ) -> bool:
+    def has_ref(self, user_id: str, name: str, *, auth_provider_type: AuthProviderType) -> bool:
         """Check whether *name* is resolvable in either scope.
 
         User scope shadows server scope by name: if the user has stored a
@@ -206,41 +103,14 @@ class WebSecretService:
         list_refs(), where user scope also wins on name clash.
         """
         if self._has_user_record(user_id, name, auth_provider_type=auth_provider_type):
-            attempt = None if recorder is None else recorder.begin(SecretDeclaration(env_var_name=name, source="user"))
-            available = self._user_store.has_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
-            if attempt is not None:
-                if available:
-                    attempt.success(source="user")
-                else:
-                    attempt.failure("invalid_response", source="user")
-            return available
-        attempt = None if recorder is None else recorder.begin(SecretDeclaration(env_var_name=name, source="env"))
-        available = self._server_store.has_secret(name)
-        if attempt is not None:
-            if available:
-                attempt.success(source="env")
-            else:
-                attempt.failure("not_found", source="env")
-        return available
+            return self._user_store.has_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
+        return self._server_store.has_secret(name)
 
     def resolve(self, user_id: str, name: str, *, auth_provider_type: AuthProviderType) -> ResolvedSecret | None:
         """Resolve a secret, trying user scope first then server.
 
-        Returns None for any condition that makes the ref unresolvable —
-        genuine absence, fingerprint-key misconfiguration, or
-        decryption failure.  Callers (``resolve_secret_refs`` in
-        ``core/secrets.py``) batch all misses into a single
-        ``SecretResolutionError`` so a pipeline-validation pass reports
-        every bad ref in one round trip.
-
-        The typed exceptions from the stores (``FingerprintKeyMissingError``,
-        ``SecretDecryptionError``) are intentionally swallowed **here** to
-        preserve that aggregation contract.  Callers that DO want the
-        typed signal (e.g., the ``/api/secrets/{name}/validate`` HTTP
-        route and the ``set_user_secret`` write path) use
-        :meth:`check_user_ref_resolvable` or :meth:`set_user_secret` —
-        both of which propagate the typed errors so HTTP handlers can
-        map them to 503 / 409 responses.
+        Genuine absence returns None. Owned store failures propagate so the
+        caller can record the closed failure class before aggregating refs.
 
         TOCTOU note: the fetch sequence below opens a bounded number of
         independent reads (user scope: one record probe + one row fetch;
@@ -249,33 +119,13 @@ class WebSecretService:
         "absent" bucket.
         """
         try:
-            # User scope first: the record-existence probe distinguishes
-            # "no user-scope row, try server" from "user-scope row exists
-            # — its state controls availability (shadowing rule)".  We do
-            # NOT call has_secret as a pre-check here because it eats
-            # decryption failures as False; the shadowing invariant
-            # requires a failing user row to NOT fall through to server.
             if self._has_user_record(user_id, name, auth_provider_type=auth_provider_type):
                 value, ref = self._user_store.get_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
                 return ResolvedSecret(name=name, value=value, scope="user", fingerprint=ref.fingerprint)
-            # Server fallback — get_secret raises typed errors for each
-            # failure class; all are absorbed into "None" below.
+            if not self._server_store.declares_secret(name):
+                return None
             value, ref = self._server_store.get_secret(name)
             return ResolvedSecret(name=name, value=value, scope="server", fingerprint=ref.fingerprint)
-        except FingerprintKeyMissingError:
-            # Deployment misconfiguration breadcrumb (rate limited) —
-            # see ``_log_fingerprint_missing_rate_limited`` docstring.
-            # Returning None preserves the pipeline-validation
-            # aggregation contract (misses bucketed into a single
-            # SecretResolutionError), but without this emission the
-            # deployment error would be invisible to operators until
-            # they hit the /validate HTTP route or the
-            # ``set_user_secret`` write path.
-            _log_fingerprint_missing_rate_limited()
-            return None
-        except SecretDecryptionError:
-            _log_secret_decryption_rate_limited()
-            return None
         except SecretNotFoundError:
             return None
 
@@ -289,22 +139,13 @@ class WebSecretService:
     ) -> ResolvedSecret | None:
         """Resolve from exactly the operator-selected store without shadowing.
 
-        Same miss contract as :meth:`resolve` — every unresolvable condition
-        returns None so ``resolve_secret_refs`` (``core/secrets.py``) can
-        bucket scoped and unscoped misses into one ``SecretResolutionError``
-        — with the same operator-visible split between the conditions:
-        ``FingerprintKeyMissingError`` and ``SecretDecryptionError`` each
-        emit their own rate-limited breadcrumb
-        (:func:`_log_fingerprint_missing_rate_limited`,
-        :func:`_log_secret_decryption_rate_limited`); genuine absence
-        (``SecretNotFoundError``) emits nothing.  Unlike :meth:`resolve`
-        there is no fallback between stores: an undecryptable user row asked
-        for as ``scope="user"`` is None even when a server secret of the same
-        name exists, and a scope with no backing store (``org``) is absent by
-        construction.  Pinned per exception class by
-        ``tests/unit/web/secrets/test_service.py::TestResolveScoped``.
+        Genuine absence returns None and owned store failures propagate. There
+        is no fallback between stores; organization scope has no configured
+        store and is refused.
         """
         try:
+            if scope == "org":
+                raise ValueError("Organization-scoped secret references have no configured store")
             if scope == "user":
                 if not self._user_secrets_enabled:
                     # Server-only mode: the user scope has no backing store,
@@ -312,16 +153,10 @@ class WebSecretService:
                     return None
                 value, ref = self._user_store.get_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
                 return ResolvedSecret(name=name, value=value, scope="user", fingerprint=ref.fingerprint)
-            if scope == "server":
-                value, ref = self._server_store.get_secret(name)
-                return ResolvedSecret(name=name, value=value, scope="server", fingerprint=ref.fingerprint)
-            return None
-        except FingerprintKeyMissingError:
-            _log_fingerprint_missing_rate_limited()
-            return None
-        except SecretDecryptionError:
-            _log_secret_decryption_rate_limited()
-            return None
+            if not self._server_store.declares_secret(name):
+                return None
+            value, ref = self._server_store.get_secret(name)
+            return ResolvedSecret(name=name, value=value, scope="server", fingerprint=ref.fingerprint)
         except SecretNotFoundError:
             return None
 
@@ -331,7 +166,6 @@ class WebSecretService:
         name: str,
         *,
         auth_provider_type: AuthProviderType,
-        recorder: SecretAccessRecorder,
     ) -> bool:
         """Typed-error variant of :meth:`has_ref` for the HTTP validate route.
 
@@ -360,31 +194,21 @@ class WebSecretService:
             # FingerprintKeyMissingError and SecretDecryptionError can
             # surface.  The plaintext is immediately discarded — this
             # method is security-equivalent to has_ref (no value leak).
-            attempt = recorder.begin(SecretDeclaration(env_var_name=name, source="user"))
             try:
-                _value, ref = self._user_store.get_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
+                self._user_store.get_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
             except SecretNotFoundError:
-                attempt.failure("not_found", source="user")
                 return False
-            except Exception:
-                attempt.failure("invalid_response", source="user")
-                raise
-            attempt.success(source="user", fingerprint=ref.fingerprint)
             return True
+        if not self._server_store.declares_secret(name):
+            return False
         # No user-scope row — check server scope.  A server-scope row
         # with fingerprint key unset will raise FingerprintKeyMissingError
         # (propagates); allowlist / env misses raise SecretNotFoundError
         # (absorbed into False below).
-        attempt = recorder.begin(SecretDeclaration(env_var_name=name, source="env"))
         try:
-            _value, ref = self._server_store.get_secret(name)
+            self._server_store.get_secret(name)
         except SecretNotFoundError:
-            attempt.failure("not_found", source="env")
             return False
-        except Exception:
-            attempt.failure("invalid_response", source="env")
-            raise
-        attempt.success(source="env", fingerprint=ref.fingerprint)
         return True
 
     def has_ref_scoped(
@@ -394,7 +218,6 @@ class WebSecretService:
         scope: SecretScope,
         *,
         auth_provider_type: AuthProviderType,
-        recorder: SecretAccessRecorder | None = None,
     ) -> bool:
         """Check whether *name* is resolvable in exactly the selected store.
 
@@ -408,24 +231,10 @@ class WebSecretService:
         if scope == "user":
             if not self._user_secrets_enabled:
                 return False
-            attempt = None if recorder is None else recorder.begin(SecretDeclaration(env_var_name=name, source="user"))
-            available = self._user_store.has_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
-            if attempt is not None:
-                if available:
-                    attempt.success(source="user")
-                else:
-                    attempt.failure("not_found", source="user")
-            return available
+            return self._user_store.has_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
         if scope == "server":
-            attempt = None if recorder is None else recorder.begin(SecretDeclaration(env_var_name=name, source="env"))
-            available = self._server_store.has_secret(name)
-            if attempt is not None:
-                if available:
-                    attempt.success(source="env")
-                else:
-                    attempt.failure("not_found", source="env")
-            return available
-        return False
+            return self._server_store.has_secret(name)
+        raise ValueError("Organization-scoped secret references have no configured store")
 
     # -- REST API helpers (not part of WebSecretResolver) --------------------
 
@@ -484,35 +293,36 @@ class ScopedSecretResolver(ScopedSecretResolverContract):
         service: WebSecretService,
         auth_provider_type: AuthProviderType,
         *,
-        secret_recorder_factory: Callable[[], AbstractContextManager[SecretAccessRecorder]] | None = None,
+        secret_recorder_factory: Callable[[SecretResolutionOccurrenceKind, str | None], AbstractContextManager[SecretAccessRecorder]],
     ) -> None:
         self._service = service
         self._auth_provider_type = auth_provider_type
         self._secret_recorder_factory = secret_recorder_factory
 
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
-        if self._secret_recorder_factory is None:
-            return self._service.list_refs(user_id, auth_provider_type=self._auth_provider_type)
-        with self._secret_recorder_factory() as recorder:
-            return self._service.list_refs(user_id, auth_provider_type=self._auth_provider_type, recorder=recorder)
+        return self._service.list_refs(user_id, auth_provider_type=self._auth_provider_type)
+
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        return self._service.declares_ref(
+            user_id,
+            name,
+            scope,
+            auth_provider_type=self._auth_provider_type,
+        )
+
+    def access_recorder(
+        self,
+        occurrence_kind: SecretResolutionOccurrenceKind = "web_validate",
+        run_id: str | None = None,
+    ) -> AbstractContextManager[SecretAccessRecorder]:
+        """Return one request occurrence on the process-owned audit handle."""
+        return self._secret_recorder_factory(occurrence_kind, run_id)
 
     def has_ref(self, user_id: str, name: str) -> bool:
-        if self._secret_recorder_factory is None:
-            return self._service.has_ref(user_id, name, auth_provider_type=self._auth_provider_type)
-        with self._secret_recorder_factory() as recorder:
-            return self._service.has_ref(user_id, name, auth_provider_type=self._auth_provider_type, recorder=recorder)
+        return self._service.has_ref(user_id, name, auth_provider_type=self._auth_provider_type)
 
     def has_ref_scoped(self, user_id: str, name: str, scope: SecretScope) -> bool:
-        if self._secret_recorder_factory is None:
-            return self._service.has_ref_scoped(user_id, name, scope, auth_provider_type=self._auth_provider_type)
-        with self._secret_recorder_factory() as recorder:
-            return self._service.has_ref_scoped(
-                user_id,
-                name,
-                scope,
-                auth_provider_type=self._auth_provider_type,
-                recorder=recorder,
-            )
+        return self._service.has_ref_scoped(user_id, name, scope, auth_provider_type=self._auth_provider_type)
 
     def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
         return self._service.resolve(user_id, name, auth_provider_type=self._auth_provider_type)

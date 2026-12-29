@@ -20,10 +20,12 @@ from elspeth.contracts.secrets import (
     AdmittedSecretSites,
     DeferredSecretValueValidation,
     DocumentPathSegment,
+    FingerprintKeyMissingError,
     NamedListEntry,
     OptionSecretReference,
     ResolvedSecret,
     ScopedSecretResolverContract,
+    SecretDecryptionError,
     SecretRefMarkerSite,
     SecretRefPlacementViolation,
     SecretScope,
@@ -89,16 +91,24 @@ def resolve_secret_refs(
     missing: list[str] = []
     from elspeth.contracts.audit import SecretDeclaration
 
-    # Verify every admitted position before beginning the known access group.
+    # Verify every admitted position before beginning any access.
     # A malformed document is refused without creating records for lookups that
     # never started.
     replace_at_admitted_sites(result, sites, lambda _site, _held: None)
-    attempts = iter(recorder.begin_many(tuple(SecretDeclaration(env_var_name=site.secret_name, source=None) for site in sites.sites)))
 
     def resolve(site: AdmittedSecretSite, _held: object) -> str | None:
-        attempt = next(attempts)
+        if isinstance(resolver, ScopedSecretResolverContract) and not resolver.declares_ref(
+            user_id, site.secret_name, site.requested_scope
+        ):
+            missing.append(site.secret_name)
+            return None
+        attempt = recorder.begin(SecretDeclaration(env_var_name=site.secret_name, source=None, principal_id=user_id))
         try:
             resolved = _resolve_marker(resolver, user_id, site.secret_name, site.requested_scope)
+        except (FingerprintKeyMissingError, SecretDecryptionError):
+            attempt.failure("invalid_response", source=None)
+            missing.append(site.secret_name)
+            return None
         except Exception:
             attempt.failure("invalid_response", source=None)
             raise
@@ -106,6 +116,9 @@ def resolve_secret_refs(
             attempt.failure("not_found", source=None)
             missing.append(site.secret_name)
             return None
+        if resolved.scope == "org":
+            attempt.failure("invalid_response", source=None)
+            raise ValueError("Organization-scoped secret references have no configured store")
         source: Literal["user", "env"] = "user" if resolved.scope == "user" else "env"
         attempt.success(source=source, fingerprint=resolved.fingerprint)
         resolutions.append(resolved)

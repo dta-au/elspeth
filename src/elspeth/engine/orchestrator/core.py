@@ -214,7 +214,7 @@ class Orchestrator:
         self,
         config: PipelineConfig,
         payload_store: PayloadStore,
-        secret_occurrence_id: str | None,
+        secret_occurrence_id: str | tuple[str, ...] | None,
         *,
         run_id: str | None = None,
         initiated_by_user_id: str | None = None,
@@ -260,7 +260,7 @@ class Orchestrator:
         payload_policy: RunPayloadPolicy | None = None,
         audit_export_content_store: AuditExportContentStore | None = None,
         audit_export_content_store_resolver: AuditExportContentStoreResolver | None = None,
-        secret_occurrence_id: str | None = None,
+        secret_occurrence_id: str | tuple[str, ...] | None = None,
         preflight_results: PreflightResult | None = None,
         shutdown_event: threading.Event | None = None,
         sink_factory: Callable[[str], SinkEffectRuntimeBinding] | None = None,
@@ -294,8 +294,8 @@ class Orchestrator:
             payload_store: PayloadStore for persisting source row payloads.
             payload_policy: Storage and retry limits for this RUN. If a context
                 is supplied, its policy must match.
-            secret_occurrence_id: Optional pre-run secret-access occurrence to
-                associate with the new run after its row is created.
+            secret_occurrence_id: Pre-run secret-access occurrence or occurrences
+                to associate with the new run after its row is created.
             preflight_results: Optional pre-flight results (dependency runs and
                 commencement gates) from bootstrap_and_run(). Recorded in audit
                 trail after run creation.

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import time
+from collections.abc import Callable
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -27,6 +28,11 @@ _SOURCES = frozenset(("env", "keyvault", "user"))
 _FAILURE_CLASSES = frozenset(("not_found", "access_refused", "transport_error", "invalid_response"))
 
 
+def _minimal_sqlite_write_wait() -> int:
+    """Give read-only commands one immediate write attempt before log fallback."""
+    return 1
+
+
 def _finite_nonnegative(value: float, field_name: str) -> None:
     if type(value) not in (int, float) or math.isinf(value) or math.isnan(value) or value < 0:
         raise AuditIntegrityError(f"{field_name} must be a finite non-negative number")
@@ -35,8 +41,11 @@ def _finite_nonnegative(value: float, field_name: str) -> None:
 class SecretUseRepository:
     """Commit access begin before lookup and settle it with one compare-and-set."""
 
-    def __init__(self, db: LandscapeDB) -> None:
+    def __init__(self, db: LandscapeDB, *, no_wait: bool = False) -> None:
+        if type(no_wait) is not bool:
+            raise TypeError("secret access write wait control must be an exact bool")
         self._db = db
+        self._sqlite_busy_timeout_ms: Callable[[], int] | None = _minimal_sqlite_write_wait if no_wait else sqlite_standing_wait(db.engine)
 
     def _require_writable(self) -> None:
         if self._db.is_read_only:
@@ -44,43 +53,29 @@ class SecretUseRepository:
 
     def begin(self, activity: SecretAuditActivity, declaration: SecretDeclaration) -> str:
         """Commit one pending access before its lookup starts."""
-        return self.begin_many(activity, (declaration,))[0]
-
-    def begin_many(
-        self,
-        activity: SecretAuditActivity,
-        declarations: tuple[SecretDeclaration, ...],
-    ) -> tuple[str, ...]:
-        """Commit a known group of pending accesses in one local transaction."""
         self._require_writable()
-        if type(activity) is not SecretAuditActivity or type(declarations) is not tuple:
+        if type(activity) is not SecretAuditActivity or type(declaration) is not SecretDeclaration:
             raise TypeError("secret access begin requires exact owned activity and declaration types")
-        if any(type(declaration) is not SecretDeclaration for declaration in declarations):
-            raise TypeError("secret access begin requires exact owned activity and declaration types")
-        if not declarations:
-            return ()
-        resolution_ids = tuple(generate_id() for _declaration in declarations)
-        values = [
-            {
-                "resolution_id": resolution_id,
-                "occurrence_id": activity.occurrence_id,
-                "occurrence_kind": activity.occurrence_kind,
-                "run_id": activity.run_id,
-                "timestamp": time.time(),
-                "settled_at": None,
-                "env_var_name": declaration.env_var_name,
-                "source": declaration.source,
-                "vault_url": declaration.vault_url,
-                "secret_name": declaration.secret_name,
-                "outcome": "pending",
-                "failure_class": None,
-                "fingerprint": None,
-                "resolution_latency_ms": None,
-            }
-            for resolution_id, declaration in zip(resolution_ids, declarations, strict=True)
-        ]
+        resolution_id = generate_id()
+        values = {
+            "resolution_id": resolution_id,
+            "occurrence_id": activity.occurrence_id,
+            "occurrence_kind": activity.occurrence_kind,
+            "run_id": activity.run_id,
+            "timestamp": time.time(),
+            "settled_at": None,
+            "env_var_name": declaration.env_var_name,
+            "principal_id": declaration.principal_id,
+            "source": declaration.source,
+            "vault_url": declaration.vault_url,
+            "secret_name": declaration.secret_name,
+            "outcome": "pending",
+            "failure_class": None,
+            "fingerprint": None,
+            "resolution_latency_ms": None,
+        }
         try:
-            with self._db.write_connection(sqlite_busy_timeout_ms=sqlite_standing_wait(self._db.engine)) as connection:
+            with self._db.write_connection(sqlite_busy_timeout_ms=self._sqlite_busy_timeout_ms) as connection:
                 connection.execute(secret_resolutions_table.insert(), values)
         except (SQLAlchemyError, SQLiteBeginBusy) as exc:
             raise LandscapeRecordError(
@@ -91,7 +86,7 @@ class SecretUseRepository:
                     context=f"occurrence_kind={activity.occurrence_kind}",
                 )
             ) from exc
-        return resolution_ids
+        return resolution_id
 
     def settle_success(
         self,
@@ -162,7 +157,7 @@ class SecretUseRepository:
             )
         )
         try:
-            with self._db.write_connection(sqlite_busy_timeout_ms=sqlite_standing_wait(self._db.engine)) as connection:
+            with self._db.write_connection(sqlite_busy_timeout_ms=self._sqlite_busy_timeout_ms) as connection:
                 result = connection.execute(statement)
                 if result.rowcount != 1:
                     raise AuditIntegrityError(f"Expected one pending secret resolution for {resolution_id!r}")
@@ -188,7 +183,7 @@ class SecretUseRepository:
             .values(run_id=run_id)
         )
         try:
-            with self._db.write_connection(sqlite_busy_timeout_ms=sqlite_standing_wait(self._db.engine)) as connection:
+            with self._db.write_connection(sqlite_busy_timeout_ms=self._sqlite_busy_timeout_ms) as connection:
                 result = connection.execute(statement)
                 if result.rowcount < 1:
                     raise AuditIntegrityError(f"Expected at least one unlinked secret resolution for occurrence {occurrence_id!r}")
@@ -208,7 +203,7 @@ class SecretUseRepository:
         if type(occurrence_id) is not str or not occurrence_id or type(run_id) is not str or not run_id:
             raise AuditIntegrityError("Secret occurrence and run identifiers must be non-empty text")
         try:
-            with self._db.write_connection(sqlite_busy_timeout_ms=sqlite_standing_wait(self._db.engine)) as connection:
+            with self._db.write_connection(sqlite_busy_timeout_ms=self._sqlite_busy_timeout_ms) as connection:
                 present = connection.execute(select(runs_table.c.run_id).where(runs_table.c.run_id == run_id)).scalar_one_or_none()
                 if present is None:
                     return False
@@ -230,6 +225,13 @@ class SecretUseRepository:
                 )
             ) from exc
         return True
+
+    def run_exists(self, run_id: str) -> bool:
+        """Whether the current Landscape already contains the named run."""
+        if type(run_id) is not str or not run_id:
+            raise AuditIntegrityError("run_id must be non-empty text")
+        with self._db.read_only_connection() as connection:
+            return connection.execute(select(runs_table.c.run_id).where(runs_table.c.run_id == run_id)).scalar_one_or_none() is not None
 
     def get_for_occurrence(self, occurrence_id: str) -> list[SecretResolution]:
         return self._get(secret_resolutions_table.c.occurrence_id == occurrence_id)
@@ -253,6 +255,7 @@ class SecretUseRepository:
                 timestamp=row.timestamp,
                 settled_at=row.settled_at,
                 env_var_name=row.env_var_name,
+                principal_id=row.principal_id,
                 source=row.source,
                 outcome=row.outcome,
                 failure_class=row.failure_class,

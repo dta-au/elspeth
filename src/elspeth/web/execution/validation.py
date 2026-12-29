@@ -698,13 +698,15 @@ def _validate_pipeline_impl(
             plugin_snapshot=plugin_snapshot,
         ),
     )
-    secret_recording_scope: AbstractContextManager[SecretAccessRecorder | None]
-    if secret_service is not None and isinstance(settings, WebSettings):
-        from elspeth.web.landscape_access import web_secret_access_recorder
+    secret_recording_scope: AbstractContextManager[SecretAccessRecorder]
+    from elspeth.web.secrets.service import ScopedSecretResolver
 
-        secret_recording_scope = web_secret_access_recorder(settings, "web_validate")
+    if isinstance(secret_service, ScopedSecretResolver):
+        secret_recording_scope = secret_service.access_recorder()
     else:
-        secret_recording_scope = nullcontext(None)
+        from elspeth.core.security.secret_audit import SecretAccessRecorder
+
+        secret_recording_scope = nullcontext(SecretAccessRecorder.without_landscape("web_validate"))
     with secret_recording_scope as secret_recorder:
         loaded = _apply_phase(
             ledger,

@@ -7,14 +7,10 @@ profile would report available and then fail to resolve at run time.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-
 import pytest
 import sqlalchemy as sa
 from tests.fixtures.identities import ensure_test_identity
-from tests.helpers.secret_audit import recorded_secret_accesses
 
-from elspeth.core.security.secret_audit import SecretAccessRecorder
 from elspeth.web.plugin_policy.availability import _BoundSecretInventory
 from elspeth.web.secrets.server_store import ServerSecretStore
 from elspeth.web.secrets.service import WebSecretService
@@ -38,17 +34,10 @@ def engine() -> sa.engine.Engine:
     return eng
 
 
-@pytest.fixture()
-def secret_recorder() -> Iterator[SecretAccessRecorder]:
-    with recorded_secret_accesses() as recorder:
-        yield recorder
-
-
 def _inventory(
     engine: sa.engine.Engine,
     *,
     user_secrets_enabled: bool,
-    secret_recorder: SecretAccessRecorder,
 ) -> _BoundSecretInventory:
     user_store = UserSecretStore(engine=engine, master_key="test-master-key-32chars-minimum!")
     server_store = ServerSecretStore(allowlist=("SERVER_KEY",))
@@ -59,26 +48,19 @@ def _inventory(
         service=WebSecretService(user_store, server_store, user_secrets_enabled=user_secrets_enabled),
         server_store=server_store,
         user_store=user_store,
-        secret_recorder=secret_recorder,
     )
 
 
-def test_enabled_inventory_sees_the_stored_user_secret(
-    engine: sa.engine.Engine,
-    secret_recorder: SecretAccessRecorder,
-) -> None:
+def test_enabled_inventory_sees_the_stored_user_secret(engine: sa.engine.Engine) -> None:
     """Positive control: the row exists and is visible when the flag is on."""
-    inventory = _inventory(engine, user_secrets_enabled=True, secret_recorder=secret_recorder)
+    inventory = _inventory(engine, user_secrets_enabled=True)
 
     assert inventory.has_user_ref("local:user-1", "USER_KEY") is True
     assert inventory.user_generation("local:user-1", "USER_KEY") is not None
 
 
-def test_server_only_inventory_hides_the_same_stored_user_secret(
-    engine: sa.engine.Engine,
-    secret_recorder: SecretAccessRecorder,
-) -> None:
-    inventory = _inventory(engine, user_secrets_enabled=False, secret_recorder=secret_recorder)
+def test_server_only_inventory_hides_the_same_stored_user_secret(engine: sa.engine.Engine) -> None:
+    inventory = _inventory(engine, user_secrets_enabled=False)
 
     assert inventory.has_user_ref("local:user-1", "USER_KEY") is False
     assert inventory.user_generation("local:user-1", "USER_KEY") is None

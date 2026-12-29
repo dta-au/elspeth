@@ -22,6 +22,7 @@ from opentelemetry.sdk.trace.export import SpanExportResult
 from elspeth.contracts.events import EngineSpanCompleted, EngineSpanName, EngineSpanStatus, RunFinished, RunStarted
 from elspeth.contracts.http_header_values import is_admissible_http_header_value
 from elspeth.telemetry.errors import TELEMETRY_TRANSPORT_ERRORS, TelemetryExporterError
+from elspeth.telemetry.exporter_secrets import ExporterSecretDeclaration
 from elspeth.telemetry.protocols import ExporterDeliveryMetrics
 from elspeth.telemetry.resource_identity import is_aws_ecs_name, is_aws_resource_label, is_aws_task_revision, is_release_identity
 from elspeth.telemetry.serialization import (
@@ -120,7 +121,7 @@ def _validate_resource_identity(field: str, value: object, *, required: bool) ->
     return value
 
 
-class OTLPExporter:
+class OTLPExporter(ExporterSecretDeclaration):
     """Export telemetry events via OpenTelemetry Protocol.
 
     Converts ELSPETH TelemetryEvents to OTLP spans and ships to any
@@ -149,6 +150,7 @@ class OTLPExporter:
     """
 
     _name = "otlp"
+    secret_option_mapping_fields = frozenset({"headers"})
 
     def __init__(self) -> None:
         """Initialize unconfigured exporter."""

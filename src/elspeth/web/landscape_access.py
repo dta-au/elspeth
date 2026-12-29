@@ -60,20 +60,22 @@ def open_landscape_db(
 
 @contextmanager
 def web_secret_access_recorder(
-    settings: WebSettings,
+    db: LandscapeDB | None,
     occurrence_kind: SecretResolutionOccurrenceKind,
     *,
     run_id: str | None = None,
 ) -> Iterator[SecretAccessRecorder]:
-    """Open one occurrence-scoped recorder against the deployment Landscape."""
+    """Create one occurrence recorder on the process-owned Landscape handle."""
     from elspeth.contracts.audit import SecretAuditActivity
     from elspeth.core.security.secret_audit import SecretAccessRecorder
 
-    with open_landscape_db(settings) as db:
-        yield SecretAccessRecorder(
-            SecretUseRepository(db),
-            SecretAuditActivity(occurrence_id=generate_id(), occurrence_kind=occurrence_kind, run_id=run_id),
-        )
+    if db is None:
+        yield SecretAccessRecorder.without_landscape(occurrence_kind)
+        return
+    yield SecretAccessRecorder(
+        SecretUseRepository(db),
+        SecretAuditActivity(occurrence_id=generate_id(), occurrence_kind=occurrence_kind, run_id=run_id),
+    )
 
 
 @contextmanager

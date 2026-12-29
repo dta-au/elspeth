@@ -23,7 +23,7 @@ import traceback
 from collections.abc import Callable, Coroutine, Iterator, Mapping, Sequence
 from concurrent.futures import CancelledError as FutureCancelledError
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -32,7 +32,7 @@ from functools import partial
 from itertools import batched
 from pathlib import Path, PurePath
 from types import CoroutineType, MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast
 from uuid import UUID
 
 import structlog
@@ -286,7 +286,9 @@ from elspeth.web.sessions.protocol import (
 from elspeth.web.sessions.telemetry import _Counter, _SessionsTelemetry
 
 if TYPE_CHECKING:
+    from elspeth.contracts.audit import SecretResolutionOccurrenceKind
     from elspeth.core.landscape.database import LandscapeDB
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
     from elspeth.web.catalog.protocol import CatalogService
     from elspeth.web.composer.tools.generation import (
         ProofEvaluated,
@@ -299,6 +301,16 @@ if TYPE_CHECKING:
 
 slog = structlog.get_logger()
 _DRAIN_RECORDING_REFUSALS: tuple[type[RequiredGenerationUnavailable], ...] = (RequiredGenerationUnavailable,)
+
+
+class RecordedWebSecretResolver(WebSecretResolver, Protocol):
+    """Web resolver whose callers must choose an explicit audit occurrence."""
+
+    def access_recorder(
+        self,
+        occurrence_kind: SecretResolutionOccurrenceKind = "web_validate",
+        run_id: str | None = None,
+    ) -> AbstractContextManager[SecretAccessRecorder]: ...
 
 
 @contextmanager
@@ -1725,7 +1737,7 @@ class ExecutionServiceImpl:
         telemetry: _SessionsTelemetry,
         execution_lease_release_registry: ExecutionLeaseReleaseRegistry,
         blob_service: BlobServiceProtocol | None = None,
-        secret_service: WebSecretResolver | None = None,
+        secret_service: RecordedWebSecretResolver | None = None,
         plugin_snapshot_factory: Callable[[str], PluginAvailabilitySnapshot] | None,
         operator_profile_registry: OperatorProfileRegistry | None,
         web_plugin_policy: WebPluginPolicy | None,
@@ -1974,9 +1986,7 @@ class ExecutionServiceImpl:
         admitted_secret_sites = frozen.admitted_secret_sites
         if self._secret_service is not None and admitted_secret_sites is not None and admitted_secret_sites.sites:
             # Only the admitted positions; the frozen settings carry them.
-            from elspeth.web.landscape_access import web_secret_access_recorder
-
-            with web_secret_access_recorder(self._settings, "web_launch") as secret_recorder:
+            with self._secret_service.access_recorder("web_launch") as secret_recorder:
                 executable_config, _ = resolve_secret_refs(
                     executable_config,
                     self._secret_service,
@@ -3104,6 +3114,7 @@ class ExecutionServiceImpl:
                         prepared.frozen_run_settings,
                         prepared.user_id,
                         prepared.auth_provider_type,
+                        prepared.launch_secret_occurrence_id,
                         session_operation_lease=session_operation_lease,
                         durable_admission=True,
                     ),
@@ -3585,11 +3596,10 @@ class ExecutionServiceImpl:
                 parsed_blob_ids.append(reference.blob_id)
         implementation = await run_sync_in_worker(runtime_implementation_fingerprint, plugin_snapshot)
 
-        def _capture_with_secret_audit() -> ExecutionEnvelope:
-            from elspeth.web.landscape_access import web_secret_access_recorder
-
-            with web_secret_access_recorder(self._settings, "web_launch") as secret_recorder:
-                return capture_execution_envelope(
+        def _capture_with_secret_audit() -> tuple[ExecutionEnvelope, str | None]:
+            assert self._secret_service is not None
+            with self._secret_service.access_recorder("web_launch") as secret_recorder:
+                captured = capture_execution_envelope(
                     frozen_run_settings,
                     user_id=user_id,
                     auth_provider_type=auth_provider_type,
@@ -3604,8 +3614,10 @@ class ExecutionServiceImpl:
                     openrouter_catalog_source=self._openrouter_catalog_source,
                     web_plugin_policy_evidence=_build_web_plugin_policy_evidence(snapshot=plugin_snapshot, policy=self._web_plugin_policy),
                 )
+                occurrence_id = secret_recorder.activity.occurrence_id if secret_recorder.has_persistent_records() else None
+                return captured, occurrence_id
 
-        envelope = await run_sync_in_worker(_capture_with_secret_audit)
+        envelope, launch_secret_occurrence_id = await run_sync_in_worker(_capture_with_secret_audit)
         execution_input = build_run_execution_input(envelope, frozen_run_settings, implementation, implementation, retained_inputs)
 
         await run_sync_in_worker(session_operation_lease.guard_external_effect)
@@ -3653,6 +3665,7 @@ class ExecutionServiceImpl:
             frozen_run_settings=frozen_run_settings,
             user_id=user_id,
             auth_provider_type=auth_provider_type,
+            launch_secret_occurrence_id=launch_secret_occurrence_id,
         )
 
     async def _settle_worker_recovery_refusal(
@@ -4192,9 +4205,8 @@ class ExecutionServiceImpl:
                 raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SOURCE_UNAVAILABLE)
 
         def _restore_with_secret_audit() -> RestoredExecutionEnvelope:
-            from elspeth.web.landscape_access import web_secret_access_recorder
-
-            with web_secret_access_recorder(self._settings, "web_launch", run_id=run.landscape_run_id) as secret_recorder:
+            assert self._secret_service is not None
+            with self._secret_service.access_recorder("web_launch", run.landscape_run_id) as secret_recorder:
                 return restore_execution_envelope(
                     execution_input.envelope_json,
                     current_snapshot=snapshot,
@@ -4620,6 +4632,7 @@ class ExecutionServiceImpl:
         frozen_run_settings: FrozenRunSettings | None = None,
         user_id: str | None = None,
         auth_provider_type: str | None = None,
+        launch_secret_occurrence_id: str | None = None,
         *,
         session_operation_lease: SessionOperationLease,
         durable_admission: bool = False,
@@ -4882,12 +4895,23 @@ class ExecutionServiceImpl:
             from elspeth.core.security.secret_audit import SecretAccessRecorder
 
             active_worker_secret_occurrence_id = generate_id()
-            worker_secret_occurrence_id: str | None = active_worker_secret_occurrence_id
             worker_secret_repository = SecretUseRepository(landscape_db)
+            run_already_exists = worker_secret_repository.run_exists(run_id)
             worker_secret_recorder = SecretAccessRecorder(
                 worker_secret_repository,
-                SecretAuditActivity(occurrence_id=active_worker_secret_occurrence_id, occurrence_kind="web_worker", run_id=None),
+                SecretAuditActivity(
+                    occurrence_id=active_worker_secret_occurrence_id,
+                    occurrence_kind="web_worker",
+                    run_id=run_id if run_already_exists else None,
+                ),
             )
+            unresolved_secret_occurrence_ids = [] if run_already_exists else [active_worker_secret_occurrence_id]
+            if launch_secret_occurrence_id is not None:
+                launch_rows = worker_secret_repository.get_for_occurrence(launch_secret_occurrence_id)
+                if run_already_exists and any(row.run_id is None for row in launch_rows):
+                    worker_secret_repository.link_occurrence_to_existing_run(launch_secret_occurrence_id, run_id)
+                elif any(row.run_id is None for row in launch_rows):
+                    unresolved_secret_occurrence_ids.append(launch_secret_occurrence_id)
             inline_blob_candidate = (
                 bool(_discover_blob_content_refs(executable_config))
                 if executable_config is not None
@@ -5226,11 +5250,11 @@ class ExecutionServiceImpl:
                         (blob_id, cast(str, rows_records_by_id[blob_id].content_hash)) for blob_id in unique_rows_blob_ids
                     ]
 
-            if worker_secret_repository.get_for_occurrence(active_worker_secret_occurrence_id):
-                if worker_secret_repository.link_occurrence_to_existing_run(active_worker_secret_occurrence_id, run_id):
-                    worker_secret_occurrence_id = None
-            else:
-                worker_secret_occurrence_id = None
+            unresolved_secret_occurrence_ids = [
+                occurrence_id
+                for occurrence_id in unresolved_secret_occurrence_ids
+                if worker_secret_repository.get_for_occurrence(occurrence_id)
+            ]
 
             if frozen_run_settings is not None:
                 # Rebuild the principal snapshot after secret resolution and
@@ -5625,7 +5649,7 @@ class ExecutionServiceImpl:
                         payload_context=payload_context,
                         audit_export_content_store=audit_export_content_store,
                         audit_export_content_store_resolver=audit_export_content_store_resolver,
-                        secret_occurrence_id=worker_secret_occurrence_id,
+                        secret_occurrence_id=tuple(unresolved_secret_occurrence_ids),
                         shutdown_event=shutdown_event,  # B2: NEVER omit this
                         sink_factory=make_policy_bound_sink_factory(
                             settings,
@@ -7244,6 +7268,7 @@ class _PreparedPipelineExecution:
     frozen_run_settings: FrozenRunSettings
     user_id: str | None
     auth_provider_type: str | None
+    launch_secret_occurrence_id: str | None
 
 
 @dataclass(frozen=True, slots=True)

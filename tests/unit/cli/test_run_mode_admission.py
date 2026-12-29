@@ -297,7 +297,11 @@ def test_missing_source_run_refused_before_json_client_package_import(tmp_path: 
         patch("builtins.__import__", side_effect=guarded_import),
         pytest.raises(OrchestrationInvariantError, match="does not exist"),
     ):
-        _admit_raw_cli_nonlive_run(settings_path)
+        _admit_raw_cli_nonlive_run(
+            settings_path,
+            occurrence_kind="run",
+            requires_writable_landscape=True,
+        )
 
 
 @pytest.mark.parametrize("mode", ["replay", "verify"])
@@ -436,7 +440,11 @@ def test_live_mode_remains_outside_nonlive_capability_gate(tmp_path: Path) -> No
     # must not reject its plugin vocabulary as a replay capability verdict.
     from elspeth.cli import _admit_raw_cli_nonlive_run
 
-    _admit_raw_cli_nonlive_run(settings_path)
+    _admit_raw_cli_nonlive_run(
+        settings_path,
+        occurrence_kind="run",
+        requires_writable_landscape=True,
+    )
 
 
 def test_capability_inventory_positive_and_negative_controls(monkeypatch: pytest.MonkeyPatch) -> None:

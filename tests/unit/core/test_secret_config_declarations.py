@@ -7,7 +7,11 @@ from pathlib import Path
 import pytest
 import yaml
 
-from elspeth.config_loading import declared_cli_secret_env_paths
+from elspeth.config_loading import (
+    declared_cli_secret_env_names,
+    declared_cli_secret_env_paths,
+    declared_cli_secret_override_env_names,
+)
 
 
 def _nested_option(path: tuple[str, ...]) -> dict[str, object]:
@@ -46,3 +50,42 @@ def test_declared_plugin_secret_path_is_routed_to_the_recorded_reader(
     paths = declared_cli_secret_env_paths(settings)
 
     assert (section, position, "options", *secret_path) in paths
+
+
+def test_environment_override_of_declared_plugin_path_remains_declared(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = tmp_path / "settings.yaml"
+    settings.write_text(
+        yaml.safe_dump({"sinks": {"out": {"plugin": "database", "options": {"url": "sqlite:///literal.db"}}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ELSPETH_SINKS__OUT__OPTIONS__URL", "${DATABASE_SINK_URL}")
+
+    paths = declared_cli_secret_env_paths(settings)
+    assert "ELSPETH_SINKS__OUT__OPTIONS__URL" in declared_cli_secret_override_env_names(paths)
+    assert "ELSPETH_SINKS__OUT__OPTIONS__URL" in declared_cli_secret_env_names(settings)
+
+
+def test_registered_exporter_secret_path_is_routed_to_the_recorded_reader(tmp_path: Path) -> None:
+    settings = tmp_path / "settings.yaml"
+    settings.write_text(
+        yaml.safe_dump(
+            {
+                "telemetry": {
+                    "enabled": True,
+                    "exporters": [
+                        {
+                            "name": "otlp",
+                            "options": {"headers": {"authorization": "${OTLP_AUTH}"}},
+                        }
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    assert ("telemetry", "exporters", 0, "options", "headers", "authorization") in declared_cli_secret_env_paths(settings)
+    assert "OTLP_AUTH" in declared_cli_secret_env_names(settings)

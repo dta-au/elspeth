@@ -547,6 +547,14 @@ Totals: **LEADER 68, ITEM 13, CLAIM 5, MEMBER 5** (91 rows for 90 APIs, because
 `verb-scope-classification.md`, corrected where the code disagreed — every
 correction is named in the notes column or in A4/A5 below.
 
+Secret access also has four lifecycle-guarded writes outside the run
+coordination scopes: `SecretUseRepository.begin`/`begin_many` commits pending
+rows before lookup; `settle_success`/`settle_failure` performs the sole terminal
+compare-and-set; `link_occurrence_to_run` links after run creation; and
+`link_occurrence_to_existing_run` links only when the run is already present.
+Their table triggers constrain insertion, settlement, linking and deletion;
+the run coordinator's fenced `link_secret_occurrence` remains row 7 below.
+
 One axis note, because it caused a real disagreement while this table was
 built: **the scope column means REACHABILITY, not verb kind.** CLAIM is the one
 class whose name suggests a kind, and reading it that way puts

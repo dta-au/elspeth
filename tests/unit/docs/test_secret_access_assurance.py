@@ -26,13 +26,17 @@ def test_secret_assurance_names_every_recording_outcome_and_scope() -> None:
         assert "value length" in document or "its length" in document
     assert "Repeating a prepared Web start retains the first start's rows" in secrets
     assert "each server or worker that resolves the same declaration writes a separate row" in secrets
+    assert "requesting principal" in secrets
     assert "provider SDK's default credential chain" in secrets
+    assert "A check whether a declared name is available returns metadata and creates no `secret_resolutions` row." in secrets
+    assert "A check whether a declared name is available returns metadata and creates no `secret_resolutions` row." in logging
 
 
 def test_secret_guarantee_keeps_its_promise_and_names_log_only_records() -> None:
     guarantees = _flat("docs/release/guarantees.md")
 
     assert "**Promise:** Every secret resolution writes a record to the `secret_resolutions` audit table." in guarantees
+    assert "**Not yet met in 0.8.22:** A check whether a stored name is available creates no record." in guarantees
     assert "An access without a writable Landscape produces one structured log record" in guarantees
     assert "A pending row has no success or failure meaning" in guarantees
     assert "each server and worker access remains distinct" in guarantees
@@ -42,7 +46,16 @@ def test_secret_guarantee_keeps_its_promise_and_names_log_only_records() -> None
 def test_key_vault_runbook_queries_begin_outcome_and_all_sources() -> None:
     runbook = _flat("docs/runbooks/configure-keyvault-secrets.md")
 
-    for column in ("occurrence_id", "occurrence_kind", "env_var_name", "source", "outcome", "failure_class", "settled_at"):
+    for column in (
+        "occurrence_id",
+        "occurrence_kind",
+        "env_var_name",
+        "principal_id",
+        "source",
+        "outcome",
+        "failure_class",
+        "settled_at",
+    ):
         assert column in runbook
     assert "source `env`" in runbook
     assert "default credential chain" in runbook

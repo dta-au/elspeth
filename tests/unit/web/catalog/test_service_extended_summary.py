@@ -32,7 +32,6 @@ class _BareTransform:
     example_use: ClassVar[str | None] = None
     capability_tags: ClassVar[tuple[str, ...]] = ()
     audit_characteristics: ClassVar[frozenset[AuditCharacteristic]] = frozenset()
-    secret_config_paths: ClassVar[frozenset[tuple[str, ...]]] = frozenset()
     discovery_secret_requirements: ClassVar[dict[str, tuple[str, ...]]] = {}
     web_config_authority = WebConfigAuthority.USER_CONFIGURABLE
     policy_capabilities: ClassVar[frozenset[CapabilityDeclaration]] = frozenset()
@@ -70,7 +69,6 @@ class _FilledSource:
     usage_when_not_to_use: ClassVar[str | None] = "When the data is inline; use chat instead."
     example_use: ClassVar[str | None] = "source:\n  plugin: filled"
     capability_tags: ClassVar[tuple[str, ...]] = ("file", "csv")
-    secret_config_paths: ClassVar[frozenset[tuple[str, ...]]] = frozenset()
     discovery_secret_requirements: ClassVar[dict[str, tuple[str, ...]]] = {}
     web_config_authority = WebConfigAuthority.USER_CONFIGURABLE
     policy_capabilities: ClassVar[frozenset[CapabilityDeclaration]] = frozenset()
@@ -148,7 +146,6 @@ class _HintedTransform:
     example_use: ClassVar[str | None] = None
     capability_tags: ClassVar[tuple[str, ...]] = ()
     audit_characteristics: ClassVar[frozenset[AuditCharacteristic]] = frozenset()
-    secret_config_paths: ClassVar[frozenset[tuple[str, ...]]] = frozenset()
     discovery_secret_requirements: ClassVar[dict[str, tuple[str, ...]]] = {}
     web_config_authority = WebConfigAuthority.USER_CONFIGURABLE
     policy_capabilities: ClassVar[frozenset[CapabilityDeclaration]] = frozenset()

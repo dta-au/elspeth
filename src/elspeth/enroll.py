@@ -124,8 +124,8 @@ def enroll(settings: Path, target: ActivationTarget) -> None:
                 SecretUseRepository(db),
                 SecretAuditActivity(occurrence_id=generate_id(), occurrence_kind="enroll", run_id=None),
             )
-            bootstrap_attempts = recorder.begin_many(tuple(access.declaration for access in bootstrap_accesses))
-            for access, attempt in zip(bootstrap_accesses, bootstrap_attempts, strict=True):
+            for access in bootstrap_accesses:
+                attempt = recorder.begin(access.declaration)
                 if access.value is None:
                     attempt.failure("not_found", source=access.declaration.source)
                 else:

@@ -3484,6 +3484,7 @@ secret_resolutions_table = Table(
     Column("timestamp", Float, nullable=False),
     Column("settled_at", Float, nullable=True),
     Column("env_var_name", String(256), nullable=False),
+    Column("principal_id", String(256), nullable=True),
     Column("source", String(32), nullable=True),
     Column("vault_url", Text, nullable=True),
     Column("secret_name", String(256), nullable=True),
@@ -3491,7 +3492,10 @@ secret_resolutions_table = Table(
     Column("failure_class", String(32), nullable=True),
     Column("fingerprint", String(64), nullable=True),
     Column("resolution_latency_ms", Float, nullable=True),
-    CheckConstraint("length(occurrence_id) > 0 AND length(env_var_name) > 0", name="ck_secret_resolutions_names_nonempty"),
+    CheckConstraint(
+        "length(occurrence_id) > 0 AND length(env_var_name) > 0 AND (principal_id IS NULL OR length(principal_id) > 0)",
+        name="ck_secret_resolutions_names_nonempty",
+    ),
     CheckConstraint(
         "occurrence_kind IN ('run','validate','explain','resume','export_resume','abandon','join','web_validate','web_launch','web_worker','enroll')",
         name="ck_secret_resolutions_occurrence_kind",
@@ -3532,6 +3536,11 @@ _secret_update_allowed = (
 )
 _secret_guard_ddl = cast(Callable[[str], DDL], DDL)
 for _secret_sqlite_ddl in (
+    "CREATE TRIGGER trg_secret_resolutions_insert BEFORE INSERT ON secret_resolutions "
+    "WHEN NEW.outcome <> 'pending' OR NEW.settled_at IS NOT NULL OR NEW.failure_class IS NOT NULL "
+    "OR NEW.fingerprint IS NOT NULL OR NEW.resolution_latency_ms IS NOT NULL "
+    "OR EXISTS (SELECT 1 FROM secret_resolutions WHERE resolution_id = NEW.resolution_id) "
+    "BEGIN SELECT RAISE(ABORT, 'Secret access begins as one new pending record'); END",
     f"CREATE TRIGGER trg_secret_resolutions_update BEFORE UPDATE ON secret_resolutions WHEN NOT {_secret_update_allowed} "
     "BEGIN SELECT RAISE(ABORT, 'Secret access permits one settlement and one run link'); END",
     "CREATE TRIGGER trg_secret_resolutions_delete BEFORE DELETE ON secret_resolutions "
@@ -3540,6 +3549,14 @@ for _secret_sqlite_ddl in (
     event.listen(secret_resolutions_table, "after_create", _secret_guard_ddl(_secret_sqlite_ddl).execute_if(dialect="sqlite"))
 
 _POSTGRES_SECRET_RESOLUTION_TRIGGER_DDL: tuple[str, ...] = (
+    "CREATE FUNCTION fn_secret_resolutions_insert_guard() RETURNS trigger AS $$ "
+    "BEGIN IF NEW.outcome <> 'pending' OR NEW.settled_at IS NOT NULL OR NEW.failure_class IS NOT NULL "
+    "OR NEW.fingerprint IS NOT NULL OR NEW.resolution_latency_ms IS NOT NULL "
+    "OR EXISTS (SELECT 1 FROM secret_resolutions WHERE resolution_id = NEW.resolution_id) "
+    "THEN RAISE EXCEPTION 'Secret access begins as one new pending record' USING ERRCODE = '23000'; END IF; "
+    "RETURN NEW; END; $$ LANGUAGE plpgsql",
+    "CREATE TRIGGER trg_secret_resolutions_insert BEFORE INSERT ON secret_resolutions "
+    "FOR EACH ROW EXECUTE FUNCTION fn_secret_resolutions_insert_guard()",
     "CREATE FUNCTION fn_secret_resolutions_guard() RETURNS trigger AS $$ "
     "BEGIN IF TG_OP = 'DELETE' THEN RAISE EXCEPTION 'Secret access records are immutable' USING ERRCODE = '23000'; END IF; "
     f"IF {_secret_update_allowed} THEN RETURN NEW; END IF; "

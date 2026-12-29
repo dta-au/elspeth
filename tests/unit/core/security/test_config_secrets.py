@@ -26,7 +26,7 @@ from elspeth.core.config import SecretsConfig
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.secret_use_repository import SecretUseRepository
-from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
+from elspeth.core.security.config_secrets import SecretLoadError, load_bootstrap_secret, load_secrets_from_config
 from elspeth.core.security.secret_audit import SecretAccessRecorder
 
 
@@ -167,6 +167,65 @@ class TestEnvSource:
 
 class TestKeyVaultSource:
     """Test behavior when source is 'keyvault'."""
+
+    def test_bootstrap_requires_fingerprint_key_before_vault_lookup(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+        config = SecretsConfig(
+            source="keyvault",
+            vault_url="https://test-vault.vault.azure.net",
+            mapping={"LANDSCAPE_KEY": "landscape-key"},
+        )
+
+        with (
+            patch("elspeth.core.security.secret_loader.KeyVaultSecretLoader") as loader,
+            pytest.raises(SecretLoadError, match="required before loading"),
+        ):
+            load_bootstrap_secret(config, "LANDSCAPE_KEY")
+
+        loader.assert_not_called()
+
+    def test_successful_lookup_with_failed_settlement_stays_pending(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        _record_config_secret_accesses: SecretAccessRecorder,
+    ) -> None:
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+        client = _KeyVaultClientDouble(return_value=_KeyVaultSecretDouble("provider-material"))
+        config = SecretsConfig(
+            source="keyvault",
+            vault_url="https://test-vault.vault.azure.net",
+            mapping={"MODEL_KEY": "model-key"},
+        )
+        settle_success = SecretUseRepository.settle_success
+
+        def refuse_provider_settlement(
+            repository: SecretUseRepository,
+            resolution_id: str,
+            *,
+            source: str,
+            fingerprint: str | None,
+            resolution_latency_ms: float,
+        ) -> None:
+            if source == "keyvault":
+                raise RuntimeError("controlled settlement refusal")
+            settle_success(
+                repository,
+                resolution_id,
+                source=source,
+                fingerprint=fingerprint,
+                resolution_latency_ms=resolution_latency_ms,
+            )
+
+        with (
+            patch("elspeth.core.security.secret_loader._get_keyvault_client", return_value=client),
+            patch.object(SecretUseRepository, "settle_success", refuse_provider_settlement),
+            pytest.raises(RuntimeError, match="controlled settlement refusal"),
+        ):
+            load_secrets_from_config(config)
+
+        rows = _record_config_secret_accesses.repository.get_for_occurrence(_record_config_secret_accesses.activity.occurrence_id)
+        assert rows[-1].env_var_name == "MODEL_KEY"
+        assert rows[-1].outcome == "pending"
 
     def test_keyvault_loads_mapped_secrets(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Key Vault secrets are loaded and injected into environment."""

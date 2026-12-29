@@ -1465,20 +1465,9 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ce13ddd867fc2118"
+    source_file_hash: str | None = "sha256:3e9cb8243924283e"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
-    secret_config_paths = frozenset(
-        {
-            ("api_key",),
-            ("aws_access_key_id",),
-            ("aws_secret_access_key",),
-            ("aws_session_token",),
-            ("tracing", "connection_string"),
-            ("tracing", "public_key"),
-            ("tracing", "secret_key"),
-        }
-    )
     passes_through_input = True
     content_trust = ContentTrust.UNTRUSTED
     # elspeth-e6e552ce34: the LLM ADDS response fields and never rewrites an

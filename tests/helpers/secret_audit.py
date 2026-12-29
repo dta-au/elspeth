@@ -30,11 +30,21 @@ def recorded_secret_accesses(
 
 @contextmanager
 def recorded_web_secret_accesses(
-    _settings: object,
+    _db: object,
     kind: SecretResolutionOccurrenceKind,
     *,
     run_id: str | None = None,
 ) -> Iterator[SecretAccessRecorder]:
     """Match the production Web recorder factory while retaining a real repository."""
+    with recorded_secret_accesses(kind, run_id=run_id) as recorder:
+        yield recorder
+
+
+@contextmanager
+def recorded_scoped_secret_accesses(
+    kind: SecretResolutionOccurrenceKind,
+    run_id: str | None,
+) -> Iterator[SecretAccessRecorder]:
+    """Match ``ScopedSecretResolver``'s required occurrence factory."""
     with recorded_secret_accesses(kind, run_id=run_id) as recorder:
         yield recorder

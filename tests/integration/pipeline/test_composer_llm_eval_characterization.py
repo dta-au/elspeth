@@ -76,6 +76,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
 from tests.fixtures.factories import make_context
 from tests.fixtures.identities import grant_test_pipeline_user
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.helpers.session_fences import acquire_compose_context, seed_session_operation_fence
 from tests.helpers.tool_calls import admit_stand_in, execute_tool
 from tests.integration.web.conftest import _make_session
@@ -1199,7 +1200,11 @@ def test_known_secret_env_marker_cannot_bypass_unavailable_web_secret_contract(
         user_store=_NoUserSecretStore(),  # type: ignore[arg-type]
         server_store=ServerSecretStore(allowlist=(secret_name,)),
     )
-    resolver = ScopedSecretResolver(web_secret_service, auth_provider_type=settings.auth_provider)
+    resolver = ScopedSecretResolver(
+        web_secret_service,
+        auth_provider_type=settings.auth_provider,
+        secret_recorder_factory=recorded_scoped_secret_accesses,
+    )
     catalog = _trained_operator_catalog()
 
     result = execute_tool(

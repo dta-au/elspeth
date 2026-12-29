@@ -54,7 +54,11 @@ class WebScrapeAuthConfig(BaseModel):
 
     scheme: Literal["basic", "bearer", "api_key"]
     origin: str = Field(description="Exact HTTPS origin receiving the credential.", repr=False)
-    credential: SecretStr = Field(repr=False, description="Resolved secret; author as a secret reference.")
+    credential: SecretStr = Field(
+        repr=False,
+        description="Resolved secret; author as a secret reference.",
+        json_schema_extra={"elspeth_secret_config": True},
+    )
     header_name: str | None = Field(default=None, description="API-key header name; defaults to X-API-Key.")
 
     @model_validator(mode="after")

@@ -1128,6 +1128,7 @@ _REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyTy
         "trg_run_prompt_inputs_no_update": ("run_prompt_inputs", "elspeth_run_prompt_inputs_no_update", 19),
         "trg_payload_uses_insert": ("payload_uses", "fn_payload_uses_guard", 7),
         "trg_run_payload_update": ("runs", "fn_run_payload_guard", 19),
+        "trg_secret_resolutions_insert": ("secret_resolutions", "fn_secret_resolutions_insert_guard", 7),
         "trg_secret_resolutions_update": ("secret_resolutions", "fn_secret_resolutions_guard", 19),
         "trg_secret_resolutions_delete": ("secret_resolutions", "fn_secret_resolutions_guard", 11),
         **{

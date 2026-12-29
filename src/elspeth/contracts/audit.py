@@ -1990,6 +1990,7 @@ class SecretDeclaration:
     source: SecretResolutionSource | None
     vault_url: str | None = None
     secret_name: str | None = None
+    principal_id: str | None = None
 
     def __post_init__(self) -> None:
         _require_secret_control_name(self.env_var_name, "SecretDeclaration.env_var_name")
@@ -2002,6 +2003,8 @@ class SecretDeclaration:
             _require_secret_control_name(self.secret_name, "SecretDeclaration.secret_name")
         elif self.vault_url is not None or self.secret_name is not None:
             raise ValueError("Only Key Vault declarations carry vault_url and secret_name")
+        if self.principal_id is not None:
+            _require_secret_control_name(self.principal_id, "SecretDeclaration.principal_id")
 
 
 @dataclass(frozen=True, slots=True)
@@ -2010,6 +2013,7 @@ class BootstrapSecretAccess:
 
     declaration: SecretDeclaration
     value: str | None = field(repr=False)
+    fingerprint: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2030,11 +2034,14 @@ class SecretResolution:
     vault_url: str | None = None
     secret_name: str | None = None
     resolution_latency_ms: float | None = None
+    principal_id: str | None = None
 
     def __post_init__(self) -> None:
         _require_secret_control_name(self.resolution_id, "SecretResolution.resolution_id")
         _require_secret_control_name(self.occurrence_id, "SecretResolution.occurrence_id")
         _require_secret_control_name(self.env_var_name, "SecretResolution.env_var_name")
+        if self.principal_id is not None:
+            _require_secret_control_name(self.principal_id, "SecretResolution.principal_id")
         if self.run_id is not None:
             _require_secret_control_name(self.run_id, "SecretResolution.run_id")
         if self.occurrence_kind not in _SECRET_RESOLUTION_OCCURRENCE_KINDS:

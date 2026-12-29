@@ -18,6 +18,7 @@ import structlog
 
 from elspeth.contracts.events import EngineSpanCompleted, EngineSpanStatus
 from elspeth.telemetry.errors import TELEMETRY_TRANSPORT_ERRORS, TelemetryExporterError
+from elspeth.telemetry.exporter_secrets import ExporterSecretDeclaration
 from elspeth.telemetry.serialization import derive_trace_id
 
 if TYPE_CHECKING:
@@ -28,7 +29,7 @@ if TYPE_CHECKING:
 logger = structlog.get_logger(__name__)
 
 
-class DatadogExporter:
+class DatadogExporter(ExporterSecretDeclaration):
     """Export telemetry events to Datadog via native API.
 
     Uses ddtrace for native Datadog integration with full APM features.

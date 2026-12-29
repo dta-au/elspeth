@@ -2259,6 +2259,10 @@ class TestSecretAccessControlValidation:
         with pytest.raises(ValueError, match="Only Key Vault declarations"):
             SecretDeclaration("API_KEY", "env", vault_url="https://vault.example.com")
 
+    def test_declaration_rejects_empty_principal(self) -> None:
+        with pytest.raises(ValueError, match="principal_id must be non-empty"):
+            SecretDeclaration("API_KEY", "user", principal_id="")
+
 
 class TestSecretResolutionReadSideValidation:
     """Tests for SecretResolution (read-side) __post_init__ validation.
@@ -2315,10 +2319,15 @@ class TestSecretResolutionReadSideValidation:
 
     def test_user_source_accepted(self) -> None:
         """SecretResolution accepts source='user' with no vault fields."""
-        sr = SecretResolution(**self._valid_kwargs(source="user", vault_url=None, secret_name=None))
+        sr = SecretResolution(**self._valid_kwargs(source="user", vault_url=None, secret_name=None, principal_id="user-17"))
         assert sr.source == "user"
+        assert sr.principal_id == "user-17"
         assert sr.vault_url is None
         assert sr.secret_name is None
+
+    def test_resolution_rejects_empty_principal(self) -> None:
+        with pytest.raises(ValueError, match="principal_id must be non-empty"):
+            SecretResolution(**self._valid_kwargs(principal_id=""))
 
     def test_invalid_source_rejected(self) -> None:
         """Unknown source value crashes (Tier 1)."""

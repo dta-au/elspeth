@@ -142,6 +142,7 @@ from tests.helpers.composer_operations import (
 from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_USER_TERM
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_check_shape, assert_prompt_guard_wire_payloads
 from tests.helpers.proposal_admission import admitted
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer.test_context_budget_history import stored_budget
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -989,6 +990,7 @@ def _session_app(
     app.state.scoped_secret_resolver = ScopedSecretResolver(
         empty_secret_service,
         auth_provider_type=app.state.settings.auth_provider,
+        secret_recorder_factory=recorded_scoped_secret_accesses,
     )
     _install_restricted_plugin_policy(app)
 

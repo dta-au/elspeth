@@ -2020,6 +2020,7 @@ class RunLifecycleRepository:
                 timestamp=row.timestamp,
                 settled_at=row.settled_at,
                 env_var_name=row.env_var_name,
+                principal_id=row.principal_id,
                 source=row.source,
                 outcome=row.outcome,
                 failure_class=row.failure_class,

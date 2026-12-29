@@ -72,7 +72,7 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.helpers import execution_custody
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.execution_custody import ExecutionTestCustody
-from tests.helpers.secret_audit import recorded_web_secret_accesses
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses, recorded_web_secret_accesses
 from tests.helpers.tree_gate import iter_gate_files, iter_gate_sources
 
 execution_fixture = execution_custody.execution_fixture
@@ -638,7 +638,6 @@ def test_trained_operator_user_id_stays_restricted_through_request_factory_and_c
         server_store=server_store,
         user_store=user_store,
         generation_key=b"trained-operator-user-generation-key",
-        secret_recorder_factory=_secret_recorder,
     )
     user = UserIdentity(user_id="trained-operator", username="trained-operator")
     snapshot = factory(user)
@@ -876,7 +875,7 @@ def test_server_profile_scope_survives_lowering_and_same_name_user_shadow(
     )
     server_store = ServerSecretStore(("SHARED_LLM_KEY",))
     service = WebSecretService(user_store=user_store, server_store=server_store)
-    resolver = ScopedSecretResolver(service, "local")
+    resolver = ScopedSecretResolver(service, "local", secret_recorder_factory=recorded_scoped_secret_accesses)
     settings = WebSettings(
         composer_max_composition_turns=4,
         composer_context_max_prompt_tokens=200_000,
@@ -907,7 +906,6 @@ def test_server_profile_scope_survives_lowering_and_same_name_user_shadow(
         server_store=server_store,
         user_store=user_store,
         generation_key=b"profile-scope-test-generation-key",
-        secret_recorder_factory=_secret_recorder,
     ).for_user_id("alice")
     authored = CompositionState(
         source=SourceSpec(
@@ -1001,7 +999,7 @@ def test_validate_pipeline_resolves_server_profile_before_plugin_construction(
     )
     server_store = ServerSecretStore(("SHARED_LLM_KEY",))
     service = WebSecretService(user_store=user_store, server_store=server_store)
-    delegate = ScopedSecretResolver(service, "local")
+    delegate = ScopedSecretResolver(service, "local", secret_recorder_factory=recorded_scoped_secret_accesses)
     settings = WebSettings(
         data_dir=tmp_path,
         composer_max_composition_turns=4,
@@ -1033,7 +1031,6 @@ def test_validate_pipeline_resolves_server_profile_before_plugin_construction(
         server_store=server_store,
         user_store=user_store,
         generation_key=b"profile-validation-generation-key",
-        secret_recorder_factory=_secret_recorder,
     ).for_user_id("alice")
 
     scoped_resolutions = []

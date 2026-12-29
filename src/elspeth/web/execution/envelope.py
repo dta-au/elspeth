@@ -530,7 +530,7 @@ def restore_execution_envelope(
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE)
         from elspeth.contracts.audit import SecretDeclaration
 
-        attempt = secret_recorder.begin(SecretDeclaration(env_var_name=reference.name, source=None))
+        attempt = secret_recorder.begin(SecretDeclaration(env_var_name=reference.name, source=None, principal_id=user_id))
         try:
             if isinstance(resolver, ScopedSecretResolverContract):
                 value = resolver.resolve_scoped(user_id, reference.name, reference.scope)
@@ -541,6 +541,9 @@ def restore_execution_envelope(
             raise
         if value is None:
             attempt.failure("not_found", source=None)
+            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE)
+        if value.scope == "org":
+            attempt.failure("invalid_response", source=None)
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE)
         attempt.success(source="user" if value.scope == "user" else "env", fingerprint=value.fingerprint)
         if (value.name, value.scope, value.fingerprint) != (reference.name, reference.scope, reference.fingerprint):

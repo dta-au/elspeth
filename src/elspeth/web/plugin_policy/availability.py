@@ -5,11 +5,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from collections.abc import Callable
-from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING, Protocol
 
-from elspeth.contracts.audit import SecretDeclaration
 from elspeth.contracts.plugin_capabilities import PluginCapability, WebConfigAuthority
 from elspeth.contracts.secrets import SecretsError
 from elspeth.core.security.secret_loader import SecretNotFoundError
@@ -26,7 +23,6 @@ from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, ProfileC
 
 if TYPE_CHECKING:
     from elspeth.contracts.auth import AuthProviderType
-    from elspeth.core.security.secret_audit import SecretAccessRecorder
     from elspeth.web.auth.models import UserIdentity
     from elspeth.web.secrets.server_store import ServerSecretStore
     from elspeth.web.secrets.service import WebSecretService
@@ -198,23 +194,15 @@ class _BoundSecretInventory:
         service: WebSecretService,
         server_store: ServerSecretStore,
         user_store: UserSecretStore,
-        secret_recorder: SecretAccessRecorder,
     ) -> None:
         self._user_id = user_id
         self._auth_provider = auth_provider
         self._service = service
         self._server_store = server_store
         self._user_store = user_store
-        self._secret_recorder = secret_recorder
 
     def has_server_ref(self, name: str) -> bool:
-        return self._service.has_ref_scoped(
-            self._user_id,
-            name,
-            "server",
-            auth_provider_type=self._auth_provider,
-            recorder=self._secret_recorder,
-        )
+        return self._server_store.has_secret(name)
 
     def has_user_ref(self, principal: str, name: str) -> bool:
         # Server-only mode: this inventory reads the user store directly, so
@@ -222,49 +210,30 @@ class _BoundSecretInventory:
         # user-scoped profile would report available and then fail to resolve.
         if not self._service.user_secrets_enabled:
             return False
-        return self._service.has_ref_scoped(
-            self._user_id,
-            name,
-            "user",
-            auth_provider_type=self._auth_provider,
-            recorder=self._secret_recorder,
-        )
+        return self._user_store.has_secret(name, user_id=self._user_id, auth_provider_type=self._auth_provider)
 
     def has_ref(self, principal: str, name: str) -> bool:
-        return self._service.has_ref(
-            self._user_id,
-            name,
-            auth_provider_type=self._auth_provider,
-            recorder=self._secret_recorder,
-        )
+        return self._service.has_ref(self._user_id, name, auth_provider_type=self._auth_provider)
 
     def server_generation(self, name: str) -> str | None:
-        attempt = self._secret_recorder.begin(SecretDeclaration(env_var_name=name, source="env"))
+        if not self._server_store.has_secret(name):
+            return None
         try:
             _value, ref = self._server_store.get_secret(name)
-        except SecretNotFoundError:
-            attempt.failure("not_found", source="env")
+        except (SecretsError, SecretNotFoundError):
             return None
-        except SecretsError:
-            attempt.failure("invalid_response", source="env")
-            return None
-        attempt.success(source="env", fingerprint=ref.fingerprint)
         return ref.fingerprint
 
     def user_generation(self, principal: str, name: str) -> str | None:
         del principal
         if not self._service.user_secrets_enabled:
             return None
-        attempt = self._secret_recorder.begin(SecretDeclaration(env_var_name=name, source="user"))
+        if not self._user_store.has_secret(name, user_id=self._user_id, auth_provider_type=self._auth_provider):
+            return None
         try:
             _value, ref = self._user_store.get_secret(name, user_id=self._user_id, auth_provider_type=self._auth_provider)
-        except SecretNotFoundError:
-            attempt.failure("not_found", source="user")
+        except (SecretsError, SecretNotFoundError):
             return None
-        except SecretsError:
-            attempt.failure("invalid_response", source="user")
-            return None
-        attempt.success(source="user", fingerprint=ref.fingerprint)
         return ref.fingerprint
 
 
@@ -282,7 +251,6 @@ class RequestPluginSnapshotFactory:
         server_store: ServerSecretStore,
         user_store: UserSecretStore,
         generation_key: bytes,
-        secret_recorder_factory: Callable[[], AbstractContextManager[SecretAccessRecorder]],
     ) -> None:
         self._policy = policy
         self._catalog = catalog
@@ -292,7 +260,6 @@ class RequestPluginSnapshotFactory:
         self._server_store = server_store
         self._user_store = user_store
         self._generation_key = generation_key
-        self._secret_recorder_factory = secret_recorder_factory
 
     def __call__(self, user: UserIdentity) -> PluginAvailabilitySnapshot:
         return self.for_user_id(user.user_id)
@@ -300,19 +267,17 @@ class RequestPluginSnapshotFactory:
     def for_user_id(self, user_id: str) -> PluginAvailabilitySnapshot:
         """Build a snapshot for an already-authenticated web principal ID."""
         principal_scope = f"{self._auth_provider}:{user_id}"
-        with self._secret_recorder_factory() as secret_recorder:
-            return build_plugin_snapshot(
-                policy=self._policy,
-                catalog=self._catalog,
-                profiles=self._profiles,
-                principal_scope=principal_scope,
-                secret_inventory=_BoundSecretInventory(
-                    user_id=user_id,
-                    auth_provider=self._auth_provider,
-                    service=self._secret_service,
-                    server_store=self._server_store,
-                    user_store=self._user_store,
-                    secret_recorder=secret_recorder,
-                ),
-                generation_key=self._generation_key,
-            )
+        return build_plugin_snapshot(
+            policy=self._policy,
+            catalog=self._catalog,
+            profiles=self._profiles,
+            principal_scope=principal_scope,
+            secret_inventory=_BoundSecretInventory(
+                user_id=user_id,
+                auth_provider=self._auth_provider,
+                service=self._secret_service,
+                server_store=self._server_store,
+                user_store=self._user_store,
+            ),
+            generation_key=self._generation_key,
+        )

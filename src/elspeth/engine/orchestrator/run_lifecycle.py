@@ -161,7 +161,7 @@ class InitializeDatabasePhase(Protocol):
         self,
         config: PipelineConfig,
         payload_store: PayloadStore,
-        secret_occurrence_id: str | None,
+        secret_occurrence_id: str | tuple[str, ...] | None,
         *,
         run_id: str | None = None,
         initiated_by_user_id: str | None = None,
@@ -321,7 +321,7 @@ class RunLifecycleCoordinator:
         self,
         config: PipelineConfig,
         payload_store: PayloadStore,
-        secret_occurrence_id: str | None,
+        secret_occurrence_id: str | tuple[str, ...] | None,
         *,
         run_id: str | None = None,
         initiated_by_user_id: str | None = None,
@@ -342,7 +342,7 @@ class RunLifecycleCoordinator:
         Args:
             config: Pipeline configuration.
             payload_store: PayloadStore for audit compliance.
-            secret_occurrence_id: Optional pre-run secret-access occurrence.
+            secret_occurrence_id: Pre-run secret-access occurrence or occurrences.
             run_id: Optional caller-supplied run ID for audit correlation.
             initiated_by_user_id: Optional authenticated web user that initiated the run.
             auth_provider_type: Optional auth provider namespace for the initiating user.
@@ -514,13 +514,14 @@ class RunLifecycleCoordinator:
     @staticmethod
     def _link_secret_occurrence(
         factory: RecorderFactory,
-        secret_occurrence_id: str | None,
+        secret_occurrence_id: str | tuple[str, ...] | None,
         *,
         coordination_token: CoordinationToken,
     ) -> None:
         """Bind pre-run accesses to the run under the epoch-1 leader fence."""
-        if secret_occurrence_id is not None:
-            factory.run_lifecycle.link_secret_occurrence(secret_occurrence_id, coordination_token=coordination_token)
+        occurrence_ids = (secret_occurrence_id,) if isinstance(secret_occurrence_id, str) else (secret_occurrence_id or ())
+        for occurrence_id in occurrence_ids:
+            factory.run_lifecycle.link_secret_occurrence(occurrence_id, coordination_token=coordination_token)
 
     @staticmethod
     def _record_preflight_results(
@@ -638,7 +639,7 @@ class RunLifecycleCoordinator:
         payload_policy: RunPayloadPolicy | None = None,
         audit_export_content_store: AuditExportContentStore | None = None,
         audit_export_content_store_resolver: AuditExportContentStoreResolver | None = None,
-        secret_occurrence_id: str | None = None,
+        secret_occurrence_id: str | tuple[str, ...] | None = None,
         preflight_results: PreflightResult | None = None,
         shutdown_event: threading.Event | None = None,
         sink_factory: Callable[[str], SinkEffectRuntimeBinding] | None = None,
