@@ -320,8 +320,8 @@ def test_list_blocked_barrier_items_returns_only_barrier_blocked_for_run() -> No
     assert repo.count_blocked_barrier_items(run_id="missing-run") == 0
 
 
-def test_list_blocked_barrier_items_orders_by_barrier_key_ingest_sequence_work_item_id() -> None:
-    """Deterministic iteration order: (barrier_key, ingest_sequence, work_item_id).
+def test_list_blocked_barrier_items_orders_by_barrier_key_then_ingest_sequence() -> None:
+    """The two leading keys of the barrier sweep are barrier and ingest sequence.
 
     Buffer ORDER at restore comes from batch_members.ordinal (Task 2.1), not
     from this verb — this ordering is for deterministic sweeps only.

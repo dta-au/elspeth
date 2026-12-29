@@ -25,7 +25,7 @@ subsequent ADRs amend them independently:
    scheduler): RC6 ships concurrent token execution across N > 1
    workers. Determinism along the audit-trail axis is preserved by
    different mechanisms — the durable scheduler row carries
-   `ingest_sequence, step_index, created_at` as the deterministic claim
+   `ingest_sequence, step_index, creation_seq` as the deterministic claim
    ordering, and every state-changing transition uses compare-and-set
    so that two workers contending for the same token produce one
    winner and one no-op rather than a race.
@@ -43,6 +43,13 @@ scheduler's CAS discipline and `(token_id, node_id, attempt)` uniqueness
 constraint, not by single-worker serialisation. Replay reproducibility
 is now established via deterministic claim order over the durable
 scheduler row, not via thread-count.
+
+**Not yet met in 0.8.22** for replay of arrival-dependent batches and
+merges across worker schedules. Workers claim eligible siblings at the
+same step in emission order but may finish in a different order. That
+can change which rows fill a count window and which branch wins a
+`first` coalesce. In a nested split, each parent's children keep their
+order, but the order between families depends on which parent finishes first.
 
 
 
@@ -162,6 +169,8 @@ class DatabaseSink:
    - No race conditions in `node_states` recording
    - Deterministic order: `(token_id, node_id, attempt)` uniqueness constraint works
    - Replay reproducibility: re-running produces identical audit records
+     (**Not yet met in 0.8.22** for arrival-dependent work across workers.
+     See the concurrency amendment above.)
 
 2. **Orchestrator remains simple**
    - No thread pool management

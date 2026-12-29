@@ -5,8 +5,7 @@ SQLite-backed work queue behind the durable token scheduler) at the repository
 level, against a real Tier-1 SQLite engine:
 
 1. Claim admission follows the documented deterministic ORDER BY policy
-   ``(ingest_sequence, step_index, created_at, work_item_id)`` — including
-   the ``work_item_id`` last-resort tiebreaker for exact same-tick collisions.
+   ``(ingest_sequence, step_index, creation_seq)`` even across clock changes.
 2. Lease semantics: a live lease cannot be re-claimed; an expired lease is
    recovered exactly once (with attempt bump + work_item_id rotation) and a
    recovery sweep never reaps the caller's own lease (self-steal guard, G1).
@@ -205,9 +204,8 @@ def test_claim_ready_order_is_global_ingest_sequence_not_enqueue_order() -> None
     assert claimed == ["token-a0", "token-a1", "token-b0", "token-b1"]
 
 
-def test_claim_ready_ties_resolve_by_step_index_then_created_at_then_work_item_id() -> None:
-    """Within one ingest_sequence, claim order is step_index, then created_at, then the
-    deterministic work_item_id last-resort tiebreaker (archived issue elspeth-6cb89db535)."""
+def test_two_workers_claim_by_step_then_emission_even_across_clock_changes() -> None:
+    """A follower can claim the next sibling while its leader still holds the first."""
     engine = _make_scheduler_engine()
     repo = TokenSchedulerRepository(engine)
     now = landscape_database_now(engine)
@@ -227,8 +225,8 @@ def test_claim_ready_ties_resolve_by_step_index_then_created_at_then_work_item_i
 
     items = {}
     # token-w: later step_index, earliest created_at — must claim LAST.
-    # token-x: step 1 but later created_at — claims after the step-1/t0 pair.
-    # token-y / token-z: exact (step_index, created_at) collision — tiebreak on work_item_id.
+    # token-x: first at step 1 despite a later timestamp.
+    # token-y / token-z: exact (step_index, created_at) collision.
     # enqueue_ready stamps created_at (and available_at) from database time,
     # so all four rows are claimable at once and would tie on created_at;
     # the forensic created_at is then set directly so only the ORDER is
@@ -256,10 +254,14 @@ def test_claim_ready_ties_resolve_by_step_index_then_created_at_then_work_item_i
                 .values(created_at=created_at)
             )
 
-    claimed = _claim_tokens_in_order(repo, member_token=authority.membership)
-
-    tied_pair = sorted(("token-y", "token-z"), key=lambda token_id: items[token_id].work_item_id)
-    assert claimed == [*tied_pair, "token-x", "token-w"]
+    follower = member_token_for(engine, worker_id="worker-b")
+    claimed = []
+    for worker in (authority.membership, follower) * 2:
+        item = repo.claim_ready(member_token=worker, lease_owner=worker.worker_id, lease_seconds=300)
+        assert item is not None
+        claimed.append(item.token_id)
+    assert claimed == ["token-x", "token-y", "token-z", "token-w"]
+    assert _claim_tokens_in_order(repo, member_token=follower) == []
 
 
 def test_live_lease_is_not_reclaimable_and_expired_lease_recovers_exactly_once() -> None:

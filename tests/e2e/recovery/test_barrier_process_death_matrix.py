@@ -552,7 +552,7 @@ def _exercise_row_union(tmp_path: Path) -> LandscapeDB:
     with recovered.connection() as conn:
         rows = conn.execute(
             select(token_work_items_table.c.token_id, token_work_items_table.c.status, token_work_items_table.c.node_id).order_by(
-                token_work_items_table.c.created_at, token_work_items_table.c.work_item_id
+                token_work_items_table.c.creation_seq
             )
         ).all()
         assert [row.status for row in rows].count(TokenWorkStatus.TERMINAL.value) == 2

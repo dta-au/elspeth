@@ -159,31 +159,42 @@ def test_rebind_texts_state_the_options_rule() -> None:
 
 
 def test_a_file_the_composer_wrote_needs_the_single_binding(blob_env: dict[str, Any]) -> None:
-    uploaded = _upload_csv(blob_env, "a.csv", "order_id\n1\n")
-    updated = blob_tools.execute_tool(
-        "update_blob",
-        {"blob_id": uploaded, "content": "order_id\n7\n"},
-        _empty_state(),
-        create_catalog_service(),
-        data_dir=blob_env["data_dir"],
-        session_engine=blob_env["engine"],
-        session_id=blob_env["session_id"],
-        session_operation_context=blob_env["operation"],
-        session_operation_authority=blob_env["authority"],
-        user_message_id="user-message-1",
-        user_message_content="Correct the file.",
-        composer_model_identifier="openai/gpt-5-mini",
-        composer_model_version="gpt-5-mini-2026-05-01",
-        composer_provider="openai",
-        composer_skill_hash="a" * 64,
-        tool_arguments_hash="b" * 64,
-    )
+    def rewrite(blob_id: str) -> ToolResult:
+        return blob_tools.execute_tool(
+            "update_blob",
+            {"blob_id": blob_id, "content": "order_id\n7\n"},
+            _empty_state(),
+            create_catalog_service(),
+            data_dir=blob_env["data_dir"],
+            session_engine=blob_env["engine"],
+            session_id=blob_env["session_id"],
+            session_operation_context=blob_env["operation"],
+            session_operation_authority=blob_env["authority"],
+            user_message_id="user-message-1",
+            user_message_content="Correct the file.",
+            composer_model_identifier="openai/gpt-5-mini",
+            composer_model_version="gpt-5-mini-2026-05-01",
+            composer_provider="openai",
+            composer_skill_hash="a" * 64,
+            tool_arguments_hash="b" * 64,
+        )
+
+    original = _upload_csv(blob_env, "original.csv", "order_id\n1\n")
+    protected = rewrite(original)
+    assert not protected.success
+    assert "Use create_blob to save changed content as a new file and connect that file." in protected.validation.errors[0].message
+    # Start with a verbatim copy so only the rewrite introduces model-authored content.
+    copy = blob_tools._create_blob(blob_env, filename="a.csv", mime_type="text/csv", content="order_id\n1\n")
+    assert copy.success
+    copy_id = copy.data["blob_id"]
+    assert copy_id != original
+    updated = rewrite(copy_id)
     assert updated.success is True
     assert (updated.data["filename"], updated.data["mime_type"]) == ("a.csv", "text/csv")
-    arguments = {"blob_ids": [uploaded], "on_success": "rows", "on_validation_failure": "discard"}
+    arguments = {"blob_ids": [copy_id], "on_success": "rows", "on_validation_failure": "discard"}
     refused = _execute(_PLURAL, arguments, _empty_state(), blob_env)
     assert refused.validation.errors[0].error_code == "source_blob_review_required"
-    bound = _bind(blob_env, _SINGLE, uploaded, _empty_state(), options={"schema": {"mode": "observed"}})
+    bound = _bind(blob_env, _SINGLE, copy_id, _empty_state(), options={"schema": {"mode": "observed"}})
     assert [row["kind"] for row in _options(bound)[INTERPRETATION_REQUIREMENTS_KEY]] == ["invented_source"]
 
     assert "LLM-authored files are refused. Try set_source_from_blob if supported." in _description(_PLURAL)

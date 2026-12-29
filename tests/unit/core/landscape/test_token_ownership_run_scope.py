@@ -48,7 +48,7 @@ def test_current_epoch_preserves_token_row_run_ownership_for_sqlite_and_postgres
     # Epoch 52 separates call timing. Epoch 53 adds the payload ledger.
     # Epochs 55 (payload ends) and 56 (source lifecycle states) retain this FK.
     # Epoch 57 replaces the payload ledger and retains the same ownership constraint.
-    assert SQLITE_SCHEMA_EPOCH == 57
+    assert SQLITE_SCHEMA_EPOCH == 58
     assert (
         "tokens",
         ("row_id", "run_id"),

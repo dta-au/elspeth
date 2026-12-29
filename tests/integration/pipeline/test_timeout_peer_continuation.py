@@ -97,7 +97,7 @@ def test_timeout_merge_published_once_before_collector_intake(tmp_path: Path, mo
                 first = conn.execute(
                     select(work.run_id, work.node_id)
                     .where(work.status == "ready")
-                    .order_by(work.ingest_sequence, work.step_index, work.created_at, work.work_item_id)
+                    .order_by(work.ingest_sequence, work.step_index, work.creation_seq)
                     .limit(1)
                 ).first()
             if first and first.node_id == right_node:

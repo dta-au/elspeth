@@ -387,7 +387,8 @@ def check_advisor(transcript: JsonObject, earlier: list[str], limit: int) -> Non
 
 def test_advisor_keeps_the_longest_recent_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The advisor drops oldest requests only until its measured prompt fits, retaining all three recent exchanges."""
-    limit = 64_000
+    # Three older requests fit and three do not, so the fixed text may grow or shrink by one request's size.
+    limit = 64_800
     settings = settings_for(tmp_path, monkeypatch, limit)
     model = AdvisorModel()
     with running_app(settings, monkeypatch, model) as app:

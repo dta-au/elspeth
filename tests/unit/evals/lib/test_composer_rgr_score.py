@@ -309,7 +309,10 @@ class TestHttpValidationErrorAuthority:
         assert produced["states"]["empty"]["validation_errors"] == []
         # These producer fixtures are legacy unmarked rows: valid ones are
         # milestones, while the single-state receipt domain stays unchanged.
-        assert produced["versions"] == [{**state, "is_milestone": state["is_valid"]} for state in produced["states"].values()]
+        # None of them is a checkpoint that an unfinished turn left behind.
+        assert produced["versions"] == [
+            {**state, "is_milestone": state["is_valid"], "is_unfinished": False} for state in produced["states"].values()
+        ]
         assert produced["states"]["guided_invalid"]["validation_errors"] == [
             {"message": "guided_composition_invalid", "error_code": "guided_composition_invalid", "component": None}
         ]

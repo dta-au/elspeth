@@ -1630,7 +1630,7 @@ cookie, header, page HTML, or artifact path.
 ### Bound release/schema compatibility record
 
 For 0.8.22, provision fresh stores and an empty payload directory. Use
-session epoch 86 and Landscape epoch 57 in the candidate record. The
+session epoch 86 and Landscape epoch 58 in the candidate record. The
 worked example below is for 0.8.21.
 
 Before either storage provisioner or schema initializer runs for a fresh
@@ -1687,7 +1687,7 @@ v2 records/receipts do not satisfy the current v3 contract.
 
 The controller binds the record to the manifest, image digest, exact task
 and doctor definitions, candidate and previous package/image identities,
-the candidate's session epoch, Landscape epoch 57 and `run_web_plugin_policy` presence,
+the candidate's session epoch, Landscape epoch 58 and `run_web_plugin_policy` presence,
 change/reset facts, decision, two distinct approvals, and expiry. It
 stores only a sanitized receipt and document hash. Reopen and revalidate the
 raw record before init-capable doctor, ordinary doctor, candidate deploy, and
@@ -3378,7 +3378,7 @@ if test "$DEPLOYMENT_MODE" = upgrade; then
     .backward_compatible == false
     and .rollback_permitted == false
     and .schema_facts.previous.landscape_epoch == 29
-    and .schema_facts.candidate.landscape_epoch == 57
+    and .schema_facts.candidate.landscape_epoch == 58
   ' "$ROLLBACK_REFUSAL_RECEIPT" >/dev/null
   persist_sanitized_receipt "$ACTIVE_SCENARIO_ID" compatibility-record \
     "$COMPATIBILITY_RECORD_SHA256" "$ROLLBACK_REFUSAL_RECEIPT" >/dev/null

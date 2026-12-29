@@ -80,7 +80,7 @@ See [payload storage and capacity](../runbooks/database-maintenance.md#payload-r
 
 Since 0.8.1, shareable-review state is part of the broader web session
 database contract. ELSPETH 0.8.22 expects `SESSION_SCHEMA_EPOCH=86`
-and `SQLITE_SCHEMA_EPOCH=57`. Confirm both against the deployed service's
+and `SQLITE_SCHEMA_EPOCH=58`. Confirm both against the deployed service's
 live schema constants before a fresh installation.
 
 Sessions epoch 85 records the version of the credential check as 3 and stores
@@ -92,7 +92,7 @@ imports, their files and publication attempts. It retains the Composer tool
 effect receipts from epoch 80 and the private replay indexes from epoch 81.
 Finish imports and export pipelines with the original application.
 Preserve its stores together. Provision a fresh epoch-86 Sessions store,
-epoch-57 Landscape database and empty payload directory. Sessions now
+epoch-58 Landscape database and empty payload directory. Sessions now
 records the current pipeline separately from unfinished versions.
 There is no migration.
 Only version 3 review links work. Discard older links, share again from

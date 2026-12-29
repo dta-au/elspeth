@@ -71,7 +71,7 @@ class TriggerEvaluator:
         self._condition_fire_time: float | None = None
         # Sorted durable arrival instants of every member fed through
         # record_accept (elspeth-eed319ed3d). ADR-030 §E.2 intake adopts rows
-        # in (barrier_key, ingest_sequence, work_item_id) order — NOT
+        # in (barrier_key, ingest_sequence, step_index, creation_seq) order — NOT
         # blocked-at order — so a later accept may carry an EARLIER durable
         # arrival. The count/condition latches recompute over this set so
         # they are pure functions of durable state, invariant under adoption
@@ -127,7 +127,7 @@ class TriggerEvaluator:
         monotonic anchor for this accept — the journal-first intake passes the
         row's durable ``barrier_blocked_at`` arrival converted onto this
         clock's monotonic scale. Because intake adoption iterates in
-        (barrier_key, ingest_sequence, work_item_id) order — NOT blocked-at
+        (barrier_key, ingest_sequence, step_index, creation_seq) order — NOT blocked-at
         order — a later accept may carry an EARLIER durable arrival: the
         first-accept anchor min-rewinds, the count latch recomputes as the
         N-th smallest durable arrival, and the condition latch replays over

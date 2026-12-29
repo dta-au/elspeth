@@ -42,7 +42,7 @@ def _park(run: _Run, index: int) -> str:
     return parked.work_item_id
 
 
-@pytest.mark.parametrize("change", ["competing", "missing", "pending_sink_name", "ingest_sequence", "event"])
+@pytest.mark.parametrize("change", ["competing", "missing", "pending_sink_name", "ingest_sequence", "step_index", "creation_seq", "event"])
 def test_pending_sink_candidate_reread(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str) -> None:
     with scheduler_run(f"sqlite:///{tmp_path / 'scheduler.db'}", tmp_path) as run:
         first = _park(run, 0)
@@ -69,7 +69,7 @@ def test_pending_sink_candidate_reread(tmp_path: Path, monkeypatch: pytest.Monke
                         .values(event_id="a" * 64)
                     )
                     assert result.rowcount == 1
-            elif change in ("pending_sink_name", "ingest_sequence"):
+            elif change in ("pending_sink_name", "ingest_sequence", "step_index", "creation_seq"):
                 with run.store.db.write_connection() as conn:
                     result = conn.execute(
                         token_work_items_table.update()

@@ -520,7 +520,7 @@ class SchedulerDispositionRepository:
             database_now = read_landscape_transaction_time(conn)
             # The token set is caller-sized: the read runs in chunks of the
             # shared bind budget on this connection, then restores the
-            # (ingest_sequence, step_index, work_item_id) order.
+            # (ingest_sequence, step_index, creation_seq) order.
             rows = sorted(
                 (
                     row
@@ -536,7 +536,7 @@ class SchedulerDispositionRepository:
                     .mappings()
                     .all()
                 ),
-                key=lambda row: (row["ingest_sequence"], row["step_index"], row["work_item_id"]),
+                key=lambda row: (row["ingest_sequence"], row["step_index"], row["creation_seq"]),
             )
             self._payloads.existing_on(conn, rows)
             rows_by_token_id: dict[str, list[RowMapping]] = {}
@@ -675,7 +675,7 @@ class SchedulerDispositionRepository:
                     .order_by(
                         token_work_items_table.c.ingest_sequence,
                         token_work_items_table.c.step_index,
-                        token_work_items_table.c.work_item_id,
+                        token_work_items_table.c.creation_seq,
                     )
                 )
                 .mappings()
