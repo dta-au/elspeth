@@ -54,8 +54,15 @@ from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.telemetry import make_warn_telemetry_before_start
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
-from elspeth.plugins.transforms.safety_utils import iter_safety_text_slices, unscanned_value_warning, value_text
-from elspeth.plugins.transforms.safety_utils import validate_fields_not_empty as _validate_fields
+from elspeth.plugins.transforms.safety_utils import (
+    add_safety_text_part_position,
+    iter_safety_text_parts,
+    unscanned_value_warning,
+    value_text,
+)
+from elspeth.plugins.transforms.safety_utils import (
+    validate_fields_not_empty as _validate_fields,
+)
 
 logger = structlog.get_logger(__name__)
 
@@ -433,8 +440,8 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
 
             limit = RowTimeLimit(elapsed, session=ctx.call_mode_session, state_id=state_id, call_type=CallType.HTTP)
             for field_name, value in validated_fields:
-                for text_slice, slice_index, slice_count, slice_start, slice_end in iter_safety_text_slices(value):
-                    # All fields and slices share one row budget. Only the last
+                for text_part, part_index, part_count, part_start, part_end in iter_safety_text_parts(value):
+                    # All fields and parts share one row budget. Only the last
                     # in-flight call may run beyond it, up to its HTTP timeout.
                     violation: TransformResult | None
                     if limit.reached(self._max_capacity_retry_seconds):
@@ -442,7 +449,7 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
                     else:
                         try:
                             violation = self._analyze_field_with_capacity_retry(
-                                text_slice,
+                                text_part,
                                 field_name,
                                 state_id,
                                 token_id=token_id,
@@ -450,26 +457,24 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
                                 ctx=ctx,
                             )
                         except PluginRetryableError as error:
-                            if slice_count == 1:
+                            if part_count == 1:
                                 raise
                             raise PluginRetryableError(
-                                f"{error}; field {field_name!r}, slice {slice_index} of {slice_count}, "
-                                f"characters [{slice_start}, {slice_end})",
+                                f"{error}; field {field_name!r}, part {part_index} of {part_count}, characters [{part_start}, {part_end})",
                                 retryable=error.retryable,
                                 status_code=error.status_code,
                             ) from error
                     if violation is not None:
-                        if slice_count > 1:
-                            assert violation.reason is not None
-                            violation.reason = {
-                                **violation.reason,
-                                "field": field_name,
-                                "slice_index": slice_index,
-                                "slice_count": slice_count,
-                                "slice_start": slice_start,
-                                "slice_end": slice_end,
-                            }
-                        return violation
+                        assert violation.reason is not None
+                        add_safety_text_part_position(
+                            violation.reason,
+                            field_name=field_name,
+                            part_index=part_index,
+                            part_count=part_count,
+                            part_start=part_start,
+                            part_end=part_end,
+                        )
+                        return limit.confirm(violation) if violation.reason["reason"] == "retry_timeout" else violation
 
         # Pass through unchanged, under the node's declared contract. In
         # "all" mode, name only values or parts of values that were not sent.
@@ -587,18 +592,16 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
 
     def _row_deadline_result(self, field_name: str, limit: RowTimeLimit) -> TransformResult:
         """Build the row result for a field left unscanned because the row deadline passed."""
-        return limit.confirm(
-            TransformResult.error(
-                {
-                    "reason": "retry_timeout",
-                    "error": "Azure safety row deadline passed before this field was scanned",
-                    "error_type": "row_deadline_exceeded",
-                    "field": field_name,
-                    "elapsed_seconds": limit.spent(),
-                    "max_seconds": self._max_capacity_retry_seconds,
-                },
-                retryable=False,
-            )
+        return TransformResult.error(
+            {
+                "reason": "retry_timeout",
+                "error": "Azure safety row deadline passed before all text of this field was checked",
+                "error_type": "row_deadline_exceeded",
+                "field": field_name,
+                "elapsed_seconds": limit.spent(),
+                "max_seconds": self._max_capacity_retry_seconds,
+            },
+            retryable=False,
         )
 
     def _capacity_retry_timeout_result(
@@ -607,18 +610,16 @@ class BaseAzureSafetyTransform(BaseTransform, BatchTransformMixin):
         limit: RowTimeLimit,
     ) -> TransformResult:
         """Build the same retry_timeout row result shape as the pooled executor."""
-        return limit.confirm(
-            TransformResult.error(
-                {
-                    "reason": "retry_timeout",
-                    "error": str(capacity_error),
-                    "error_type": type(capacity_error).__name__,
-                    "elapsed_seconds": limit.spent(),
-                    "max_seconds": self._max_capacity_retry_seconds,
-                    "status_code": capacity_error.status_code,
-                },
-                retryable=False,
-            )
+        return TransformResult.error(
+            {
+                "reason": "retry_timeout",
+                "error": str(capacity_error),
+                "error_type": type(capacity_error).__name__,
+                "elapsed_seconds": limit.spent(),
+                "max_seconds": self._max_capacity_retry_seconds,
+                "status_code": capacity_error.status_code,
+            },
+            retryable=False,
         )
 
     def _analyze_field(

@@ -1151,9 +1151,14 @@ def _prompt_shield_findings(
             continue  # State A — already shielded, silent
         producer_names = tuple(sorted(walk.untrusted_plugins))
         detail = _shield_scope_detail(walk)
+        if walk.shielded:
+            findings.append(_PromptShieldFinding(node.id, None, PROMPT_SHIELD_IMAGE_WARNING))
+            continue
         if detail and not producer_names:
             if shield_available is True:
                 detail = f"An authorized shield is available and recommended. {detail}"
+            if sends_images:
+                detail += f" {PROMPT_SHIELD_IMAGE_WARNING}"
             findings.append(_PromptShieldFinding(node.id, None, detail))
             continue
         if producer_names:

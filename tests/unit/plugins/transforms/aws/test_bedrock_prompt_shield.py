@@ -16,6 +16,8 @@ from tests.unit.plugins.transforms.aws.test_guardrails_client import (
 from elspeth.contracts import Determinism, RunMode
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability, WebConfigAuthority
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.transforms.aws.bedrock_content_safety import AWSBedrockContentSafety
 from elspeth.plugins.transforms.aws.bedrock_prompt_shield import AWSBedrockPromptShield
 from elspeth.plugins.transforms.aws.guardrails_client import (
@@ -98,7 +100,7 @@ def _safe_decision() -> GuardrailDecision:
         pytest.param(100_000, 11, id="one-hundred-thousand"),
     ],
 )
-def test_bedrock_safety_slices_long_text_without_changing_it(
+def test_bedrock_safety_parts_preserve_long_text(
     monkeypatch: pytest.MonkeyPatch,
     plugin_type: BedrockSafetyTransformType,
     length: int,
@@ -123,7 +125,7 @@ def test_bedrock_safety_slices_long_text_without_changing_it(
 
 
 @pytest.mark.parametrize("plugin_type", [AWSBedrockPromptShield, AWSBedrockContentSafety])
-def test_bedrock_long_text_records_one_audited_call_per_slice(plugin_type: BedrockSafetyTransformType) -> None:
+def test_bedrock_long_text_records_one_audited_call_per_part(plugin_type: BedrockSafetyTransformType) -> None:
     transform, context = _started_safety_transform(plugin_type, state_id="state-1")
 
     class SDK:
@@ -167,11 +169,11 @@ def test_bedrock_safety_counts_non_bmp_code_points_without_changing_them(
 
 
 @pytest.mark.parametrize("plugin_type", [AWSBedrockPromptShield, AWSBedrockContentSafety])
-@pytest.mark.parametrize("bad_slice", [1, 2, 3], ids=["first", "middle", "last"])
-def test_bedrock_safety_stops_at_the_first_bad_slice(
+@pytest.mark.parametrize("bad_part", [1, 2, 3], ids=["first", "middle", "last"])
+def test_bedrock_safety_stops_at_the_first_bad_part(
     monkeypatch: pytest.MonkeyPatch,
     plugin_type: BedrockSafetyTransformType,
-    bad_slice: int,
+    bad_part: int,
 ) -> None:
     transform, context = _started_safety_transform(plugin_type)
     calls = 0
@@ -180,9 +182,9 @@ def test_bedrock_safety_stops_at_the_first_bad_slice(
         nonlocal calls
         calls += 1
         return GuardrailDecision(
-            detected=calls == bad_slice,
-            intervened=calls == bad_slice,
-            matched_filters=(transform._required_filters[0],) if calls == bad_slice else (),
+            detected=calls == bad_part,
+            intervened=calls == bad_part,
+            matched_filters=(transform._required_filters[0],) if calls == bad_part else (),
             usage=GuardrailUsage((("contentPolicyUnits", 1),)),
             request_id="request-1",
         )
@@ -192,19 +194,19 @@ def test_bedrock_safety_stops_at_the_first_bad_slice(
     result = transform.process(make_pipeline_row({"text": "x" * 19_001}), context)
 
     assert result.status == "error"
-    assert calls == bad_slice
+    assert calls == bad_part
     assert result.reason is not None
-    assert {key: result.reason[key] for key in ("field", "slice_index", "slice_count", "slice_start", "slice_end")} == {
+    assert {key: result.reason[key] for key in ("field", "part_index", "part_count", "part_start", "part_end")} == {
         "field": "text",
-        "slice_index": bad_slice,
-        "slice_count": 3,
-        "slice_start": (bad_slice - 1) * 9_000,
-        "slice_end": min((bad_slice - 1) * 9_000 + 10_000, 19_001),
+        "part_index": bad_part,
+        "part_count": 3,
+        "part_start": (bad_part - 1) * 9_000,
+        "part_end": min((bad_part - 1) * 9_000 + 10_000, 19_001),
     }
 
 
 @pytest.mark.parametrize("plugin_type", [AWSBedrockPromptShield, AWSBedrockContentSafety])
-def test_bedrock_safety_reports_middle_slice_service_failure(
+def test_bedrock_safety_reports_middle_part_service_failure(
     monkeypatch: pytest.MonkeyPatch,
     plugin_type: BedrockSafetyTransformType,
 ) -> None:
@@ -228,15 +230,15 @@ def test_bedrock_safety_reports_middle_slice_service_failure(
         "reason": "api_call_failed",
         "field": "text",
         "error_type": "service_error",
-        "slice_index": 2,
-        "slice_count": 3,
-        "slice_start": 9_000,
-        "slice_end": 19_000,
+        "part_index": 2,
+        "part_count": 3,
+        "part_start": 9_000,
+        "part_end": 19_000,
     }
 
 
 @pytest.mark.parametrize("plugin_type", [AWSBedrockPromptShield, AWSBedrockContentSafety])
-def test_bedrock_safety_reports_middle_slice_malformed_response(
+def test_bedrock_safety_reports_middle_part_malformed_response(
     monkeypatch: pytest.MonkeyPatch,
     plugin_type: BedrockSafetyTransformType,
 ) -> None:
@@ -260,21 +262,22 @@ def test_bedrock_safety_reports_middle_slice_malformed_response(
         "reason": "api_call_failed",
         "field": "text",
         "error_type": "malformed_response",
-        "slice_index": 2,
-        "slice_count": 3,
-        "slice_start": 9_000,
-        "slice_end": 19_000,
+        "part_index": 2,
+        "part_count": 3,
+        "part_start": 9_000,
+        "part_end": 19_000,
     }
 
 
 @pytest.mark.parametrize("plugin_type", [AWSBedrockPromptShield, AWSBedrockContentSafety])
-def test_many_bedrock_slices_stop_at_row_timeout_without_resending(
+def test_many_bedrock_parts_stop_at_row_timeout_without_resending(
     monkeypatch: pytest.MonkeyPatch,
     plugin_type: BedrockSafetyTransformType,
 ) -> None:
     transform, context = _started_safety_transform(plugin_type, row_deadline_seconds=10)
     clock = 0.0
     calls = 0
+    confirmed: list[dict[str, object]] = []
 
     def apply(_client: BedrockGuardrailsClient, **_kwargs: object) -> GuardrailDecision:
         nonlocal calls, clock
@@ -286,6 +289,13 @@ def test_many_bedrock_slices_stop_at_row_timeout_without_resending(
     transform._monotonic = lambda: clock
     monkeypatch.setattr(BedrockGuardrailsClient, "apply_guardrail", apply)
 
+    def confirm(_limit: RowTimeLimit, outcome: TransformResult) -> TransformResult:
+        assert outcome.reason is not None
+        confirmed.append(dict(outcome.reason))
+        return outcome
+
+    monkeypatch.setattr(RowTimeLimit, "confirm", confirm)
+
     result = transform.process(make_pipeline_row({"text": "x" * 100_000}), context)
 
     assert result.status == "error"
@@ -294,12 +304,13 @@ def test_many_bedrock_slices_stop_at_row_timeout_without_resending(
     assert result.reason is not None
     assert result.reason["reason"] == "retry_timeout"
     assert result.reason["error_type"] == "row_deadline_exceeded"
-    assert {key: result.reason[key] for key in ("field", "slice_index", "slice_count", "slice_start", "slice_end")} == {
+    assert confirmed == [result.reason]
+    assert {key: result.reason[key] for key in ("field", "part_index", "part_count", "part_start", "part_end")} == {
         "field": "text",
-        "slice_index": 6,
-        "slice_count": 11,
-        "slice_start": 45_000,
-        "slice_end": 55_000,
+        "part_index": 6,
+        "part_count": 11,
+        "part_start": 45_000,
+        "part_end": 55_000,
     }
 
 

@@ -8,28 +8,51 @@ from numbers import Number
 from types import MappingProxyType
 from typing import NamedTuple
 
+from elspeth.contracts.errors import TransformErrorReason
 from elspeth.contracts.freeze import FrozenJsonArray
 
-MAX_SAFETY_TEXT_SLICE_CHARS = 10_000
-SAFETY_TEXT_SLICE_OVERLAP_CHARS = 1_000
+MAX_SAFETY_TEXT_PART_CHARS = 10_000
+SAFETY_TEXT_PART_OVERLAP_CHARS = 1_000
 
 
-def iter_safety_text_slices(text: str) -> Iterator[tuple[str, int, int, int, int]]:
+def iter_safety_text_parts(text: str) -> Iterator[tuple[str, int, int, int, int]]:
     """Yield text, one-based index, total, start and exclusive end for each request.
 
     The fixed 1,000-character overlap keeps a boundary-spanning instruction of
     that length whole while aligning the extra AWS work with one text unit.
-    Python slices Unicode code points; neither service documents a different
+    Python string offsets count Unicode code points; neither service documents a different
     count for non-BMP text, so a service refusal still fails the row closed.
     """
     text_length = len(text)
-    step = MAX_SAFETY_TEXT_SLICE_CHARS - SAFETY_TEXT_SLICE_OVERLAP_CHARS
-    slice_count = max(1, 1 + max(0, text_length - MAX_SAFETY_TEXT_SLICE_CHARS + step - 1) // step)
+    step = MAX_SAFETY_TEXT_PART_CHARS - SAFETY_TEXT_PART_OVERLAP_CHARS
+    part_count = max(1, 1 + max(0, text_length - MAX_SAFETY_TEXT_PART_CHARS + step - 1) // step)
     start = 0
-    for slice_index in range(1, slice_count + 1):
-        end = min(start + MAX_SAFETY_TEXT_SLICE_CHARS, text_length)
-        yield text[start:end], slice_index, slice_count, start, end
+    for part_index in range(1, part_count + 1):
+        end = min(start + MAX_SAFETY_TEXT_PART_CHARS, text_length)
+        yield text[start:end], part_index, part_count, start, end
         start += step
+
+
+def add_safety_text_part_position(
+    reason: TransformErrorReason,
+    *,
+    field_name: str,
+    part_index: int,
+    part_count: int,
+    part_start: int,
+    part_end: int,
+) -> None:
+    """Attach the failed request part without retaining any row text."""
+    if part_count > 1:
+        reason.update(
+            {
+                "field": field_name,
+                "part_index": part_index,
+                "part_count": part_count,
+                "part_start": part_start,
+                "part_end": part_end,
+            }
+        )
 
 
 class ValueText(NamedTuple):

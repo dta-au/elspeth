@@ -1,4 +1,4 @@
-"""Azure safety long-text slices and service errors through the real engine.
+"""Azure safety long-text parts and service errors through the real engine.
 
 The production-path shape follows
 ``test_transform_failure_counts.test_one_failed_row_among_rows_that_completed_the_transform_counts_once``:
@@ -66,7 +66,7 @@ def _safe_answer(plugin_type: AzureSafetyTransformType) -> httpx.Response:
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
-def test_long_middle_row_is_checked_in_slices_and_run_finishes(
+def test_long_middle_row_is_checked_in_parts_and_run_finishes(
     tmp_path: Path,
     plugin_type: AzureSafetyTransformType,
 ) -> None:

@@ -268,8 +268,8 @@ the example links contain complete settings files and prerequisite notes.
 
 The four content-control transforms check long text in overlapping parts of at
 most 10,000 characters, with a 1,000-character overlap. Every part must pass.
-An instruction spread across places more than the overlap apart is never read
-in one piece.
+A passage of up to 1,000 characters is always whole in at least one part; a
+longer passage can be divided between parts.
 
 For a small mapping node, this fragment consumes `selected_in` and sends a
 record containing only `transaction_id` and `amount` to an existing `output` sink:

@@ -221,7 +221,7 @@ def test_safety_row_out_of_time_between_fields_replays_and_verifies(
 
 
 @pytest.mark.parametrize("plugin", _SAFETY)
-def test_long_safety_field_replays_and_verifies_every_slice(
+def test_long_safety_field_replays_and_verifies_every_part(
     tmp_path: Path,
     router: respx.MockRouter,
     clock: _Clock,
@@ -246,6 +246,65 @@ def test_long_safety_field_replays_and_verifies_every_slice(
     assert len(router.calls) == sent
     _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
     assert len(router.calls) == sent + 4
+
+
+def _long_deadline_rows(part_index: int) -> list[dict[str, object]]:
+    if part_index == 1:
+        limited = {"a": "SLOW", "b": "x" * 19_001}
+    else:
+        marker_start = 0 if part_index == 2 else 10_500
+        limited = {"a": "x" * marker_start + "SLOW" + "x" * (19_001 - marker_start - 4), "b": "two"}
+    return [{"a": "one", "b": "one"}, limited, {"a": "last", "b": "last"}]
+
+
+def _long_capacity_rows(part_index: int) -> list[dict[str, object]]:
+    marker_start = {1: 0, 2: 10_500, 3: 19_000}[part_index]
+    length = max(19_001, marker_start + 4)
+    limited = {"a": "x" * marker_start + "SLOW" + "x" * (length - marker_start - 4), "b": "two"}
+    return [{"a": "one", "b": "one"}, limited, {"a": "last", "b": "last"}]
+
+
+def _assert_all_rows_repeated(pipeline: _Pipeline, live: str, service: _Service) -> None:
+    assert [attempt[0] for attempt in pipeline.attempts(live)] == [0, 1, 2]
+    _assert_repeats(pipeline, live, service)
+
+
+@pytest.mark.parametrize("plugin", _SAFETY)
+@pytest.mark.parametrize("part_index", [1, 2, 3], ids=["first", "middle", "last"])
+def test_long_safety_field_time_limit_replays_and_verifies(
+    tmp_path: Path,
+    router: respx.MockRouter,
+    clock: _Clock,
+    plugin: str,
+    part_index: int,
+) -> None:
+    pipeline, service = _safety(tmp_path, router, clock, plugin, slow=None, rows=_long_deadline_rows(part_index), expires_at=1)
+    live, reason = _live(pipeline, service)
+    assert (reason["reason"], reason["part_index"], reason["part_count"]) == ("retry_timeout", part_index, 3)
+    _assert_all_rows_repeated(pipeline, live, service)
+
+
+@pytest.mark.parametrize("plugin", _SAFETY)
+@pytest.mark.parametrize("part_index", [1, 2, 3], ids=["first", "middle", "last"])
+def test_long_safety_field_capacity_limit_replays_and_verifies(
+    tmp_path: Path,
+    router: respx.MockRouter,
+    clock: _Clock,
+    plugin: str,
+    part_index: int,
+) -> None:
+    pipeline, service = _safety(
+        tmp_path,
+        router,
+        clock,
+        plugin,
+        slow=_capacity,
+        rows=_long_capacity_rows(part_index),
+        expires_at=2,
+    )
+    live, reason = _live(pipeline, service)
+    assert (reason["reason"], reason["part_index"], reason["part_count"]) == ("retry_timeout", part_index, 3)
+    _assert_all_rows_repeated(pipeline, live, service)
 
 
 def test_a_slower_replay_or_verify_keeps_a_row_which_met_its_limit(tmp_path: Path, router: respx.MockRouter, clock: _Clock) -> None:
@@ -627,7 +686,7 @@ def test_guardrail_row_out_of_time_replays_and_verifies(
 
 
 @pytest.mark.parametrize("plugin", _FILTERS)
-def test_long_guardrail_field_replays_and_verifies_every_slice(
+def test_long_guardrail_field_replays_and_verifies_every_part(
     tmp_path: Path,
     clock: _Clock,
     monkeypatch: pytest.MonkeyPatch,
@@ -652,6 +711,34 @@ def test_long_guardrail_field_replays_and_verifies_every_slice(
     assert sdk.requests == 4
     _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
     assert sdk.requests == 8
+
+
+@pytest.mark.parametrize("plugin", _FILTERS)
+@pytest.mark.parametrize("part_index", [1, 2, 3], ids=["first", "middle", "last"])
+def test_long_guardrail_field_time_limit_replays_and_verifies(
+    tmp_path: Path,
+    clock: _Clock,
+    monkeypatch: pytest.MonkeyPatch,
+    plugin: str,
+    part_index: int,
+) -> None:
+    sdk = _GuardrailSDK(clock, _FILTERS[plugin])
+    monkeypatch.setattr("elspeth.plugins.transforms.aws._guardrail_transform.build_bedrock_runtime_client", lambda _region: sdk)
+    options = {
+        "guardrail_identifier": "testguardrail",
+        "guardrail_version": "1",
+        "region": "us-east-1",
+        "fields": ["a", "b"],
+        "row_deadline_seconds": _LIMIT,
+    }
+    pipeline = _pipeline(tmp_path, plugin, options, _long_deadline_rows(part_index))
+    live = pipeline.live(_NAMES)
+    ((index, _destination, reason),) = pipeline.failures(live)
+    assert (index, reason["reason"], reason["part_index"], reason["part_count"]) == (1, "retry_timeout", part_index, 3)
+    assert [attempt[0] for attempt in pipeline.attempts(live)] == [0, 1, 2]
+    sdk.measured = False
+    _assert_same_run(pipeline, live, pipeline.replay())
+    _assert_same_run(pipeline, live, pipeline.verify(_NAMES))
 
 
 def test_long_guardrail_field_resumes_after_calls_completed(

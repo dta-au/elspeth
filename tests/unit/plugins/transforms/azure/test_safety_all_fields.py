@@ -365,8 +365,8 @@ def test_text_length_boundary(plugin_type: AzureSafetyTransformType, mode: str, 
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
-def test_long_text_records_one_audited_call_per_slice(plugin_type: AzureSafetyTransformType) -> None:
-    ctx = make_context(state_id="state-slice-audit")
+def test_long_text_records_one_audited_call_per_part(plugin_type: AzureSafetyTransformType) -> None:
+    ctx = make_context(state_id="state-part-audit")
     recorder = cast(Mock, ctx.landscape)
     with contextmanager(_patch_httpx_client)() as client:
         client.post.return_value = _answer(plugin_type)
@@ -375,7 +375,7 @@ def test_long_text_records_one_audited_call_per_slice(plugin_type: AzureSafetyTr
         try:
             result = transform._process_single_with_state(
                 make_pipeline_row({"subject": "x" * 19_001}),
-                "state-slice-audit",
+                "state-part-audit",
                 ctx=ctx,
             )
         finally:
@@ -387,7 +387,7 @@ def test_long_text_records_one_audited_call_per_slice(plugin_type: AzureSafetyTr
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
-def test_every_overlap_length_marker_around_each_cut_is_whole_in_one_slice(plugin_type: AzureSafetyTransformType) -> None:
+def test_every_overlap_length_marker_around_each_cut_is_whole_in_one_part(plugin_type: AzureSafetyTransformType) -> None:
     text = "".join(chr(0x10000 + index) for index in range(100_000))
 
     result, requests, _request_bytes_seen = _run_scan(plugin_type, {"subject": text})
@@ -403,9 +403,9 @@ def test_every_overlap_length_marker_around_each_cut_is_whole_in_one_slice(plugi
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
-@pytest.mark.parametrize("bad_slice", [1, 2, 3], ids=["first", "middle", "last"])
-def test_long_text_stops_at_the_first_bad_slice(plugin_type: AzureSafetyTransformType, bad_slice: int) -> None:
-    answers = [_answer(plugin_type, blocked=index == bad_slice) for index in range(1, 4)]
+@pytest.mark.parametrize("bad_part", [1, 2, 3], ids=["first", "middle", "last"])
+def test_long_text_stops_at_the_first_bad_part(plugin_type: AzureSafetyTransformType, bad_part: int) -> None:
+    answers = [_answer(plugin_type, blocked=index == bad_part) for index in range(1, 4)]
 
     result, requests, _request_bytes_seen = _run_scan(
         plugin_type,
@@ -414,19 +414,19 @@ def test_long_text_stops_at_the_first_bad_slice(plugin_type: AzureSafetyTransfor
     )
 
     assert result.status == "error"
-    assert len(requests) == bad_slice
+    assert len(requests) == bad_part
     assert result.reason is not None
-    assert {key: result.reason[key] for key in ("field", "slice_index", "slice_count", "slice_start", "slice_end")} == {
+    assert {key: result.reason[key] for key in ("field", "part_index", "part_count", "part_start", "part_end")} == {
         "field": "subject",
-        "slice_index": bad_slice,
-        "slice_count": 3,
-        "slice_start": (bad_slice - 1) * 9_000,
-        "slice_end": min((bad_slice - 1) * 9_000 + 10_000, 19_001),
+        "part_index": bad_part,
+        "part_count": 3,
+        "part_start": (bad_part - 1) * 9_000,
+        "part_end": min((bad_part - 1) * 9_000 + 10_000, 19_001),
     }
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
-def test_long_text_reports_a_middle_slice_service_failure(plugin_type: AzureSafetyTransformType) -> None:
+def test_long_text_reports_a_middle_part_service_failure(plugin_type: AzureSafetyTransformType) -> None:
     result, requests, _request_bytes_seen = _run_scan(
         plugin_type,
         {"subject": "x" * 19_001},
@@ -439,17 +439,17 @@ def test_long_text_reports_a_middle_slice_service_failure(plugin_type: AzureSafe
     assert result.reason["reason"] == "api_error"
     assert result.reason["error_type"] == "http_error"
     assert result.reason["status_code"] == 400
-    assert {key: result.reason[key] for key in ("field", "slice_index", "slice_count", "slice_start", "slice_end")} == {
+    assert {key: result.reason[key] for key in ("field", "part_index", "part_count", "part_start", "part_end")} == {
         "field": "subject",
-        "slice_index": 2,
-        "slice_count": 3,
-        "slice_start": 9_000,
-        "slice_end": 19_000,
+        "part_index": 2,
+        "part_count": 3,
+        "part_start": 9_000,
+        "part_end": 19_000,
     }
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
-def test_long_text_reports_a_middle_slice_malformed_response(plugin_type: AzureSafetyTransformType) -> None:
+def test_long_text_reports_a_middle_part_malformed_response(plugin_type: AzureSafetyTransformType) -> None:
     result, requests, _request_bytes_seen = _run_scan(
         plugin_type,
         {"subject": "x" * 19_001},
@@ -461,25 +461,31 @@ def test_long_text_reports_a_middle_slice_malformed_response(plugin_type: AzureS
     assert result.reason is not None
     assert result.reason["reason"] == "api_error"
     assert result.reason["error_type"] == "malformed_response"
-    assert {key: result.reason[key] for key in ("field", "slice_index", "slice_count", "slice_start", "slice_end")} == {
+    assert {key: result.reason[key] for key in ("field", "part_index", "part_count", "part_start", "part_end")} == {
         "field": "subject",
-        "slice_index": 2,
-        "slice_count": 3,
-        "slice_start": 9_000,
-        "slice_end": 19_000,
+        "part_index": 2,
+        "part_count": 3,
+        "part_start": 9_000,
+        "part_end": 19_000,
     }
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
-def test_many_slices_stop_at_row_timeout_without_resending(
+def test_many_parts_stop_at_row_timeout_without_resending(
     monkeypatch: pytest.MonkeyPatch,
     plugin_type: AzureSafetyTransformType,
 ) -> None:
     transform: AzureSafetyTransform = plugin_type(_azure_options(plugin_type, fields=["subject"]) | {"max_capacity_retry_seconds": 10})
-    ctx = make_context(state_id="state-slice-timeout")
+    ctx = make_context(state_id="state-part-timeout")
     transform.on_start(ctx)
     clock = 0.0
     calls = 0
+    confirmed: list[dict[str, object]] = []
+
+    def confirm(_limit: RowTimeLimit, outcome: TransformResult) -> TransformResult:
+        assert outcome.reason is not None
+        confirmed.append(dict(outcome.reason))
+        return outcome
 
     def analyze(*_args: object, **_kwargs: object) -> None:
         nonlocal calls, clock
@@ -490,10 +496,11 @@ def test_many_slices_stop_at_row_timeout_without_resending(
 
     monkeypatch.setattr("elspeth.plugins.transforms.azure.base.time.monotonic", lambda: clock)
     monkeypatch.setattr(transform, "_analyze_field_with_capacity_retry", analyze)
+    monkeypatch.setattr(RowTimeLimit, "confirm", confirm)
     try:
         result = transform._process_single_with_state(
             make_pipeline_row({"subject": "x" * 100_000}),
-            "state-slice-timeout",
+            "state-part-timeout",
             ctx=ctx,
         )
     finally:
@@ -505,17 +512,53 @@ def test_many_slices_stop_at_row_timeout_without_resending(
     assert result.reason is not None
     assert result.reason["reason"] == "retry_timeout"
     assert result.reason["error_type"] == "row_deadline_exceeded"
-    assert {key: result.reason[key] for key in ("field", "slice_index", "slice_count", "slice_start", "slice_end")} == {
+    assert confirmed == [result.reason]
+    assert {key: result.reason[key] for key in ("field", "part_index", "part_count", "part_start", "part_end")} == {
         "field": "subject",
-        "slice_index": 6,
-        "slice_count": 11,
-        "slice_start": 45_000,
-        "slice_end": 55_000,
+        "part_index": 6,
+        "part_count": 11,
+        "part_start": 45_000,
+        "part_end": 55_000,
     }
 
 
 @pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
-def test_non_bmp_code_points_are_sliced_without_change(plugin_type: AzureSafetyTransformType) -> None:
+def test_long_text_capacity_limit_is_confirmed_with_its_position(
+    monkeypatch: pytest.MonkeyPatch,
+    plugin_type: AzureSafetyTransformType,
+) -> None:
+    transform: AzureSafetyTransform = plugin_type(_azure_options(plugin_type, fields=["subject"]))
+    ctx = make_context(state_id="state-part-capacity")
+    transform.on_start(ctx)
+    confirmed: list[dict[str, object]] = []
+
+    def capacity_timeout(*_args: object, limit: RowTimeLimit, **_kwargs: object) -> TransformResult:
+        return transform._capacity_retry_timeout_result(CapacityError(429, "capacity"), limit)
+
+    def confirm(_limit: RowTimeLimit, outcome: TransformResult) -> TransformResult:
+        assert outcome.reason is not None
+        confirmed.append(dict(outcome.reason))
+        return outcome
+
+    monkeypatch.setattr(transform, "_analyze_field_with_capacity_retry", capacity_timeout)
+    monkeypatch.setattr(RowTimeLimit, "confirm", confirm)
+    try:
+        result = transform._process_single_with_state(
+            make_pipeline_row({"subject": "x" * 19_001}),
+            "state-part-capacity",
+            ctx=ctx,
+        )
+    finally:
+        transform.close()
+
+    assert result.status == "error"
+    assert result.reason is not None
+    assert result.reason["reason"] == "retry_timeout"
+    assert confirmed == [result.reason]
+
+
+@pytest.mark.parametrize("plugin_type", [AzureContentSafety, AzurePromptShield])
+def test_non_bmp_code_points_are_partitioned_without_change(plugin_type: AzureSafetyTransformType) -> None:
     text = "\U00010000" * 10_001
 
     result, requests, _request_bytes_seen = _run_scan(plugin_type, {"subject": text})

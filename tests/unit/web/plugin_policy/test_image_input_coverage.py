@@ -14,8 +14,8 @@ from elspeth.web.plugin_policy.coverage import control_coverage_findings
 from elspeth.web.plugin_policy.validation import _control_coverage_finding
 
 
-def _with_image_inputs(value: object) -> NodeSpec:
-    node = _llm(prompt_fields=("text",))
+def _with_image_inputs(value: object, *, prompt_fields: tuple[str, ...] = ("text",)) -> NodeSpec:
+    node = _llm(prompt_fields=prompt_fields)
     return replace(node, options={**node.options, "image_inputs": value})
 
 
@@ -71,8 +71,28 @@ def test_recommended_shield_warns_that_images_are_not_checked() -> None:
 
     ((component, message),) = prompt_shield_recommendation_warning_pairs(_state(_all_fields_shield(), model))
 
-    assert component == "node:judge"
-    assert "The images of this step are not checked by the prompt shield." in message
+    assert (component, message) == (
+        "node:judge",
+        "LLM node 'judge' has incomplete prompt-injection shield coverage. The images of this step are not checked by the prompt shield. ",
+    )
+
+
+def test_partial_shield_warning_also_names_unchecked_images() -> None:
+    shield = _shield("shield", "llm_in", "shielded", fields=("text",))
+    model = replace(
+        _with_image_inputs([{"field": "page", "format": "png"}], prompt_fields=("text", "other")),
+        input="shielded",
+    )
+
+    ((component, message),) = prompt_shield_recommendation_warning_pairs(_state(shield, model))
+
+    assert (component, message) == (
+        "node:judge",
+        "LLM node 'judge' has incomplete prompt-injection shield coverage. "
+        "Shield 'shield' does not check 'other'. Include these fields in the check. "
+        "The shield is optional. You can continue without it. "
+        "The images of this step are not checked by the prompt shield. ",
+    )
 
 
 def test_existing_recommendation_card_does_not_gain_a_second_warning() -> None:
