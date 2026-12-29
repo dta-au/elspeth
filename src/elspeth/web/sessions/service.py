@@ -999,6 +999,7 @@ class SessionServiceImpl:
         session_id: UUID,
         session_operation_context: SessionOperationContext,
         preparation_work: RequiredWorkBinding | None = None,
+        pending_prompt_review: bool = False,
     ) -> SessionInlineBlobSnapshot | None:
         """Read custody-verified bytes before entering any SESSIONS lock."""
         reader = self._inline_blob_read
@@ -1026,6 +1027,7 @@ class SessionServiceImpl:
                     session_id=session_id,
                     read_blob=lambda blob_id: reader(session_operation_context, blob_id),
                     metadata_hint=_metadata_hint,
+                    pending_prompt_review=pending_prompt_review,
                 ),
                 project=_validate_inline_snapshot,
             )
@@ -1037,6 +1039,7 @@ class SessionServiceImpl:
                 session_id=session_id,
                 read_blob=lambda blob_id: reader(session_operation_context, blob_id),
                 metadata_hint=_metadata_hint,
+                pending_prompt_review=pending_prompt_review,
             ),
         )
 
@@ -5517,6 +5520,7 @@ class SessionServiceImpl:
                     session_id=session_id,
                     session_operation_context=session_operation_context,
                     preparation_work=preparation_work,
+                    pending_prompt_review=proposed_state is None and kind is InterpretationKind.LLM_PROMPT_TEMPLATE,
                 )
                 if snapshot_config is not None
                 else None

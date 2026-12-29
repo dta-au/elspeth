@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 
 import litellm
 import pytest
+import structlog
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import Engine, func, insert, inspect, select, update
 from sqlalchemy.exc import IntegrityError
@@ -25,6 +26,7 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.blobs import BlobRecord, InlineCustodyRequest
 from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.composer_effect_receipts import ProposalAcceptance, UserRequest
+from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
@@ -101,6 +103,7 @@ from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.schemas import RecomposeRequest
 from elspeth.web.sessions.service import SessionServiceImpl
+from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.fixtures.resource_identity import UUID_SPELLINGS, uuid_spelling
 from tests.helpers.call_arguments import stand_in_custody_safe
@@ -124,9 +127,9 @@ from tests.unit.web.composer.conftest import (
 from tests.unit.web.composer.conftest import (
     _FakeLLMResponse,
     _make_settings,
-    build_test_sessions_service,
 )
 from tests.unit.web.coordination.test_composer_operation_authority import admit
+from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 from tests.unit.web.sessions.test_freeform_route_custody import _file_app
 from tests.unit.web.sessions.test_run_composer_turn import _run, _running_job
 
@@ -266,7 +269,14 @@ def _harness(
     with engine.begin() as conn:
         ensure_test_identity(conn, identity_id="proposal-prevalidation-user")
         grant_test_pipeline_user(conn, identity_id="proposal-prevalidation-user")
-    sessions = build_test_sessions_service(engine=engine, data_dir=tmp_path)
+    blobs = BlobServiceImpl(engine, tmp_path)
+    sessions = FencedSessionServiceHarness(
+        engine,
+        data_dir=tmp_path,
+        telemetry=build_sessions_telemetry(),
+        log=structlog.get_logger("test.composer.phase3.sessions"),
+        inline_blob_read=lambda context, blob_id: blobs.read_blob_content_sync(blob_id, context),
+    )
     session_id = _PROPOSAL_SESSION_ID
     user_message_id = str(uuid4())
     now = datetime.now(UTC)
@@ -309,6 +319,7 @@ def _harness(
             settings=_make_settings(tmp_path, secret_wiring_allowlist=secret_rules),
             sessions_service=sessions,
             session_engine=engine,
+            blob_service=blobs,
             secret_service=secret_service,
         )
     service._advisor_checkpoint._run_advisor_checkpoint = _clean_advisor_checkpoint  # type: ignore[method-assign]
@@ -988,6 +999,9 @@ async def test_set_pipeline_custody_is_bound_to_its_tool_call(
         ).all()
     assert proposal_calls == ([call_id] if proposal_exists else [])
     assert bool(checkpoints) is (not fail_audit and trust_mode == "auto_commit" and not prompt_quota_failure)
+    if checkpoints:
+        pending = await harness.sessions.list_interpretation_events(UUID(harness.session_id), status="pending")
+        assert [card.affected_node_id for card in pending if card.kind is InterpretationKind.LLM_PROMPT_TEMPLATE] == ["summarize"]
     if prompt_quota_failure:
         persisted = json.loads(_persisted_tool_content(harness, call_id))
         assert persisted["validation"]["errors"][0]["error_code"] == "blob_quota_exceeded"
@@ -1007,6 +1021,144 @@ async def test_set_pipeline_custody_is_bound_to_its_tool_call(
         resources=resources,
         expected_outcome=expected_outcome,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["prompt_template", "system_prompt"])
+@pytest.mark.parametrize(
+    ("fault", "turn"),
+    [
+        ("deleted", "plain"),
+        ("deleted", "edit"),
+        ("deleted", "advisor"),
+        ("pending", "plain"),
+        ("hash", "edit"),
+        ("malformed", "plain"),
+        ("binary", "advisor"),
+        ("utf8", "plain"),
+        ("oversized", "plain"),
+        ("damaged_row", "plain"),
+    ],
+)
+async def test_unavailable_prompt_file_keeps_the_finding_and_other_cards(tmp_path: Path, field: str, fault: str, turn: str) -> None:
+    """An unreadable file blocks execution but must not interrupt publication of independent reviews."""
+    from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
+    from elspeth.web.composer.tools._common import _options_with_default_llm_reviews
+
+    harness = _harness(tmp_path, engine=create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}"))
+    session_id = UUID(harness.session_id)
+    await harness.sessions.update_composer_preferences(
+        session_id, trust_mode="auto_commit", density_default="high", actor="user:proposal-prevalidation-user"
+    )
+    blobs = BlobServiceImpl(harness.engine, tmp_path)
+    content = {"utf8": b"\xff", "binary": b"%PDF-1.7\n%%EOF"}.get(fault, b"Read {{ row.value }}.")
+    if fault == "oversized":
+        content = b"x" * (BLOB_INLINE_PER_REF_BYTE_CAP + 1)
+    with fenced_operation_context(harness.engine, session_id, operation_kind=SessionOperationKind.CREATE) as context:
+        file = await blobs.create_blob(
+            session_id,
+            "review.pdf" if fault == "binary" else "review.txt",
+            content,
+            "application/pdf" if fault == "binary" else "text/plain",
+            session_operation_context=context,
+            origin=UserRequest(),
+        )
+        independent = await blobs.create_blob(
+            session_id, "other.txt", b"Summarize {{ row.value }}.", "text/plain", session_operation_context=context, origin=UserRequest()
+        )
+    args = _inline_prompt_pipeline_args(tmp_path, "Read {{ row.value }}.")
+    node = args["nodes"][0]
+    node["options"]["prompt_template"] = "Read {{ row.value }}."
+    other = deepcopy(node)
+    other.update(id="other", input="next")
+    other["options"]["response_field"] = "other_response"
+    other["options"]["prompt_template"] = {"mode": "inline_content", "blob_ref": str(independent.id), "sha256": independent.content_hash}
+    node["on_success"] = "next"
+    node["options"][field] = {
+        "mode": "inline_content",
+        "blob_ref": str(file.id),
+        "sha256": "f" * 64 if fault == "hash" else file.content_hash,
+    }
+    args["nodes"].append(other)
+    for step in args["nodes"]:
+        step["options"] = deep_thaw(_options_with_default_llm_reviews(node_id=step["id"], plugin="llm", options=step["options"]))
+    if fault == "malformed":
+        del node["options"][field]["sha256"]
+    args["outputs"][0]["name"] = args["outputs"][0].pop("sink_name")
+    args["metadata"]["description"] = ""
+    args["sources"] = {"source": args.pop("source")}
+    state = CompositionState.from_dict({**args, "version": 1})
+    data = state.to_dict()
+    saved = await harness.sessions.save_composition_state(
+        session_id,
+        CompositionStateData(
+            nodes=data["nodes"], sources=data["sources"], outputs=data["outputs"], edges=[], metadata_=data["metadata"], is_valid=False
+        ),
+        provenance="session_seed",
+    )
+    if fault == "deleted":
+        with fenced_operation_context(harness.engine, session_id) as context:
+            await blobs.delete_blob(file.id, session_operation_context=context, origin=UserRequest())
+    elif fault in {"pending", "damaged_row"}:
+        with harness.engine.begin() as conn:
+            change = {"status": "pending"} if fault == "pending" else {"mime_type": "application/octet-stream"}
+            conn.execute(update(blobs_table).where(blobs_table.c.id == str(file.id)).values(**change))
+
+    responses = []
+    if turn == "edit":
+        wire = encode_semantic_arguments(
+            "patch_node_options",
+            harness.service._planner_dialect,
+            {"node_id": "other", "patch": {"system_prompt": "Use concise sentences."}},
+        )
+        responses.append(_raw_tool_turn("call_edit", "patch_node_options", wire))
+    if turn == "advisor":
+        harness.service._advisor_checkpoint._run_advisor_checkpoint = AsyncMock(
+            return_value=AdvisorCheckpointVerdict(
+                ok=True, blocking=True, findings_text="FLAGGED: requested behavior was removed", note="Requested behavior was removed"
+            )
+        )
+    provider = _ScriptedProvider(*responses)
+    with (
+        fenced_operation_context(
+            harness.engine, session_id, owner_instance_id=harness.sessions.session_operation_owner_instance_id
+        ) as context,
+        patch("litellm.acompletion", new=provider.complete),
+        structlog.testing.capture_logs() as events,
+        pytest.raises(AuditIntegrityError, match="storage MIME set") if fault == "damaged_row" else nullcontext(),
+    ):
+        coordinator = RequiredWorkCoordinator(
+            RequiredWorkAuthority(RequiredAuthorityKind.SYNCHRONOUS_COMPOSE, context, invocation_id=str(uuid4()))
+        )
+        work = RequiredWorkBinding(coordinator, 0, 0, RequiredWorkRole.TURN)
+        result = await harness.service.compose(
+            "Check the pipeline and describe the next step.",
+            [],
+            state,
+            current_state_id=str(saved.id),
+            session_id=harness.session_id,
+            user_id="proposal-prevalidation-user",
+            user_message_id=harness.user_message_id,
+            session_operation_context=context,
+            required_work=work,
+            provider_owner=ProviderInvocationOwner(service=harness.sessions, required_work=work),
+        )
+    if fault == "damaged_row":
+        return
+    coordinator.assert_completed()
+    assert result.runtime_preflight is not None and not result.runtime_preflight.is_valid
+    assert f"node:summarize.options.{field}" in result.message
+    if turn == "edit":
+        assert result.state.nodes[-1].options["system_prompt"] == "Use concise sentences."
+    if turn == "advisor":
+        assert any(event.get("path") == "advisor_terminal" for event in events)
+    cards = await harness.sessions.list_interpretation_events(session_id, status="pending")
+    assert [card.affected_node_id for card in cards if card.kind is InterpretationKind.LLM_PROMPT_TEMPLATE] == ["other"]
+    assert any(card.kind is InterpretationKind.LLM_MODEL_CHOICE and card.affected_node_id == "other" for card in cards)
+    skips = [event for event in events if event["event"] == "composer_interpretation.surface_skipped"]
+    assert [(event["affected_node_id"], event["error_class"]) for event in skips] == [
+        ("summarize", "PromptFileTooLargeError" if fault == "oversized" else "PromptFileReviewStale")
+    ]
 
 
 @pytest.mark.asyncio
