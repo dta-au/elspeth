@@ -869,7 +869,9 @@ class TestBatchTransformMixinEviction:
         evicted = transform.evict_submission("nonexistent-token", "nonexistent-state")
         assert evicted is False
 
-    def test_evict_submission_allows_retry_to_proceed(self, transform: SimpleBatchTransform, collector: CollectorOutputPort) -> None:
+    def test_evict_submission_allows_retry_to_proceed(
+        self, blocking_transform: BlockingBatchTransform, collector: CollectorOutputPort
+    ) -> None:
         """After eviction, retry submission can complete and be released.
 
         This test verifies the full retry scenario:
@@ -878,26 +880,29 @@ class TestBatchTransformMixinEviction:
         3. Retry submission (seq 1)
         4. Retry completes and can be released (not blocked by seq 0)
         """
+        transform = blocking_transform
         token = make_token("row-1")
 
         # Original attempt
         ctx1 = make_context(landscape=_make_factory(), token=token, state_id="state-attempt-1")
         transform.accept({"attempt": 1}, ctx1)
+        assert transform.wait_for_processing_started(timeout=30)
 
         # Evict original (simulating timeout)
         assert ctx1.state_id is not None
-        transform.evict_submission(token.token_id, ctx1.state_id)
+        assert transform.evict_submission(token.token_id, ctx1.state_id) is True
 
         # Retry attempt with new state_id
         ctx2 = make_context(landscape=_make_factory(), token=token, state_id="state-attempt-2")
         transform.accept({"attempt": 2}, ctx2)
+        transform.release_processing()
 
         # Flush and verify retry result is released
         transform.flush_batch_processing(timeout=10.0)
 
         # Should have result from retry (attempt 2)
         # Note: original (attempt 1) was evicted, so its result is lost
-        assert len(collector.results) >= 1
+        assert len(collector.results) == 1
         # The retry should complete successfully
         _, result, state_id = collector.results[-1]
         assert isinstance(result, TransformResult)
