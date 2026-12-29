@@ -75,6 +75,7 @@ from tests.e2e.recovery.test_sink_effect_process_death_matrix import (
 )
 from tests.fixtures.landscape import make_recorder_with_run
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.state_engine import StateEngineImage, capture_state_engine_image
 from tests.helpers.web_cli_profile import create_profile_session
 
@@ -435,7 +436,7 @@ async def _execute_web_leader(run_id: str, settings_path: str) -> None:
                 yaml_generator=SimpleNamespace(generate_yaml=lambda _state: Path(settings_path).read_text(encoding="utf-8")),
                 telemetry=build_sessions_telemetry(),
                 blob_service=None,
-                secret_service=None,
+                secret_service=scoped_secret_service_without_secrets(session_engine),
                 plugin_snapshot_factory=lambda _user_id: snapshot,
                 operator_profile_registry=MagicMock(spec=OperatorProfileRegistry, configured_profiles=frozenset()),
                 web_plugin_policy=web_policy,

@@ -72,6 +72,7 @@ from tests.e2e.recovery.test_follower_join_and_drain import (
 from tests.e2e.recovery.test_suspended_winner_fences import _work_item
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.web_cli_profile import create_profile_session
 
 execution_fixture = execution_custody.execution_fixture
@@ -321,7 +322,7 @@ payload_store:
             yaml_generator=SimpleNamespace(generate_yaml=lambda _state: settings_text),
             telemetry=build_sessions_telemetry(),
             blob_service=None,
-            secret_service=None,
+            secret_service=scoped_secret_service_without_secrets(session_engine),
             plugin_snapshot_factory=lambda _user_id: snapshot,
             operator_profile_registry=MagicMock(spec=OperatorProfileRegistry, configured_profiles=frozenset()),
             web_plugin_policy=web_policy,
