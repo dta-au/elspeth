@@ -10,10 +10,12 @@ from pathlib import Path
 import pytest
 import yaml
 from sqlalchemy.engine import make_url
+from structlog.testing import capture_logs
 from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.core.payload_ledger.activation import ActivationTarget
+from elspeth.enroll import enroll
 from tests.fixtures.public_purge import _write_settings
 
 
@@ -59,7 +61,7 @@ def assert_enrollment(tmp_path: Path, url: str) -> None:
         with LandscapeDB.from_url(url, create_tables=False, read_only=True) as db:
             active.require_binding(require_ready_payload_root(db, tmp_path / "payloads"))
             with db.read_only_connection() as conn:
-                assert conn.exec_driver_sql("SELECT DISTINCT schema_epoch FROM payload_namespaces").scalars().all() == [58]
+                assert conn.exec_driver_sql("SELECT DISTINCT schema_epoch FROM payload_namespaces").scalars().all() == [59]
                 assert conn.exec_driver_sql("SELECT count(*) FROM payload_uses").scalar_one() == 0
     preview = CliRunner().invoke(app, ["--managed", "purge", "--settings", str(settings), "--dry-run"], env=env)
     assert preview.exit_code == 2, preview.output
@@ -81,6 +83,32 @@ def test_enrollment_ignores_dotenv(tmp_path: Path) -> None:
     assert result.returncode == 1
     assert "ActivationError" in result.stderr
     assert not target.record_path.exists()
+
+
+def test_enrollment_logs_store_opening_secret_when_landscape_open_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target, settings, env = _operator(tmp_path, f"sqlite:///{tmp_path}/audit.db")
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+
+    def refuse_open(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("controlled open refusal")
+
+    monkeypatch.setattr("elspeth.enroll.LandscapeDB.from_url", refuse_open)
+    with capture_logs() as logs, pytest.raises(RuntimeError, match="controlled open refusal"):
+        enroll(settings, target)
+
+    assert logs == [
+        {
+            "event": "secret_access",
+            "secret_name": "PURGE_TEST_URL",
+            "occurrence_kind": "enroll",
+            "outcome": "success",
+            "log_level": "info",
+        }
+    ]
 
 
 @pytest.mark.parametrize("case", ["database", "sidecar", "payloads", "shared", "remote", "overlap", "cold", "malformed"])

@@ -6,7 +6,13 @@ import os
 
 import pytest
 
-from tests.fixtures.landscape import leader_coordination_token
+from elspeth.contracts.audit import SecretAuditActivity, SecretResolution
+from elspeth.core.config import SecretsConfig
+from elspeth.core.ids import generate_id
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+from elspeth.core.security.config_secrets import load_secrets_from_config
+from elspeth.core.security.secret_audit import SecretAccessRecorder
 
 _KEYVAULT_URL = os.environ.get("TEST_KEYVAULT_URL")
 
@@ -24,9 +30,7 @@ def _keyvault_prerequisites() -> None:
     pytest.importorskip("azure.identity")
 
 
-def _fingerprint_key_config():
-    from elspeth.core.config import SecretsConfig
-
+def _fingerprint_key_config() -> SecretsConfig:
     assert _KEYVAULT_URL is not None
     return SecretsConfig(
         source="keyvault",
@@ -37,16 +41,34 @@ def _fingerprint_key_config():
     )
 
 
+def _load_with_audit(
+    config: SecretsConfig,
+    database: LandscapeDB,
+    *,
+    run_id: str | None = None,
+) -> list[SecretResolution]:
+    occurrence_id = generate_id()
+    repository = SecretUseRepository(database)
+    recorder = SecretAccessRecorder(
+        repository,
+        SecretAuditActivity(occurrence_id=occurrence_id, occurrence_kind="validate", run_id=run_id),
+    )
+    load_secrets_from_config(config, recorder=recorder)
+    return repository.get_for_occurrence(occurrence_id)
+
+
 class TestKeyVault:
     """Azure Key Vault secret resolution E2E tests."""
 
-    def test_keyvault_secret_resolution(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_keyvault_secret_resolution(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        system_landscape_db: LandscapeDB,
+    ) -> None:
         """Key Vault secrets can be resolved and loaded into config."""
-        from elspeth.core.security.config_secrets import load_secrets_from_config
-
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
 
-        resolutions = load_secrets_from_config(_fingerprint_key_config())
+        resolutions = _load_with_audit(_fingerprint_key_config(), system_landscape_db)
 
         assert os.environ.get("ELSPETH_FINGERPRINT_KEY")
         assert len(resolutions) == 1
@@ -54,13 +76,15 @@ class TestKeyVault:
         assert resolutions[0].secret_name == _FINGERPRINT_SECRET_NAME
         assert resolutions[0].source == "keyvault"
 
-    def test_keyvault_secret_fingerprinting(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_keyvault_secret_fingerprinting(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        system_landscape_db: LandscapeDB,
+    ) -> None:
         """Resolved secrets are fingerprinted for audit trail storage."""
-        from elspeth.core.security.config_secrets import load_secrets_from_config
-
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
 
-        resolutions = load_secrets_from_config(_fingerprint_key_config())
+        resolutions = _load_with_audit(_fingerprint_key_config(), system_landscape_db)
 
         assert len(resolutions) == 1
         fingerprint = resolutions[0].fingerprint
@@ -68,10 +92,13 @@ class TestKeyVault:
         assert set(fingerprint) <= set("0123456789abcdef")
         assert fingerprint != os.environ["ELSPETH_FINGERPRINT_KEY"]
 
-    def test_keyvault_missing_secret_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_keyvault_missing_secret_raises(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        system_landscape_db: LandscapeDB,
+    ) -> None:
         """Missing secrets in Key Vault produce clear error messages."""
-        from elspeth.core.config import SecretsConfig
-        from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
+        from elspeth.core.security.config_secrets import SecretLoadError
 
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
         assert _KEYVAULT_URL is not None
@@ -85,26 +112,21 @@ class TestKeyVault:
         )
 
         with pytest.raises(SecretLoadError, match=_MISSING_SECRET_NAME):
-            load_secrets_from_config(config)
+            _load_with_audit(config, system_landscape_db)
 
         assert os.environ.get("ELSPETH_E2E_MISSING_SECRET") is None
 
     def test_keyvault_resolution_recorded_in_landscape(
         self,
         system_landscape_factory,
+        system_landscape_db: LandscapeDB,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """Secret resolutions are recorded in the Landscape audit trail."""
-        from elspeth.core.security.config_secrets import load_secrets_from_config
-
         monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
         run = system_landscape_factory.run_lifecycle.begin_run(config={}, canonical_version="v1")
-        resolutions = load_secrets_from_config(_fingerprint_key_config())
-
-        system_landscape_factory.run_lifecycle.record_secret_resolutions(
-            resolutions, coordination_token=leader_coordination_token(system_landscape_factory, run.run_id)
-        )
-        stored = system_landscape_factory.run_lifecycle.get_secret_resolutions_for_run(run.run_id)
+        resolutions = _load_with_audit(_fingerprint_key_config(), system_landscape_db, run_id=run.run_id)
+        stored = SecretUseRepository(system_landscape_db).get_for_run(run.run_id)
 
         assert len(stored) == 1
         assert stored[0].run_id == run.run_id

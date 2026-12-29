@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import threading
-from unittest.mock import patch
+from inspect import Parameter, signature
+from unittest.mock import Mock, patch
 
 import pytest
 import sqlalchemy as sa
@@ -17,11 +18,12 @@ from elspeth.contracts.secrets import (
 )
 from elspeth.core.security.secret_loader import SecretNotFoundError
 from elspeth.web.secrets.server_store import ServerSecretStore
-from elspeth.web.secrets.service import UserSecretsDisabledError, WebSecretService
+from elspeth.web.secrets.service import ScopedSecretResolver, UserSecretsDisabledError, WebSecretService
 from elspeth.web.secrets.user_store import UserSecretStore
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 
 
 @pytest.fixture(autouse=True)
@@ -57,6 +59,22 @@ def server_store(monkeypatch: pytest.MonkeyPatch) -> ServerSecretStore:
 @pytest.fixture()
 def service(user_store: UserSecretStore, server_store: ServerSecretStore) -> WebSecretService:
     return WebSecretService(user_store=user_store, server_store=server_store)
+
+
+def test_scoped_factory_is_required_for_value_resolution() -> None:
+    for method_name in ("list_refs", "has_ref", "has_ref_scoped", "check_user_ref_resolvable"):
+        assert "recorder" not in signature(vars(WebSecretService)[method_name]).parameters
+    factory = signature(ScopedSecretResolver).parameters["secret_recorder_factory"]
+    assert factory.default is Parameter.empty
+
+
+def test_availability_checks_do_not_open_access_recorder(service: WebSecretService) -> None:
+    recorder_factory = Mock(side_effect=AssertionError("availability checks must not open an access recorder"))
+    resolver = ScopedSecretResolver(service, "local", secret_recorder_factory=recorder_factory)
+    assert resolver.list_refs("user-1")
+    assert resolver.has_ref("user-1", "TEST_KEY") is True
+    assert resolver.has_ref_scoped("user-1", "TEST_KEY", "server") is True
+    recorder_factory.assert_not_called()
 
 
 class TestResolve:
@@ -333,7 +351,11 @@ class TestScopedSecretResolver:
         from elspeth.contracts.secrets import WebSecretResolver
         from elspeth.web.secrets.service import ScopedSecretResolver
 
-        resolver = ScopedSecretResolver(service, auth_provider_type="local")
+        resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
         assert isinstance(resolver, WebSecretResolver)
 
     def test_binds_auth_provider_for_has_ref(
@@ -345,8 +367,16 @@ class TestScopedSecretResolver:
         from elspeth.web.secrets.service import ScopedSecretResolver
 
         user_store.set_secret("KEY", value="val", user_id="u1", auth_provider_type="oidc")
-        oidc_resolver = ScopedSecretResolver(service, auth_provider_type="oidc")
-        local_resolver = ScopedSecretResolver(service, auth_provider_type="local")
+        oidc_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="oidc",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
+        local_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
 
         assert oidc_resolver.has_ref("u1", "KEY") is True
         assert local_resolver.has_ref("u1", "KEY") is False
@@ -360,8 +390,16 @@ class TestScopedSecretResolver:
         from elspeth.web.secrets.service import ScopedSecretResolver
 
         user_store.set_secret("KEY", value="secret-val", user_id="u1", auth_provider_type="oidc")
-        oidc_resolver = ScopedSecretResolver(service, auth_provider_type="oidc")
-        local_resolver = ScopedSecretResolver(service, auth_provider_type="local")
+        oidc_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="oidc",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
+        local_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
 
         result = oidc_resolver.resolve("u1", "KEY")
         assert result is not None
@@ -379,7 +417,11 @@ class TestScopedSecretResolver:
 
         user_store.set_secret("A", value="v", user_id="u1", auth_provider_type="local")
         user_store.set_secret("B", value="v", user_id="u1", auth_provider_type="oidc")
-        local_resolver = ScopedSecretResolver(service, auth_provider_type="local")
+        local_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
 
         refs = local_resolver.list_refs("u1")
         user_names = [r.name for r in refs if r.scope == "user"]
@@ -979,8 +1021,16 @@ class TestResolveScoped:
         from elspeth.web.secrets.service import ScopedSecretResolver
 
         user_store.set_secret("KEY", value="secret-val", user_id="u1", auth_provider_type="oidc")
-        oidc_resolver = ScopedSecretResolver(service, auth_provider_type="oidc")
-        local_resolver = ScopedSecretResolver(service, auth_provider_type="local")
+        oidc_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="oidc",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
+        local_resolver = ScopedSecretResolver(
+            service,
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
 
         result = oidc_resolver.resolve_scoped("u1", "KEY", "user")
         assert result is not None
@@ -1084,8 +1134,22 @@ class TestHasRefScoped:
 
         user_store.set_secret("KEY", value="secret-val", user_id="u1", auth_provider_type="oidc")
 
-        assert ScopedSecretResolver(service, auth_provider_type="oidc").has_ref_scoped("u1", "KEY", "user") is True
-        assert ScopedSecretResolver(service, auth_provider_type="local").has_ref_scoped("u1", "KEY", "user") is False
+        assert (
+            ScopedSecretResolver(
+                service,
+                auth_provider_type="oidc",
+                secret_recorder_factory=recorded_scoped_secret_accesses,
+            ).has_ref_scoped("u1", "KEY", "user")
+            is True
+        )
+        assert (
+            ScopedSecretResolver(
+                service,
+                auth_provider_type="local",
+                secret_recorder_factory=recorded_scoped_secret_accesses,
+            ).has_ref_scoped("u1", "KEY", "user")
+            is False
+        )
 
 
 class TestServerOnlyMode:

@@ -164,7 +164,12 @@ class GatewayConfig(LLMConfig):
         description="Logical model alias resolved server-side by the gateway",
     )
     endpoint: str = Field(..., description="Gateway base URL; must end with the versioned base path '/v1'", repr=False)
-    api_key: str = Field(..., description="Resolved gateway bearer credential", repr=False)
+    api_key: str = Field(
+        ...,
+        description="Resolved gateway bearer credential",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
+    )
     contract_major: int = Field(
         default=1,
         description="Gateway contract major version this configuration expects",
@@ -189,7 +194,12 @@ class GatewayConfig(LLMConfig):
         le=GATEWAY_MAX_TOKENS_LIMIT,
         description="Maximum tokens in response",
     )
-    tracing: dict[str, Any] | None = Field(default=None, description="Tier 2 tracing configuration", repr=False)
+    tracing: dict[str, Any] | None = Field(
+        default=None,
+        description="Tier 2 tracing configuration",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": ["connection_string", "public_key", "secret_key"]},
+    )
 
     @field_validator("api_key")
     @classmethod

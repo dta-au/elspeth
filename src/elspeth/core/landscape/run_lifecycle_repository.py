@@ -26,7 +26,6 @@ from elspeth.contracts import (
     Run,
     RunStatus,
     SecretResolution,
-    SecretResolutionInput,
 )
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.auth import AuthProviderType
@@ -1963,63 +1962,42 @@ class RunLifecycleRepository:
                     )
                 raise AuditIntegrityError(f"Cannot update run status to {status.value!r}: run {run_id} not found")
 
-    def record_secret_resolutions(
+    def link_secret_occurrence(
         self,
-        resolutions: list[SecretResolutionInput],
+        occurrence_id: str,
         *,
         coordination_token: CoordinationToken,
     ) -> None:
-        """Record secret resolution events from deferred records.
-
-        Called by orchestrator after run is created. The resolution records
-        were captured during load_secrets_from_config() before the run existed.
-
-        All rows go in ONE leader-fenced INSERT — either all resolutions are
-        recorded or none are.
-
-        Args:
-            resolutions: Typed resolution records from load_secrets_from_config().
-            coordination_token: The run's current leader token; the run is its ``run_id``.
-        """
-        if not resolutions:
-            return
-        rows = [
-            {
-                "resolution_id": generate_id(),
-                "run_id": coordination_token.run_id,
-                "timestamp": rec.timestamp,
-                "env_var_name": rec.env_var_name,
-                "source": rec.source,
-                "vault_url": rec.vault_url,
-                "secret_name": rec.secret_name,
-                "fingerprint": rec.fingerprint,
-                "resolution_latency_ms": rec.resolution_latency_ms,
-            }
-            for rec in resolutions
-        ]
+        """Link every pre-run access in one occurrence under the leader fence."""
+        if type(occurrence_id) is not str or not occurrence_id:
+            raise AuditIntegrityError("Secret occurrence identifier must be non-empty text")
         try:
             with fenced_leader_transaction(
                 self._db.engine,
                 token=coordination_token,
                 window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
-                verb="record_secret_resolutions",
+                verb="link_secret_occurrence",
             ) as conn:
-                conn.execute(secret_resolutions_table.insert(), rows)
+                result = conn.execute(
+                    secret_resolutions_table.update()
+                    .where(secret_resolutions_table.c.occurrence_id == occurrence_id)
+                    .where(secret_resolutions_table.c.run_id.is_(None))
+                    .values(run_id=coordination_token.run_id)
+                )
+                if result.rowcount < 1:
+                    raise AuditIntegrityError(f"No unlinked secret access exists for occurrence {occurrence_id!r}")
         except SQLAlchemyError as exc:
             raise LandscapeRecordError(
                 _safe_database_error_message(
-                    operation="record_secret_resolutions",
+                    operation="link_secret_occurrence",
                     action="write",
                     exc=exc,
-                    context=f"run_id={coordination_token.run_id}",
+                    context=f"run_id={coordination_token.run_id} occurrence_id={occurrence_id}",
                 )
             ) from exc
 
     def get_secret_resolutions_for_run(self, run_id: str) -> list[SecretResolution]:
-        """Get all secret resolution records for a run.
-
-        These records document which secrets were loaded from Key Vault
-        for this run, including their HMAC fingerprints (not values).
+        """Get every declared secret access linked to a run.
 
         Args:
             run_id: Run ID to query
@@ -2036,10 +2014,16 @@ class RunLifecycleRepository:
         return [
             SecretResolution(
                 resolution_id=row.resolution_id,
+                occurrence_id=row.occurrence_id,
+                occurrence_kind=row.occurrence_kind,
                 run_id=row.run_id,
                 timestamp=row.timestamp,
+                settled_at=row.settled_at,
                 env_var_name=row.env_var_name,
+                principal_id=row.principal_id,
                 source=row.source,
+                outcome=row.outcome,
+                failure_class=row.failure_class,
                 vault_url=row.vault_url,
                 secret_name=row.secret_name,
                 fingerprint=row.fingerprint,

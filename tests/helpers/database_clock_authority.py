@@ -177,8 +177,9 @@ _AUTHORITY_SCOPE_PREFIXES = (
 # Scheduler discovery and rotation preparation use their own decision clocks.
 # SinkEffectLifecycle.reopen_plan opens one fenced_leader_transaction, +1 identity.
 # RunCoordinationRepository.leader_gone reads its own decision time under the seat lock.
+# SecretUseRepository.begin writes the pending access and its recording time: +1 identity.
 # Re-derived by RUNNING the gate.
-_CLOCK_BOUNDARY_DIGEST = "d346a7f987aa270bc12daafc06a8da0819b155d46d5fea94392eeef1bc18b4ac"
+_CLOCK_BOUNDARY_DIGEST = "e68b0b7aa559f25efeff4dee7746dc359d24c4e7f6f97c496bce6030b51b425a"
 
 
 def _name_has_clock_marker(name: str) -> bool:
@@ -336,7 +337,7 @@ _REVIEWED_CLOCK_BOUNDARY_IDENTITIES = frozenset(
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.finalize_run"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.record_preflight_results"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.record_run_source"),
-        ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.record_secret_resolutions"),
+        ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.link_secret_occurrence"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.record_source_field_resolution"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.set_export_failed_unless_completed"),
         ("src/elspeth/core/landscape/run_lifecycle_repository.py", "RunLifecycleRepository.set_export_pending_unless_completed"),

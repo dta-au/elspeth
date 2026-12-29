@@ -206,7 +206,7 @@ class OpenRouterConfig(LLMConfig):
     # Override base model to make it required — OpenRouter has no deployment_name fallback
     model: str = Field(..., description="Model identifier (e.g., 'openai/gpt-4o')")
 
-    api_key: str = Field(..., description="OpenRouter API key", repr=False)
+    api_key: str = Field(..., description="OpenRouter API key", repr=False, json_schema_extra={"elspeth_secret_config": True})
     base_url: str = Field(
         default=OPENROUTER_BASE_URL,
         description="OpenRouter API base URL",
@@ -259,6 +259,7 @@ class OpenRouterConfig(LLMConfig):
         default=None,
         description="Tier 2 tracing configuration (langfuse only - azure_ai not supported)",
         repr=False,
+        json_schema_extra={"elspeth_secret_config": ["connection_string", "public_key", "secret_key"]},
     )
 
     # Value-source declaration: ``model`` must appear in the OpenRouter

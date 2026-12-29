@@ -35,7 +35,6 @@ from elspeth.contracts import (
     Run,
     RunStatus,
     SecretResolution,
-    SecretResolutionInput,
     Token,
     TokenOutcome,
     TransformErrorRecord,
@@ -43,7 +42,7 @@ from elspeth.contracts import (
     ValidationErrorRecord,
 )
 from elspeth.contracts import audit as audit_contracts
-from elspeth.contracts.audit import validate_token_outcome_persisted_fields
+from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration, validate_token_outcome_persisted_fields
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
 from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 
@@ -2226,107 +2225,43 @@ class TestOperation:
 
 
 # ---------------------------------------------------------------------------
-# SecretResolutionInput — write-side validation (__post_init__)
+# Secret access lifecycle controls — write-side validation (__post_init__)
 # ---------------------------------------------------------------------------
 
 
-class TestSecretResolutionInputValidation:
-    """Tests for SecretResolutionInput __post_init__ write-side validation.
+class TestSecretAccessControlValidation:
+    def test_valid_activity_and_declarations(self) -> None:
+        activity = SecretAuditActivity(occurrence_id="occ-1", occurrence_kind="validate", run_id=None)
+        vault = SecretDeclaration(
+            env_var_name="API_KEY",
+            source="keyvault",
+            vault_url="https://vault.example.com",
+            secret_name="api-key",
+        )
+        assert activity.occurrence_kind == "validate"
+        assert vault.source == "keyvault"
+        assert SecretDeclaration("API_KEY", "env").source == "env"
+        assert SecretDeclaration("API_KEY", "user").source == "user"
 
-    SecretResolutionInput is the write-side DTO for Key Vault audit records.
-    Validation at construction ensures only well-formed records enter the
-    audit trail (Tier 1 crash-on-anomaly principle).
-    """
+    def test_activity_rejects_unknown_kind(self) -> None:
+        with pytest.raises(ValueError, match="Unsupported secret occurrence kind"):
+            SecretAuditActivity(occurrence_id="occ-1", occurrence_kind="other", run_id=None)
 
-    @staticmethod
-    def _valid_kwargs(**overrides: object) -> dict[str, object]:
-        """Build valid SecretResolutionInput kwargs with optional overrides."""
-        defaults: dict[str, object] = {
-            "env_var_name": "API_KEY",
-            "source": "keyvault",
-            "vault_url": "https://vault.example.com",
-            "secret_name": "api-key",
-            "timestamp": 1709100000.0,
-            "resolution_latency_ms": 42.5,
-            "fingerprint": "a" * 64,
-        }
-        defaults.update(overrides)
-        return defaults
+    def test_declaration_requires_nonempty_control_name(self) -> None:
+        with pytest.raises(ValueError, match="env_var_name must be non-empty"):
+            SecretDeclaration("", "env")
 
-    def test_valid_construction_succeeds(self) -> None:
-        """Happy path: valid inputs create the dataclass without error."""
-        sri = SecretResolutionInput(**self._valid_kwargs())  # type: ignore[arg-type]
-        assert sri.env_var_name == "API_KEY"
-        assert sri.fingerprint == "a" * 64
+    def test_keyvault_declaration_requires_both_locator_fields(self) -> None:
+        with pytest.raises(ValueError, match="require vault_url and secret_name"):
+            SecretDeclaration("API_KEY", "keyvault", vault_url=None, secret_name="api-key")
 
-    def test_empty_env_var_name_rejected(self) -> None:
-        with pytest.raises(ValueError, match="env_var_name is required"):
-            SecretResolutionInput(**self._valid_kwargs(env_var_name=""))  # type: ignore[arg-type]
+    def test_non_keyvault_declaration_rejects_vault_locator(self) -> None:
+        with pytest.raises(ValueError, match="Only Key Vault declarations"):
+            SecretDeclaration("API_KEY", "env", vault_url="https://vault.example.com")
 
-    def test_invalid_source_rejected(self) -> None:
-        with pytest.raises(ValueError, match="source must be one of"):
-            SecretResolutionInput(**self._valid_kwargs(source="s3"))  # type: ignore[arg-type]
-
-    def test_empty_source_rejected(self) -> None:
-        with pytest.raises(ValueError, match="source must be one of"):
-            SecretResolutionInput(**self._valid_kwargs(source=""))  # type: ignore[arg-type]
-
-    def test_short_fingerprint_rejected(self) -> None:
-        with pytest.raises(ValueError, match="64-char lowercase hex"):
-            SecretResolutionInput(**self._valid_kwargs(fingerprint="abc123"))  # type: ignore[arg-type]
-
-    def test_uppercase_fingerprint_rejected(self) -> None:
-        with pytest.raises(ValueError, match="64-char lowercase hex"):
-            SecretResolutionInput(**self._valid_kwargs(fingerprint="A" * 64))  # type: ignore[arg-type]
-
-    def test_non_hex_fingerprint_rejected(self) -> None:
-        with pytest.raises(ValueError, match="64-char lowercase hex"):
-            SecretResolutionInput(**self._valid_kwargs(fingerprint="g" * 64))  # type: ignore[arg-type]
-
-    def test_negative_latency_rejected(self) -> None:
-        with pytest.raises(ValueError, match="non-negative"):
-            SecretResolutionInput(**self._valid_kwargs(resolution_latency_ms=-1.0))  # type: ignore[arg-type]
-
-    def test_non_finite_timestamp_rejected(self) -> None:
-        with pytest.raises(ValueError, match="timestamp must be a finite number"):
-            SecretResolutionInput(**self._valid_kwargs(timestamp=float("inf")))  # type: ignore[arg-type]
-
-    def test_keyvault_requires_vault_url(self) -> None:
-        with pytest.raises(ValueError, match="vault_url is required"):
-            SecretResolutionInput(**self._valid_kwargs(vault_url=None))  # type: ignore[arg-type]
-
-    def test_keyvault_requires_secret_name(self) -> None:
-        with pytest.raises(ValueError, match="secret_name is required"):
-            SecretResolutionInput(**self._valid_kwargs(secret_name=None))  # type: ignore[arg-type]
-
-    def test_zero_latency_accepted(self) -> None:
-        """Zero latency is valid (e.g., cached resolution)."""
-        sri = SecretResolutionInput(**self._valid_kwargs(resolution_latency_ms=0.0))  # type: ignore[arg-type]
-        assert sri.resolution_latency_ms == 0.0
-
-    def test_all_hex_digits_accepted(self) -> None:
-        """Fingerprint using all valid hex chars should pass."""
-        # Use all 16 hex digits repeated to fill 64 chars
-        fingerprint = "0123456789abcdef" * 4
-        assert len(fingerprint) == 64
-        sri = SecretResolutionInput(**self._valid_kwargs(fingerprint=fingerprint))  # type: ignore[arg-type]
-        assert sri.fingerprint == fingerprint
-
-    # --- Extended sources: "env" and "user" ---
-
-    def test_env_source_accepted(self) -> None:
-        """SecretResolutionInput accepts source='env' with no vault fields."""
-        sri = SecretResolutionInput(**self._valid_kwargs(source="env", vault_url=None, secret_name=None))  # type: ignore[arg-type]
-        assert sri.source == "env"
-        assert sri.vault_url is None
-        assert sri.secret_name is None
-
-    def test_user_source_accepted(self) -> None:
-        """SecretResolutionInput accepts source='user' with no vault fields."""
-        sri = SecretResolutionInput(**self._valid_kwargs(source="user", vault_url=None, secret_name=None))  # type: ignore[arg-type]
-        assert sri.source == "user"
-        assert sri.vault_url is None
-        assert sri.secret_name is None
+    def test_declaration_rejects_empty_principal(self) -> None:
+        with pytest.raises(ValueError, match="principal_id must be non-empty"):
+            SecretDeclaration("API_KEY", "user", principal_id="")
 
 
 class TestSecretResolutionReadSideValidation:
@@ -2337,14 +2272,19 @@ class TestSecretResolutionReadSideValidation:
     """
 
     @staticmethod
-    def _valid_kwargs(**overrides: object) -> dict[str, object]:
+    def _valid_kwargs(**overrides: object) -> dict[str, Any]:
         """Build valid SecretResolution kwargs with optional overrides."""
         defaults: dict[str, object] = {
             "resolution_id": "res-001",
+            "occurrence_id": "occ-001",
+            "occurrence_kind": "run",
             "run_id": "run-001",
             "timestamp": 1709100000.0,
+            "settled_at": 1709100000.1,
             "env_var_name": "API_KEY",
             "source": "keyvault",
+            "outcome": "success",
+            "failure_class": None,
             "fingerprint": "a" * 64,
             "vault_url": "https://vault.example.com",
             "secret_name": "api-key",
@@ -2355,44 +2295,81 @@ class TestSecretResolutionReadSideValidation:
 
     def test_keyvault_source_valid(self) -> None:
         """Keyvault source with vault_url and secret_name succeeds."""
-        sr = SecretResolution(**self._valid_kwargs())  # type: ignore[arg-type]
+        sr = SecretResolution(**self._valid_kwargs())
         assert sr.source == "keyvault"
         assert sr.vault_url == "https://vault.example.com"
         assert sr.secret_name == "api-key"
 
     def test_keyvault_requires_vault_url(self) -> None:
         """Keyvault source without vault_url crashes (Tier 1)."""
-        with pytest.raises(ValueError, match="vault_url is required"):
-            SecretResolution(**self._valid_kwargs(vault_url=None))  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="require vault_url and secret_name"):
+            SecretResolution(**self._valid_kwargs(vault_url=None))
 
     def test_keyvault_requires_secret_name(self) -> None:
         """Keyvault source without secret_name crashes (Tier 1)."""
-        with pytest.raises(ValueError, match="secret_name is required"):
-            SecretResolution(**self._valid_kwargs(secret_name=None))  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="require vault_url and secret_name"):
+            SecretResolution(**self._valid_kwargs(secret_name=None))
 
     def test_env_source_accepted(self) -> None:
         """SecretResolution accepts source='env' with no vault fields."""
-        sr = SecretResolution(**self._valid_kwargs(source="env", vault_url=None, secret_name=None))  # type: ignore[arg-type]
+        sr = SecretResolution(**self._valid_kwargs(source="env", vault_url=None, secret_name=None))
         assert sr.source == "env"
         assert sr.vault_url is None
         assert sr.secret_name is None
 
     def test_user_source_accepted(self) -> None:
         """SecretResolution accepts source='user' with no vault fields."""
-        sr = SecretResolution(**self._valid_kwargs(source="user", vault_url=None, secret_name=None))  # type: ignore[arg-type]
+        sr = SecretResolution(**self._valid_kwargs(source="user", vault_url=None, secret_name=None, principal_id="user-17"))
         assert sr.source == "user"
+        assert sr.principal_id == "user-17"
         assert sr.vault_url is None
         assert sr.secret_name is None
 
+    def test_resolution_rejects_empty_principal(self) -> None:
+        with pytest.raises(ValueError, match="principal_id must be non-empty"):
+            SecretResolution(**self._valid_kwargs(principal_id=""))
+
     def test_invalid_source_rejected(self) -> None:
         """Unknown source value crashes (Tier 1)."""
-        with pytest.raises(ValueError, match="source must be one of"):
-            SecretResolution(**self._valid_kwargs(source="s3"))  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="Unsupported secret source"):
+            SecretResolution(**self._valid_kwargs(source="s3"))
 
     def test_empty_source_rejected(self) -> None:
         """Empty source crashes (Tier 1)."""
-        with pytest.raises(ValueError, match="source is required"):
-            SecretResolution(**self._valid_kwargs(source=""))  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="Unsupported secret source"):
+            SecretResolution(**self._valid_kwargs(source=""))
+
+    @pytest.mark.parametrize("field", ["timestamp", "settled_at", "resolution_latency_ms"])
+    def test_boolean_numeric_field_rejected(self, field: str) -> None:
+        with pytest.raises(ValueError, match="must be finite"):
+            SecretResolution(**self._valid_kwargs(**{field: True}))
+
+    def test_pending_access_has_no_terminal_facts(self) -> None:
+        pending = SecretResolution(
+            **self._valid_kwargs(
+                source="env",
+                vault_url=None,
+                secret_name=None,
+                outcome="pending",
+                settled_at=None,
+                fingerprint=None,
+                resolution_latency_ms=None,
+            )
+        )
+        assert pending.outcome == "pending"
+
+    def test_failure_requires_closed_class_and_no_fingerprint(self) -> None:
+        failed = SecretResolution(
+            **self._valid_kwargs(
+                source="user",
+                vault_url=None,
+                secret_name=None,
+                outcome="failure",
+                failure_class="access_refused",
+                fingerprint=None,
+            )
+        )
+        assert failed.failure_class == "access_refused"
 
 
 class TestRequireIntValidation:

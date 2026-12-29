@@ -518,7 +518,11 @@ class CatalogServiceImpl:
         candidates empty because a JSON schema field name does not identify the
         operator's chosen secret-reference name.
         """
+        from elspeth.plugins.infrastructure.secret_declarations import declared_plugin_secret_config_paths
 
+        declared_secret_fields = {path[0] for path in declared_plugin_secret_config_paths(plugin_cls) if len(path) == 1}
+        if not set(plugin_cls.discovery_secret_requirements) <= declared_secret_fields:
+            raise TypeError(f"{plugin_cls.name} discovery secret requirements must be declared secret config paths")
         declared = tuple(
             PluginSecretRequirement(field=field_name, candidates=tuple(candidates))
             for field_name, candidates in plugin_cls.discovery_secret_requirements.items()

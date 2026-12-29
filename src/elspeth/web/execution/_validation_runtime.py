@@ -62,6 +62,7 @@ from elspeth.web.interpretation_state import strip_authoring_options
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
 if TYPE_CHECKING:
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
     from elspeth.web.execution._validation_diagnostics import (
         _EdgePatchTargetResolver,
         _GateFanOutFinding,
@@ -205,6 +206,7 @@ def load_runtime_settings(
     user_id: str | None,
     load_settings_dict: _DictSettingsLoader,
     reframe_missing_parts: Callable[[PydanticValidationError], list[ValidationError]],
+    secret_recorder: SecretAccessRecorder,
 ) -> PhaseReport[LoadedRuntime] | PhaseFailure:
     """Load the exact materialized YAML through the execution settings path.
 
@@ -227,7 +229,13 @@ def load_runtime_settings(
         if secret_service is not None and user_id is not None and admitted is not None and admitted.sites:
             # Only the positions the secret evidence gate admitted are
             # resolved; any other reference stays the literal text it is.
-            resolved_dict, _resolutions = resolve_secret_refs(config_dict, secret_service, user_id, sites=admitted)
+            resolved_dict, _resolutions = resolve_secret_refs(
+                config_dict,
+                secret_service,
+                user_id,
+                sites=admitted,
+                recorder=secret_recorder,
+            )
             settings_config = resolved_dict
         elif secret_service is None:
             deferred = pipeline.mentions("secret_ref")

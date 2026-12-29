@@ -18,6 +18,7 @@ Plugin registration:
 """
 
 from elspeth.telemetry.errors import TELEMETRY_TRANSPORT_ERRORS
+from elspeth.telemetry.exporter_secrets import ExporterSecretDeclaration
 from elspeth.telemetry.exporters.azure_monitor import AzureMonitorExporter
 from elspeth.telemetry.exporters.console import ConsoleExporter
 from elspeth.telemetry.exporters.datadog import DatadogExporter
@@ -29,9 +30,23 @@ class BuiltinExportersPlugin:
     """Plugin that registers built-in telemetry exporters."""
 
     @hookimpl
-    def elspeth_get_exporters(self) -> list[type]:
+    def elspeth_get_exporters(self) -> list[type[object]]:
         """Return built-in exporter classes."""
         return [ConsoleExporter, OTLPExporter, AzureMonitorExporter, DatadogExporter]
+
+
+def declared_exporter_secret_option_paths(name: str, option_paths: frozenset[tuple[str, ...]]) -> frozenset[tuple[str, ...]]:
+    """Return exact owned secret paths for one registered exporter."""
+    registry: dict[str, type[ExporterSecretDeclaration]] = {}
+    for exporter_class in BuiltinExportersPlugin().elspeth_get_exporters():
+        if not issubclass(exporter_class, ExporterSecretDeclaration):
+            raise TypeError("Built-in exporter must declare secret option fields")
+        exporter = exporter_class()
+        registry[exporter.name] = exporter_class
+    declared_exporter_class = registry.get(name)
+    if declared_exporter_class is None:
+        return frozenset()
+    return declared_exporter_class.declared_secret_option_paths(option_paths)
 
 
 __all__ = [
@@ -41,4 +56,5 @@ __all__ = [
     "ConsoleExporter",
     "DatadogExporter",
     "OTLPExporter",
+    "declared_exporter_secret_option_paths",
 ]

@@ -119,10 +119,12 @@ ELSPETH refuses Sessions stores from earlier releases on open. It also
 refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds.
 ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20.
 It also refuses Landscape epochs 52 through 56 from earlier 0.8.21 builds.
+The 0.8.22 development tree refuses every Landscape epoch other than 59,
+including epochs 57 and 58.
 Preserve the old installation with its databases and payload folder.
-Provision a fresh Landscape database (epoch 57), an empty payload folder
-and a fresh Sessions store (epoch 85) together. This includes upgrades
-from Landscape epoch 56 and earlier builds of Sessions epoch 85, where
+Provision a fresh Landscape database (epoch 59), an empty payload folder
+and a fresh Sessions store (epoch 86) together. This includes upgrades
+from Landscape epochs 57 or 58 and earlier builds of Sessions epoch 85, where
 `shared_imports` had a different layout. There is no migration.
 Reissue review links in version 3 and republish library entries you need.
 Finish pending audit exports with the earlier application and retain it to
@@ -159,12 +161,13 @@ Sessions epoch 87 records the published pipeline version separately from
 turn checkpoints and uses credential detector version 4. It preserves
 declaration order in Composer results and prompt inputs and distinguishes
 automatic source decisions from user answers. Landscape epoch 58 records
-the order in which a step emits siblings.
+the order in which a step emits siblings. Landscape epoch 59 records declared
+secret value resolutions with a committed begin and one outcome.
 
 Finish interrupted runs and export pipelines with the old application
 before upgrading. Preserve that installation with its databases and files.
 Provision a fresh Sessions store (epoch 87),
-a fresh Landscape database (epoch 58) and an empty payload folder together.
+a fresh Landscape database (epoch 59) and an empty payload folder together.
 The new application refuses earlier Sessions stores. There is no migration.
 
 ### 0.8.20

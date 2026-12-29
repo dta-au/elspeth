@@ -9,7 +9,7 @@ The current guidance below supersedes every legacy reset procedure later in
 this document. Those procedures are historical reference only and do not
 apply to the current candidate. They do not authorize a deployment or a reset.
 
-## Current Cutover: 0.8.22 candidate (session epoch 87, Landscape epoch 58)
+## Current Cutover: 0.8.22 candidate (session epoch 87, Landscape epoch 59)
 
 Sessions epoch 87 preserves declaration order in Composer results and prompt
 inputs and distinguishes automatic source decisions from user answers.
@@ -25,7 +25,7 @@ imports, their files and publication attempts. It retains the Composer tool
 effect receipts from epoch 80 and the private replay indexes from epoch 81.
 Finish pending exports and imports with the earlier application. Preserve
 it with its databases and files. Provision a new epoch-87 Sessions store,
-epoch-58 Landscape database and empty payload directory together.
+epoch-59 Landscape database and empty payload directory together.
 
 Before importing an exported pipeline, check each inline LLM prompt, including
 system and query prompts. Public YAML contains the rendered wording of approved
@@ -92,7 +92,7 @@ store automatically.
 2. Finish interrupted runs and export pipelines with the original installation
    before shutdown. Stop all clients and back up both databases, payloads,
    change journals and Web data together. Keep them with the old application.
-   Use Sessions 87 and Landscape 58 on fresh targets.
+   Use Sessions 87 and Landscape 59 on fresh targets.
    Choose a new Web data directory and a separate empty or absent payload
    directory per Landscape. For [managed SQLite](../../deploy/linux-systemd/README.md)
    enrol with database files and sidecars absent before writes, account setup or startup.
@@ -108,7 +108,7 @@ sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 58 (== SQLI
 ```
 
 These epoch probes supplement exact shape admission; they do not replace it.
-Record the session-epoch-87/Landscape-epoch-58 result for the candidate. On a
+Record the session-epoch-87/Landscape-epoch-59 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
 After separately authorized startup, a fresh test session can complete the
 freeform Build step, run the pipeline, and inspect its recorded audit story.

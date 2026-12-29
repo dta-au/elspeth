@@ -6,6 +6,7 @@ from urllib.parse import urlsplit
 
 import pytest
 from pydantic_core import PydanticCustomError
+from structlog.testing import capture_logs
 
 from elspeth.contracts.enums import RunMode
 from elspeth.core.canonical import stable_hash
@@ -224,12 +225,31 @@ def test_deferred_credential_checks_hmac_without_exception_context(monkeypatch):
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-hmac-key")
     credential = DeferredPowerAutomateCredential("VERIFY_FLOW", secret_fingerprint("expected-value"))
     monkeypatch.setenv("VERIFY_FLOW", "expected-value")
-    assert credential.resolve().get_secret_value() == "expected-value"
+    with capture_logs() as successful_logs:
+        assert credential.resolve().get_secret_value() == "expected-value"
+    assert successful_logs == [
+        {
+            "event": "secret_access",
+            "log_level": "info",
+            "occurrence_kind": "power_automate_verify",
+            "outcome": "success",
+            "secret_name": "VERIFY_FLOW",
+        }
+    ]
     monkeypatch.setenv("VERIFY_FLOW", "different-sensitive-value")
-    with pytest.raises(ValueError, match="credential_refused") as failure:
+    with capture_logs() as failed_logs, pytest.raises(ValueError, match="credential_refused") as failure:
         credential.resolve()
     assert failure.value.__context__ is None
     assert "different-sensitive-value" not in str(failure.value)
+    assert failed_logs == [
+        {
+            "event": "secret_access",
+            "log_level": "info",
+            "occurrence_kind": "power_automate_verify",
+            "outcome": "failure",
+            "secret_name": "VERIFY_FLOW",
+        }
+    ]
     monkeypatch.delenv("VERIFY_FLOW")
     with pytest.raises(ValueError, match="credential_refused") as missing:
         credential.resolve()

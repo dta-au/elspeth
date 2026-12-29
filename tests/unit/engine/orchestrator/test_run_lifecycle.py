@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -141,3 +141,20 @@ def test_run_with_export_disabled_does_not_require_export_resources() -> None:
         )
 
     initialize_database_phase.assert_called_once()
+
+
+def test_run_creation_links_launch_and_worker_secret_occurrences() -> None:
+    run_lifecycle = Mock()
+    factory = SimpleNamespace(run_lifecycle=run_lifecycle)
+    token = CoordinationToken(run_id="run-1", worker_id="worker:run-1:unique", leader_epoch=1)
+
+    RunLifecycleCoordinator._link_secret_occurrence(
+        factory,
+        ("web-launch-access", "web-worker-access"),
+        coordination_token=token,
+    )
+
+    assert run_lifecycle.link_secret_occurrence.call_args_list == [
+        call("web-launch-access", coordination_token=token),
+        call("web-worker-access", coordination_token=token),
+    ]

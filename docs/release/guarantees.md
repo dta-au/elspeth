@@ -495,15 +495,62 @@ optional group-claim assertion no longer exist.
 
 **Promise:** Every secret resolution writes a record to the `secret_resolutions` audit table.
 
+**Not yet met in 0.8.22:** A check whether a stored name is available creates no record.
+
+**Not yet met in 0.8.22:** An access without a writable Landscape is recorded
+in the structured operational log rather than the `secret_resolutions` table.
+
+**Not yet met in 0.8.22:** Web process bootstrap does not record its access to
+the Web signing key.
+
+**Not yet met in 0.8.22:** Web process bootstrap does not record its access to
+SSO credentials.
+
+**Not yet met in 0.8.22:** Web process bootstrap does not record its access to
+the Sessions database URL.
+
+**Not yet met in 0.8.22:** Web process bootstrap does not record its access to
+the Landscape passphrase.
+
+**Not yet met in 0.8.22:** Web process bootstrap does not record its access to
+Composer provider credentials.
+
+**Not yet met in 0.8.22:** Fingerprint-key reads used to fingerprint individual
+values do not each create a secret-access record.
+
+**Not yet met in 0.8.22:** Health checks do not record their `DATABASE_URL`
+access.
+
+**Not yet met in 0.8.22:** MCP database-address reads do not create a
+Landscape row.
+
+**Not yet met in 0.8.22:** The Composer user command's Landscape passphrase
+access is not recorded here.
+
+**Not yet met in 0.8.22:** Deployment doctor secret accesses are not recorded
+here.
+
 | Recorded | Detail |
 |----------|--------|
-| Vault source | Azure Key Vault URL or environment-variable namespace |
-| Secret name | The reference key used to look up the secret |
-| Resolution timestamp | When the secret was retrieved |
-| HMAC fingerprint | Keyed hash of the resolved value (NOT the value itself) |
-| Latency | Resolution time in milliseconds |
+| Source | `env`, `keyvault` or `user`; Key Vault rows also carry the vault URL and provider secret name |
+| Trusted reference | The ELSPETH declaration used to look up the secret; Web rows also identify the requesting principal |
+| Occurrence and run | The command, request, server or worker occurrence; the run when one exists |
+| Begin and outcome | The begin is committed before access; the row is then pending, successful, or settled with one closed failure class |
+| HMAC fingerprint | Optional keyed hash on success (NOT the value itself) |
+| Timing | Begin, settlement and resolution latency |
 
-The HMAC fingerprint allows an auditor to verify that the same value was used across runs without ever recording or transmitting the value itself.
+An access without a writable Landscape produces one structured log record with
+the trusted secret name, occurrence kind and outcome. It never includes a
+value, value length or provider error text. Repeating a prepared Web start
+retains the first records; each server and worker access remains distinct. A
+pending row has no success or failure meaning. Credentials that a provider SDK
+obtains through its own default credential chain are not resolved by ELSPETH.
+
+When present, the HMAC fingerprint allows an auditor to compare successful
+resolutions under the same fingerprint key without recording or transmitting
+the value itself.
+Every successful Key Vault Landscape row carries that fingerprint; ELSPETH
+checks the fingerprint key before asking Key Vault for the value.
 
 ### 12.3 Failed Resolution Fails the Run
 

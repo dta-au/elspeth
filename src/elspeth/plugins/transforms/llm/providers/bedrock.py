@@ -148,6 +148,7 @@ class BedrockConfig(LLMConfig):
         min_length=BEDROCK_CREDENTIAL_MIN_LENGTH,
         max_length=BEDROCK_API_KEY_MAX_LENGTH,
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
         description="Optional resolved Amazon Bedrock API key (bearer token); mutually exclusive with the static AWS credential pair.",
     )
     aws_access_key_id: str | None = Field(
@@ -155,6 +156,7 @@ class BedrockConfig(LLMConfig):
         min_length=BEDROCK_CREDENTIAL_MIN_LENGTH,
         max_length=BEDROCK_ACCESS_KEY_ID_MAX_LENGTH,
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
         description="Optional resolved AWS access-key identifier; required together with aws_secret_access_key.",
     )
     aws_secret_access_key: str | None = Field(
@@ -162,6 +164,7 @@ class BedrockConfig(LLMConfig):
         min_length=BEDROCK_CREDENTIAL_MIN_LENGTH,
         max_length=BEDROCK_SECRET_ACCESS_KEY_MAX_LENGTH,
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
         description="Optional resolved AWS secret access key; required together with aws_access_key_id.",
     )
     aws_session_token: str | None = Field(
@@ -169,9 +172,15 @@ class BedrockConfig(LLMConfig):
         min_length=BEDROCK_CREDENTIAL_MIN_LENGTH,
         max_length=BEDROCK_SESSION_TOKEN_MAX_LENGTH,
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
         description="Optional resolved AWS session token for temporary static credentials.",
     )
-    tracing: dict[str, Any] | None = Field(default=None, description="Tier 2 tracing (langfuse only)", repr=False)
+    tracing: dict[str, Any] | None = Field(
+        default=None,
+        description="Tier 2 tracing (langfuse only)",
+        repr=False,
+        json_schema_extra={"elspeth_secret_config": ["connection_string", "public_key", "secret_key"]},
+    )
 
     @field_validator("model")
     @classmethod

@@ -63,10 +63,7 @@ from elspeth.engine.spans import SpanFactory
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from elspeth.contracts import (
-        ResumePoint,
-        SecretResolutionInput,
-    )
+    from elspeth.contracts import ResumePoint
     from elspeth.contracts.audit_export import AuditExportContentStore, AuditExportContentStoreResolver
     from elspeth.contracts.call_mode import CallModeSession
     from elspeth.contracts.config.runtime import RuntimeCheckpointConfig, RuntimeConcurrencyConfig
@@ -217,7 +214,7 @@ class Orchestrator:
         self,
         config: PipelineConfig,
         payload_store: PayloadStore,
-        secret_resolutions: list[SecretResolutionInput] | None,
+        secret_occurrence_id: str | tuple[str, ...] | None,
         *,
         run_id: str | None = None,
         initiated_by_user_id: str | None = None,
@@ -237,7 +234,7 @@ class Orchestrator:
         return self._run_lifecycle.initialize_database_phase(
             config,
             payload_store,
-            secret_resolutions,
+            secret_occurrence_id,
             run_id=run_id,
             initiated_by_user_id=initiated_by_user_id,
             auth_provider_type=auth_provider_type,
@@ -263,7 +260,7 @@ class Orchestrator:
         payload_policy: RunPayloadPolicy | None = None,
         audit_export_content_store: AuditExportContentStore | None = None,
         audit_export_content_store_resolver: AuditExportContentStoreResolver | None = None,
-        secret_resolutions: list[SecretResolutionInput] | None = None,
+        secret_occurrence_id: str | tuple[str, ...] | None = None,
         preflight_results: PreflightResult | None = None,
         shutdown_event: threading.Event | None = None,
         sink_factory: Callable[[str], SinkEffectRuntimeBinding] | None = None,
@@ -297,8 +294,8 @@ class Orchestrator:
             payload_store: PayloadStore for persisting source row payloads.
             payload_policy: Storage and retry limits for this RUN. If a context
                 is supplied, its policy must match.
-            secret_resolutions: Optional secret resolution records from
-                load_secrets_from_config(). Recorded in audit trail after run creation.
+            secret_occurrence_id: Pre-run secret-access occurrence or occurrences
+                to associate with the new run after its row is created.
             preflight_results: Optional pre-flight results (dependency runs and
                 commencement gates) from bootstrap_and_run(). Recorded in audit
                 trail after run creation.
@@ -369,7 +366,7 @@ class Orchestrator:
             payload_policy=payload_policy,
             audit_export_content_store=audit_export_content_store,
             audit_export_content_store_resolver=audit_export_content_store_resolver,
-            secret_resolutions=secret_resolutions,
+            secret_occurrence_id=secret_occurrence_id,
             preflight_results=preflight_results,
             shutdown_event=shutdown_event,
             sink_factory=sink_factory,

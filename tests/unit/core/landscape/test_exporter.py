@@ -162,14 +162,20 @@ _TOKEN_PARENT = TokenParent(
 
 _SECRET = SecretResolution(
     resolution_id="sec-1",
+    occurrence_id="occ-1",
+    occurrence_kind="run",
     run_id="run-1",
     timestamp=1705320000.0,
+    settled_at=1705320000.15,
     env_var_name="API_KEY",
     source="keyvault",
+    outcome="success",
+    failure_class=None,
     fingerprint="a" * 64,
     vault_url="https://vault.example.com",
     secret_name="api-key",
     resolution_latency_ms=150.0,
+    principal_id="user-17",
 )
 
 _OPERATION = Operation(
@@ -1639,10 +1645,40 @@ class TestSecretResolutionRecords:
         assert len(sec) == 1
         assert sec[0]["resolution_id"] == "sec-1"
         assert sec[0]["env_var_name"] == "API_KEY"
+        assert sec[0]["principal_id"] == "user-17"
         assert sec[0]["source"] == "keyvault"
         assert sec[0]["vault_url"] == "https://vault.example.com"
         assert sec[0]["fingerprint"] == "a" * 64
         assert sec[0]["resolution_latency_ms"] == 150.0
+
+    def test_each_lifecycle_outcome_is_explicit(self) -> None:
+        pending = replace(
+            _SECRET,
+            resolution_id="sec-pending",
+            occurrence_id="occ-pending",
+            settled_at=None,
+            outcome="pending",
+            fingerprint=None,
+            resolution_latency_ms=None,
+        )
+        failure = replace(
+            _SECRET,
+            resolution_id="sec-failure",
+            occurrence_id="occ-failure",
+            settled_at=1705320000.25,
+            outcome="failure",
+            failure_class="transport_error",
+            fingerprint=None,
+        )
+        records = list(_make_exporter(secret_resolutions=[pending, _SECRET, failure]).export_run("run-1"))
+
+        by_id = {record["resolution_id"]: record for record in records if record["record_type"] == "secret_resolution"}
+        assert by_id["sec-pending"]["outcome"] == "pending"
+        assert by_id["sec-pending"]["settled_at"] is None
+        assert by_id["sec-1"]["outcome"] == "success"
+        assert by_id["sec-1"]["failure_class"] is None
+        assert by_id["sec-failure"]["outcome"] == "failure"
+        assert by_id["sec-failure"]["failure_class"] == "transport_error"
 
 
 class TestNodeRecords:

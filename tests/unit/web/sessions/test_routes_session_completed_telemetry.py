@@ -53,6 +53,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import _FakeCounter, build_sessions_telemetry, observed_value
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -130,7 +131,11 @@ def _make_app_with_telemetry(tmp_path: Path) -> tuple[FastAPI, SessionServiceImp
     # A user without secrets. The export reads the names of the user's secrets.
     empty_secret_service = create_autospec(WebSecretService, instance=True)
     empty_secret_service.list_refs.return_value = []
-    app.state.scoped_secret_resolver = ScopedSecretResolver(empty_secret_service, auth_provider_type=app.state.settings.auth_provider)
+    app.state.scoped_secret_resolver = ScopedSecretResolver(
+        empty_secret_service,
+        auth_provider_type=app.state.settings.auth_provider,
+        secret_recorder_factory=recorded_scoped_secret_accesses,
+    )
     app.state.execution_service = None
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)

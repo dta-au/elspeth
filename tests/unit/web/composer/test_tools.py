@@ -76,6 +76,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.argument_refusals import assert_schema_refusal
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.composer_effect_origins import effect_binder
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.tool_calls import execute_tool as _execute_tool
 
@@ -3898,7 +3899,11 @@ class TestToolContextSecretServiceTyping:
             def resolve(self, user_id: str, name: str, *, auth_provider_type: str) -> None:
                 return None
 
-        resolver = ScopedSecretResolver(_ServiceStub(), auth_provider_type="local")  # type: ignore[arg-type]
+        resolver = ScopedSecretResolver(
+            _ServiceStub(),  # type: ignore[arg-type]
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        )
         assert isinstance(resolver, WebSecretResolver)
 
     def test_tool_context_accepts_protocol_implementor(self) -> None:

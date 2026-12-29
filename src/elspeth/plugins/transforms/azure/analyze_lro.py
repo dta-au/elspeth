@@ -179,7 +179,12 @@ class AzureAnalyzeConfig(TransformDataConfig):
     and implement ``all_output_field_names``.
     """
 
-    api_key: str = Field(..., repr=False, description="Resource API key (sent as Ocp-Apim-Subscription-Key).")
+    api_key: str = Field(
+        ...,
+        repr=False,
+        description="Resource API key (sent as Ocp-Apim-Subscription-Key).",
+        json_schema_extra={"elspeth_secret_config": True},
+    )
 
     source_mode: str = Field(..., pattern=r"^(url|base64)$", description="How the document reference is read: 'url' or 'base64'.")
     source_field: str = Field(..., description="Row field holding the document URL (url mode) or base64 string (base64 mode).")

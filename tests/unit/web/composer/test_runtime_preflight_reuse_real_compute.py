@@ -50,6 +50,7 @@ from elspeth.web.secrets.user_store import UserSecretStore
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 
 from ._helpers import _make_settings
 from .test_runtime_preflight_blob_reuse import _BlobRows
@@ -176,7 +177,11 @@ def real(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _RealRig:
         catalog=CatalogServiceImpl(get_shared_plugin_manager()),
         settings=_make_settings(data_dir=data_dir),
         blob_service=blobs,
-        secret_service=ScopedSecretResolver(secrets, auth_provider_type="local"),
+        secret_service=ScopedSecretResolver(
+            secrets,
+            auth_provider_type="local",
+            secret_recorder_factory=recorded_scoped_secret_accesses,
+        ),
     )
     computes = _CountingValidatePipeline(preflight_module.validate_pipeline)
     monkeypatch.setattr(preflight_module, "validate_pipeline", computes)

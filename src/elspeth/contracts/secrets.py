@@ -416,5 +416,14 @@ class ScopedSecretResolverContract(ABC):
     resolver must INHERIT this class; lookalikes are not admitted.
     """
 
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        """Whether an owned store declares the reference before any value access.
+
+        Non-Web implementations hold an already admitted, closed inventory and
+        therefore retain the default. The Web resolver overrides this with its
+        user-row and server-allowlist declarations.
+        """
+        return True
+
     @abstractmethod
     def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None: ...

@@ -76,6 +76,33 @@ from elspeth.web.execution.secret_sites import SecretSiteAdmissionDiverged, admi
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.plugin_policy.validation import OperatorProfileSecretReference, _profile_injected_secret_references
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
+from tests.helpers.secret_audit import recorded_secret_accesses
+
+
+@pytest.fixture(autouse=True)
+def _record_test_secret_accesses(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    resolve_implementation = resolve_secret_refs
+    capture_implementation = capture_execution_envelope
+    restore_implementation = restore_execution_envelope
+    with recorded_secret_accesses() as active_recorder:
+
+        def audited_resolve(*args: Any, **kwargs: Any) -> Any:
+            kwargs.setdefault("recorder", active_recorder)
+            return resolve_implementation(*args, **kwargs)
+
+        def audited_capture(*args: Any, **kwargs: Any) -> Any:
+            kwargs.setdefault("secret_recorder", active_recorder)
+            return capture_implementation(*args, **kwargs)
+
+        def audited_restore(*args: Any, **kwargs: Any) -> Any:
+            kwargs.setdefault("secret_recorder", active_recorder)
+            return restore_implementation(*args, **kwargs)
+
+        monkeypatch.setitem(globals(), "resolve_secret_refs", audited_resolve)
+        monkeypatch.setitem(globals(), "capture_execution_envelope", audited_capture)
+        monkeypatch.setitem(globals(), "restore_execution_envelope", audited_restore)
+        yield
+
 
 SOURCE_KEY = "SRC_KEY"
 NODE_KEY = "NODE_KEY"

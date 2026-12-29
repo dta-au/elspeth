@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.core.config import ElspethSettings
 from elspeth.core.secrets import SECRET_REF_VALIDATION_PLACEHOLDER, deferred_secret_value_validation, is_secret_field
+from elspeth.core.security.secret_audit import SecretAccessRecorder
 from elspeth.plugins.infrastructure.base import declares_discriminated_config_variants
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
@@ -153,6 +154,7 @@ def _loaded_options(kind: Kind, plugin: str, path: tuple[str, ...], held: str, *
             user_id=None,
             load_settings_dict=load,
             reframe_missing_parts=lambda _exc: [],
+            secret_recorder=SecretAccessRecorder.without_landscape("web_validate"),
         )
     assert isinstance(loaded, PhaseReport), loaded
     (config,) = given

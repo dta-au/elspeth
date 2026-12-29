@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 import pytest
+from structlog.testing import capture_logs
 
 from elspeth.contracts.audit_export import (
     AUDIT_EXPORT_MAX_CHUNK_BYTES,
@@ -180,15 +181,34 @@ def test_environment_resolver_uses_only_the_exact_historical_signer_mapping(
         }
     )
 
-    assert resolver.resolve("retained-key-2026-q2") == b"retained-secret"
+    with capture_logs() as successful_logs:
+        assert resolver.resolve("retained-key-2026-q2") == b"retained-secret"
+    assert successful_logs == [
+        {
+            "event": "secret_access",
+            "log_level": "info",
+            "occurrence_kind": "audit_export_verify",
+            "outcome": "success",
+            "secret_name": "RETAINED_AUDIT_KEY",
+        }
+    ]
     with pytest.raises(AuditExportVerificationError) as unknown:
         resolver.resolve("unknown-key")
     assert unknown.value.code == "unknown_signer"
 
     monkeypatch.delenv("RETAINED_AUDIT_KEY")
-    with pytest.raises(AuditExportVerificationError) as unavailable:
+    with capture_logs() as failed_logs, pytest.raises(AuditExportVerificationError) as unavailable:
         resolver.resolve("retained-key-2026-q2")
     assert unavailable.value.code == "verification_key_unavailable"
+    assert failed_logs == [
+        {
+            "event": "secret_access",
+            "log_level": "info",
+            "occurrence_kind": "audit_export_verify",
+            "outcome": "failure",
+            "secret_name": "RETAINED_AUDIT_KEY",
+        }
+    ]
 
 
 def test_verification_key_resolvers_detach_caller_owned_mappings(monkeypatch: pytest.MonkeyPatch) -> None:

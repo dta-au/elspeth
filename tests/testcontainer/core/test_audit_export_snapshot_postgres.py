@@ -296,11 +296,16 @@ def test_postgres_public_signed_export_uses_one_repeatable_read_snapshot(postgre
         writer.execute(
             secret_resolutions_table.insert().values(
                 resolution_id="later-secret",
+                occurrence_id="later-occurrence",
+                occurrence_kind="run",
                 run_id="pg-export",
                 timestamp=1234.5,
+                settled_at=1234.6,
                 env_var_name="LATER_SECRET",
                 source="env",
+                outcome="success",
                 fingerprint="f" * 64,
+                resolution_latency_ms=0.1,
             )
         )
 

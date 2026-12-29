@@ -10,7 +10,7 @@ import json
 import os
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, NotRequired, Protocol, TypedDict, cast, get_args
 
@@ -25,9 +25,16 @@ from typer.core import TyperCommand
 import elspeth.contracts.errors as contract_errors
 from elspeth import __version__
 from elspeth.cli_output import machine_document, reserve_stdout
-from elspeth.cli_payload import check_live_destination, check_source, open_run_store, payload_policy, ready_binding
-from elspeth.config_loading import load_settings, load_store_settings
-from elspeth.contracts import ExecutionResult, SecretResolutionInput
+from elspeth.cli_payload import check_live_destination, check_source, check_store_destination, open_run_store, payload_policy, ready_binding
+from elspeth.config_loading import (
+    declared_cli_secret_env_names,
+    declared_cli_secret_env_paths,
+    declared_cli_secret_override_env_names,
+    load_settings,
+    load_store_settings,
+)
+from elspeth.contracts import ExecutionResult
+from elspeth.contracts.audit import BootstrapSecretAccess, SecretResolutionOccurrenceKind
 from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
@@ -46,7 +53,6 @@ from elspeth.contracts.errors import (
     VerificationMismatchError,
     WriteLockHeldError,
 )
-from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.payload_identity import PayloadLedgerError, RunTakenOverError
 from elspeth.contracts.preflight import PreflightResult
 from elspeth.contracts.sink_effects import SinkEffectTargetUnavailableError
@@ -60,7 +66,11 @@ from elspeth.core.ids import generate_id
 from elspeth.core.landscape.completion_failures import read_completion_failures, reason_text
 from elspeth.core.logging import route_elspeth_logs_to_stderr
 from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
-from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
+from elspeth.core.security.config_secrets import (
+    SecretLoadError,
+    load_bootstrap_secret,
+    load_secrets_from_config,
+)
 from elspeth.core.template_materialization import TemplateFileError
 from elspeth.engine.executors.sink_effects import SinkEffectUnknownError, output_notes
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
@@ -714,11 +724,10 @@ def _ensure_output_directories(
     return errors
 
 
-def _admit_cli_nonlive_run(config: ElspethSettings) -> None:
+def _admit_cli_nonlive_run(config: ElspethSettings, *, passphrase: str | None) -> None:
     """Check source-run authority before plugin construction or preflight I/O."""
     if config.run_mode is RunMode.LIVE:
         return
-    from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.contracts.call_mode import RuntimeRunMode
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.engine.orchestrator.run_modes import admit_nonlive_settings, admit_source_run
@@ -729,7 +738,6 @@ def _admit_cli_nonlive_run(config: ElspethSettings) -> None:
 
     admit_nonlive_settings(config)
     precheck_nonlive_plugin_names(config)
-    passphrase = resolve_audit_passphrase(config.landscape)
     db = LandscapeDB.from_url(
         config.landscape.url,
         passphrase=passphrase,
@@ -745,9 +753,21 @@ def _admit_cli_nonlive_run(config: ElspethSettings) -> None:
     admit_nonlive_plugin_classes(config)
 
 
-def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[str], object | None]:
+@dataclass(frozen=True, slots=True)
+class _RawCLIAdmission:
+    mode: RunMode
+    requested_plugins: frozenset[str]
+    source_settings: object | None
+    bootstrap_accesses: tuple[BootstrapSecretAccess, ...] = ()
+
+
+def _admit_raw_cli_nonlive_run(
+    settings_path: Path,
+    *,
+    occurrence_kind: SecretResolutionOccurrenceKind,
+    requires_writable_landscape: bool,
+) -> _RawCLIAdmission:
     """Check source-run authority before secrets, file templates, or plugins."""
-    from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.contracts.call_mode import RuntimeRunMode
     from elspeth.core.config import ConcurrencySettings, LandscapeSettings, PayloadStoreSettings, TelemetrySettings
     from elspeth.core.landscape.database import LandscapeDB
@@ -758,7 +778,7 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
     raw_config = _load_raw_yaml(settings_path)
     mode = _raw_run_mode_before_secrets(raw_config)
     if mode is RunMode.LIVE:
-        return mode, frozenset(), None
+        return _RawCLIAdmission(mode, frozenset(), None)
 
     # Dynaconf can change invocation authority via environment overrides.
     # Require these fields in YAML so source-run admission uses the same DB and
@@ -804,7 +824,36 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
         if raw_config.get(side_channel):
             raise ValueError(f"Replay/verify with {side_channel} is unsupported")
     payloads = PayloadStoreSettings.model_validate(raw_config.get("payload_store", {}))
-    admit_pipeline_stores(landscape, payloads)
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration
+    from elspeth.core.ids import generate_id
+    from elspeth.core.landscape.database import SchemaCompatibilityError
+    from elspeth.core.landscape.errors import LandscapeRecordError
+    from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+    from elspeth.core.security.secret_audit import SecretAccessRecorder, SecretLogOutcome, record_secret_access_without_landscape
+
+    bootstrap_access: BootstrapSecretAccess | None = None
+    passphrase: str | None = None
+    if landscape.backend == "sqlcipher":
+        try:
+            bootstrap_access = load_bootstrap_secret(secrets_config, landscape.encryption_key_env)
+        except Exception:
+            record_secret_access_without_landscape(
+                SecretDeclaration(env_var_name=landscape.encryption_key_env, source=None),
+                occurrence_kind=occurrence_kind,
+                outcome=SecretLogOutcome.FAILURE,
+            )
+            raise
+        passphrase = bootstrap_access.value
+        if passphrase is None or not passphrase.strip():
+            record_secret_access_without_landscape(
+                bootstrap_access.declaration,
+                occurrence_kind=occurrence_kind,
+                outcome=SecretLogOutcome.FAILURE,
+            )
+            raise RuntimeError(f"SQLCipher backend requires environment secret {landscape.encryption_key_env!r}")
+    admit_pipeline_stores(landscape, payloads, passphrase=passphrase)
     parsed_url = parse_database_url(landscape.url)
     if (
         parsed_url.get_backend_name() == "sqlite"
@@ -814,12 +863,39 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
         and not Path(parsed_url.database).exists()
     ):
         raise contract_errors.OrchestrationInvariantError(f"Replay/verify source run {replay_from!r} does not exist")
-    db = LandscapeDB.from_url(
-        landscape.url,
-        passphrase=resolve_audit_passphrase(landscape),
-        create_tables=False,
-        read_only=True,
-    )
+    try:
+        db = LandscapeDB.from_url(landscape.url, passphrase=passphrase, create_tables=False, read_only=bootstrap_access is None)
+    except (OSError, RuntimeError, SQLAlchemyError, SchemaCompatibilityError, LandscapeRecordError) as exc:
+        if bootstrap_access is None:
+            if requires_writable_landscape:
+                raise ValueError(
+                    "Secret access records require a writable Landscape; select the current writable store and try again."
+                ) from exc
+            raise
+        if requires_writable_landscape:
+            record_secret_access_without_landscape(
+                bootstrap_access.declaration,
+                occurrence_kind=occurrence_kind,
+                outcome=SecretLogOutcome.SUCCESS,
+            )
+            raise ValueError(
+                "Secret access records require a writable Landscape; select the current writable store and try again."
+            ) from exc
+        record_secret_access_without_landscape(
+            bootstrap_access.declaration,
+            occurrence_kind=occurrence_kind,
+            outcome=SecretLogOutcome.SUCCESS,
+        )
+        db = LandscapeDB.from_url(landscape.url, passphrase=passphrase, create_tables=False, read_only=True)
+    if bootstrap_access is not None:
+        recorder = SecretAccessRecorder(
+            SecretUseRepository(db),
+            SecretAuditActivity(occurrence_id=generate_id(), occurrence_kind=occurrence_kind, run_id=None),
+            log_on_write_failure=not requires_writable_landscape,
+        )
+        attempt = recorder.begin(bootstrap_access.declaration)
+        assert bootstrap_access.declaration.source is not None
+        attempt.success(source=bootstrap_access.declaration.source, fingerprint=bootstrap_access.fingerprint)
     try:
         admit_source_run(db, RuntimeRunMode(mode, replay_from))
         check_source(db, payloads, source_run_id=replay_from)
@@ -843,7 +919,12 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
             source_settings = archive
     finally:
         db.close()
-    return mode, requested_plugins, source_settings
+    return _RawCLIAdmission(
+        mode,
+        requested_plugins,
+        source_settings,
+        () if bootstrap_access is None else (bootstrap_access,),
+    )
 
 
 def _install_nonlive_plugin_scope(mode: RunMode, requested_plugins: frozenset[str]) -> None:
@@ -868,7 +949,6 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     """Check persisted mode before resume can resolve secrets or build plugins."""
     from sqlalchemy.exc import SQLAlchemyError
 
-    from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
     from elspeth.engine.orchestrator.run_modes import refuse_nonlive_resume
 
@@ -891,11 +971,13 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
         if "${" in landscape.url:
             raise ValueError("Resume requires a literal Landscape URL before secret resolution")
         db_url = landscape.url
-    admit_pipeline_stores(landscape, payloads)
+    if landscape.backend == "sqlcipher":
+        return
+    admit_pipeline_stores(landscape, payloads, passphrase=None)
     try:
         db = LandscapeDB.from_url(
             db_url,
-            passphrase=resolve_audit_passphrase(landscape) if landscape.backend == "sqlcipher" else None,
+            passphrase=None,
             create_tables=False,
             read_only=True,
         )
@@ -957,11 +1039,7 @@ def _validate_existing_sqlite_db_url(db_url: str, *, source: str) -> None:
 def _recovery_database_url(database: str | None, settings: ElspethSettings, output_format: Literal["console", "json"]) -> str:
     """Check the configured target in both modes, keeping JSON stdout free of banners."""
     if database:
-        db_path = Path(database).expanduser().resolve()
-        if not db_path.exists():
-            typer.echo(f"Error: Database file not found: {db_path}", err=True)
-            raise typer.Exit(1)
-        return f"sqlite:///{db_path}"
+        return _explicit_database_url(database)
 
     db_url = settings.landscape.url
     try:
@@ -973,6 +1051,15 @@ def _recovery_database_url(database: str | None, settings: ElspethSettings, outp
     if output_format != "json":
         typer.echo(f"Using database from settings.yaml: {location}")
     return db_url
+
+
+def _explicit_database_url(database: str) -> str:
+    """Return the checked SQLite URL selected by an explicit CLI path."""
+    db_path = Path(database).expanduser().resolve()
+    if not db_path.exists():
+        typer.echo(f"Error: Database file not found: {db_path}", err=True)
+        raise typer.Exit(1)
+    return f"sqlite:///{db_path}"
 
 
 def _load_raw_yaml(config_path: Path) -> dict[str, Any]:
@@ -1006,7 +1093,8 @@ def _raw_run_mode_before_secrets(raw_config: Mapping[str, Any]) -> RunMode:
         mode = RunMode(raw_mode)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"Unsupported run_mode before secret resolution: {raw_mode!r}") from exc
-    env_modes = [value for key, value in os.environ.items() if key.casefold() == "elspeth_run_mode"]
+    env_mode_names = [key for key in os.environ if key.casefold() == "elspeth_run_mode"]
+    env_modes = [os.environ[key] for key in env_mode_names]
     if len(env_modes) > 1 or (env_modes and env_modes[0] != mode.value):
         raise ValueError("run_mode environment override must match the literal YAML value before execution")
     return mode
@@ -1031,29 +1119,32 @@ def _parse_raw_secrets_config(raw_config: Mapping[str, Any]) -> SecretsConfig:
     return SecretsConfig(**secrets_dict)
 
 
+class _DeclaredSecretAccessRequired(Exception):
+    """Internal signal that settings expansion reached a trusted secret field."""
+
+
 def _load_settings_with_secrets(
     settings_path: Path,
     *,
     source_settings: object | None = None,
-) -> tuple[ElspethSettings, list[SecretResolutionInput]]:
-    """Load settings with Key Vault secret resolution.
+    occurrence_kind: SecretResolutionOccurrenceKind,
+    run_id: str | None = None,
+    landscape_url_override: str | None = None,
+    requires_writable_landscape: bool = False,
+    preloaded_bootstrap_accesses: tuple[BootstrapSecretAccess, ...] = (),
+) -> LoadedCLISettings:
+    """Load settings and durably record every declared secret access.
 
-    Three-phase loading pattern:
-    1. Raw YAML parse (no ${VAR} resolution) - extract secrets config
-    2. Secret injection from Key Vault (if configured) - populate os.environ
-    3. Full Dynaconf loading (resolves ${VAR}) - now has secrets available
-
-    This function encapsulates the secret-loading flow used by run, resume,
-    and validate commands to ensure Key Vault-backed pipelines work consistently.
+    A declared secret needed to open Landscape is read first, then recorded
+    as Landscape's first entry. Every later access is begun and committed
+    before its value is read.
 
     Args:
         settings_path: Path to settings YAML file (must exist)
 
     Returns:
-        Tuple of (validated ElspethSettings, list of secret resolution records)
-        Resolution records are for deferred audit recording and contain:
-        env_var_name, source, vault_url, secret_name, timestamp, latency_ms,
-        secret_value (for fingerprinting - NOT for storage)
+        Validated settings, the access occurrence when it contains entries,
+        and the Landscape passphrase when configured.
 
     Raises:
         FileNotFoundError: Settings file not found
@@ -1062,12 +1153,12 @@ def _load_settings_with_secrets(
         ValidationError: Pydantic validation error (secrets config or full config)
         SecretLoadError: Key Vault secret loading failed
     """
-    # Phase 1: Parse YAML to extract secrets config (no ${VAR} resolution yet)
-    # NOTE: vault_url must be literal per design - ${VAR} not supported
+    # Parse YAML to extract the vault configuration before ${VAR} expansion.
     raw_config = _load_raw_yaml(settings_path)
 
     # Extract and validate secrets config
     secrets_config = _parse_raw_secrets_config(raw_config)
+    preloaded_bootstrap_by_name = {access.declaration.env_var_name: access for access in preloaded_bootstrap_accesses}
 
     # A non-live run must never contact Key Vault before mode admission. The
     # raw mode is literal here: secret expansion has not happened yet, and an
@@ -1080,43 +1171,254 @@ def _load_settings_with_secrets(
 
     if type(source_settings) is PowerAutomateArchive:
         loaded = load_nonlive_settings(settings_path, archive=source_settings)
-        admit_pipeline_settings(loaded.settings)
-        return loaded.settings, []
+        passphrase_access = preloaded_bootstrap_by_name.get(loaded.settings.landscape.encryption_key_env)
+        archived_passphrase = None if passphrase_access is None else passphrase_access.value
+        admit_pipeline_settings(loaded.settings, passphrase=archived_passphrase)
+        return LoadedCLISettings(loaded.settings, None, archived_passphrase, loaded.power_automate_nonlive)
     if run_mode is not RunMode.LIVE and has_power_automate_components(raw_config):
         raise ValueError("Power Automate nonlive loading requires admitted archive context")
 
-    # Phase 2: Load secrets from Key Vault if configured
-    # Returns resolution records for later audit recording
-    secret_resolutions = load_secrets_from_config(secrets_config)
+    from elspeth.contracts.audit import SecretAuditActivity, SecretDeclaration
+    from elspeth.core.landscape import LandscapeDB
+    from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+    from elspeth.core.security.secret_audit import SecretAccessRecorder, SecretLogOutcome, record_secret_access_without_landscape
 
-    # Phase 3: Full config loading with Dynaconf (resolves ${VAR})
-    # Now that secrets are in os.environ, Dynaconf can resolve them
-    config = load_settings(settings_path, source_settings=source_settings)
-    admit_pipeline_settings(config)
-    return config, secret_resolutions
+    bootstrap_accesses: list[BootstrapSecretAccess] = []
+    logged_bootstrap_accesses = 0
+
+    def record_unpersisted_bootstrap_accesses() -> None:
+        nonlocal logged_bootstrap_accesses
+        for access in bootstrap_accesses[logged_bootstrap_accesses:]:
+            record_secret_access_without_landscape(
+                access.declaration,
+                occurrence_kind=occurrence_kind,
+                outcome=SecretLogOutcome.SUCCESS if access.value is not None else SecretLogOutcome.FAILURE,
+            )
+        logged_bootstrap_accesses = len(bootstrap_accesses)
+
+    def bootstrap_reader(name: str) -> str | None:
+        preloaded = preloaded_bootstrap_by_name.get(name)
+        if preloaded is not None:
+            return preloaded.value
+        try:
+            access = load_bootstrap_secret(secrets_config, name)
+        except Exception:
+            record_secret_access_without_landscape(
+                SecretDeclaration(env_var_name=name, source=None),
+                occurrence_kind=occurrence_kind,
+                outcome=SecretLogOutcome.FAILURE,
+            )
+            raise
+        bootstrap_accesses.append(access)
+        return access.value
+
+    try:
+        landscape, payload_store = load_store_settings(settings_path, landscape_secret_reader=bootstrap_reader)
+    except Exception:
+        record_unpersisted_bootstrap_accesses()
+        raise
+    configured_database_url = landscape.url
+    database_url = configured_database_url if landscape_url_override is None else landscape_url_override
+    passphrase: str | None = None
+    if landscape.backend == "sqlcipher":
+        passphrase = bootstrap_reader(landscape.encryption_key_env)
+        if passphrase is None or not passphrase.strip():
+            record_unpersisted_bootstrap_accesses()
+            raise RuntimeError(f"SQLCipher backend requires environment secret {landscape.encryption_key_env!r}")
+    if landscape_url_override is not None:
+        LandscapeDB.validate_journal_override(
+            configured_database_url,
+            landscape_url_override,
+            explicit_path=landscape.dump_to_jsonl_path,
+        )
+
+    # Managed deployment admission is a destination decision, not an audit
+    # database side effect. It therefore precedes every attempt to open the
+    # Landscape selected for this command.
+    admit_pipeline_stores(landscape, payload_store, passphrase=passphrase)
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from elspeth.core.landscape.database import SchemaCompatibilityError
+    from elspeth.core.landscape.errors import LandscapeRecordError
+
+    destination_unavailable = False
+    try:
+        check_store_destination(
+            landscape,
+            payload_store,
+            database_url=database_url,
+            passphrase=passphrase,
+        )
+    except (OSError, RuntimeError, SQLAlchemyError, SchemaCompatibilityError, LandscapeRecordError) as exc:
+        if requires_writable_landscape:
+            record_unpersisted_bootstrap_accesses()
+            raise ValueError(
+                "Secret access records require a writable Landscape; select the current writable store and try again."
+            ) from exc
+        destination_unavailable = True
+
+    try:
+        declared_secret_paths = declared_cli_secret_env_paths(settings_path)
+        declared_secret_overrides = declared_cli_secret_override_env_names(declared_secret_paths)
+        if secrets_config.source == "env" and not bootstrap_accesses and not declared_secret_overrides:
+
+            def require_recorder(_name: str) -> str | None:
+                raise _DeclaredSecretAccessRequired
+
+            try:
+                config_without_secret_access = load_settings(
+                    settings_path,
+                    source_settings=source_settings,
+                    secret_env_paths=declared_secret_paths,
+                    secret_env_reader=require_recorder,
+                )
+            except _DeclaredSecretAccessRequired:
+                pass
+            else:
+                if config_without_secret_access.landscape.url != configured_database_url:
+                    raise ValueError("Landscape address changed after declared secret expansion")
+                admit_pipeline_settings(config_without_secret_access, passphrase=passphrase)
+                return LoadedCLISettings(config_without_secret_access, None, passphrase)
+    except Exception:
+        record_unpersisted_bootstrap_accesses()
+        raise
+
+    db: LandscapeDB | None = None
+    parsed_database_url = parse_database_url(database_url)
+    sqlite_path = parsed_database_url.database if parsed_database_url.drivername.startswith("sqlite") else None
+    sqlite_store_absent = (
+        sqlite_path is not None and sqlite_path != ":memory:" and not sqlite_path.startswith("file:") and not Path(sqlite_path).exists()
+    )
+    if requires_writable_landscape and sqlite_store_absent:
+        assert sqlite_path is not None
+        try:
+            Path(sqlite_path).parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            record_unpersisted_bootstrap_accesses()
+            raise ValueError("Secret access records require a writable Landscape; create or select a writable database directory.") from exc
+        sqlite_store_absent = False
+
+    try:
+        if destination_unavailable or sqlite_store_absent:
+            raise OSError("Landscape store does not exist")
+        db = LandscapeDB.from_url(
+            database_url,
+            passphrase=passphrase,
+            create_tables=requires_writable_landscape,
+            dump_to_jsonl=landscape.dump_to_jsonl,
+            dump_to_jsonl_path=landscape.dump_to_jsonl_path,
+            dump_to_jsonl_fail_on_error=landscape.dump_to_jsonl_fail_on_error,
+            dump_to_jsonl_include_payloads=landscape.dump_to_jsonl_include_payloads,
+            dump_to_jsonl_payload_base_path=(
+                str(payload_store.base_path)
+                if landscape.dump_to_jsonl_payload_base_path is None
+                else landscape.dump_to_jsonl_payload_base_path
+            ),
+        )
+    except (OSError, RuntimeError, SQLAlchemyError, SchemaCompatibilityError, LandscapeRecordError) as exc:
+        if requires_writable_landscape:
+            record_unpersisted_bootstrap_accesses()
+            raise ValueError(
+                "Secret access records require a writable Landscape; select the current writable store and try again."
+            ) from exc
+
+    occurrence_id = generate_id()
+    try:
+        recorder = (
+            SecretAccessRecorder.without_landscape(occurrence_kind)
+            if db is None
+            else SecretAccessRecorder(
+                SecretUseRepository(db, no_wait=not requires_writable_landscape),
+                SecretAuditActivity(occurrence_id=occurrence_id, occurrence_kind=occurrence_kind, run_id=None),
+                log_on_write_failure=not requires_writable_landscape,
+            )
+        )
+        for access in bootstrap_accesses:
+            try:
+                attempt = recorder.begin(access.declaration)
+            except Exception:
+                record_unpersisted_bootstrap_accesses()
+                raise
+            if access.value is None:
+                attempt.failure("not_found", source=access.declaration.source)
+            else:
+                assert access.declaration.source is not None
+                attempt.success(source=access.declaration.source, fingerprint=access.fingerprint)
+
+        loaded_bootstrap_names = frozenset(
+            access.declaration.env_var_name
+            for access in bootstrap_accesses
+            if access.value is not None and access.declaration.source == "keyvault"
+        )
+        load_secrets_from_config(secrets_config, recorder=recorder, skip_env_vars=loaded_bootstrap_names)
+
+        for name in sorted(declared_secret_overrides):
+            attempt = recorder.begin(SecretDeclaration(env_var_name=name, source="env"))
+            value = os.environ.get(name)
+            if value is None or value == "":
+                attempt.failure("not_found", source="env")
+            else:
+                attempt.success(source="env")
+
+        def declared_environment_reader(name: str) -> str | None:
+            attempt = recorder.begin(SecretDeclaration(env_var_name=name, source="env"))
+            value = os.environ.get(name)
+            if value is None or value == "":
+                attempt.failure("not_found", source="env")
+            else:
+                attempt.success(source="env")
+            return value
+
+        config = load_settings(
+            settings_path,
+            source_settings=source_settings,
+            secret_env_paths=declared_secret_paths,
+            secret_env_reader=declared_environment_reader,
+        )
+        if config.landscape.url != configured_database_url:
+            raise ValueError("Landscape address changed after declared secret expansion")
+        admit_pipeline_settings(config, passphrase=passphrase)
+        recorded_occurrence_id = occurrence_id if recorder.has_persistent_records() else None
+        if recorded_occurrence_id is not None and run_id is not None:
+            recorder.link_to_existing_run(run_id)
+        return LoadedCLISettings(config, recorded_occurrence_id, passphrase)
+    finally:
+        if db is not None:
+            db.close()
 
 
 @dataclass(frozen=True, slots=True)
 class LoadedCLISettings:
     settings: ElspethSettings
-    secret_resolutions: tuple[SecretResolutionInput, ...]
+    secret_occurrence_id: str | None
+    landscape_passphrase: str | None = field(repr=False)
     power_automate_nonlive: PowerAutomateNonliveConstruction | None = None
 
-    def __post_init__(self) -> None:
-        freeze_fields(self, "secret_resolutions")
 
-
-def _load_runtime_settings_with_secrets(settings_path: Path, *, source_settings: object | None = None) -> LoadedCLISettings:
+def _load_runtime_settings_with_secrets(
+    settings_path: Path,
+    *,
+    source_settings: object | None = None,
+    occurrence_kind: SecretResolutionOccurrenceKind,
+    requires_writable_landscape: bool = False,
+    preloaded_bootstrap_accesses: tuple[BootstrapSecretAccess, ...] = (),
+) -> LoadedCLISettings:
     """Carry explicit offline construction authority beside ordinary settings."""
     from elspeth.config_loading import load_nonlive_settings
     from elspeth.plugins.infrastructure.power_automate_nonlive import PowerAutomateArchive
 
     if type(source_settings) is PowerAutomateArchive:
         loaded = load_nonlive_settings(settings_path, archive=source_settings)
-        admit_pipeline_settings(loaded.settings)
-        return LoadedCLISettings(loaded.settings, (), loaded.power_automate_nonlive)
-    config, resolutions = _load_settings_with_secrets(settings_path, source_settings=source_settings)
-    return LoadedCLISettings(config, tuple(resolutions))
+        admit_pipeline_settings(loaded.settings, passphrase=None)
+        return LoadedCLISettings(loaded.settings, None, None, loaded.power_automate_nonlive)
+    return _load_settings_with_secrets(
+        settings_path,
+        source_settings=source_settings,
+        occurrence_kind=occurrence_kind,
+        requires_writable_landscape=requires_writable_landscape,
+        preloaded_bootstrap_accesses=preloaded_bootstrap_accesses,
+    )
 
 
 def _execution_sinks_for_graph(
@@ -1241,6 +1543,7 @@ def _preflight_raw_settings_sink_effects(settings_path: Path, *, purpose: object
     # referencing them are deferred to the post-expansion admission gates.
     secrets_config = _parse_raw_secrets_config(raw_config)
     deferrable_env_vars = frozenset(secrets_config.mapping) if secrets_config.source == "keyvault" else frozenset()
+    deferrable_env_vars |= declared_cli_secret_env_names(settings_path)
     validate_sink_effect_eligibility_from_raw_config(
         raw_config,
         purpose=purpose,
@@ -1319,14 +1622,28 @@ def run(
     # Load and validate config with Key Vault secrets (same flow as other commands)
     run_id = generate_id()
     try:
-        mode, requested_plugins, source_settings = _admit_raw_cli_nonlive_run(settings_path)
-        _install_nonlive_plugin_scope(mode, requested_plugins)
+        raw_admission = _admit_raw_cli_nonlive_run(
+            settings_path,
+            occurrence_kind="run",
+            requires_writable_landscape=execute and not dry_run,
+        )
+        _install_nonlive_plugin_scope(raw_admission.mode, raw_admission.requested_plugins)
         if execute and not dry_run:
             from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
-            _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.FRESH, source_settings=source_settings)
-        loaded_settings = _load_runtime_settings_with_secrets(settings_path, source_settings=source_settings)
-        config, secret_resolutions = loaded_settings.settings, list(loaded_settings.secret_resolutions)
+            _preflight_raw_settings_sink_effects(
+                settings_path,
+                purpose=SinkEffectExecutionPurpose.FRESH,
+                source_settings=raw_admission.source_settings,
+            )
+        loaded_settings = _load_runtime_settings_with_secrets(
+            settings_path,
+            source_settings=raw_admission.source_settings,
+            occurrence_kind="run",
+            requires_writable_landscape=execute and not dry_run,
+            preloaded_bootstrap_accesses=raw_admission.bootstrap_accesses,
+        )
+        config = loaded_settings.settings
         _require_marked_export(config)
     except FileNotFoundError:
         typer.echo(f"Error: Settings file not found: {settings}", err=True)
@@ -1359,7 +1676,7 @@ def run(
     # Non-live admission precedes plugin construction, which may initialize
     # SDK clients or credentials. A missing source run cannot reach either.
     try:
-        _admit_cli_nonlive_run(config)
+        _admit_cli_nonlive_run(config, passphrase=loaded_settings.landscape_passphrase)
     except (OSError, RuntimeError, ValueError, contract_errors.OrchestrationInvariantError, PayloadLedgerError) as e:
         typer.echo(f"Replay/verify admission failed: {e}", err=True)
         raise typer.Exit(1) from None
@@ -1442,11 +1759,10 @@ def run(
         typer.echo(f"Sink effect preflight failed: {e}", err=True)
         raise typer.Exit(1) from None
 
-    from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.core.landscape.database import SchemaCompatibilityError
 
     try:
-        passphrase = resolve_audit_passphrase(config.landscape)
+        passphrase = loaded_settings.landscape_passphrase
         if config.run_mode is RunMode.LIVE:
             check_live_destination(config, passphrase=passphrase)
     except SchemaCompatibilityError as e:
@@ -1514,7 +1830,7 @@ def run(
             run_id=run_id,
             verbose=verbose,
             output_format=output_format,
-            secret_resolutions=secret_resolutions,
+            secret_occurrence_id=loaded_settings.secret_occurrence_id,
             passphrase=passphrase,
             preflight_results=preflight,
             sink_effect_modes=execution_sink_modes,
@@ -1692,7 +2008,7 @@ def explain(
 
     import json as json_module
 
-    from elspeth.cli_helpers import resolve_database_url, resolve_run_id
+    from elspeth.cli_helpers import resolve_run_id
     from elspeth.core.landscape import (
         LandscapeDB,
     )
@@ -1709,10 +2025,11 @@ def explain(
             typer.echo(f"Error: {message}", err=True)
         raise typer.Exit(1) from None
 
-    # Resolve database URL
+    # Explain always names an existing SQLite Landscape explicitly.
     settings_path = Path(settings) if settings else None
     try:
-        db_url, config = resolve_database_url(database, settings_path)
+        assert database is not None
+        db_url = _explicit_database_url(database)
     except ValueError as e:
         if json_output:
             machine_document().write(json_module.dumps({"error": str(e)}))
@@ -1720,20 +2037,18 @@ def explain(
             typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
 
-    # Resolve SQLCipher passphrase.
-    # When --database is provided without --settings, config is None because
-    # the CLI path overrides settings-based URL. If --settings was provided,
-    # resolve_database_url() loads it for passphrase resolution.
-    # Keep the fallback for older callers that may still return config=None.
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
-    explain_settings = config
-    landscape_settings = config.landscape if config else None
-    if landscape_settings is None and settings_path is not None and settings_path.exists():
+    # Settings are optional. When present, every declared access is recorded
+    # in the explicitly selected Landscape before explain reads the run.
+    explain_settings: ElspethSettings | None = None
+    loaded_explain_settings: LoadedCLISettings | None = None
+    if settings_path is not None and settings_path.exists():
         try:
-            settings_for_passphrase, _ = _load_settings_with_secrets(Path(settings_path).expanduser())
-            explain_settings = settings_for_passphrase
-            landscape_settings = settings_for_passphrase.landscape
+            loaded_explain_settings = _load_settings_with_secrets(
+                Path(settings_path).expanduser(),
+                occurrence_kind="explain",
+                landscape_url_override=db_url,
+            )
+            explain_settings = loaded_explain_settings.settings
         except (FileNotFoundError, yaml.YAMLError, YamlParserError, YamlScannerError) as e:
             # User explicitly provided --settings (guarded by settings_path is not None
             # on line above), so YAML errors are fatal — don't silently proceed
@@ -1743,7 +2058,7 @@ def explain(
             else:
                 typer.echo(f"Error loading settings: {e}", err=True)
             raise typer.Exit(1) from None
-        except (ValidationError, SecretLoadError) as e:
+        except (ValidationError, SecretLoadError, ValueError) as e:
             # Settings loaded but failed validation or secret resolution.
             # User explicitly provided --settings, so surface the error.
             if json_output:
@@ -1752,14 +2067,7 @@ def explain(
                 typer.echo(f"Error loading settings: {e}", err=True)
             raise typer.Exit(1) from None
 
-    try:
-        passphrase = resolve_audit_passphrase(landscape_settings)
-    except RuntimeError as e:
-        if json_output:
-            machine_document().write(json_module.dumps({"error": str(e)}))
-        else:
-            typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1) from None
+    passphrase = None if loaded_explain_settings is None else loaded_explain_settings.landscape_passphrase
 
     # Connect to database
     # Initialize db = None for proper cleanup in finally block
@@ -2326,7 +2634,7 @@ def _execute_pipeline_with_instances(
     plugins: PluginBundle,
     verbose: bool = False,
     output_format: Literal["console", "json"] = "console",
-    secret_resolutions: list[SecretResolutionInput] | None = None,
+    secret_occurrence_id: str | None = None,
     passphrase: str | None = None,
     preflight_results: PreflightResult | None = None,
     sink_effect_modes: Mapping[str, str] | None = None,
@@ -2342,8 +2650,7 @@ def _execute_pipeline_with_instances(
         plugins: Pre-instantiated PluginBundle from instantiate_plugins_from_config()
         verbose: Show detailed output
         output_format: 'console' or 'json'
-        secret_resolutions: Optional list of secret resolution records from
-            load_secrets_from_config(). Passed to orchestrator for audit recording.
+        secret_occurrence_id: Optional pre-run secret-access occurrence to link.
         passphrase: Optional SQLCipher passphrase for encrypted audit DB
         preflight_results: Optional PreflightResult from dependency resolution
             and commencement gates. Passed to orchestrator for audit recording.
@@ -2395,7 +2702,7 @@ def _execute_pipeline_with_instances(
                 payload_policy=payload_policy(config.payload_store),
                 audit_export_content_store=audit_export_content_store,
                 audit_export_content_store_resolver=audit_export_content_store_resolver,
-                secret_resolutions=secret_resolutions,
+                secret_occurrence_id=secret_occurrence_id,
                 preflight_results=preflight_results,
                 sink_factory=make_sink_factory(config),
                 openrouter_catalog_sha256=catalog_sha,
@@ -2425,14 +2732,27 @@ def bootstrap_and_run(settings_path: Path) -> RunResult:
     from elspeth.plugins.infrastructure.manager import scoped_plugin_manager
     from elspeth.plugins.infrastructure.run_mode_capabilities import build_nonlive_plugin_manager
 
-    mode, requested_plugins, source_settings = _admit_raw_cli_nonlive_run(settings_path)
-    if mode is RunMode.LIVE:
+    raw_admission = _admit_raw_cli_nonlive_run(
+        settings_path,
+        occurrence_kind="run",
+        requires_writable_landscape=True,
+    )
+    if raw_admission.mode is RunMode.LIVE:
         return _bootstrap_and_run_impl(settings_path)
-    with scoped_plugin_manager(build_nonlive_plugin_manager(requested_plugins)):
-        return _bootstrap_and_run_impl(settings_path, source_settings=source_settings)
+    with scoped_plugin_manager(build_nonlive_plugin_manager(raw_admission.requested_plugins)):
+        return _bootstrap_and_run_impl(
+            settings_path,
+            source_settings=raw_admission.source_settings,
+            preloaded_bootstrap_accesses=raw_admission.bootstrap_accesses,
+        )
 
 
-def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | None = None) -> RunResult:
+def _bootstrap_and_run_impl(
+    settings_path: Path,
+    *,
+    source_settings: object | None = None,
+    preloaded_bootstrap_accesses: tuple[BootstrapSecretAccess, ...] = (),
+) -> RunResult:
     """Load config, instantiate plugins, build graph, and run a sub-pipeline.
 
     This is the programmatic equivalent of ``elspeth run --execute`` used by
@@ -2440,7 +2760,6 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     shares CLI secret loading and output-directory preparation.
     """
     refuse_deferred_secret_validation_in_run()
-    from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.engine.bootstrap import resolve_preflight
     from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
     from elspeth.plugins.infrastructure.probe_factory import build_collection_probes
@@ -2448,10 +2767,16 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
 
     run_id = generate_id()
     _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.FRESH, source_settings=source_settings)
-    loaded_settings = _load_runtime_settings_with_secrets(settings_path, source_settings=source_settings)
-    config, secret_resolutions = loaded_settings.settings, list(loaded_settings.secret_resolutions)
+    loaded_settings = _load_runtime_settings_with_secrets(
+        settings_path,
+        source_settings=source_settings,
+        occurrence_kind="run",
+        requires_writable_landscape=True,
+        preloaded_bootstrap_accesses=preloaded_bootstrap_accesses,
+    )
+    config = loaded_settings.settings
     _require_marked_export(config)
-    _admit_cli_nonlive_run(config)
+    _admit_cli_nonlive_run(config, passphrase=loaded_settings.landscape_passphrase)
 
     if loaded_settings.power_automate_nonlive is None:
         plugins = _instantiate_plugins_for_runtime_preflight(config)
@@ -2475,7 +2800,7 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     )
     graph.validate()
 
-    passphrase = resolve_audit_passphrase(config.landscape)
+    passphrase = loaded_settings.landscape_passphrase
     if config.run_mode is RunMode.LIVE:
         check_live_destination(config, passphrase=passphrase)
 
@@ -2526,7 +2851,7 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
                 audit_export_content_store=audit_export_content_store,
                 audit_export_content_store_resolver=audit_export_content_store_resolver,
                 preflight_results=preflight,
-                secret_resolutions=secret_resolutions,
+                secret_occurrence_id=loaded_settings.secret_occurrence_id,
                 sink_factory=make_sink_factory(config),
                 openrouter_catalog_sha256=catalog_sha,
                 openrouter_catalog_source=catalog_source,
@@ -2589,11 +2914,21 @@ def validate(
 
     # Share run's admission before secrets, file templates, or plugin imports.
     try:
-        mode, requested_plugins, source_settings = _admit_raw_cli_nonlive_run(settings_path)
-        _install_nonlive_plugin_scope(mode, requested_plugins)
-        loaded_settings = _load_runtime_settings_with_secrets(settings_path, source_settings=source_settings)
-        config, _secret_resolutions = loaded_settings.settings, loaded_settings.secret_resolutions
-        _admit_cli_nonlive_run(config)
+        raw_admission = _admit_raw_cli_nonlive_run(
+            settings_path,
+            occurrence_kind="validate",
+            requires_writable_landscape=False,
+        )
+        _install_nonlive_plugin_scope(raw_admission.mode, raw_admission.requested_plugins)
+        loaded_settings = _load_runtime_settings_with_secrets(
+            settings_path,
+            source_settings=raw_admission.source_settings,
+            occurrence_kind="validate",
+            requires_writable_landscape=False,
+            preloaded_bootstrap_accesses=raw_admission.bootstrap_accesses,
+        )
+        config = loaded_settings.settings
+        _admit_cli_nonlive_run(config, passphrase=loaded_settings.landscape_passphrase)
     except (YamlParserError, YamlScannerError) as e:
         # YAML syntax errors from Dynaconf/ruamel (malformed YAML) - show helpful message
         _format_validation_error(
@@ -2652,8 +2987,7 @@ def validate(
         )
         raise typer.Exit(1) from None
 
-    # NOTE: _secret_resolutions captured but not used for validation
-    # Validation is a dry-run check, no audit recording needed
+    # Validation accesses form their own recorded occurrence without a run association.
 
     # Instantiate plugins BEFORE graph construction
     try:
@@ -3792,7 +4126,14 @@ def resume(
             from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
             _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.RESUME)
-        settings_config, _secret_resolutions = _load_settings_with_secrets(settings_path)
+        loaded_resume_settings = _load_settings_with_secrets(
+            settings_path,
+            occurrence_kind="resume",
+            run_id=run_id,
+            landscape_url_override=None if database is None else _explicit_database_url(database),
+            requires_writable_landscape=execute,
+        )
+        settings_config = loaded_resume_settings.settings
     except NonResumableRunError as e:
         _emit_not_resumable_event(e, output_format)
         raise typer.Exit(1) from e
@@ -3818,8 +4159,7 @@ def resume(
         typer.echo(f"Error loading secrets: {e}", err=True)
         raise typer.Exit(1) from None
 
-    # NOTE: _secret_resolutions captured but not used for resume
-    # Resume inherits the original run's secret resolution audit records
+    # This resume attempt has its own secret-access occurrence.
 
     from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
@@ -3854,10 +4194,8 @@ def resume(
     db_url = _recovery_database_url(database, settings_config, output_format)
 
     # Resolve SQLCipher passphrase
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
     try:
-        passphrase = resolve_audit_passphrase(settings_config.landscape)
+        passphrase = loaded_resume_settings.landscape_passphrase
     except RuntimeError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
@@ -4282,7 +4620,14 @@ def export_resume(
         raise typer.Exit(1)
 
     try:
-        settings_config, _secret_resolutions = _load_settings_with_secrets(settings_path)
+        loaded_export_settings = _load_settings_with_secrets(
+            settings_path,
+            occurrence_kind="export_resume",
+            run_id=run_id,
+            landscape_url_override=None if database is None else _explicit_database_url(database),
+            requires_writable_landscape=execute,
+        )
+        settings_config = loaded_export_settings.settings
     except FileNotFoundError:
         typer.echo(f"Error: Settings file not found: {settings_path}", err=True)
         raise typer.Exit(1) from None
@@ -4318,10 +4663,8 @@ def export_resume(
 
     db_url = _recovery_database_url(database, settings_config, output_format)
 
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
     try:
-        passphrase = resolve_audit_passphrase(settings_config.landscape)
+        passphrase = loaded_export_settings.landscape_passphrase
     except RuntimeError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
@@ -4554,7 +4897,14 @@ def abandon(
         raise typer.Exit(1)
 
     try:
-        settings_config, _secret_resolutions = _load_settings_with_secrets(settings_path)
+        loaded_abandon_settings = _load_settings_with_secrets(
+            settings_path,
+            occurrence_kind="abandon",
+            run_id=run_id,
+            landscape_url_override=None if database is None else _explicit_database_url(database),
+            requires_writable_landscape=execute,
+        )
+        settings_config = loaded_abandon_settings.settings
     except FileNotFoundError:
         typer.echo(f"Error: Settings file not found: {settings_path}", err=True)
         raise typer.Exit(1) from None
@@ -4576,13 +4926,7 @@ def abandon(
 
     db_url = _recovery_database_url(database, settings_config, output_format)
 
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
-    try:
-        passphrase = resolve_audit_passphrase(settings_config.landscape)
-    except RuntimeError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1) from None
+    passphrase = loaded_abandon_settings.landscape_passphrase
 
     try:
         db = _open_recovery_landscape(settings_config, db_url=db_url, passphrase=passphrase, execute=execute)
@@ -4805,7 +5149,14 @@ def join(
         from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
         _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.FOLLOWER)
-        settings_config, _secret_resolutions = _load_settings_with_secrets(settings_path)
+        loaded_join_settings = _load_settings_with_secrets(
+            settings_path,
+            occurrence_kind="join",
+            run_id=run_id,
+            landscape_url_override=None if database is None else _explicit_database_url(database),
+            requires_writable_landscape=True,
+        )
+        settings_config = loaded_join_settings.settings
     except FileNotFoundError:
         typer.echo(f"Error: Settings file not found: {settings_path}", err=True)
         raise typer.Exit(1) from None
@@ -4864,10 +5215,8 @@ def join(
     db_url = _recovery_database_url(database, settings_config, output_format)
 
     # Resolve SQLCipher passphrase.
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
     try:
-        passphrase = resolve_audit_passphrase(settings_config.landscape)
+        passphrase = loaded_join_settings.landscape_passphrase
     except RuntimeError as e:
         typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None

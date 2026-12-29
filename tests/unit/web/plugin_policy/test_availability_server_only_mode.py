@@ -34,7 +34,11 @@ def engine() -> sa.engine.Engine:
     return eng
 
 
-def _inventory(engine: sa.engine.Engine, *, user_secrets_enabled: bool) -> _BoundSecretInventory:
+def _inventory(
+    engine: sa.engine.Engine,
+    *,
+    user_secrets_enabled: bool,
+) -> _BoundSecretInventory:
     user_store = UserSecretStore(engine=engine, master_key="test-master-key-32chars-minimum!")
     server_store = ServerSecretStore(allowlist=("SERVER_KEY",))
     user_store.set_secret("USER_KEY", value="user-value", user_id="user-1", auth_provider_type="local")

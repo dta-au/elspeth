@@ -26,6 +26,7 @@ import pytest
 import yaml
 from sqlalchemy import MetaData, select
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.test_compose_loop_llm_audit import _make_llm_response as audited_response
 from tests.unit.web.sessions.routes.composer.test_yaml_import_nested_template import _profile_app
@@ -56,7 +57,11 @@ def _secret_service(app: Any, values: dict[str, str]) -> ScopedSecretResolver:
 
     inner.resolve.side_effect = resolve
     inner.resolve_scoped.side_effect = resolve
-    return ScopedSecretResolver(inner, auth_provider_type=app.state.settings.auth_provider)
+    return ScopedSecretResolver(
+        inner,
+        auth_provider_type=app.state.settings.auth_provider,
+        secret_recorder_factory=recorded_scoped_secret_accesses,
+    )
 
 
 def _pipeline_yaml(condition: str) -> str:

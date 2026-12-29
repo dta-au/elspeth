@@ -169,6 +169,7 @@ class AzureBlobSourceConfig(DataPluginConfig):
         default=None,
         description="Azure Storage connection string",
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
     )
 
     # Auth Option 2: SAS token
@@ -176,6 +177,7 @@ class AzureBlobSourceConfig(DataPluginConfig):
         default=None,
         description="Azure Storage SAS token (with or without leading '?')",
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
     )
 
     # Auth Option 3: Managed Identity
@@ -209,6 +211,7 @@ class AzureBlobSourceConfig(DataPluginConfig):
         default=None,
         description="Azure AD client secret for Service Principal auth",
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
     )
 
     # Blob location (required for all auth methods)
@@ -414,7 +417,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:69fea13612406c7a"
+    source_file_hash: str | None = "sha256:61b0b443177eb6fc"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (

@@ -178,6 +178,7 @@ class AzureBlobSinkConfig(DataPluginConfig):
         default=None,
         description="Azure Storage connection string",
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
     )
 
     # Auth Option 2: SAS token
@@ -185,6 +186,7 @@ class AzureBlobSinkConfig(DataPluginConfig):
         default=None,
         description="Azure Storage SAS token (with or without leading '?')",
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
     )
 
     # Auth Option 3: Managed Identity
@@ -218,6 +220,7 @@ class AzureBlobSinkConfig(DataPluginConfig):
         default=None,
         description="Azure AD client secret for Service Principal auth",
         repr=False,
+        json_schema_extra={"elspeth_secret_config": True},
     )
 
     # Blob location (required for all auth methods)
@@ -381,7 +384,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:22f1bf9362a19b9c"
+    source_file_hash: str | None = "sha256:ddb0e1b214f156ff"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP

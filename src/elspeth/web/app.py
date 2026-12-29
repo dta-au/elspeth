@@ -160,7 +160,7 @@ from elspeth.web.key_derivation import (
     derive_session_token_key,
     derive_user_secret_master_key,
 )
-from elspeth.web.landscape_access import open_landscape_db
+from elspeth.web.landscape_access import open_landscape_db, web_secret_access_recorder
 from elspeth.web.middleware.instance_identity import InstanceIdentityMiddleware
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter, SharedRateLimiter
 from elspeth.web.middleware.request_id import RequestIdMiddleware
@@ -1029,6 +1029,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             app, run_sync_in_worker(_open_share_grants, settings, state_mode, share_owners), name="share-grants-startup"
         )
         app.state.share_grants = share_grants
+        app.state.secret_landscape_db = share_grants.db
 
         # Join the deployment only after the startup sweeps have settled: from
         # here on peers see this process as a live owner. A registration failure
@@ -1384,6 +1385,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
 
         await observe_shutdown(shutdown_async_workers)
         try:
+            app.state.secret_landscape_db = None
             share_owners.close()
         except BaseException as failure:
             shutdown_failures.append(failure)
@@ -2456,7 +2458,16 @@ def _create_app(
         server_secret_store,
         user_secrets_enabled=settings.user_secrets_enabled,
     )
-    app.state.scoped_secret_resolver = ScopedSecretResolver(app.state.secret_service, settings.auth_provider)
+    app.state.secret_landscape_db = None
+    app.state.scoped_secret_resolver = ScopedSecretResolver(
+        app.state.secret_service,
+        settings.auth_provider,
+        secret_recorder_factory=lambda occurrence_kind, run_id: web_secret_access_recorder(
+            app.state.secret_landscape_db,
+            occurrence_kind,
+            run_id=run_id,
+        ),
+    )
     from elspeth.web.plugin_policy.availability import RequestPluginSnapshotFactory
 
     app.state.plugin_snapshot_factory = RequestPluginSnapshotFactory(

@@ -45,6 +45,7 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
+from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -82,7 +83,11 @@ def secret_resolver(engine, monkeypatch: pytest.MonkeyPatch) -> ScopedSecretReso
         user_store=UserSecretStore(engine=engine, master_key="run-backstop-test-master-key-32chars"),
         server_store=ServerSecretStore(allowlist=("RUN_BACKSTOP_PROVIDER_KEY",)),
     )
-    return ScopedSecretResolver(service, auth_provider_type="local")
+    return ScopedSecretResolver(
+        service,
+        auth_provider_type="local",
+        secret_recorder_factory=recorded_scoped_secret_accesses,
+    )
 
 
 @pytest.fixture(autouse=True)

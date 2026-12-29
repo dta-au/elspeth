@@ -254,10 +254,16 @@ class ConnectionBoundExportReadModel:
         return [
             SecretResolution(
                 resolution_id=row.resolution_id,
+                occurrence_id=row.occurrence_id,
+                occurrence_kind=row.occurrence_kind,
                 run_id=row.run_id,
                 timestamp=row.timestamp,
+                settled_at=row.settled_at,
                 env_var_name=row.env_var_name,
+                principal_id=row.principal_id,
                 source=row.source,
+                outcome=row.outcome,
+                failure_class=row.failure_class,
                 vault_url=row.vault_url,
                 secret_name=row.secret_name,
                 fingerprint=row.fingerprint,

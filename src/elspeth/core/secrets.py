@@ -10,7 +10,7 @@ from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import copy, deepcopy
-from typing import Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from elspeth.contracts import credential_material as _credential_material
 from elspeth.contracts.emitted_option import EmittedOptionValue
@@ -20,16 +20,21 @@ from elspeth.contracts.secrets import (
     AdmittedSecretSites,
     DeferredSecretValueValidation,
     DocumentPathSegment,
+    FingerprintKeyMissingError,
     NamedListEntry,
     OptionSecretReference,
     ResolvedSecret,
     ScopedSecretResolverContract,
+    SecretDecryptionError,
     SecretRefMarkerSite,
     SecretRefPlacementViolation,
     SecretScope,
     WebSecretResolver,
 )
 from elspeth.contracts.trust_boundary import trust_boundary
+
+if TYPE_CHECKING:
+    from elspeth.core.security.secret_audit import SecretAccessRecorder
 
 SECRET_FIELD_NAMES = _credential_material.SECRET_FIELD_NAMES
 SECRET_FIELD_SUFFIXES = _credential_material.SECRET_FIELD_SUFFIXES
@@ -66,6 +71,7 @@ def resolve_secret_refs(
     user_id: str,
     *,
     sites: AdmittedSecretSites,
+    recorder: SecretAccessRecorder,
 ) -> tuple[dict[str, Any], list[ResolvedSecret]]:
     """Resolve secrets at the admitted positions of a generated pipeline document, and nowhere else.
 
@@ -83,12 +89,38 @@ def resolve_secret_refs(
     result = deepcopy(config)
     resolutions: list[ResolvedSecret] = []
     missing: list[str] = []
+    from elspeth.contracts.audit import SecretDeclaration
+
+    # Verify every admitted position before beginning any access.
+    # A malformed document is refused without creating records for lookups that
+    # never started.
+    replace_at_admitted_sites(result, sites, lambda _site, _held: None)
 
     def resolve(site: AdmittedSecretSite, _held: object) -> str | None:
-        resolved = _resolve_marker(resolver, user_id, site.secret_name, site.requested_scope)
-        if resolved is None:
+        if isinstance(resolver, ScopedSecretResolverContract) and not resolver.declares_ref(
+            user_id, site.secret_name, site.requested_scope
+        ):
             missing.append(site.secret_name)
             return None
+        attempt = recorder.begin(SecretDeclaration(env_var_name=site.secret_name, source=None, principal_id=user_id))
+        try:
+            resolved = _resolve_marker(resolver, user_id, site.secret_name, site.requested_scope)
+        except (FingerprintKeyMissingError, SecretDecryptionError):
+            attempt.failure("invalid_response", source=None)
+            missing.append(site.secret_name)
+            return None
+        except Exception:
+            attempt.failure("invalid_response", source=None)
+            raise
+        if resolved is None:
+            attempt.failure("not_found", source=None)
+            missing.append(site.secret_name)
+            return None
+        if resolved.scope == "org":
+            attempt.failure("invalid_response", source=None)
+            raise ValueError("Organization-scoped secret references have no configured store")
+        source: Literal["user", "env"] = "user" if resolved.scope == "user" else "env"
+        attempt.success(source=source, fingerprint=resolved.fingerprint)
         resolutions.append(resolved)
         return resolved.value
 

@@ -299,18 +299,21 @@ deployment records the applicable residual risk in § 7.1 [EV-215] [EV-227].
 
 ### 2.4 What the audit trail records
 
-For managed secret resolutions and recognised credential-bearing fields, the
-audit trail records a fingerprint — an HMAC-SHA256 of the value under the
-fingerprint key — in place of the value
+Every value access named by a trusted ELSPETH secret declaration is recorded without
+the value, its length or provider error text
 ([guarantees § 12.2](../release/guarantees.md#122-resolution-is-audited))
 [EV-207] [EV-208] [EV-209] [EV-210] [EV-216].
 
 | Where | What is recorded |
 |---|---|
-| `secret_resolutions` table (`src/elspeth/core/landscape/schema.py`) | For Key Vault loads: target variable, vault URL, secret name, time, latency and fingerprint. For web references: the reference name, its scope (`user` or `env`) and fingerprint. The fingerprint column only accepts a 64-character lower-case hex value [EV-209] [EV-216] |
+| `secret_resolutions` table (`src/elspeth/core/landscape/schema.py`) | One row for every value access made with a writable Landscape. Sources are `env`, `keyvault` and `user`. The row records its command, request or worker occurrence; optional run; requesting Web principal; trusted reference identity; committed begin; and exactly one success or closed failure outcome. A successful outcome may carry a keyed fingerprint; a failure carries only `not_found`, `access_refused`, `transport_error` or `invalid_response` [EV-209] [EV-216] |
+| Structured operational log | An access made where no Landscape is available to write produces one `secret_access` entry with the trusted secret name, occurrence kind and `success` or `failure` outcome. This is also the record when a secret is needed to open the Landscape and the store cannot be opened |
 | Stored run and node configuration | Each credential-named option is replaced by `<name>_fingerprint` (`_fingerprint_config_for_audit` and `sanitize_node_config_for_audit` in `src/elspeth/core/config.py`). Every free-form mapping in the settings model is covered, and a test discovers those mappings from the model rather than from a list (`TestAuditRedactionSectionCoverage`). A configuration that supplies both a secret and its `_fingerprint` field is refused, so a forged fingerprint cannot be injected [EV-208] |
 | Database URLs | ELSPETH accepts [SQLite and PostgreSQL URLs](../reference/configuration.md#database-urls). Recorded URLs retain only public parameters from the driver's connection arguments. The stored configuration keeps a separate fingerprint for recognised credentials, including PostgreSQL passwords [EV-208] |
 | Outbound HTTP calls | Sensitive request headers (authorisation, API keys, tokens) are replaced by fingerprints (`src/elspeth/plugins/infrastructure/clients/fingerprinting.py`) [EV-210] |
+
+A check whether a declared name is available returns metadata and creates no
+`secret_resolutions` row.
 
 If no fingerprint key is available, a run whose configuration contains a
 credential-named value, or an authenticated HTTP call, is refused rather than
@@ -321,11 +324,19 @@ The deployment records any use of the development override and any accepted
 fingerprinting-boundary risk in § 7.1.
 [EV-207] [EV-208]
 
-Environment-sourced secrets in CLI pipelines are covered by the
-configuration fingerprinting above; the `secret_resolutions` table itself is
-written for Key Vault loads and web references. Values in unrecognised fields
-are outside this guarantee; see § 2.3 and the deployment decision in § 7.1.
-[EV-208] [EV-215]
+The pending row is committed before the access and is not read as success or
+failure. Its terminal outcome is written once. Repeating a prepared Web start
+retains the first start's rows, and each server or worker that resolves the
+same declaration writes a separate row. Environment expansion is recorded
+only inside fields declared secret by ELSPETH's owned settings and plugin
+contracts. Credentials independently obtained by a provider SDK's default
+credential chain are resolved by that SDK, not by ELSPETH, and do not produce
+an ELSPETH secret-access record. [EV-208] [EV-215]
+
+ELSPETH requires the fingerprint key before a Key Vault request and every
+successful Key Vault row carries the resulting keyed fingerprint. Successful
+accesses under one fingerprint key remain comparable by their recorded
+fingerprint. [EV-309]
 
 ### 2.5 When resolution fails
 
