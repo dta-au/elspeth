@@ -132,6 +132,9 @@ class _Resolver(ScopedSecretResolverContract):
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
         return [SecretInventoryItem(name, ADMITTED_SCOPES[name] or "user", True) for name in self.values]
 
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        return name in self.values and (scope is None or ADMITTED_SCOPES[name] == scope)
+
     def has_ref(self, user_id: str, name: str) -> bool:
         return name in self.values
 

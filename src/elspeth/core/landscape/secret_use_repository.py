@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import SQLAlchemyError
@@ -23,6 +24,9 @@ from elspeth.core.landscape._database_ops import _safe_database_error_message
 from elspeth.core.landscape.database import LandscapeDB, SQLiteBeginBusy, sqlite_standing_wait
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.schema import runs_table, secret_resolutions_table
+
+if TYPE_CHECKING:
+    from elspeth.core.security.command_accesses import CommandSecretAccess
 
 _SOURCES = frozenset(("env", "keyvault", "user"))
 _FAILURE_CLASSES = frozenset(("not_found", "access_refused", "transport_error", "invalid_response"))
@@ -87,6 +91,79 @@ class SecretUseRepository:
                 )
             ) from exc
         return resolution_id
+
+    def record_command(
+        self,
+        activity: SecretAuditActivity,
+        accesses: Sequence[CommandSecretAccess],
+        *,
+        existing_run_id: str | None,
+    ) -> None:
+        """Insert the finished accesses of one command in one transaction."""
+        self._require_writable()
+        if type(activity) is not SecretAuditActivity:
+            raise TypeError("command secret recording requires an exact owned activity")
+        from elspeth.core.security.command_accesses import CommandSecretAccess
+
+        if not accesses or any(type(access) is not CommandSecretAccess for access in accesses):
+            raise TypeError("command secret recording requires finished owned accesses")
+        try:
+            with self._db.write_connection(sqlite_busy_timeout_ms=self._sqlite_busy_timeout_ms) as connection:
+                linked_run_id = None
+                if existing_run_id is not None:
+                    linked_run_id = connection.execute(
+                        select(runs_table.c.run_id).where(runs_table.c.run_id == existing_run_id)
+                    ).scalar_one_or_none()
+                for access in accesses:
+                    if access.settled_at is None or access.latency_ms is None:
+                        raise AuditIntegrityError("command secret accesses must be settled before recording")
+                    _finite_nonnegative(access.latency_ms, "resolution_latency_ms")
+                    resolution_id = generate_id()
+                    connection.execute(
+                        secret_resolutions_table.insert(),
+                        {
+                            "resolution_id": resolution_id,
+                            "occurrence_id": activity.occurrence_id,
+                            "occurrence_kind": activity.occurrence_kind,
+                            "run_id": linked_run_id,
+                            "timestamp": access.began_at,
+                            "settled_at": None,
+                            "env_var_name": access.declaration.env_var_name,
+                            "principal_id": access.declaration.principal_id,
+                            "source": access.declaration.source,
+                            "vault_url": access.declaration.vault_url,
+                            "secret_name": access.declaration.secret_name,
+                            "outcome": "pending",
+                            "failure_class": None,
+                            "fingerprint": None,
+                            "resolution_latency_ms": None,
+                        },
+                    )
+                    result = connection.execute(
+                        update(secret_resolutions_table)
+                        .where(secret_resolutions_table.c.resolution_id == resolution_id)
+                        .where(secret_resolutions_table.c.outcome == "pending")
+                        .where(secret_resolutions_table.c.settled_at.is_(None))
+                        .values(
+                            source=access.source,
+                            outcome="failure" if access.failure_class is not None else "success",
+                            failure_class=access.failure_class,
+                            fingerprint=access.fingerprint,
+                            settled_at=access.settled_at,
+                            resolution_latency_ms=access.latency_ms,
+                        )
+                    )
+                    if result.rowcount != 1:
+                        raise AuditIntegrityError(f"Expected one pending command secret resolution for {resolution_id!r}")
+        except (SQLAlchemyError, SQLiteBeginBusy) as exc:
+            raise LandscapeRecordError(
+                _safe_database_error_message(
+                    operation="record_command_secret_resolutions",
+                    action="write",
+                    exc=exc,
+                    context=f"occurrence_kind={activity.occurrence_kind}",
+                )
+            ) from exc
 
     def settle_success(
         self,

@@ -1,21 +1,63 @@
-"""Command admission and store selection precede secret-access persistence."""
+"""Command secret metadata follows the ordinary Landscape lifecycle."""
 
 from __future__ import annotations
 
+import ast
+import inspect
+import textwrap
 from pathlib import Path
-from typing import cast
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from sqlalchemy import select
+from structlog.testing import capture_logs
+from typer.testing import CliRunner
 
-from elspeth.cli import _load_settings_with_secrets, _preflight_raw_settings_sink_effects
-from elspeth.contracts.audit import BootstrapSecretAccess, SecretDeclaration, SecretResolutionOccurrenceKind
+from elspeth import cli as cli_module
+from elspeth.cli import (
+    _load_settings_with_secrets,
+    _open_command_access_store,
+    _open_writable_landscape,
+    _preflight_raw_settings_sink_effects,
+    _resolve_command_audit_passphrase,
+    app,
+)
+from elspeth.contracts.audit import SecretResolutionOccurrenceKind
 from elspeth.core.landscape.database import LandscapeDB
-from elspeth.core.landscape.schema import schema_identity_table
+from elspeth.core.landscape.schema import secret_resolutions_table
 from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+from elspeth.core.security.command_accesses import command_accesses
 from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
-_WRITABLE_LANDSCAPE_MESSAGE = "Secret access records require a writable Landscape"
+
+@pytest.mark.parametrize(
+    ("entrypoint", "kind", "settings_expression"),
+    (
+        (cli_module.run, "run", "settings"),
+        (cli_module.explain, "explain", "settings"),
+        (cli_module.validate, "validate", "settings"),
+        (cli_module.resume, "resume", "settings_file or 'settings.yaml'"),
+        (cli_module.export_resume, "export_resume", "settings_file or 'settings.yaml'"),
+        (cli_module.abandon, "abandon", "settings_file or 'settings.yaml'"),
+        (cli_module.join, "join", "settings_file or 'settings.yaml'"),
+    ),
+)
+def test_every_command_entrypoint_installs_its_access_collection(
+    entrypoint: object,
+    kind: SecretResolutionOccurrenceKind,
+    settings_expression: str,
+) -> None:
+    function = ast.parse(textwrap.dedent(inspect.getsource(entrypoint))).body[0]
+    assert isinstance(function, ast.FunctionDef)
+    body = function.body[1:] if ast.get_docstring(function, clean=False) is not None else function.body
+    statement = body[0]
+    assert isinstance(statement, ast.Expr)
+    call = statement.value
+    assert isinstance(call, ast.Call)
+    assert ast.unparse(call.func) == "_record_secret_accesses"
+    assert ast.literal_eval(call.args[0]) == kind
+    assert ast.unparse(call.args[1]) == settings_expression
 
 
 def _settings(path: Path, *, sqlcipher: bool = False) -> Path:
@@ -28,86 +70,90 @@ landscape:
 payload_store:
   backend: filesystem
   base_path: {path / "payloads"}
+sources:
+  input:
+    plugin: csv
+    on_success: output
+    options:
+      path: input.csv
+      on_validation_failure: discard
+      schema: {{mode: observed}}
+sinks:
+  output:
+    plugin: json
+    on_write_failure: discard
+    options:
+      path: output.jsonl
+      schema: {{mode: observed}}
 """,
         encoding="utf-8",
     )
     return settings
 
 
-def test_writing_command_creates_new_landscape_parent_after_destination_checks(
+def test_final_audit_open_uses_the_immediate_sqlite_lock_budget(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    selected = tmp_path / "audit.db"
+    url = f"sqlite:///{selected}"
+    with LandscapeDB.from_url(url):
+        pass
+    opened = Mock()
+    from_url = Mock(return_value=opened)
+    monkeypatch.setattr(LandscapeDB, "from_url", from_url)
+
+    assert _open_command_access_store(url, None, no_wait=True) is opened
+    from_url.assert_called_once_with(url, passphrase=None, create_tables=False, connect_args={"timeout": 0.001})
+
+
+def test_normal_writer_open_uses_the_immediate_audit_write_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Mock()
+    accesses = Mock()
+    monkeypatch.setattr("elspeth.core.landscape.LandscapeDB.from_url", Mock(return_value=db))
+    monkeypatch.setattr("elspeth.cli.active_accesses", Mock(return_value=accesses))
+    config = SimpleNamespace(
+        landscape=SimpleNamespace(
+            dump_to_jsonl=False,
+            dump_to_jsonl_path=None,
+            dump_to_jsonl_fail_on_error=False,
+            dump_to_jsonl_include_payloads=False,
+            dump_to_jsonl_payload_base_path=None,
+        ),
+        payload_store=SimpleNamespace(base_path=tmp_path),
+    )
+
+    assert _open_writable_landscape(config, db_url="sqlite:///:memory:", passphrase=None, create_tables=False) is db
+    accesses.write.assert_called_once_with(db, no_wait=True)
+
+
+@pytest.mark.parametrize("occurrence_kind", ("run", "explain", "validate", "resume", "export_resume", "abandon", "join"))
+def test_loading_never_creates_or_opens_the_selected_store(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    occurrence_kind: SecretResolutionOccurrenceKind,
 ) -> None:
     selected = tmp_path / "runs" / "audit.db"
     settings = _settings(tmp_path)
     monkeypatch.setenv("LANDSCAPE_ADDRESS", f"sqlite:///{selected}")
-    admission_store_states: list[bool] = []
-    from elspeth.cli import admit_pipeline_stores as real_admit_pipeline_stores
+    open_store = Mock(side_effect=AssertionError("settings load opened the Landscape"))
+    monkeypatch.setattr("elspeth.cli._open_command_access_store", open_store)
 
-    def observe_admission(*args: object, **kwargs: object) -> None:
-        admission_store_states.append(selected.exists())
-        real_admit_pipeline_stores(*args, **kwargs)
+    with command_accesses(occurrence_kind) as accesses:
+        loaded = _load_settings_with_secrets(settings)
+        accesses.set_store_opener(lambda: None)
 
-    monkeypatch.setattr("elspeth.cli.admit_pipeline_stores", observe_admission)
-
-    loaded = _load_settings_with_secrets(settings, occurrence_kind="run", requires_writable_landscape=True)
-
-    assert admission_store_states == [False]
-    assert selected.is_file()
-    assert loaded.secret_occurrence_id is not None
-
-
-def test_reading_command_uses_log_recorder_without_creating_a_store(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    selected = tmp_path / "runs" / "audit.db"
-    settings = _settings(tmp_path)
-    monkeypatch.setenv("LANDSCAPE_ADDRESS", f"sqlite:///{selected}")
-
-    loaded = _load_settings_with_secrets(settings, occurrence_kind="validate")
-
-    assert loaded.secret_occurrence_id is None
+    assert loaded.settings.landscape.url == f"sqlite:///{selected}"
+    open_store.assert_not_called()
     assert not selected.exists()
     assert not selected.parent.exists()
 
 
-def test_reading_command_uses_log_recorder_for_another_epoch(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    selected = tmp_path / "audit.db"
-    settings = _settings(tmp_path)
-    monkeypatch.setenv("LANDSCAPE_ADDRESS", f"sqlite:///{selected}")
-    with LandscapeDB.from_url(f"sqlite:///{selected}") as db, db.engine.begin() as connection:
-        connection.execute(schema_identity_table.update().values(schema_epoch=58))
-        connection.exec_driver_sql("PRAGMA user_version = 58")
-
-    loaded = _load_settings_with_secrets(settings, occurrence_kind="validate")
-
-    assert loaded.secret_occurrence_id is None
-
-
-def test_writing_command_refuses_another_epoch_with_plain_message(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    selected = tmp_path / "audit.db"
-    settings = _settings(tmp_path)
-    monkeypatch.setenv("LANDSCAPE_ADDRESS", f"sqlite:///{selected}")
-    with LandscapeDB.from_url(f"sqlite:///{selected}") as db, db.engine.begin() as connection:
-        connection.execute(schema_identity_table.update().values(schema_epoch=58))
-        connection.exec_driver_sql("PRAGMA user_version = 58")
-
-    with pytest.raises(ValueError, match=_WRITABLE_LANDSCAPE_MESSAGE):
-        _load_settings_with_secrets(settings, occurrence_kind="run", requires_writable_landscape=True)
-
-
 @pytest.mark.parametrize("occurrence_kind", ("explain", "resume", "abandon", "export_resume", "join"))
-def test_sqlcipher_override_reads_declared_passphrase_before_store_open(
+def test_sqlcipher_override_reads_declared_passphrase_without_store_open(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    occurrence_kind: str,
+    occurrence_kind: SecretResolutionOccurrenceKind,
 ) -> None:
     settings = _settings(tmp_path, sqlcipher=True)
     settings.write_text(
@@ -118,26 +164,30 @@ landscape:
 payload_store:
   backend: filesystem
   base_path: {tmp_path / "payloads"}
+sources:
+  input:
+    plugin: csv
+    on_success: output
+    options:
+      path: input.csv
+      on_validation_failure: discard
+      schema: {{mode: observed}}
+sinks:
+  output:
+    plugin: json
+    on_write_failure: discard
+    options:
+      path: output.jsonl
+      schema: {{mode: observed}}
 """,
         encoding="utf-8",
     )
-    bootstrap = BootstrapSecretAccess(
-        declaration=SecretDeclaration(env_var_name="ELSPETH_AUDIT_KEY", source="env"),
-        value="private-material",
-    )
-    reader = Mock(return_value=bootstrap)
-    monkeypatch.setattr("elspeth.cli.load_bootstrap_secret", reader)
-    monkeypatch.setattr("elspeth.cli.admit_pipeline_stores", Mock(side_effect=RuntimeError("controlled admission")))
-
-    with pytest.raises(RuntimeError, match="controlled admission"):
-        _load_settings_with_secrets(
-            settings,
-            occurrence_kind=cast(SecretResolutionOccurrenceKind, occurrence_kind),
-            landscape_url_override=f"sqlite:///{tmp_path / 'selected.db'}",
-            requires_writable_landscape=occurrence_kind != "explain",
-        )
-
-    reader.assert_called_once()
+    monkeypatch.setenv("ELSPETH_AUDIT_KEY", "ordinary invented material 9371")
+    with command_accesses(occurrence_kind, store_url_override=f"sqlite:///{tmp_path / 'selected.db'}") as accesses:
+        loaded = _load_settings_with_secrets(settings)
+        _resolve_command_audit_passphrase(loaded.settings)
+        accesses.set_store_opener(lambda: None)
+        assert [item.declaration.env_var_name for item in accesses.waiting_accesses] == ["ELSPETH_AUDIT_KEY"]
 
 
 def test_declared_sink_override_is_deferred_until_recorded_loading(
@@ -210,12 +260,63 @@ sinks:
     monkeypatch.setenv("ELSPETH_SINKS__OUTPUT__OPTIONS__URL", "${DATABASE_SINK_URL}")
     monkeypatch.setenv("DATABASE_SINK_URL", f"sqlite:///{tmp_path / 'sink.db'}")
 
-    loaded = _load_settings_with_secrets(settings, occurrence_kind="validate")
-
-    assert loaded.secret_occurrence_id is not None
+    with command_accesses("validate") as accesses:
+        _load_settings_with_secrets(settings)
+    assert accesses.occurrence_id is not None
     with LandscapeDB.from_url(f"sqlite:///{selected}", create_tables=False) as db:
-        rows = SecretUseRepository(db).get_for_occurrence(loaded.secret_occurrence_id)
+        rows = SecretUseRepository(db).get_for_occurrence(accesses.occurrence_id)
     assert [(row.env_var_name, row.outcome) for row in rows] == [
         ("ELSPETH_SINKS__OUTPUT__OPTIONS__URL", "success"),
         ("DATABASE_SINK_URL", "success"),
     ]
+
+
+def test_declared_material_is_absent_from_validate_output_logs_and_landscape(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    material = "ordinary invented material 7426"
+    selected = tmp_path / "audit.db"
+    with LandscapeDB.from_url(f"sqlite:///{selected}"):
+        pass
+    settings = tmp_path / "settings.yaml"
+    settings.write_text(
+        f"""
+landscape:
+  url: sqlite:///{selected}
+payload_store:
+  backend: filesystem
+  base_path: {tmp_path / "payloads"}
+sources:
+  primary:
+    plugin: csv
+    on_success: output
+    options:
+      path: {tmp_path / "input.csv"}
+      schema: {{mode: fixed, fields: ['value: str']}}
+      on_validation_failure: discard
+sinks:
+  output:
+    plugin: database
+    on_write_failure: discard
+    options:
+      url: ${{DATABASE_SINK_URL}}
+      table: output
+      schema: {{mode: fixed, fields: ['value: str']}}
+      if_exists: append
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "input.csv").write_text("value\nexample\n", encoding="utf-8")
+    monkeypatch.setenv("DATABASE_SINK_URL", material)
+
+    with capture_logs() as logs:
+        result = CliRunner().invoke(app, ["validate", "--settings", str(settings)])
+
+    assert material not in result.output
+    assert material not in repr(result.exception)
+    assert material not in repr(logs)
+    assert material.encode() not in selected.read_bytes()
+    with LandscapeDB.from_url(f"sqlite:///{selected}", create_tables=False) as db, db.connection() as connection:
+        names = connection.execute(select(secret_resolutions_table.c.env_var_name)).scalars().all()
+    assert "DATABASE_SINK_URL" in names

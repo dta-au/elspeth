@@ -1082,7 +1082,6 @@ payload_store:
         from unittest.mock import patch
 
         from elspeth.cli import app
-        from elspeth.core.security.config_secrets import SecretLoadError
 
         settings_file, _db_path = self._make_settings_with_landscape_db(tmp_path)
         settings_file.write_text(
@@ -1094,13 +1093,13 @@ payload_store:
         )
 
         with patch(
-            "elspeth.cli.load_bootstrap_secret",
-            side_effect=SecretLoadError("Passphrase not found in AUDIT_PASSPHRASE env var"),
+            "elspeth.cli_helpers.resolve_audit_passphrase",
+            side_effect=RuntimeError("Passphrase not found in AUDIT_PASSPHRASE env var"),
         ):
             result = runner.invoke(app, ["resume", "test-run-123", "-s", str(settings_file)])
 
         assert result.exit_code == 1
-        assert "Error loading secrets:" in result.output
+        assert "Error:" in result.output
         assert "Passphrase" in result.output
         assert "Traceback" not in result.output
 

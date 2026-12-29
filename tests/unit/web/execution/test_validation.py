@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,11 +23,13 @@ from pydantic import BaseModel, SecretBytes
 from pydantic import ValidationError as PydanticValidationError
 from structlog.testing import capture_logs
 
+from elspeth.contracts.audit import SecretResolutionOccurrenceKind
 from elspeth.contracts.data import CompatibilityResult
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
-from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem
+from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem, SecretScope
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.dag.models import EdgeContractError, GraphValidationError, GraphValidationWarning
+from elspeth.core.security.secret_audit import SecretAccessRecorder
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError, get_shared_plugin_manager
 from elspeth.web import landscape_access as landscape_access_module
 from elspeth.web.composer import yaml_generator as yaml_generator_module
@@ -68,6 +71,7 @@ from elspeth.web.plugin_policy.models import (
 )
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
+from elspeth.web.secrets.service import ScopedSecretResolver
 from elspeth.web.secrets.wiring_policy import SecretWiringComponentType, SecretWiringPolicy, SecretWiringRule
 from tests.helpers.secret_audit import recorded_scoped_secret_accesses, recorded_web_secret_accesses
 
@@ -4525,7 +4529,7 @@ class TestValidatePipelineInMemoryLoading:
 # ── Secret Ref Helpers ────────────────────────────────────────────────
 
 
-class FakeSecretService:
+class FakeSecretService(ScopedSecretResolver):
     """Minimal WebSecretResolver stand-in for validation tests."""
 
     _VALID_FINGERPRINT = "a" * 64
@@ -4548,10 +4552,26 @@ class FakeSecretService:
     def has_ref(self, user_id: str, name: str) -> bool:
         return name in self._available
 
+    def has_ref_scoped(self, user_id: str, name: str, scope: SecretScope) -> bool:
+        return scope != "org" and name in self._available
+
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        return scope != "org" and name in self._inventory
+
+    def access_recorder(
+        self,
+        occurrence_kind: SecretResolutionOccurrenceKind,
+        run_id: str | None = None,
+    ) -> AbstractContextManager[SecretAccessRecorder]:
+        return recorded_scoped_secret_accesses(occurrence_kind, run_id)
+
     def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
         if name in self._available:
             return ResolvedSecret(name=name, value="fake", scope="user", fingerprint=self._VALID_FINGERPRINT)
         return None
+
+    def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None:
+        return self.resolve(user_id, name) if scope == "user" else None
 
 
 class TestCollectSecretRefs:
@@ -4596,6 +4616,22 @@ class TestCollectSecretRefs:
 
 class TestValidatePipelineSecretRefs:
     """Secret ref validation check in validate_pipeline_for_trained_operator()."""
+
+    def test_org_scope_is_reported_as_unresolved(self) -> None:
+        state = _make_state(
+            source_options={"api_key": {"secret_ref": "ORG_KEY", "secret_scope": "org"}},
+        )
+
+        result = validate_pipeline_for_trained_operator(
+            state,
+            _make_settings(),
+            MagicMock(spec=YamlGenerator),
+            secret_service=FakeSecretService(available_refs={"ORG_KEY"}),
+            user_id="user-1",
+        )
+
+        assert result.is_valid is False
+        assert _check(result, "secret_refs").outcome_code == "secret_refs.unresolved"
 
     def test_missing_refs_fail_validation(self) -> None:
         """Validation fails when secret refs can't be resolved."""

@@ -6,8 +6,8 @@ them into environment variables before config resolution.
 IMPORTANT: This module reuses the existing KeyVaultSecretLoader from
 secret_loader.py to avoid code duplication and maintain consistent caching.
 
-Each access is begun durably before lookup and settled immediately with a
-closed outcome. Fingerprinting happens immediately after each secret is loaded;
+Each access is begun through its supplied recorder and settled with a closed
+outcome. Fingerprinting happens immediately after each secret is loaded;
 plaintext values never leave this module.
 
 Usage:
@@ -32,6 +32,7 @@ from elspeth.contracts.audit import BootstrapSecretAccess, SecretDeclaration
 
 if TYPE_CHECKING:
     from elspeth.core.config import SecretsConfig
+    from elspeth.core.security.command_accesses import CommandSecretAccesses
     from elspeth.core.security.secret_audit import SecretAccessRecorder
 
 
@@ -146,7 +147,7 @@ def _classify_azure_secret_error(exc: Exception) -> _AzureSecretErrorKind | None
     return None
 
 
-def _read_environment_secret(recorder: SecretAccessRecorder, name: str) -> str | None:
+def _read_environment_secret(recorder: SecretAccessRecorder | CommandSecretAccesses, name: str) -> str | None:
     attempt = recorder.begin(SecretDeclaration(env_var_name=name, source="env"))
     value = os.environ.get(name)
     if value is None or value == "":
@@ -159,7 +160,7 @@ def _read_environment_secret(recorder: SecretAccessRecorder, name: str) -> str |
 def load_secrets_from_config(
     config: SecretsConfig,
     *,
-    recorder: SecretAccessRecorder,
+    recorder: SecretAccessRecorder | CommandSecretAccesses,
     skip_env_vars: frozenset[str] = frozenset(),
 ) -> None:
     """Load secrets from configured source and inject into environment.
@@ -189,10 +190,8 @@ def load_secrets_from_config(
     assert config.vault_url is not None, "vault_url required when source=keyvault"
     _enforce_vault_url_allowlist(config.vault_url)
 
-    # Preflight check for fingerprint key before any Key Vault calls.
-    # Audit recording requires ELSPETH_FINGERPRINT_KEY to compute secret fingerprints.
-    # Without it, secrets would be fetched but audit recording would fail later,
-    # leaving secret resolution events unrecorded (violates auditability standard).
+    # Preflight check for the fingerprint key before any Key Vault calls keeps
+    # provider access and its audit outcome under the same admitted key.
     fingerprint_key_value = None
     if "ELSPETH_FINGERPRINT_KEY" in skip_env_vars or "ELSPETH_FINGERPRINT_KEY" not in config.mapping:
         fingerprint_key_value = _read_environment_secret(recorder, "ELSPETH_FINGERPRINT_KEY")
@@ -253,14 +252,22 @@ def load_secrets_from_config(
     pending_env: list[tuple[str, str]] = []  # (env_var_name, secret_value)
 
     for env_var_name, keyvault_secret_name in ordered_mapping:
-        attempt = recorder.begin(
-            SecretDeclaration(
-                env_var_name=env_var_name,
-                source="keyvault",
-                vault_url=config.vault_url,
-                secret_name=keyvault_secret_name,
-            )
+        declaration = SecretDeclaration(
+            env_var_name=env_var_name,
+            source="keyvault",
+            vault_url=config.vault_url,
+            secret_name=keyvault_secret_name,
         )
+        attempt = recorder.begin(declaration)
+        from elspeth.core.security.command_accesses import CommandSecretAccesses
+
+        if isinstance(recorder, CommandSecretAccesses):
+            from elspeth.core.security.secret_audit import record_secret_access_begin_without_landscape
+
+            record_secret_access_begin_without_landscape(
+                declaration,
+                occurrence_kind=recorder.activity.occurrence_kind,
+            )
         try:
             secret_value, _ref = loader.get_secret(keyvault_secret_name)
 
@@ -316,6 +323,9 @@ def load_secrets_from_config(
                     f"Mapped from: {env_var_name}\n"
                     f"Error: {e}"
                 ) from e
+            attempt.failure("invalid_response", source="keyvault")
+            raise
+        except BaseException:
             attempt.failure("invalid_response", source="keyvault")
             raise
         attempt.success(source="keyvault", fingerprint=fp)

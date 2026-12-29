@@ -278,16 +278,18 @@ Record deployment-specific residual-risk acceptance in
 Every access resolved from a trusted ELSPETH secret declaration is recorded
 ([guarantees § 12.2](../release/guarantees.md#122-resolution-is-audited)). With
 a writable Landscape, `secret_resolutions` records the `env`, `keyvault` or
-`user` source, committed begin, optional run, requesting Web principal, and
-one success or closed failure outcome. A row left pending has no terminal
+`user` source, begin, optional run, requesting Web principal, and one success
+or closed failure outcome. Web commits the begin before access; command-line
+processes commit completed rows together. A row left pending has no terminal
 outcome. A successful row may
 carry a keyed HMAC fingerprint, never the value; the database accepts only a
 64-character lower-case hexadecimal fingerprint
 (`ck_secret_resolutions_fingerprint_hex`). Repeating a prepared Web start
 retains its first records, and each server or worker access is a separate row.
-Where no writable Landscape exists, one structured `secret_access` log entry
-records the trusted name, occurrence kind and outcome, without a value, value
-length or provider error text. Key handling is in
+Where no writable Landscape exists, one structured `secret_access` outcome
+entry records the trusted name, occurrence kind and outcome. A command-line
+Key Vault access also emits `secret_access_begin` before the provider call.
+Neither contains a value, value length or provider error text. Key handling is in
 [07](07-secrets-and-key-management.md) [EV-309].
 A check whether a declared name is available returns metadata and creates no
 `secret_resolutions` row.

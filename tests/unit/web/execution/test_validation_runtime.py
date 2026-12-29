@@ -1144,6 +1144,9 @@ class _ProfileResolver(ScopedSecretResolverContract):
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
         return [SecretInventoryItem("PROFILE_KEY", "server", True)]
 
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        return name == "PROFILE_KEY" and scope == "server"
+
     def has_ref(self, user_id: str, name: str) -> bool:
         return name == "PROFILE_KEY"
 

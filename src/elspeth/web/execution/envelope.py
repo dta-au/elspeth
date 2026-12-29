@@ -31,8 +31,10 @@ from elspeth.contracts.plugin_policy_audit import WebPluginPolicyEvidence
 from elspeth.contracts.secrets import (
     AdmittedSecretSite,
     AdmittedSecretSites,
+    FingerprintKeyMissingError,
     ResolvedSecret,
     ScopedSecretResolverContract,
+    SecretDecryptionError,
     SecretInventoryItem,
     SecretScope,
     WebSecretResolver,
@@ -269,6 +271,11 @@ class PinnedSecretResolver(ScopedSecretResolverContract):
             return []
         return [SecretInventoryItem(ref.name, ref.scope, True) for ref, _ in self._values]
 
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        if user_id != self._user_id:
+            return False
+        return any(ref.name == name and ref.requested_scope == scope for ref, _ in self._values)
+
     def has_ref(self, user_id: str, name: str) -> bool:
         return self.resolve(user_id, name) is not None
 
@@ -307,6 +314,10 @@ class _RecordingResolver(ScopedSecretResolverContract):
 
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
         return [] if self._resolver is None else self._resolver.list_refs(user_id)
+
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        resolver = self._resolver
+        return isinstance(resolver, ScopedSecretResolverContract) and resolver.declares_ref(user_id, name, scope)
 
     def has_ref(self, user_id: str, name: str) -> bool:
         return self.resolve(user_id, name) is not None
@@ -536,6 +547,9 @@ def restore_execution_envelope(
                 value = resolver.resolve_scoped(user_id, reference.name, reference.scope)
             else:
                 value = resolver.resolve(user_id, reference.name)
+        except (FingerprintKeyMissingError, SecretDecryptionError):
+            attempt.failure("invalid_response", source=None)
+            raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE) from None
         except Exception:
             attempt.failure("invalid_response", source=None)
             raise

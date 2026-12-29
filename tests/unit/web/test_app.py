@@ -137,12 +137,14 @@ async def test_lifespan_provisions_token_only_container_cap_and_audits_once(tmp_
     )
     with _lifespan_clients(_StaticAsyncClient([])):
         async with lifespan(app):
+            assert isinstance(app.state.secret_landscape_db, LandscapeDB)
             with app.state.session_engine.connect() as conn:
                 (policy,) = conn.execute(select(quota_policies_table).where(quota_policies_table.c.identity_id.is_(None))).all()
             assert (policy.tokens_per_day, policy.storage_bytes, policy.set_by_actor) == (9000, None, "config")
             rows = [row for row in _durable_rows(app.state.settings.get_landscape_url()) if row.event_type == "quota_set"]
             assert len(rows) == 1 and rows[0].identity_id is None
             assert _metadata(rows[0])["policy_id"] == policy.policy_id
+    assert app.state.secret_landscape_db is None
 
 
 @pytest.mark.asyncio
@@ -1740,7 +1742,8 @@ class TestExecutionWiring:
         assert "/api/runs/{run_id}/cancel" in route_paths
         assert "/ws/runs/{run_id}" in route_paths
 
-    def test_session_runtime_preflight_honors_secret_wiring_allowlist(self, tmp_path, monkeypatch) -> None:
+    @pytest.mark.asyncio
+    async def test_session_runtime_preflight_honors_secret_wiring_allowlist(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-session-runtime-preflight-fingerprint")
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-session-runtime-preflight-secret")
         app = create_app(
@@ -1769,11 +1772,13 @@ class TestExecutionWiring:
             metadata=PipelineMetadata(),
             version=1,
         )
-        plugin_snapshot = app.state.plugin_snapshot_factory.for_user_id("alice")
-        runtime_preflight = app.state.session_service._runtime_preflight
+        with _lifespan_clients(_StaticAsyncClient([])):
+            async with lifespan(app):
+                plugin_snapshot = app.state.plugin_snapshot_factory.for_user_id("alice")
+                runtime_preflight = app.state.session_service._runtime_preflight
 
-        assert runtime_preflight is not None
-        result = runtime_preflight(state, "alice", "session-1", plugin_snapshot)
+                assert runtime_preflight is not None
+                result = runtime_preflight(state, "alice", "session-1", plugin_snapshot)
 
         secret_check = next(check for check in result.checks if check.name == "secret_refs")
         assert secret_check.passed is True

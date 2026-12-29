@@ -3162,10 +3162,12 @@ including after a retry. See [scheduler ordering](../architecture/adr/026-durabl
 for the effect of concurrent workers on count windows.
 
 Epoch 59 records declared secret accesses in `secret_resolutions`. A row is
-committed with `outcome = 'pending'` before the access, then settled once as
-`success` or `failure`. An access made before run creation carries its
-occurrence identity and can be linked to the run later. A pending row has no
-terminal meaning.
+inserted with `outcome = 'pending'` and settled once as `success` or `failure`.
+Web commits the pending row before access. A command-line process retains
+value-free access metadata and commits its completed rows together when its
+ordinary Landscape lifecycle opens the store. An access made before run
+creation carries its occurrence identity and can be linked to the run later.
+A pending row has no terminal meaning.
 
 Epoch 57 records each run's payload mode and, for runs with a payload
 store, its namespace and inputs. The [payload ledger](../architecture/landscape.md)

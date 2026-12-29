@@ -113,6 +113,24 @@ from tests.unit.web.sessions.session_test_authority import FencedSessionServiceH
 execution_fixture = execution_custody.execution_fixture
 
 
+def test_execute_forwards_launch_secret_occurrence_to_the_worker() -> None:
+    tree = ast.parse(textwrap.dedent(inspect.getsource(ExecutionServiceImpl.execute)))
+    calls = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "partial"
+        and node.args
+        and isinstance(node.args[0], ast.Attribute)
+        and node.args[0].attr == "_run_pipeline"
+    ]
+
+    assert len(calls) == 1
+    assert len(calls[0].args) > 7
+    assert ast.unparse(calls[0].args[7]) == "prepared.launch_secret_occurrence_id"
+
+
 _USER_ID = "execution-lease-user"
 _FAILED_SHUTDOWN_STARTUP_SECONDS = 15
 # These are the existing sequential wait allowances in the proof coroutine.

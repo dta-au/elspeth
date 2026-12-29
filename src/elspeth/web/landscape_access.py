@@ -70,8 +70,7 @@ def web_secret_access_recorder(
     from elspeth.core.security.secret_audit import SecretAccessRecorder
 
     if db is None:
-        yield SecretAccessRecorder.without_landscape(occurrence_kind)
-        return
+        raise RuntimeError("Web secret access requires the process Landscape handle")
     yield SecretAccessRecorder(
         SecretUseRepository(db),
         SecretAuditActivity(occurrence_id=generate_id(), occurrence_kind=occurrence_kind, run_id=run_id),

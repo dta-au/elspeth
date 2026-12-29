@@ -12,8 +12,33 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import secret_resolutions_table
 from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+from elspeth.core.security.command_accesses import CommandSecretAccesses
 
 pytestmark = pytest.mark.testcontainer
+
+
+def test_postgres_command_accesses_commit_finished_outcomes_together() -> None:
+    with postgres_test_target(driver="psycopg") as url, LandscapeDB.from_url(url) as db:
+        accesses = CommandSecretAccesses("validate")
+        success = accesses.begin(SecretDeclaration(env_var_name="FIRST", source="env"))
+        success.success(source="env")
+        failure = accesses.begin(
+            SecretDeclaration(
+                env_var_name="SECOND",
+                source="keyvault",
+                vault_url="https://example.vault.azure.net",
+                secret_name="second",
+            )
+        )
+        failure.failure("not_found", source="keyvault")
+
+        accesses.write(db)
+
+        rows = SecretUseRepository(db).get_for_occurrence(accesses.activity.occurrence_id)
+        assert [(row.env_var_name, row.outcome, row.failure_class) for row in rows] == [
+            ("FIRST", "success", None),
+            ("SECOND", "failure", "not_found"),
+        ]
 
 
 def test_postgres_secret_access_lifecycle_and_immutable_guards() -> None:

@@ -157,7 +157,7 @@ def test_sqlite_insert_guard_refuses_replacement_and_terminal_insert() -> None:
     repo = SecretUseRepository(db)
     resolution_id = repo.begin(_activity(), _declaration(source="env"))
     repo.settle_success(resolution_id, source="env", fingerprint=None, resolution_latency_ms=1.0)
-    with db.read_connection() as conn:
+    with db.read_only_connection() as conn:
         stored = dict(
             conn.execute(select(secret_resolutions_table).where(secret_resolutions_table.c.resolution_id == resolution_id)).mappings().one()
         )

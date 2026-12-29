@@ -702,11 +702,13 @@ def _validate_pipeline_impl(
     from elspeth.web.secrets.service import ScopedSecretResolver
 
     if isinstance(secret_service, ScopedSecretResolver):
-        secret_recording_scope = secret_service.access_recorder()
-    else:
+        secret_recording_scope = secret_service.access_recorder("web_validate")
+    elif secret_service is None:
         from elspeth.core.security.secret_audit import SecretAccessRecorder
 
         secret_recording_scope = nullcontext(SecretAccessRecorder.without_landscape("web_validate"))
+    else:
+        raise TypeError("Web validation requires the recorded scoped secret resolver")
     with secret_recording_scope as secret_recorder:
         loaded = _apply_phase(
             ledger,

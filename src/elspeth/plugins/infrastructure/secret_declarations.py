@@ -10,24 +10,24 @@ PluginClass = type[SourceProtocol] | type[TransformProtocol] | type[SinkProtocol
 SECRET_CONFIG_FIELD_MARKER = "elspeth_secret_config"
 
 
-class _SecretDeclarationSchemaNode(BaseModel):
+class SecretDeclarationSchemaNode(BaseModel):
     """Owned recursive view of the JSON-Schema fields used by this walk."""
 
     model_config = ConfigDict(extra="ignore", populate_by_name=True)
 
     reference: str | None = Field(default=None, alias="$ref")
-    definitions: dict[str, _SecretDeclarationSchemaNode] = Field(default_factory=dict, alias="$defs")
-    properties: dict[str, _SecretDeclarationSchemaNode] = Field(default_factory=dict)
+    definitions: dict[str, SecretDeclarationSchemaNode] = Field(default_factory=dict, alias="$defs")
+    properties: dict[str, SecretDeclarationSchemaNode] = Field(default_factory=dict)
     marker: bool | tuple[str, ...] | None = Field(default=None, alias=SECRET_CONFIG_FIELD_MARKER)
-    any_of: tuple[_SecretDeclarationSchemaNode, ...] = Field(default=(), alias="anyOf")
-    one_of: tuple[_SecretDeclarationSchemaNode, ...] = Field(default=(), alias="oneOf")
-    all_of: tuple[_SecretDeclarationSchemaNode, ...] = Field(default=(), alias="allOf")
+    any_of: tuple[SecretDeclarationSchemaNode, ...] = Field(default=(), alias="anyOf")
+    one_of: tuple[SecretDeclarationSchemaNode, ...] = Field(default=(), alias="oneOf")
+    all_of: tuple[SecretDeclarationSchemaNode, ...] = Field(default=(), alias="allOf")
 
 
 def _schema_secret_paths(
-    node: _SecretDeclarationSchemaNode,
+    node: SecretDeclarationSchemaNode,
     *,
-    root: _SecretDeclarationSchemaNode,
+    root: SecretDeclarationSchemaNode,
     prefix: tuple[str, ...] = (),
     active_refs: frozenset[str] = frozenset(),
 ) -> frozenset[tuple[str, ...]]:
@@ -61,7 +61,12 @@ def _schema_secret_paths(
     return frozenset(paths)
 
 
+def declared_secret_config_paths(schema: SecretDeclarationSchemaNode) -> frozenset[tuple[str, ...]]:
+    """Return exact secret paths from a parsed, owned schema view."""
+    return _schema_secret_paths(schema, root=schema)
+
+
 def declared_plugin_secret_config_paths(plugin_class: PluginClass) -> frozenset[tuple[str, ...]]:
     """Return exact secret paths without inferring from names, wording or values."""
-    schema = _SecretDeclarationSchemaNode.model_validate(plugin_class.get_config_schema())
-    return _schema_secret_paths(schema, root=schema)
+    schema = SecretDeclarationSchemaNode.model_validate(plugin_class.get_config_schema())
+    return declared_secret_config_paths(schema)

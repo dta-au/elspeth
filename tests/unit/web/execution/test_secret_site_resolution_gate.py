@@ -97,12 +97,7 @@ VALUE_RETURNING_RESOLVER_CALLS = frozenset(
     }
 )
 
-CONFIG_SECRET_LOADER_CALLERS = (
-    ("load_bootstrap_secret", "cli.py", "_load_settings_with_secrets.bootstrap_reader"),
-    ("load_bootstrap_secret", "enroll.py", "enroll.bootstrap_reader"),
-    ("load_secrets_from_config", "cli.py", "_load_settings_with_secrets"),
-    ("load_secrets_from_config", "enroll.py", "enroll"),
-)
+CONFIG_SECRET_LOADER_CALLERS = (("load_secrets_from_config", "cli.py", "_load_settings_with_secrets"),)
 
 SECRET_STORE_ACCESS_CALLS = (
     ("get_secret", "core/security/config_secrets.py", "load_bootstrap_secret"),
@@ -113,6 +108,10 @@ SECRET_STORE_ACCESS_CALLS = (
     ("get_secret", "core/security/secret_loader.py", "CompositeSecretLoader.get_secret"),
     ("get_secret", "web/plugin_policy/availability.py", "_BoundSecretInventory.server_generation"),
     ("get_secret", "web/plugin_policy/availability.py", "_BoundSecretInventory.user_generation"),
+    ("has_secret", "web/plugin_policy/availability.py", "_BoundSecretInventory.has_server_ref"),
+    ("has_secret", "web/plugin_policy/availability.py", "_BoundSecretInventory.has_user_ref"),
+    ("has_secret", "web/plugin_policy/availability.py", "_BoundSecretInventory.server_generation"),
+    ("has_secret", "web/plugin_policy/availability.py", "_BoundSecretInventory.user_generation"),
     ("get_secret", "web/secrets/service.py", "WebSecretService.resolve"),
     ("get_secret", "web/secrets/service.py", "WebSecretService.resolve"),
     ("get_secret", "web/secrets/service.py", "WebSecretService.resolve_scoped"),
@@ -317,7 +316,7 @@ def test_config_secret_loader_callers_are_exactly_the_reviewed_wrappers() -> Non
     assert found == Counter(CONFIG_SECRET_LOADER_CALLERS)
 
 
-def test_config_secret_loading_after_landscape_open_always_has_a_recorder() -> None:
+def test_every_config_secret_load_has_a_recorder() -> None:
     missing = [
         (relative, qualified)
         for census in _census(PACKAGE_ROOT)

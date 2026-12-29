@@ -548,7 +548,7 @@ Totals: **LEADER 68, ITEM 13, CLAIM 5, MEMBER 5** (91 rows for 90 APIs, because
 correction is named in the notes column or in A4/A5 below.
 
 Secret access also has four lifecycle-guarded writes outside the run
-coordination scopes: `SecretUseRepository.begin`/`begin_many` commits pending
+coordination scopes: `SecretUseRepository.begin` commits a pending
 rows before lookup; `settle_success`/`settle_failure` performs the sole terminal
 compare-and-set; `link_occurrence_to_run` links after run creation; and
 `link_occurrence_to_existing_run` links only when the run is already present.

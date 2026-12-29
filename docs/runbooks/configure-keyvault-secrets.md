@@ -668,8 +668,11 @@ secrets:
 ## Audit Trail: Secret Resolutions
 
 ELSPETH records every access named by its trusted secret declarations. Accesses
-with a writable Landscape use `secret_resolutions`; an access needed before the
-store can open uses one structured operational log entry.
+with a writable Landscape use `secret_resolutions`. Web commits a begin before
+the access; command-line processes commit completed accesses together when the
+Landscape opens. An access needed before the store can open uses a structured
+operational outcome entry, and command-line Key Vault calls also emit a pending
+begin marker before the provider call.
 
 ### Viewing Secret Resolutions
 

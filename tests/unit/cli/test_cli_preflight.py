@@ -16,6 +16,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import typer
+from pydantic import BaseModel
 from typer.testing import CliRunner
 
 import elspeth.cli as cli_module
@@ -60,10 +61,11 @@ def test_follower_join_refuses_non_live_before_plugin_construction(
         raise RuntimeError("stop after live guard")
 
     monkeypatch.setattr(cli_module, "_preflight_raw_settings_sink_effects", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli_module, "_record_secret_accesses", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         cli_module,
         "_load_settings_with_secrets",
-        lambda path, **kwargs: LoadedCLISettings(SimpleNamespace(run_mode=run_mode), None, None),
+        lambda path, **kwargs: LoadedCLISettings(SimpleNamespace(run_mode=run_mode), None),
     )
     monkeypatch.setattr(cli_module, "_instantiate_plugins_for_runtime_preflight", fake_instantiate)
 
@@ -115,12 +117,20 @@ class _EffectCapableSink(SinkEffectContract):
     def reconcile_effect(self, _plan: object, _ctx: object) -> None: ...
 
 
+class _LegacySinkConfig(BaseModel):
+    pass
+
+
 class _LegacyResumeSink:
     name = "legacy"
     supports_resume = False
 
     def __init__(self) -> None:
         self.configure_for_resume = MagicMock(spec=[])
+
+    @classmethod
+    def get_config_schema(cls) -> dict[str, object]:
+        return _LegacySinkConfig.model_json_schema()
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +235,14 @@ def _explicit_audit_export_settings(*, enabled: bool | str | int, sink: str = "a
 
 def test_cli_run_rejects_raw_legacy_sink_before_key_vault_resolution(tmp_path: Path) -> None:
     settings_path = _make_minimal_config_yaml(tmp_path, sink_plugin="legacy")
-    manager = SimpleNamespace(get_sink_by_name=lambda _name: _LegacyResumeSink)
+    from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+
+    real_manager = get_shared_plugin_manager()
+    manager = SimpleNamespace(
+        get_source_by_name=real_manager.get_source_by_name,
+        get_transform_by_name=real_manager.get_transform_by_name,
+        get_sink_by_name=lambda _name: _LegacyResumeSink,
+    )
 
     with (
         patch("elspeth.plugins.infrastructure.manager.get_shared_plugin_manager", return_value=manager),
@@ -519,7 +536,7 @@ class TestCLIRunCallsResolvePreflight:
             patch("elspeth.plugins.infrastructure.probe_factory.build_collection_probes", return_value=[]),
         ):
             mock_config = _fake_config(tmp_path, with_depends_on=True)
-            mock_load.return_value = LoadedCLISettings(mock_config, None, None)
+            mock_load.return_value = LoadedCLISettings(mock_config, None)
 
             mock_plugins.return_value = _FakePluginBundle()
             mock_graph_cls.from_plugin_instances.return_value = _FakeGraph()
@@ -573,7 +590,7 @@ class TestCLIRunCallsResolvePreflight:
             patch("elspeth.plugins.infrastructure.probe_factory.build_collection_probes", return_value=[]),
         ):
             mock_config = _fake_config(tmp_path, with_depends_on=False)
-            mock_load.return_value = LoadedCLISettings(mock_config, None, None)
+            mock_load.return_value = LoadedCLISettings(mock_config, None)
 
             mock_plugins.return_value = _FakePluginBundle()
             mock_graph_cls.from_plugin_instances.return_value = _FakeGraph()
@@ -609,7 +626,7 @@ class TestCLIRunCallsResolvePreflight:
             patch("elspeth.plugins.infrastructure.probe_factory.build_collection_probes", return_value=[]),
         ):
             mock_config = _fake_config(tmp_path, with_depends_on=True)
-            mock_load.return_value = LoadedCLISettings(mock_config, None, None)
+            mock_load.return_value = LoadedCLISettings(mock_config, None)
 
             mock_plugins.return_value = _FakePluginBundle()
             mock_graph_cls.from_plugin_instances.return_value = _FakeGraph()
@@ -630,7 +647,7 @@ class TestCLIRunCallsResolvePreflight:
         with (
             patch(
                 "elspeth.cli._load_settings_with_secrets",
-                return_value=LoadedCLISettings(_fake_config(tmp_path, with_depends_on=False), None, None),
+                return_value=LoadedCLISettings(_fake_config(tmp_path, with_depends_on=False), None),
             ),
             patch("elspeth.plugins.infrastructure.runtime_factory.instantiate_plugins_from_config", return_value=legacy_bundle),
             patch("elspeth.cli.ExecutionGraph") as graph_cls,
@@ -776,7 +793,7 @@ def test_cli_run_exit_code_reflects_terminal_status(
         patch("elspeth.cli._execute_pipeline_with_instances") as mock_execute,
         patch("elspeth.plugins.infrastructure.probe_factory.build_collection_probes", return_value=[]),
     ):
-        mock_load.return_value = LoadedCLISettings(_fake_config(tmp_path, with_depends_on=False), None, None)
+        mock_load.return_value = LoadedCLISettings(_fake_config(tmp_path, with_depends_on=False), None)
         mock_plugins.return_value = _FakePluginBundle()
         mock_graph_cls.from_plugin_instances.return_value = _FakeGraph()
         mock_execute.return_value = {

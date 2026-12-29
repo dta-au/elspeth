@@ -104,7 +104,7 @@ store automatically.
 
 ```bash
 sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 87 (== SESSION_SCHEMA_EPOCH)
-sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 58 (== SQLITE_SCHEMA_EPOCH)
+sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 59 (== SQLITE_SCHEMA_EPOCH)
 ```
 
 These epoch probes supplement exact shape admission; they do not replace it.

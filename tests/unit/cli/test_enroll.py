@@ -63,6 +63,9 @@ def assert_enrollment(tmp_path: Path, url: str) -> None:
             with db.read_only_connection() as conn:
                 assert conn.exec_driver_sql("SELECT DISTINCT schema_epoch FROM payload_namespaces").scalars().all() == [59]
                 assert conn.exec_driver_sql("SELECT count(*) FROM payload_uses").scalar_one() == 0
+                assert conn.exec_driver_sql("SELECT env_var_name, outcome FROM secret_resolutions ORDER BY timestamp").all() == [
+                    ("PURGE_TEST_URL", "success")
+                ]
     preview = CliRunner().invoke(app, ["--managed", "purge", "--settings", str(settings), "--dry-run"], env=env)
     assert preview.exit_code == 2, preview.output
     assert preview.stderr == "Payload cleanup is unavailable in this build, so no files were removed.\n"
@@ -104,6 +107,7 @@ def test_enrollment_logs_store_opening_secret_when_landscape_open_fails(
         {
             "event": "secret_access",
             "secret_name": "PURGE_TEST_URL",
+            "principal_id": None,
             "occurrence_kind": "enroll",
             "outcome": "success",
             "log_level": "info",

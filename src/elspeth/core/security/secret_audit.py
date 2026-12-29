@@ -68,6 +68,25 @@ def record_secret_access_without_landscape(
     )
 
 
+def record_secret_access_begin_without_landscape(
+    declaration: SecretDeclaration,
+    *,
+    occurrence_kind: SecretAccessLogOccurrenceKind,
+) -> None:
+    """Write a value-free marker immediately before an external secret call."""
+    if type(declaration) is not SecretDeclaration:
+        raise TypeError("secret access begin logging requires an exact owned declaration")
+    if occurrence_kind not in _SECRET_ACCESS_LOG_OCCURRENCE_KINDS:
+        raise ValueError("unsupported log-only secret access occurrence kind")
+    structlog.get_logger(__name__).info(
+        "secret_access_begin",
+        secret_name=declaration.env_var_name,
+        principal_id=declaration.principal_id,
+        occurrence_kind=occurrence_kind,
+        outcome="pending",
+    )
+
+
 @dataclass(slots=True)
 class SecretAccessAttempt:
     """One begun access; a crash may deliberately leave it pending."""

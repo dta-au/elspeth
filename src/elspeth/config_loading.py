@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError
+from pydantic import BaseModel, ConfigDict, JsonValue, ValidationError
 
 from elspeth.contracts.emitted_option import emitted_option_fields, emitted_option_values, env_placeholders_in
 from elspeth.contracts.enums import RunMode
@@ -28,7 +28,6 @@ from elspeth.core.config import (
     PayloadStoreSettings,
     TemplateOptionMaterializer,
     _expand_config_templates,
-    _expand_env_string,
     _expand_env_vars,
     _lower_llm_profile_nodes,
     _lowercase_schema_keys,
@@ -49,15 +48,6 @@ if TYPE_CHECKING:
 class LoadedNonliveSettings:
     settings: ElspethSettings
     power_automate_nonlive: PowerAutomateNonliveConstruction
-
-
-class _StoreSettingsDocument(BaseModel):
-    """Owned projection of the two settings needed before the full load."""
-
-    model_config = ConfigDict(extra="ignore", strict=True)
-
-    landscape: JsonValue = Field(default_factory=dict)
-    payload_store: JsonValue = Field(default_factory=dict)
 
 
 class _DeclaredPluginEntry(BaseModel):
@@ -133,8 +123,6 @@ def _section_value(key: object, value: object) -> object:
 
 def _refuse_two_variables_for_one_setting(
     dynaconf_settings: Settings,
-    *,
-    deferred_plugin_option_overrides: frozenset[str] = frozenset(),
 ) -> None:
     """Refuse names in the ELSPETH_ variables that Dynaconf would join before the settings are compared.
 
@@ -153,8 +141,7 @@ def _refuse_two_variables_for_one_setting(
         if setting in variables:
             raise ValueError(f"The environment variables {variables[setting]!r} and {variable!r} name the same setting; remove one of them")
         variables[setting] = variable
-        raw_value = "__ELSPETH_DEFERRED_PLUGIN_OPTION__" if variable in deferred_plugin_option_overrides else os.environ[variable]
-        value = parse_conf_data(boolean_fix(raw_value), tomlfy=True, box_settings=dynaconf_settings)
+        value = parse_conf_data(boolean_fix(os.environ[variable]), tomlfy=True, box_settings=dynaconf_settings)
         if isinstance(value, Merge):
             value = value.value
         for part in reversed(parts):
@@ -445,23 +432,6 @@ def _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config: Mappi
                             )
 
 
-def _plugin_option_override_names() -> frozenset[str]:
-    """Return option overrides whose values must wait for model declarations."""
-    plugin_sections = frozenset(name.upper() for name in _plugin_bearing_sections())
-    names: set[str] = set()
-    for variable in os.environ:
-        if not variable.startswith("ELSPETH_"):
-            continue
-        parts = variable.removeprefix("ELSPETH_").replace("__", ".").split(".")
-        if (
-            parts
-            and (parts[0].upper() in plugin_sections or parts[0].upper() == "TELEMETRY")
-            and any(part.upper() == "OPTIONS" for part in parts[1:])
-        ):
-            names.add(variable)
-    return frozenset(names)
-
-
 @trust_boundary(
     tier=3,
     source=(
@@ -479,8 +449,6 @@ def _plugin_option_override_names() -> frozenset[str]:
 )
 def _merge_file_and_variables(
     config_path: Path,
-    *,
-    defer_plugin_option_overrides: bool = False,
 ) -> Settings:
     """Read the settings file and lay the ``ELSPETH_*`` variables over it. Nothing is expanded yet."""
     from dynaconf.base import Settings
@@ -542,45 +510,21 @@ def _merge_file_and_variables(
         normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in document.items()})
         sections = {key.upper(): value for key, value in normalized.items() if key in known_fields}
         dynaconf_settings.update(sections, loader_identifier=str(config_path))
-    deferred_overrides = _plugin_option_override_names() if defer_plugin_option_overrides else frozenset()
-    _refuse_two_variables_for_one_setting(
-        dynaconf_settings,
-        deferred_plugin_option_overrides=deferred_overrides,
-    )
-    # Dynaconf's bulk loader iterates ``os.environ.items()``, which reads every
-    # process value before filtering by prefix. Load only the named ELSPETH
-    # controls so an unrelated declared secret is not accessed at this parse.
-    for variable in os.environ:
-        if variable.startswith("ELSPETH_"):
-            if variable in deferred_overrides:
-                continue
-            env_loader.load_from_env(
-                dynaconf_settings,
-                prefix="ELSPETH",
-                key=variable.removeprefix("ELSPETH_"),
-            )
+    _refuse_two_variables_for_one_setting(dynaconf_settings)
+    env_loader.load_from_env(dynaconf_settings, prefix="ELSPETH")
     normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in dynaconf_settings.as_dict().items()})
     return {key: value for key, value in normalized.items() if key in known_fields}
 
 
-def load_store_settings(
-    config_path: Path,
-    *,
-    landscape_secret_reader: Callable[[str], str | None] | None = None,
-) -> tuple[LandscapeSettings, PayloadStoreSettings]:
+def load_store_settings(config_path: Path) -> tuple[LandscapeSettings, PayloadStoreSettings]:
     """Say where the audit database and the payloads of :func:`load_settings` are, before any secret is loaded.
 
     A ``${VAR}`` in a value is still text here.
     """
-    document = _StoreSettingsDocument.model_validate(_merge_file_and_variables(config_path, defer_plugin_option_overrides=True))
-    landscape_value = document.landscape
-    if type(landscape_value) is dict and landscape_secret_reader is not None and "url" in landscape_value:
-        raw_url = landscape_value["url"]
-        if type(raw_url) is str:
-            landscape_value["url"] = _expand_env_string(raw_url, secret_reader=landscape_secret_reader)
+    merged = _merge_file_and_variables(config_path)
     return (
-        LandscapeSettings.model_validate(landscape_value),
-        PayloadStoreSettings.model_validate(document.payload_store),
+        LandscapeSettings.model_validate(merged.get("landscape", {})),
+        PayloadStoreSettings.model_validate(merged.get("payload_store", {})),
     )
 
 
@@ -592,7 +536,7 @@ def declared_cli_secret_env_paths(config_path: Path) -> frozenset[tuple[str | in
     """
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 
-    raw_document = _lowercase_schema_keys(_merge_file_and_variables(config_path, defer_plugin_option_overrides=True))
+    raw_document = _lowercase_schema_keys(_merge_file_and_variables(config_path))
     try:
         document = _DeclaredSecretSettingsDocument.model_validate(raw_document)
     except ValidationError:
@@ -637,18 +581,30 @@ def declared_cli_secret_env_paths(config_path: Path) -> frozenset[tuple[str | in
     return frozenset(paths)
 
 
-def declared_cli_secret_override_env_names(
-    declared_paths: frozenset[tuple[str | int, ...]],
-) -> frozenset[str]:
-    """Return exact ELSPETH option overrides that carry declared fields."""
+def declared_cli_secret_override_env_names(declared_paths: frozenset[tuple[str | int, ...]]) -> frozenset[str]:
+    """Return exact ELSPETH overrides whose value carries a declared field."""
+    from dynaconf.utils.parse_conf import Merge, boolean_fix, parse_conf_data
+
     names: set[str] = set()
-    for variable in _plugin_option_override_names():
-        override_path = tuple(part.casefold() for part in variable.removeprefix("ELSPETH_").replace("__", ".").split("."))
+    missing = object()
+    for variable in os.environ:
+        if not variable.startswith("ELSPETH_"):
+            continue
+        parts = [part.casefold() for part in variable.removeprefix("ELSPETH_").replace("__", ".").split(".")]
         for declared_path in declared_paths:
-            normalized = tuple(str(part).casefold() for part in declared_path)
-            if len(override_path) <= len(normalized) and override_path == normalized[: len(override_path)]:
+            if [str(part).casefold() for part in declared_path[: len(parts)]] != parts:
+                continue
+            value = parse_conf_data(boolean_fix(os.environ[variable]), tomlfy=True)
+            value = value.value if isinstance(value, Merge) else value
+            for part in declared_path[len(parts) :]:
+                if isinstance(value, dict):
+                    value = {str(key).casefold(): child for key, child in value.items()}.get(str(part).casefold(), missing)
+                elif isinstance(value, list) and type(part) is int and part < len(value):
+                    value = value[part]
+                else:
+                    value = missing
+            if value is not missing:
                 names.add(variable)
-                break
     return frozenset(names)
 
 
@@ -656,7 +612,7 @@ def declared_cli_secret_env_names(config_path: Path) -> frozenset[str]:
     """Return environment names referenced at exact owned secret positions."""
     from elspeth.core.config import _ENV_VAR_PATTERN
 
-    document: object = _lowercase_schema_keys(_merge_file_and_variables(config_path, defer_plugin_option_overrides=True))
+    document: object = _lowercase_schema_keys(_merge_file_and_variables(config_path))
     paths = declared_cli_secret_env_paths(config_path)
     names: set[str] = set(declared_cli_secret_override_env_names(paths))
     for path in paths:

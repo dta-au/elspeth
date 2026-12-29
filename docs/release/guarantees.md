@@ -500,6 +500,9 @@ optional group-claim assertion no longer exist.
 **Not yet met in 0.8.22:** An access without a writable Landscape is recorded
 in the structured operational log rather than the `secret_resolutions` table.
 
+**Not yet met in 0.8.22:** A command-line process that is killed after it reads
+a secret and before it opens its Landscape leaves no `secret_resolutions` row.
+
 **Not yet met in 0.8.22:** Web process bootstrap does not record its access to
 the Web signing key.
 
@@ -535,13 +538,14 @@ here.
 | Source | `env`, `keyvault` or `user`; Key Vault rows also carry the vault URL and provider secret name |
 | Trusted reference | The ELSPETH declaration used to look up the secret; Web rows also identify the requesting principal |
 | Occurrence and run | The command, request, server or worker occurrence; the run when one exists |
-| Begin and outcome | The begin is committed before access; the row is then pending, successful, or settled with one closed failure class |
+| Begin and outcome | Web commits the begin before access; each row is then pending, successful, or settled with one closed failure class. Command-line processes commit completed accesses together |
 | HMAC fingerprint | Optional keyed hash on success (NOT the value itself) |
 | Timing | Begin, settlement and resolution latency |
 
-An access without a writable Landscape produces one structured log record with
-the trusted secret name, occurrence kind and outcome. It never includes a
-value, value length or provider error text. Repeating a prepared Web start
+An access without a writable Landscape produces one structured log record
+with the trusted secret name, occurrence kind and outcome. A command-line
+Key Vault access also produces a pending begin marker before its provider call.
+Neither includes a value, value length or provider error text. Repeating a prepared Web start
 retains the first records; each server and worker access remains distinct. A
 pending row has no success or failure meaning. Credentials that a provider SDK
 obtains through its own default credential chain are not resolved by ELSPETH.

@@ -20,6 +20,7 @@ from elspeth.contracts.secrets import (
 )
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.secrets import resolve_secret_refs
+from elspeth.core.security.secret_audit import SecretAccessRecorder
 from elspeth.web.coordination.contracts import StartPermitState
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.envelope import capture_execution_envelope, restore_execution_envelope
@@ -62,6 +63,7 @@ def test_restored_envelope_rechecks_auth_export_scope(request: pytest.FixtureReq
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
         secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_launch"),
     )
     restored = restore_execution_envelope(
         envelope.to_json(),
@@ -72,6 +74,7 @@ def test_restored_envelope_rechecks_auth_export_scope(request: pytest.FixtureReq
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
         secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_worker"),
     )
     run_id = str(uuid4())
     sessions.issue_run_start_permit.return_value = RunStartPermitRecord(
@@ -120,6 +123,9 @@ class _AccessStore(ScopedSecretResolverContract):
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
         return [SecretInventoryItem("ACCESS", "user", True)]
 
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        return name == "ACCESS" and (scope is None or scope == "user")
+
     def has_ref(self, user_id: str, name: str) -> bool:
         return name == "ACCESS"
 
@@ -155,6 +161,7 @@ def test_a_restored_run_resolves_only_its_admitted_site(request: pytest.FixtureR
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
         secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_launch"),
     )
     restored = restore_execution_envelope(
         envelope.to_json(),
@@ -165,6 +172,7 @@ def test_a_restored_run_resolves_only_its_admitted_site(request: pytest.FixtureR
         implementation_fingerprint="d" * 64,
         deployment_generation="image-1",
         secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+        secret_recorder=SecretAccessRecorder.without_landscape("web_worker"),
     )
     assert store.lookups == ["ACCESS", "ACCESS"]  # one at capture, one at restore
     run_id = str(uuid4())

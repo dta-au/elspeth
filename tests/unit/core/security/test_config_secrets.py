@@ -863,11 +863,12 @@ landscape: {}
 """)
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
-        loaded = _load_settings_with_secrets(settings_file, occurrence_kind="validate")
+        with command_accesses("validate"):
+            loaded = _load_settings_with_secrets(settings_file)
 
         assert loaded.settings.sources["primary"].plugin == "csv"
-        assert loaded.secret_occurrence_id is None
 
     def test_declared_landscape_environment_access_is_first_persisted_row(
         self,
@@ -876,6 +877,8 @@ landscape: {}
     ) -> None:
         monkeypatch.chdir(tmp_path)
         database_url = f"sqlite:///{tmp_path / 'audit.db'}"
+        with LandscapeDB.from_url(database_url):
+            pass
         monkeypatch.setenv("LANDSCAPE_ADDRESS", database_url)
         settings_file = tmp_path / "settings.yaml"
         settings_file.write_text(
@@ -901,14 +904,15 @@ landscape:
         )
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
-        loaded = _load_settings_with_secrets(settings_file, occurrence_kind="validate")
+        with command_accesses("validate") as accesses:
+            _load_settings_with_secrets(settings_file)
 
-        assert loaded.secret_occurrence_id is not None
+        assert accesses.occurrence_id is not None
         with LandscapeDB.from_url(database_url, create_tables=False) as db:
-            rows = SecretUseRepository(db).get_for_occurrence(loaded.secret_occurrence_id)
+            rows = SecretUseRepository(db).get_for_occurrence(accesses.occurrence_id)
         assert [(row.env_var_name, row.source, row.outcome) for row in rows] == [
-            ("LANDSCAPE_ADDRESS", "env", "success"),
             ("LANDSCAPE_ADDRESS", "env", "success"),
         ]
 
@@ -943,11 +947,12 @@ landscape:
         )
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
-        loaded = _load_settings_with_secrets(settings_file, occurrence_kind="validate")
+        with command_accesses("validate"):
+            loaded = _load_settings_with_secrets(settings_file)
 
         assert loaded.settings.sources["primary"].options["path"] == "input.csv"
-        assert loaded.secret_occurrence_id is None
 
     def test_load_settings_with_secrets_keyvault_injects_env_vars(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """With source='keyvault', secrets are injected before ${VAR} resolution."""
@@ -992,20 +997,22 @@ landscape: {}
 """)
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
-        with patch(
-            "elspeth.core.security.secret_loader._get_keyvault_client",
-            return_value=client,
+        with (
+            patch(
+                "elspeth.core.security.secret_loader._get_keyvault_client",
+                return_value=client,
+            ),
+            command_accesses("validate"),
         ):
-            loaded = _load_settings_with_secrets(settings_file, occurrence_kind="validate")
+            loaded = _load_settings_with_secrets(settings_file)
 
         # Settings loaded successfully
         assert loaded.settings.sources["primary"].plugin == "csv"
 
         # Secret was injected into environment
         assert os.environ["TEST_API_KEY"] == "injected-key-value"
-
-        assert loaded.secret_occurrence_id is not None
 
     def test_load_settings_with_secrets_raises_on_missing_secret(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """SecretLoadError raised when Key Vault secret doesn't exist."""
@@ -1047,15 +1054,17 @@ landscape: {}
 """)
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
         with (
             patch(
                 "elspeth.core.security.secret_loader._get_keyvault_client",
                 return_value=client,
             ),
+            command_accesses("validate"),
             pytest.raises(SecretLoadError) as exc_info,
         ):
-            _load_settings_with_secrets(settings_file, occurrence_kind="validate")
+            _load_settings_with_secrets(settings_file)
 
         assert "missing-secret" in str(exc_info.value)
         assert "not found" in str(exc_info.value)
@@ -1068,9 +1077,10 @@ landscape: {}
 """)
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
-        with pytest.raises(ValueError, match="Settings YAML root must be a mapping/object, got list"):
-            _load_settings_with_secrets(settings_file, occurrence_kind="validate")
+        with command_accesses("validate"), pytest.raises(ValueError, match="Settings YAML root must be a mapping/object, got list"):
+            _load_settings_with_secrets(settings_file)
 
     def test_load_settings_with_secrets_treats_null_section_as_empty_mapping(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         """secrets: null should behave like an omitted secrets section."""
@@ -1100,11 +1110,12 @@ landscape: {}
 """)
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
-        loaded = _load_settings_with_secrets(settings_file, occurrence_kind="validate")
+        with command_accesses("validate"):
+            loaded = _load_settings_with_secrets(settings_file)
 
         assert loaded.settings.sources["primary"].plugin == "csv"
-        assert loaded.secret_occurrence_id is None
 
     def test_load_settings_with_secrets_rejects_non_mapping_secrets_section(self, tmp_path: Path) -> None:
         """Non-mapping secrets sections should raise ValueError, not raw TypeError."""
@@ -1132,9 +1143,10 @@ landscape: {}
 """)
 
         from elspeth.cli import _load_settings_with_secrets
+        from elspeth.core.security.command_accesses import command_accesses
 
-        with pytest.raises(ValueError, match="'secrets' must be a mapping/object, got list"):
-            _load_settings_with_secrets(settings_file, occurrence_kind="validate")
+        with command_accesses("validate"), pytest.raises(ValueError, match="'secrets' must be a mapping/object, got list"):
+            _load_settings_with_secrets(settings_file)
 
 
 class TestFingerprintValueErrorWrapping:

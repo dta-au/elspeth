@@ -255,6 +255,10 @@ class _StructuralScopedImpostor(FakeResolver):
 
 
 class _NominalScopedResolver(FakeResolver, ScopedSecretResolverContract):
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        del user_id, scope
+        return name in self._secrets
+
     def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None:
         del scope
         return self.resolve(user_id, name)

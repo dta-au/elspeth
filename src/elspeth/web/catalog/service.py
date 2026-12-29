@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping, Sequence
 from inspect import cleandoc
 from typing import Any, cast
@@ -226,6 +227,7 @@ class CatalogServiceImpl:
         self._transform_classes = plugin_manager.get_transforms()
         self._sink_classes = plugin_manager.get_sinks()
         self._schema_cache: dict[tuple[PluginKind, str], PluginSchemaInfo] = {}
+        self._secret_path_cache: dict[tuple[PluginKind, str], frozenset[tuple[str, ...]]] = {}
         self._populate_schema_cache("source", self._source_classes)
         self._populate_schema_cache("transform", self._transform_classes)
         self._populate_schema_cache("sink", self._sink_classes)
@@ -314,7 +316,11 @@ class CatalogServiceImpl:
             knob_schema=cast(dict[str, JsonValue], knob_schema),
             usage_when_not_to_use=plugin_cls.usage_when_not_to_use,
             composer_hints=self._discovery_composer_hints(plugin_cls),
-            secret_requirements=self._secret_requirements(plugin_cls, schema=json_schema),
+            secret_requirements=self._secret_requirements(
+                plugin_cls,
+                schema=json_schema,
+                declared_secret_paths=self._secret_path_cache[(plugin_type, name)],
+            ),
             web_config_authority=plugin_cls.web_config_authority,
             policy_capabilities=tuple(sorted(plugin_cls.policy_capabilities)),
             aggregation_output_modes=self._aggregation_output_modes(plugin_cls, plugin_type),
@@ -445,13 +451,29 @@ class CatalogServiceImpl:
             secret_requirements=self._secret_requirements(
                 plugin_cls,
                 schema=schema,
+                declared_secret_paths=self._secret_path_cache[(plugin_type, name)],
                 config_fields=config_fields,
             ),
         )
 
     def _catalog_schema(self, plugin_cls: PluginClass, plugin_type: PluginKind) -> dict[str, Any]:
         """Return the composer-visible schema for a plugin class."""
-        schema: dict[str, Any] = plugin_cls.get_config_schema()
+        from elspeth.plugins.infrastructure.secret_declarations import (
+            SECRET_CONFIG_FIELD_MARKER,
+            SecretDeclarationSchemaNode,
+            declared_secret_config_paths,
+        )
+
+        raw_schema = plugin_cls.get_config_schema()
+        declaration_schema = SecretDeclarationSchemaNode.model_validate(raw_schema)
+        self._secret_path_cache[(plugin_type, plugin_cls.name)] = declared_secret_config_paths(declaration_schema)
+        public_schema = json.loads(
+            json.dumps(raw_schema),
+            object_pairs_hook=lambda pairs: {key: value for key, value in pairs if key != SECRET_CONFIG_FIELD_MARKER},
+        )
+        if type(public_schema) is not dict:
+            raise TypeError("plugin configuration schema must be an object")
+        schema: dict[str, Any] = public_schema
         if plugin_type != "transform":
             return schema
 
@@ -509,6 +531,7 @@ class CatalogServiceImpl:
         plugin_cls: PluginClass,
         *,
         schema: dict[str, Any],
+        declared_secret_paths: frozenset[tuple[str, ...]],
         config_fields: Sequence[ConfigFieldSummary] | None = None,
     ) -> tuple[PluginSecretRequirement, ...]:
         """Return composer discovery secret requirements for a plugin.
@@ -518,9 +541,7 @@ class CatalogServiceImpl:
         candidates empty because a JSON schema field name does not identify the
         operator's chosen secret-reference name.
         """
-        from elspeth.plugins.infrastructure.secret_declarations import declared_plugin_secret_config_paths
-
-        declared_secret_fields = {path[0] for path in declared_plugin_secret_config_paths(plugin_cls) if len(path) == 1}
+        declared_secret_fields = {path[0] for path in declared_secret_paths if len(path) == 1}
         if not set(plugin_cls.discovery_secret_requirements) <= declared_secret_fields:
             raise TypeError(f"{plugin_cls.name} discovery secret requirements must be declared secret config paths")
         declared = tuple(

@@ -182,3 +182,13 @@ def test_secret_recorders_reuse_the_process_landscape_handle() -> None:
 
     assert len(occurrence_ids) == 10
     assert _FakeLandscapeDB.calls == []
+
+
+def test_secret_recorder_refuses_without_process_landscape_handle() -> None:
+    from elspeth.web.landscape_access import web_secret_access_recorder
+
+    with (
+        pytest.raises(RuntimeError, match="process Landscape handle"),
+        web_secret_access_recorder(None, "web_launch"),
+    ):
+        pytest.fail("a Web secret access must not continue without its process handle")

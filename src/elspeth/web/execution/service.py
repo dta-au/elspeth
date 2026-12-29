@@ -309,7 +309,7 @@ class RecordedWebSecretResolver(WebSecretResolver, Protocol):
 
     def access_recorder(
         self,
-        occurrence_kind: SecretResolutionOccurrenceKind = "web_validate",
+        occurrence_kind: SecretResolutionOccurrenceKind,
         run_id: str | None = None,
     ) -> AbstractContextManager[SecretAccessRecorder]: ...
 

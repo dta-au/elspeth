@@ -74,7 +74,7 @@ class WebSecretService:
     ) -> bool:
         """Decide from owned store declarations, without reading a secret value."""
         if scope == "org":
-            raise ValueError("Organization-scoped secret references have no configured store")
+            return False
         if scope == "user":
             return self._user_secrets_enabled and self._has_user_record(user_id, name, auth_provider_type=auth_provider_type)
         if scope == "server":
@@ -145,7 +145,7 @@ class WebSecretService:
         """
         try:
             if scope == "org":
-                raise ValueError("Organization-scoped secret references have no configured store")
+                return None
             if scope == "user":
                 if not self._user_secrets_enabled:
                     # Server-only mode: the user scope has no backing store,
@@ -234,7 +234,7 @@ class WebSecretService:
             return self._user_store.has_secret(name, user_id=user_id, auth_provider_type=auth_provider_type)
         if scope == "server":
             return self._server_store.has_secret(name)
-        raise ValueError("Organization-scoped secret references have no configured store")
+        return False
 
     # -- REST API helpers (not part of WebSecretResolver) --------------------
 
@@ -312,7 +312,7 @@ class ScopedSecretResolver(ScopedSecretResolverContract):
 
     def access_recorder(
         self,
-        occurrence_kind: SecretResolutionOccurrenceKind = "web_validate",
+        occurrence_kind: SecretResolutionOccurrenceKind,
         run_id: str | None = None,
     ) -> AbstractContextManager[SecretAccessRecorder]:
         """Return one request occurrence on the process-owned audit handle."""

@@ -16,8 +16,10 @@ from elspeth.contracts.secrets import (
     AdmittedSecretSite,
     AdmittedSecretSites,
     DocumentPathSegment,
+    FingerprintKeyMissingError,
     ResolvedSecret,
     ScopedSecretResolverContract,
+    SecretDecryptionError,
     SecretInventoryItem,
     SecretScope,
     SecretSiteOrigin,
@@ -68,6 +70,9 @@ class SecretStore(ScopedSecretResolverContract):
 
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
         return [SecretInventoryItem("ACCESS", "server", self.secret is not None)]
+
+    def declares_ref(self, user_id: str, name: str, scope: SecretScope | None) -> bool:
+        return name == "ACCESS" and (scope is None or scope == "server")
 
     def has_ref(self, user_id: str, name: str) -> bool:
         return self.resolve(user_id, name) is not None
@@ -288,6 +293,74 @@ def test_restore_refuses_changed_admission(change: str, reason: EnvelopeRecovery
             secret_wiring_hash="f" * 64 if change == "wiring" else EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert caught.value.reason is reason
+
+
+@pytest.mark.parametrize("failure", [FingerprintKeyMissingError(), SecretDecryptionError()])
+def test_restore_classifies_owned_secret_read_failures(failure: Exception) -> None:
+    store = SecretStore()
+    admitted = FrozenRunSettings(
+        snapshot(),
+        {"api_key": {"secret_ref": "ACCESS"}},
+        {},
+        marker_sites(("api_key",), "ACCESS", origin="operator_profile"),
+    )
+    envelope = capture_execution_envelope(
+        admitted,
+        user_id="user",
+        auth_provider_type="oidc",
+        resolver=store,
+        implementation_fingerprint="d" * 64,
+        deployment_generation="image-1",
+        secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+    )
+
+    class UnreadableStore(SecretStore):
+        def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None:
+            raise failure
+
+    with recorded_secret_accesses("web_worker") as recorder:
+        with pytest.raises(ExecutionEnvelopeRefused) as caught:
+            _restore_execution_envelope(
+                envelope.to_json(),
+                current_snapshot=snapshot(),
+                user_id="user",
+                auth_provider_type="oidc",
+                resolver=UnreadableStore(),
+                implementation_fingerprint="d" * 64,
+                deployment_generation="image-1",
+                secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+                secret_recorder=recorder,
+            )
+        assert caught.value.reason is EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE
+        assert recorder.repository is not None
+        [row] = recorder.repository.get_for_occurrence(recorder.activity.occurrence_id)
+        assert (row.outcome, row.failure_class) == ("failure", "invalid_response")
+
+
+def test_capture_does_not_record_an_undeclared_reference_name() -> None:
+    undeclared = "ordinary copied value 4711"
+    frozen = FrozenRunSettings(
+        snapshot(),
+        {"api_key": {"secret_ref": undeclared}},
+        {},
+        marker_sites(("api_key",), undeclared, origin="operator_profile"),
+    )
+    with recorded_secret_accesses("web_launch") as recorder:
+        with pytest.raises(ExecutionEnvelopeRefused) as caught:
+            _capture_execution_envelope(
+                frozen,
+                user_id="user",
+                auth_provider_type="oidc",
+                resolver=SecretStore(),
+                implementation_fingerprint="d" * 64,
+                deployment_generation="image-1",
+                secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+                secret_recorder=recorder,
+            )
+        assert caught.value.reason is EnvelopeRecoveryReason.SECRET_VERSION_UNAVAILABLE
+        assert undeclared not in str(caught.value)
+        assert recorder.repository is not None
+        assert recorder.repository.get_for_occurrence(recorder.activity.occurrence_id) == []
 
 
 _SHIELD, _LLM = PluginId("transform", "shield"), PluginId("transform", "llm")
