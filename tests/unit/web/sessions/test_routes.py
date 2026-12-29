@@ -1278,10 +1278,13 @@ async def test_proposal_display_boundaries(tmp_path: Path, road: str, monkeypatc
                 return ComposerResult(message="Continuing", state=_EMPTY_STATE)
 
             app.state.composer_service.compose.side_effect = compose
-            reply = await _settled_composer_response_async(client, app, path=f"{base}/messages", body=message_body("Please continue"))
+            with structlog.testing.capture_logs() as log:
+                reply = await _settled_composer_response_async(client, app, path=f"{base}/messages", body=message_body("Please continue"))
             assert reply.status_code == 200, reply.text
             assert reply.json()["message"]["content"] == "Continuing"
             assert reply.json()["proposals"] == []
+            (warning,) = [entry for entry in log if entry["event"] == "composer_turn_proposals_unavailable"]
+            assert warning["session_id"] == str(session.id) and warning["count"] == 1
         elif road == "reject":
             reply = await client.post(f"{endpoint}/reject", json={})
             assert reply.status_code == 200, reply.text

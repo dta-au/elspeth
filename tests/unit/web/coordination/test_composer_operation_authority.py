@@ -1074,7 +1074,8 @@ def test_queued_settlement_rechecks_priority_under_owned_claim_lock(operation_st
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("commit_window", ("before_driver_commit", "after_driver_commit"))
-async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_store, monkeypatch, commit_window):
+@pytest.mark.parametrize("omitted", [[], ["unreadable-a", "unreadable-b"]])
+async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_store, monkeypatch, commit_window, omitted):
     from elspeth.web.sessions.models import chat_messages_table
 
     engine, _repository, authority, service, sid = operation_store
@@ -1092,8 +1093,16 @@ async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_s
     driver_commit = engine.dialect.do_commit
     commits = []
     builds = []
+    list_proposals = service._list_composition_proposals_on_connection
+    warning = "composer_turn_proposals_unavailable"
+
+    def listing(*args, **kwargs):
+        proposals = list_proposals(*args, **kwargs)
+        proposals.omitted_ids.extend(omitted)
+        return proposals
 
     def fault_at_driver(connection):
+        assert not any(entry["event"] == warning for entry in logs)
         commits.append(commit_window)
         if len(commits) == 1:
             if commit_window == "after_driver_commit":
@@ -1106,7 +1115,8 @@ async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_s
         return response(message, proposals, current)
 
     monkeypatch.setattr(engine.dialect, "do_commit", fault_at_driver)
-    terminal = await service.complete_composer_async_operation(
+    monkeypatch.setattr(service, "_list_composition_proposals_on_connection", listing)
+    operation = service.complete_composer_async_operation(
         running,
         assistant=ComposerOperationAssistantWrite(message_id=uuid4(), content="Done", raw_content=None, composition_state_id=None),
         assistant_record=None,
@@ -1114,6 +1124,10 @@ async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_s
         audit_composition_state_id=None,
         build_response=build,
     )
+    with capture_logs() as logs:
+        terminal = await operation
+    expected = {"event": warning, "log_level": "warning", "session_id": str(sid), "count": len(omitted)}
+    assert [entry for entry in logs if entry["event"] == warning] == ([expected] if omitted else [])
     assert terminal.status == "completed" and len(builds) == 1
     assert len(commits) == (2 if commit_window == "before_driver_commit" else 1)
     assert authority.get(session_id=sid, operation_id=record.operation_id) == terminal

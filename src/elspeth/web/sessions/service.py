@@ -10573,6 +10573,7 @@ class SessionServiceImpl:
         attempted_proposals: tuple[CompositionProposalRecord, ...] | None = None
         attempted_state: CompositionStateRecord | None = None
         attempted_deadline_expired: bool | None = None
+        omitted_count = 0
 
         def _can_retry(current: ComposerOperationRecord, now: datetime) -> bool:
             return (
@@ -10586,7 +10587,7 @@ class SessionServiceImpl:
 
         def _sync() -> ComposerOperationRecord:
             nonlocal attempted_response, attempted_deadline_expired, frozen_created_at
-            nonlocal attempted_message, attempted_audit_rows, attempted_proposals, attempted_state
+            nonlocal attempted_message, attempted_audit_rows, attempted_proposals, attempted_state, omitted_count
             with (
                 self._session_process_locked_begin(sid) as conn,
                 self._session_write_lock(conn, sid),
@@ -10689,9 +10690,9 @@ class SessionServiceImpl:
                 if attempted_audit_rows is not None and audit_rows != attempted_audit_rows:
                     raise _ComposerTerminalRetryStateChanged("immutable terminal audit bundle changed")
                 attempted_audit_rows = audit_rows
-                proposals = tuple(
-                    self._list_composition_proposals_on_connection(conn, session_id=running.claim.session_id, for_display=True)
-                )
+                listing = self._list_composition_proposals_on_connection(conn, session_id=running.claim.session_id, for_display=True)
+                proposals = tuple(listing)
+                omitted_count = len(listing.omitted_ids)
                 if recovery is not None and recovery.failure_reason == "target_unavailable":
                     # Unavailable targets can accompany an unreadable head. A
                     # decision refusal instead returns the latest draft, which
@@ -10756,7 +10757,10 @@ class SessionServiceImpl:
                 record_settled_composer_audit_message(role=draft.role, writer_principal="compose_loop", tool_calls=draft.tool_calls)
             return result
 
-        return await self._run_composer_terminal_sql(running, _sync, can_retry=_can_retry, required_work=required_work)
+        settled = await self._run_composer_terminal_sql(running, _sync, can_retry=_can_retry, required_work=required_work)
+        if omitted_count and settled.status == "completed":
+            self._log.warning("composer_turn_proposals_unavailable", session_id=sid, count=omitted_count)
+        return settled
 
     async def fail_composer_async_operation(
         self,

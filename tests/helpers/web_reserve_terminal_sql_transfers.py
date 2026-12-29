@@ -20,8 +20,8 @@ COMPLETE = "complete_composer_async_operation"
 FAIL = "fail_composer_async_operation"
 GRAMMARS = {
     TERMINAL: "4d6310fd50f9e4cd7604f330198ae271af46fa9ee003787ce5fd4b0261c9b57a",
-    # Reviewed: the terminal step lists the readable proposals only; an unreadable one is omitted here without a log line; the proposal and event routes log it.
-    COMPLETE: "6bce7a7a7a55ffc585c7e4d2a489b2ec3ea3ddc5ff4f17255ba84e6b4fb5da7c",
+    # The terminal step reports the omitted proposal count once after confirmed completion.
+    COMPLETE: "2ab97d4544b0af30f072e88efb49810a89450634c90354a384a27d152519932b",
     FAIL: "c5ef59d9df22213fd351578f763a987a062ae998541457a71ad30d8420556855",
 }
 # Binds every SessionServiceImpl declaration header, with function bodies inert.
@@ -469,7 +469,7 @@ def terminal_sql_local_contracts(units):
     loop = terminal.body[4]
     witnessed = loop.body[3]
     callbacks = [(TERMINAL, terminal, witnessed)]
-    for name, positions in ((COMPLETE, (12, 13)), (FAIL, (11, 12))):
+    for name, positions in ((COMPLETE, (13, 14)), (FAIL, (11, 12))):
         callbacks.extend((name, selected[name], selected[name].body[pos]) for pos in positions)
     for name, method, callback in callbacks:
         code, reason = code_for(tree, [cls, method, callback])
@@ -524,7 +524,7 @@ def terminal_sql_local_contracts(units):
             "unknown_writer_read_raise": _id(loop.body[9].handlers[0].body[8].handlers[0].body[2]),
         }
     )
-    for name, statement in ((COMPLETE, selected[COMPLETE].body[-1]), (FAIL, selected[FAIL].body[-1].body[0])):
+    for name, statement in ((COMPLETE, selected[COMPLETE].body[-3]), (FAIL, selected[FAIL].body[-1].body[0])):
         method = selected[name]
         call = statement.value.value
         kw = _keyword(call, "required_work")
@@ -539,7 +539,7 @@ def terminal_sql_local_contracts(units):
             "member": _id(call.func),
             "receiver": _id(call.func.value),
             "await": _id(statement.value),
-            "return": _id(statement),
+            "return": _id(method.body[-1] if name == COMPLETE else statement),
             "required_work_formal": _id(next(a for a in method.args.kwonlyargs if a.arg == "required_work")),
             "required_work_keyword": _id(kw),
             "required_work_value": _id(kw.value),

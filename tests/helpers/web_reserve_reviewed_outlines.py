@@ -335,7 +335,10 @@ OUTLINES = {
                 self._publish_settled_turn(conn, context, result, now)
             ...
             return result
-        return await self._run_composer_terminal_sql(running, _sync, can_retry=_can_retry, required_work=required_work)
+        settled = await self._run_composer_terminal_sql(running, _sync, can_retry=_can_retry, required_work=required_work)
+        if omitted_count and settled.status == "completed":
+            self._log.warning("composer_turn_proposals_unavailable", session_id=sid, count=omitted_count)
+        return settled
         """,
         (
             "settle_composer_operation_on_connection",

@@ -443,14 +443,6 @@ def _proposal_event_response(record: ProposalEventRecord) -> ProposalEventRespon
     )
 
 
-async def _pending_proposal_responses(
-    service: SessionServiceProtocol,
-    session_id: UUID,
-) -> list[CompositionProposalResponse]:
-    proposals = await service.list_composition_proposals(session_id, status="pending", for_display=True)
-    return [_composition_proposal_response(proposal) for proposal in proposals]
-
-
 class _ToolCallOutcomeKind(StrEnum):
     """Closed vocabulary of server-derived per-call outcomes for the SPA.
 
@@ -4228,7 +4220,6 @@ __all__ = [
     "_log_last_resort_diagnostic",
     "_message_response",
     "_open_decision_matters",
-    "_pending_proposal_responses",
     "_persist_llm_calls",
     "_persist_tool_invocations",
     "_persist_turn_audit_cohort",
