@@ -48,11 +48,14 @@ from elspeth.core.file_queries import stat_if_present
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import OutputCollisionPolicy, SinkPathConfig, TextEncoding
 from elspeth.plugins.infrastructure.display_headers import (
-    apply_display_headers,
+    HeaderCollision,
     display_name_for,
+    fallback_headers,
     get_effective_display_headers,
     init_display_headers,
+    map_display_row,
     missing_header_reason,
+    outside_columns_reason,
     set_resume_field_resolution,
 )
 from elspeth.plugins.infrastructure.output_paths import (
@@ -145,7 +148,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:2377b0bd99dfd3d5"
+    source_file_hash: str | None = "sha256:edc3b72e532237f6"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -289,6 +292,15 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         Returns:
             OutputValidationResult indicating compatibility.
         """
+        return self._validate_output_target(*self._header_maps())
+
+    def _header_maps(self) -> tuple[dict[str, str] | None, dict[str, str] | None]:
+        display_map = get_effective_display_headers(self)
+        if self._headers_mode is HeaderMode.CUSTOM and display_map is not None:
+            return display_map, fallback_headers(display_map)
+        return display_map, display_map
+
+    def _validate_output_target(self, display_map: dict[str, str] | None, fallback_map: dict[str, str] | None) -> "OutputValidationResult":
         from elspeth.contracts.sink import OutputValidationResult
 
         # Only JSONL supports resume - JSON array rewrites entirely
@@ -321,7 +333,6 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
 
         # When display headers are configured, the file contains display names
         # Map expected fields to their display equivalents for comparison
-        display_map = get_effective_display_headers(self)
         if display_map is not None:
             # Map normalized -> display for comparison against file keys
             expected = [display_name_for(display_map, f) for f in expected_normalized]
@@ -339,10 +350,10 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         missing = required - existing_set
 
         if self._schema_config.mode == "fixed":
-            # A fallback row also carries the fields of the output that refused it.
+            # A declared diversion field is part of the record but not an extra.
             extra = existing_set - expected_set
-            fallback_fields = {display_name_for(display_map, field) for field in FALLBACK_ROW_FIELDS}
-            if missing or (extra and not fallback_fields <= extra):
+            fallback_fields = {display_name_for(fallback_map, field) for field in FALLBACK_ROW_FIELDS}
+            if missing or (extra and not fallback_fields <= existing_set):
                 return OutputValidationResult.failure(
                     message="JSONL record fields do not match schema (fixed mode)",
                     target_fields=existing,
@@ -469,6 +480,8 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         accepted: list[int] = []
         diverted: list[int] = []
         diversion_attribution: list[DiversionAttribution] = []
+        display_map, fallback_map = self._header_maps()
+        custom = self._headers_mode is HeaderMode.CUSTOM
 
         def serialized_rows() -> Iterator[tuple[int, str]]:
             for snapshot_member in emitted_members:
@@ -478,12 +491,21 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
                 current_member = current_by_effect_id[member_effect_id] if member_effect_id in current_by_effect_id else None
                 original = deep_thaw(snapshot_member.row)
                 fallback = snapshot_member.primary_effect_id is not None
-                if current_member is not None and not fallback and (reason := missing_header_reason(self, original, self._schema_config)):
+                reason = None if fallback or current_member is None else missing_header_reason(self, original, self._schema_config)
+                if reason is None:
+                    try:
+                        output = map_display_row(
+                            original, fallback_map if fallback else display_map, require_mapping=custom and not fallback
+                        )
+                    except HeaderCollision as exc:
+                        reason = outside_columns_reason([exc.key])
+                if reason is not None:
+                    if current_member is None:
+                        raise ValueError(f"Predecessor JSON snapshot is incompatible: {reason}")
                     self._divert_row(original, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.SCHEMA)
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue
-                output = apply_display_headers(self, [original], fallback=fallback)[0]
                 try:
                     serialized = json.dumps(output, indent=self._indent if self._format == "json" else None, allow_nan=False)
                     serialized.encode(self._encoding)
@@ -513,7 +535,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
 
         def jsonl_chunks() -> Iterator[bytes]:
             if include_baseline and target_was_present(request.inspection):
-                validation = self.validate_output_target()
+                validation = self._validate_output_target(display_map, fallback_map)
                 if not validation.valid:
                     raise ValueError(f"Existing JSONL output is incompatible: {validation.error_message}")
                 encoder = yield from copy_for_append(iter_path_chunks(target), self._encoding)

@@ -40,6 +40,11 @@ scope:
   - src/elspeth/web/plugin_policy/
   - src/elspeth/web/preferences/
 open_types:
+  - file: src/elspeth/contracts/sink.py
+    type: PluginOptions
+    count: 1
+    data: The authored options of an output, read before the plugin is built.
+    reason: The output's own config model decides the keys; this check reads only the format, the headers and the schema.
   - file: src/elspeth/plugins/infrastructure/base.py
     type: PluginOptions
     count: 1

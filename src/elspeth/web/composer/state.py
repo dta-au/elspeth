@@ -74,6 +74,7 @@ from elspeth.contracts.sink import (
     FAILSINK_ELIGIBLE_SINK_PLUGINS,
     FILE_SINK_PLUGINS,
     LOCAL_RECOVERY_SINK_PLUGINS,
+    validate_raw_csv_headers,
 )
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.contracts.union_merge import (
@@ -7281,6 +7282,7 @@ def _check_schema_contracts(
     ) -> tuple[frozenset[str] | None, ValidationEntry | None]:
         try:
             raw_required = get_raw_sink_required_fields(output.options, owner=f"output:{output.name}")
+            validate_raw_csv_headers(output.plugin, output.options)
         except ValueError as exc:
             return None, _err(f"output:{output.name}", f"Invalid contract config: {exc}", "high", "contract_config_invalid")
         # UNION, not replace. On a successful probe the plugin's value is the

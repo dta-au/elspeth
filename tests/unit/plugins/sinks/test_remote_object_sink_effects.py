@@ -34,6 +34,7 @@ from elspeth.contracts.sink_effects import (
 )
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.orchestrator.preflight import validate_sink_effect_capability
+from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sinks import _remote_object_effects as remote_effects
 from elspeth.plugins.sinks._csv_cells import CSVCellError
 from elspeth.plugins.sinks._remote_object_effects import RemoteObjectPreconditionError
@@ -342,6 +343,14 @@ def test_custom_headers_preserve_predecessor_when_next_batch_adds_a_field(factor
 )
 def test_object_missing_declared_header_stops_before_upload(factory: Any, fmt: str, schema: dict[str, Any], field: str) -> None:
     store = _S3Store() if factory is _s3 else _AzureStore()
+    if fmt == "csv" and schema["mode"] != "observed":
+        for include_header in (True, False):
+            with pytest.raises(PluginConfigError, match="Map every declared CSV field in headers or use headers: normalized"):
+                factory(store, format=fmt, schema=schema, headers={"id": "ID"}, csv_options={"include_header": include_header})
+        factory(store, format=fmt, schema=schema, headers={"id": "ID", field: "Name"})
+        factory(store, format=fmt, schema=schema, headers="normalized")
+        assert store.value is None
+        return
     sink = factory(store, format=fmt, schema=schema, headers={"id": "ID"})
     members = (_member(0, {"id": "1", field: "Ada"}),)
     message = "must map every S3 output field" if factory is _s3 and fmt == "csv" else f"has no mapping for field '{field}'"

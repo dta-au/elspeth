@@ -126,6 +126,8 @@ files:
     Mapping[str, Any]: 1
     dict[str, Any]: 1
     dict[str, object]: 1
+  src/elspeth/contracts/sink.py:
+    PluginOptions: 1
   src/elspeth/contracts/sink_effect_http.py:
     Mapping[str, object]: 1
   src/elspeth/contracts/sink_effect_timing.py:
@@ -379,8 +381,6 @@ files:
     dict[str, Any]: 2
   src/elspeth/plugins/infrastructure/config_content.py:
     dict[str, object]: 2
-  src/elspeth/plugins/infrastructure/display_headers.py:
-    dict[str, Any]: 3
   src/elspeth/plugins/infrastructure/manager.py:
     dict[str, Any]: 3
   src/elspeth/plugins/infrastructure/pooling/executor.py:
@@ -428,7 +428,7 @@ files:
     Mapping[str, object]: 1
     dict[str, Any]: 9
   src/elspeth/plugins/sinks/csv_sink.py:
-    Mapping[str, object]: 1
+    Mapping[str, object]: 2
     dict[str, Any]: 3
     dict[str, object]: 1
   src/elspeth/plugins/sinks/database_sink.py:
@@ -1164,13 +1164,13 @@ files:
 totals:
   JsonSchemaNode: 5
   Mapping[str, Any]: 570
-  Mapping[str, object]: 342
+  Mapping[str, object]: 343
   MutableMapping[str, Any]: 9
-  PluginOptions: 18
+  PluginOptions: 19
   UnparsedObject: 10
   boundary: 69
-  dict[str, Any]: 782
+  dict[str, Any]: 779
   dict[str, object]: 381
   mapping[str, JsonValue]: 196
   mapping[str, wider Any]: 17
-  soft: 2134
+  soft: 2133

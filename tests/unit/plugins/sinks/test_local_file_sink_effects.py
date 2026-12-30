@@ -12,11 +12,13 @@ from datetime import UTC, datetime
 from hashlib import sha256
 from inspect import signature
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stable_hash
 from elspeth.contracts.results import ArtifactDescriptor
+from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.sink_effects import (
     RestrictedSinkEffectContext,
     SinkEffectDescriptorMode,
@@ -30,6 +32,8 @@ from elspeth.contracts.sink_effects import (
 )
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.orchestrator.preflight import validate_sink_effect_capability
+from elspeth.plugins.infrastructure import display_headers
+from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode
 from elspeth.plugins.sinks import _local_file_effects as local_effects
 from elspeth.plugins.sinks._diversion_attribution import build_diversion_attribution
@@ -37,6 +41,7 @@ from elspeth.plugins.sinks.csv_sink import CSVRowRejectedError, CSVSink
 from elspeth.plugins.sinks.document_sink import DocumentSink
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sinks.text_sink import TextSink
+from elspeth.testing import make_field
 from tests.fixtures.base_classes import inject_write_failure
 
 _SCHEMA = {"mode": "observed"}
@@ -171,6 +176,11 @@ def test_custom_header_refusal_is_per_row(tmp_path: Path, fmt: str, schema, bad:
     ],
 )
 def test_missing_declared_header_still_stops_preparation(tmp_path: Path, fmt: str, schema, field: str) -> None:
+    if fmt == "csv" and schema["mode"] != "observed":
+        with pytest.raises(PluginConfigError, match="Map every declared CSV field in headers or use headers: normalized"):
+            _custom_sink(tmp_path / "out.csv", fmt, schema, headers={"id": "ID"})
+        assert not (tmp_path / "out.csv").exists()
+        return
     sink = _custom_sink(tmp_path / f"out.{fmt}", fmt, schema, headers={"id": "ID"})
     with pytest.raises(ValueError, match=f"CUSTOM header mode has no mapping for field '{field}'"):
         _prepare(sink, effect_id="a" * 64, rows=[{"id": "1", field: "Ada"}])
@@ -203,6 +213,79 @@ def test_csv_append_keeps_existing_unmapped_column(tmp_path: Path, schema) -> No
     assert sink.commit_effect(plan, _CTX).accepted_ordinals == (0,)
     assert not sink._get_diversions()
     assert path.read_text().splitlines() == ["ID,NAME,note", "1,Ada,old", "2,Bob,new"]
+
+
+@pytest.mark.parametrize("fmt", ["csv", "jsonl"])
+@pytest.mark.parametrize("marker", ["__diverted_from", "__diversion_reason", "__diversion_timestamp"])
+def test_fixed_append_counts_declared_marker_once(tmp_path: Path, fmt: str, marker: str) -> None:
+    path = tmp_path / f"out.{fmt}"
+    headers = {"id": "ID", marker: "Declared"}
+    schema = {"mode": "fixed", "fields": ["id: str", f"{marker}: str"]}
+    row = {"id": "1", "__diverted_from": "out", "__diversion_reason": "r", "__diversion_timestamp": "t", "note": "extra"}
+    for i in ("1", "2"):
+        sink = _custom_sink(path, fmt, schema, mode="append", headers=headers)
+        plan = _prepare(sink, effect_id=i * 64, rows=[{**row, "id": i}], fallback=True)
+        assert sink.commit_effect(plan, _CTX).accepted_ordinals == (0,)
+    if fmt == "csv":
+        reader = csv.DictReader(path.read_text().splitlines())
+        assert reader.fieldnames is not None and len(reader.fieldnames) == len(set(reader.fieldnames))
+        written = list(reader)
+    else:
+        written = [json.loads(line) for line in path.read_text().splitlines()]
+    assert written == [{headers.get(k, k): v for k, v in row.items()} | {"ID": i} for i in ("1", "2")]
+    incomplete = dict(written[0])
+    del incomplete[next(key for key in incomplete if key.startswith("__"))]
+    if fmt == "csv":
+        path.write_text(",".join(incomplete) + "\n")
+    else:
+        path.write_text(json.dumps(incomplete) + "\n")
+    assert not sink.validate_output_target().valid
+
+
+@pytest.mark.parametrize(("fmt", "mode"), [("json", "write"), ("jsonl", "write"), ("jsonl", "append")])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_json_fallback_collision_refuses_only_that_row(tmp_path: Path, fmt: str, mode: str, reverse: bool) -> None:
+    path = tmp_path / f"out.{fmt}"
+    sink = _custom_sink(path, fmt, _SCHEMA, headers={"id": "x"}, mode=mode)
+    markers = {"__diverted_from": "out", "__diversion_reason": "r", "__diversion_timestamp": "t"}
+    pair = {"x": "left", "x__fallback": "right"}
+    if reverse:
+        pair = dict(reversed(pair.items()))
+    bad = {"id": "1", **pair, **markers}
+    good = {"id": "2", "x": "kept", **markers}
+    plan = _prepare(sink, effect_id="b" * 64, rows=[bad, good], fallback=True)
+    assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(sink)
+    assert sink.commit_effect(plan, _CTX).accepted_ordinals == (1,)
+    (refusal,) = sink._get_diversions()
+    assert refusal.row_index == 0 and refusal.kind.value == "output_schema_mismatch"
+    assert refusal.reason == "CSV row contains fields outside the established columns: x__fallback"
+    expected = {"x": "2", "x__fallback": "kept", **markers}
+    assert json.loads(path.read_text()) == ([expected] if fmt == "json" else expected)
+
+
+def test_jsonl_append_needs_the_rendered_diversion_marker(tmp_path: Path) -> None:
+    path = tmp_path / "out.jsonl"
+    schema = {"mode": "fixed", "fields": ["id: str", "__diverted_from: str"]}
+    headers = {"id": "__diversion_reason", "__diverted_from": "From"}
+    row = {"id": "1", "__diverted_from": "out", "__diversion_reason": "r", "__diversion_timestamp": "t"}
+    sink = _custom_sink(path, "jsonl", schema, mode="append", headers=headers)
+    sink.commit_effect(_prepare(sink, effect_id="a" * 64, rows=[row], fallback=True), _CTX)
+    assert sink.validate_output_target().valid
+    written = json.loads(path.read_text())
+    assert written.pop("__diversion_reason__fallback") == "r"
+    path.write_text(json.dumps(written) + "\n")
+    assert not sink.validate_output_target().valid
+
+
+def test_json_resolves_original_headers_once_per_write(tmp_path: Path) -> None:
+    path = tmp_path / "out.jsonl"
+    sink = _custom_sink(path, "jsonl", _SCHEMA, headers="original")
+    field = make_field("id", str, original_name="Record ID", required=True, source="declared")
+    sink.set_output_contract(SchemaContract(mode="FIXED", fields=(field,), locked=True))
+    with patch.object(display_headers, "resolve_headers", wraps=display_headers.resolve_headers) as resolve:
+        sink.commit_effect(_prepare(sink, effect_id="a" * 64, rows=[{"id": "1"}, {"id": "2"}]), _CTX)
+    assert [json.loads(line) for line in path.read_text().splitlines()] == [{"Record ID": "1"}, {"Record ID": "2"}]
+    assert resolve.call_count == 1
 
 
 def test_jsonl_fallback_names_survive_reordered_rebuild_and_fixed_append(tmp_path: Path) -> None:

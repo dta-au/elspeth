@@ -31,7 +31,7 @@ from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
-from elspeth.contracts.sink import SinkWriteTarget
+from elspeth.contracts.sink import SinkWriteTarget, validate_csv_headers
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     ResolvedSinkEffectMode,
@@ -281,6 +281,12 @@ class AzureBlobSinkConfig(DataPluginConfig):
         return None
 
     @model_validator(mode="after")
+    def _validate_csv_headers(self) -> Self:
+        if self.format == "csv":
+            validate_csv_headers(self.schema_config, self.headers_mapping)
+        return self
+
+    @model_validator(mode="after")
     def validate_auth_config(self) -> Self:
         """Validate authentication configuration via AzureAuthConfig.
 
@@ -387,7 +393,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:35886f3ca2b6b517"
+    source_file_hash: str | None = "sha256:dd94199bbac3685c"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
