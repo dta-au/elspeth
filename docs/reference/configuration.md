@@ -1182,6 +1182,12 @@ objects. The audit export always needs its own path. One output can still receiv
 The `chroma_sink` sink was removed in 0.8.18; settings that name it are refused
 as an unknown plugin.
 
+The local `csv` sink writes each object or list as single-line JSON in one cell, for example `{"tags": ["a", "b"]}`.
+Read the CSV record first, then parse that cell as JSON.
+
+With `format: csv`, the `azure_blob` sink also writes objects and lists as single-line JSON in one cell, for example `[true, null]`.
+Read the CSV record first, then parse that cell as JSON.
+
 ### Text sink contract
 
 The `text` sink requires `path`, `schema`, and `field`. The named field must be
