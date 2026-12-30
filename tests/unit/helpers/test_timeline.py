@@ -84,7 +84,7 @@ def test_a_mark_made_part_way_through_another_mark_on_the_same_thread_completes(
     monkeypatch.setattr(threading, "current_thread", current_thread_with_a_nested_mark)
     marker = threading.Thread(target=timeline.mark, args=("outer mark",), name="probe-marker", daemon=True)
     marker.start()
-    marker.join(10)
+    marker.join(60)
 
     assert not marker.is_alive(), "a mark made inside another mark on the same thread deadlocked"
     assert timeline.labels() == ["outer mark", "marked from inside another mark"], "the outer mark read the clock first"

@@ -25,6 +25,7 @@ from typing import TYPE_CHECKING, cast
 
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError, PluginRetryableError
+from elspeth.contracts.generation import ModelCheckRefused
 from elspeth.core.operations import track_operation
 from elspeth.engine.admission import AdmissionPermit, admit_work, caller_latch, confirm_user_stop
 from elspeth.engine.orchestrator.cleanup import plugin_node_scope
@@ -46,7 +47,9 @@ def _runtime_preflight_is_retryable(exc: BaseException) -> bool:
 
 
 def runtime_preflight_round_is_retryable(exc: BaseException) -> bool:
-    """Only exhaustion of the check's own retryable attempts warrants another round."""
+    """A refusal ends this round immediately. Transient errors use the check's attempts first."""
+    if isinstance(exc, contract_errors.RuntimePreflightFailedError):
+        return isinstance(exc.cause, ModelCheckRefused)
     return isinstance(exc, contract_errors.MaxRetriesExceeded) and _runtime_preflight_is_retryable(exc.last_error)
 
 
@@ -141,7 +144,7 @@ def run_transform_runtime_preflights(
                             )
                     finally:
                         handle.output_data = retry_metadata.output_data()
-        except contract_errors.MaxRetriesExceeded as exc:
+        except (contract_errors.MaxRetriesExceeded, contract_errors.RuntimePreflightFailedError) as exc:
             # track_operation can preserve the original error if the closing write failed.
             if require_closed_failure and not (latch is not None and latch.raised(exc)):
                 recorded = factory.execution.get_operation(operation_id) if operation_id is not None else None

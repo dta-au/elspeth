@@ -6030,12 +6030,13 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
     ),
     # Still one select on a connection that stays in the closure. A display list
     # reads row by row and names what it leaves out; other reads stay strict.
+    # The one select can also take approvals named by their event ids.
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
         symbol="SessionServiceImpl.list_interpretation_events._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="2af40a7edc4164cf",
+        fingerprint="64a9d88a3f2c6784",
         ordinal=1,
         authority=None,
         connection_escape=False,

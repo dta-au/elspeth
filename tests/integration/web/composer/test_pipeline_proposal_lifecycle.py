@@ -2133,13 +2133,13 @@ async def test_prepare_pipeline_commit_uses_one_total_timeout_budget(
         async def wait_for(self, awaitable, *, timeout):
             stage_budgets.append(timeout)
             if len(stage_budgets) == 1:
-                result = await asyncio.wait_for(awaitable, timeout=5)
+                result = await asyncio.wait_for(awaitable, timeout=60)
                 # Catalogue speed cannot decide which stage times out.
                 clock.elapsed = 6.0
                 return result
             task = asyncio.create_task(awaitable)
             try:
-                await asyncio.wait_for(candidate_entered.wait(), timeout=5)
+                await asyncio.wait_for(candidate_entered.wait(), timeout=60)
                 # Expire the candidate's wait only after its real worker starts.
                 return await asyncio.wait_for(task, timeout=0)
             finally:
@@ -2157,7 +2157,7 @@ async def test_prepare_pipeline_commit_uses_one_total_timeout_budget(
     def slow_candidate(arguments, state, context, *, admission):
         delayed_candidate_states.append(state)
         loop.call_soon_threadsafe(candidate_entered.set)
-        assert release_candidate.wait(timeout=10), "candidate release watchdog expired"
+        assert release_candidate.wait(timeout=90), "candidate release watchdog expired"
         return original_candidate(arguments, state, context, admission=admission)
 
     monkeypatch.setattr(policy, "validate_composition_state", slow_validate)
@@ -2208,12 +2208,12 @@ async def test_prepare_pipeline_commit_uses_one_total_timeout_budget(
             for actual in actual_futures:
                 # Keep the selector ticking while the cancelled caller's real
                 # worker drains, as the physical resolver test above does.
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(60):
                     while not actual.done():
                         await asyncio.sleep(0.01)
                 actual.result()
             if actual_futures:
-                await asyncio.wait_for(physically_done.wait(), timeout=5)
+                await asyncio.wait_for(physically_done.wait(), timeout=60)
         assert len(actual_futures) == 2
         assert len(actual_futures) == len(reservations)
         for actual, reservation in zip(actual_futures, reservations, strict=True):

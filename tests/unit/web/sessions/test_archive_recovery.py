@@ -234,16 +234,16 @@ async def test_recovery_skips_busy_custody_and_retries_consumed_work(deployment,
     def hold_custody():
         with _blob_custody_session_lock(sessions._engine, str(session_id)):
             held.set()
-            assert release.wait(timeout=10)
+            assert release.wait(timeout=90)
 
     owner = threading.Thread(target=hold_custody)
     owner.start()
     try:
-        assert held.wait(timeout=5)
+        assert held.wait(timeout=60)
         assert await sessions.reconcile_consumed_archives() == 0
         assert (data_dir / "blobs" / str(session_id)).is_dir()
     finally:
         release.set()
-        owner.join(timeout=5)
+        owner.join(timeout=60)
     assert not owner.is_alive()
     assert await sessions.reconcile_consumed_archives() == 1

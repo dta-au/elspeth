@@ -103,7 +103,7 @@ async def test_owned_result_notification_retains_exact_delivered_outer_and_child
     elif order == "repeated_outer":
         for index in range(3):
             owner_task.cancel(f"outer original {index}")
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(60):
                 while len(deliveries) != index + 1:
                     await asyncio.sleep(0)
             assert not owner_task.done()
@@ -197,7 +197,7 @@ async def test_actual_closed_lease_retains_child_and_outer_originals_without_syn
     elif order == "repeated_outer":
         for index in range(3):
             task.cancel(f"outer close original {index}")
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(60):
                 while len(deliveries) != index + 1:
                     await asyncio.sleep(0)
             assert not task.done()

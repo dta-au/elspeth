@@ -120,14 +120,18 @@ def reconcile_request_hash(plan: SinkEffectPlan) -> str:
 
 
 def attempt_reference(history: Iterable[SinkEffectAttempt], check_id: str) -> str:
-    """Name the lost write or the first uncertain check in chronological order."""
+    """Name the last lost write, or else the first uncertain check.
+
+    A write is only tried again after a check found the earlier one absent,
+    so the last lost write is the one still in doubt.
+    """
     lost = first = None
     for attempt in history:
         if attempt.action is SinkEffectAttemptAction.COMMIT and attempt.state is SinkEffectAttemptState.RESPONSE_LOST:
             lost = attempt.attempt_id
         elif first is None and reconcile_verdict(attempt) is SinkEffectReconcileKind.UNKNOWN:
             first = attempt.attempt_id
-    return f"first affected write attempt {lost}" if lost else f"first check {first or check_id}"
+    return f"affected write attempt {lost}" if lost else f"first check {first or check_id}"
 
 
 def uncertain_write(plan: SinkEffectPlan, name: str, members: Iterable[SinkEffectMemberRecord], *, reference: str) -> UncertainWrite:

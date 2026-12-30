@@ -509,7 +509,7 @@ def test_concurrent_export_reservation_reuses_one_effect_and_association(
             pool.submit(factory.execution.sink_effects.reserve, request, coordination_token=first_token),
             pool.submit(second.execution.sink_effects.reserve, request, coordination_token=second_token),
         )
-        results = tuple(future.result(timeout=5) for future in futures)
+        results = tuple(future.result(timeout=60) for future in futures)
 
     effect_ids = {result.new_effect.effect_id if result.new_effect is not None else result.open_effect_ids[0] for result in results}
     assert len(effect_ids) == 1

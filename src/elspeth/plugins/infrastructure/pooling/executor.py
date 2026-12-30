@@ -62,7 +62,7 @@ class RowContext:
     state_id: str
     row_index: int
     max_attempts: int = RuntimeRetryConfig.default().max_attempts
-    model_run_id: str | None = None
+    model_wait: ModelWait | None = None
 
     def __post_init__(self) -> None:
         if not self.state_id:
@@ -361,7 +361,7 @@ class PooledExecutor:
                     batch_cancel_event,
                     shutdown_event,
                     max_attempts=ctx.max_attempts,
-                    model_run_id=ctx.model_run_id,
+                    model_wait=ctx.model_wait,
                 )
             except RuntimeError:
                 # Thread pool is shut down (concurrent shutdown() call).
@@ -617,7 +617,7 @@ class PooledExecutor:
         shutdown_event: Event | None = None,
         *,
         max_attempts: int = RuntimeRetryConfig.default().max_attempts,
-        model_run_id: str | None = None,
+        model_wait: ModelWait | None = None,
     ) -> tuple[int, TransformResult]:
         """Execute single row with capacity error retry and timeout.
 
@@ -692,7 +692,7 @@ class PooledExecutor:
                     rejections += 1
                     retryable_error = error
                 except PluginRetryableError as e:
-                    if not e.retryable:
+                    if not (e.wait_for_service if isinstance(e, LLMClientError) else e.retryable):
                         return (
                             buffer_idx,
                             TransformResult.error(
@@ -728,10 +728,10 @@ class PooledExecutor:
                 if now >= max_time:
                     return (buffer_idx, self._build_retry_exhaustion_result(retryable_error, start_time, generation_failure))
 
-                if model_run_id is not None and isinstance(retryable_error, LLMClientError):
+                if model_wait is not None and isinstance(retryable_error, LLMClientError):
                     if notice is None:
-                        notice = ModelWait(model_run_id, shutdown_event)
-                    notice.retry(away=retryable_error.service_away, remaining=max_time - now)
+                        notice = model_wait.for_query()
+                    notice.retry(away=retryable_error.service_away, remaining=max_time - now, refusal=retryable_error.refusal)
                 self._throttle.on_capacity_error()
 
                 # CRITICAL: Release semaphore BEFORE sleeping

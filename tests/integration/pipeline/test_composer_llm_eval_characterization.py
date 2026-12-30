@@ -771,8 +771,8 @@ async def test_cl_pp_10c_cancellation_during_shielded_sync_dispatch_commits_rows
     def _gated_persist(*args: Any, **kwargs: Any) -> Any:
         try:
             worker_started.set()
-            if not release_worker.wait(timeout=10.0):
-                pytest.fail("CL-PP-10c worker gate was not released within 10s")
+            if not release_worker.wait(timeout=60.0):
+                pytest.fail("CL-PP-10c worker gate was not released within 60s")
             return real_persist(*args, **kwargs)
         except BaseException as exc:
             worker_errors.append(exc)

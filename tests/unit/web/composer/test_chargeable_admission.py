@@ -369,7 +369,7 @@ async def test_concurrent_diagnostics_restore_separate_session_scopes(
         contexts.append(initial.context)
         if len(contexts) == 2:
             reached.set()
-        await asyncio.wait_for(reached.wait(), timeout=2)
+        await asyncio.wait_for(reached.wait(), timeout=60)
         await asyncio.sleep(0)
         assert provider_quota._SCOPE.get() is initial
         return initial.context.fence.session_id

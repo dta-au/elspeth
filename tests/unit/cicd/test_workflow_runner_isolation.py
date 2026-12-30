@@ -496,7 +496,7 @@ def test_playwright_port_allocation_uses_nyx_service_identity_and_refuses_probe_
         "PROBE_STATUS": str(probe_status),
         "PROBE_PORT": str(probe_port),
     }
-    completed = subprocess.run(["bash", "-euo", "pipefail", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=5)
+    completed = subprocess.run(["bash", "-euo", "pipefail", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=60)
     assert completed.returncode == expected_status, completed.stdout + completed.stderr
     if port is None:
         assert not output.exists(), "failed allocation must not publish ports"

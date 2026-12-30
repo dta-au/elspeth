@@ -336,14 +336,14 @@ async def test_cancelled_window_call_admits_completed_new_call(guard_sessions) -
     custodies: list[ProviderCallCustody] = []
     pending = asyncio.create_task(_check(mount, owner, texts=[_event(0), _event(1)], custody_out=custodies))
     try:
-        await asyncio.wait_for(shield.entered.wait(), timeout=3)
+        await asyncio.wait_for(shield.entered.wait(), timeout=60)
     except TimeoutError:
         pending.cancel()
-        await asyncio.wait_for(asyncio.gather(pending, return_exceptions=True), timeout=3)
+        await asyncio.wait_for(asyncio.gather(pending, return_exceptions=True), timeout=60)
         assert shield.entered.is_set(), "The window call must start before cancellation"
     pending.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(pending, timeout=3)
+        await asyncio.wait_for(pending, timeout=60)
     cancelled = _last_check(engine, custodies[0])
     assert (cancelled["disposition"], cancelled["reason"]) == ("cancelled", "cancelled")
     # The new call completed and the window call was in flight when the cancellation arrived; both count as sent.
@@ -551,14 +551,14 @@ async def test_blocked_or_invalid_call_admits_nothing_whatever_the_close_outcome
     closing = True
     if ending != "close_error":
         try:
-            await asyncio.wait_for(shield.closing.wait(), timeout=3)
+            await asyncio.wait_for(shield.closing.wait(), timeout=60)
         except TimeoutError:
             closing = False
         if ending == "deadline" and closing:
             loop_clock_offset[0] = 61.0
         else:
             pending.cancel()
-    (result,) = await asyncio.wait_for(asyncio.gather(pending, return_exceptions=True), timeout=5)
+    (result,) = await asyncio.wait_for(asyncio.gather(pending, return_exceptions=True), timeout=60)
     assert closing, "the request context must start closing before the deadline or the cancellation"
     if ending == "cancelled":
         assert isinstance(result, asyncio.CancelledError)

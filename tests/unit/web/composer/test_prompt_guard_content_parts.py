@@ -593,7 +593,7 @@ async def test_later_azure_batch_prevents_sdk_and_durably_settles_one_check(auth
         )
     )
     if outcome == "cancelled":
-        await asyncio.wait_for(entered.wait(), timeout=3)
+        await asyncio.wait_for(entered.wait(), timeout=60)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task

@@ -256,8 +256,8 @@ async def test_actual_renewal_snapshot_retains_three_original_cancels_and_physic
     sql_entered, sql_release = threading.Event(), threading.Event()
     blocker = None
     if physical_state == "queued":
-        blocker = executor.submit(lambda: (blocker_entered.set(), unblock.wait(10)))
-        async with asyncio.timeout(5):
+        blocker = executor.submit(lambda: (blocker_entered.set(), unblock.wait(90)))
+        async with asyncio.timeout(60):
             while not blocker_entered.is_set():
                 await asyncio.sleep(0.001)
     original = OperationalError("controlled real renewal", {}, RuntimeError("owned driver fault"))
@@ -267,7 +267,7 @@ async def test_actual_renewal_snapshot_retains_three_original_cancels_and_physic
     def held_actual_renew(*args, **kwargs):
         actual_sql_calls.append(True)
         sql_entered.set()
-        if not sql_release.wait(10):
+        if not sql_release.wait(90):
             raise TimeoutError("Required renewal SQL was not released")
         if sql_fails:
             _read_actual_fence(engine, context)
@@ -293,7 +293,7 @@ async def test_actual_renewal_snapshot_retains_three_original_cancels_and_physic
 
     observer = None
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while lease._renewal_attempt is None or lease._renewal_attempt.ticket._future is None:
                 await production_sleep(0.001)
         attempt = lease._renewal_attempt
@@ -303,23 +303,23 @@ async def test_actual_renewal_snapshot_retains_three_original_cancels_and_physic
         if physical_state == "queued":
             assert not actual_future.running() and not sql_entered.is_set() and actual_sql_calls == []
         else:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(60):
                 while not sql_entered.is_set():
                     await production_sleep(0.001)
             assert actual_future.running() and actual_sql_calls == [True]
         monkeypatch.setattr(lifecycle.asyncio, "sleep", observe_delivered_sleep)
         observer = asyncio.create_task(lease.observe_current_renewal_attempt(), name="physical-renewal-observer")
-        await asyncio.wait_for(observer_ready.wait(), 5)
+        await asyncio.wait_for(observer_ready.wait(), 60)
         for index in range(3):
             observer.cancel(f"physical renewal cancellation {index}")
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(60):
                 while len(delivered) <= index:
                     await production_sleep(0.001)
             assert delivered[index].args == (f"physical renewal cancellation {index}",)
             assert not observer.done() and not actual_future.done() and not attempt.ticket.complete
             assert not lease._stop_renewal.is_set()
         unblock.set()
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not sql_entered.is_set():
                 await production_sleep(0.001)
         assert not actual_future.done()
@@ -381,7 +381,7 @@ async def test_actual_unentered_renewal_task_preserves_original_cancel_and_refus
     monkeypatch.setattr(lifecycle.asyncio, "create_task", cancel_actual_attempt_before_entry)
     lease = lifecycle.SessionOperationLease(authority, context, lease_seconds=30, renew_interval_seconds=0.01, required_work=coordinator)
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while lease._renewal_attempt is None or not allocated or not allocated[0].done():
                 await asyncio.sleep(0.001)
         attempt = lease._renewal_attempt
@@ -432,7 +432,7 @@ async def test_genuine_sql_return_of_foreign_context_is_nominal_integrity_not_or
     monkeypatch.setattr(authority, "renew", wrong_context_after_real_sql)
     lease = lifecycle.SessionOperationLease(authority, context, lease_seconds=30, renew_interval_seconds=0.01, required_work=coordinator)
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while lease._renewal_attempt is None or not lease._renewal_attempt.outcome_observed:
                 await asyncio.sleep(0.001)
         attempt = lease._renewal_attempt
@@ -477,7 +477,7 @@ async def test_actual_renewal_task_cancellations_and_sql_fault_signal_loss_to_ow
         returned = original_renew(actual_context, lease_seconds=lease_seconds)
         assert returned == context
         entered.set()
-        assert release.wait(10)
+        assert release.wait(90)
         raise sql_error
 
     async def observe_actual_sleep(seconds):
@@ -501,7 +501,7 @@ async def test_actual_renewal_task_cancellations_and_sql_fault_signal_loss_to_ow
     owner = lease.create_task(owned_body(), name="actual-loss-owner")
     waiter = asyncio.create_task(lease.wait_until_lost())
     try:
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await original_sleep(0.001)
             attempt = lease._renewal_attempt
@@ -577,7 +577,7 @@ async def test_actual_receipt_rejection_retrieves_task_error_without_replacing_u
     monkeypatch.setattr(lifecycle, "run_required_sql_finish_once", actual_sql_then_wrong_carrier)
     lease = lifecycle.SessionOperationLease(authority, context, lease_seconds=30, renew_interval_seconds=0.01, required_work=coordinator)
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             unknown = await lease.wait_until_lost()
         assert isinstance(unknown, ComposerTerminalSQLCompletionUnknown)
         assert isinstance(unknown.__cause__, AuditIntegrityError)

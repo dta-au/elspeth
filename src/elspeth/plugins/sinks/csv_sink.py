@@ -200,7 +200,7 @@ def _append_needs_ending(target: Path, *, encoding: str, delimiter: str, widenin
         message = f"Existing CSV output {sink_node_id} is incompatible: the file ends inside a quoted cell and no row can follow it."
         if widening:
             message += " It cannot get further columns."
-        raise ValueError(message + " Close the quoted cell or move the file away, then start a new run.")
+        raise ValueError(message + " Close the quoted cell in the file and resume the same run with unchanged settings.")
     return bool(last) and last not in ("\r", "\n")
 
 
@@ -404,7 +404,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d8c75768a8e93ec9"
+    source_file_hash: str | None = "sha256:f3027b4be9855a1d"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM

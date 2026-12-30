@@ -259,14 +259,14 @@ async def test_worker_retains_late_original_cause_after_durable_call_cohort(
             else:
                 original_failure.__cause__ = deadline
         drive = asyncio.create_task(worker.run_until_idle())
-        await asyncio.wait_for(gate.entered.wait(), timeout=10)
+        await asyncio.wait_for(gate.entered.wait(), timeout=60)
         if cancel_turn_caller:
             assert turn_tasks[0] is gate.owners[0], "Composer runs inline in the actual operation/turn caller"
             turn_tasks[0].cancel(caller_marker)
             await asyncio.sleep(0)
         assert not drive.done()
         gate.release.set()
-        await asyncio.wait_for(drive, timeout=10)
+        await asyncio.wait_for(drive, timeout=60)
         terminal = authority.get(session_id=record.session_id, operation_id=record.operation_id)
         assert terminal.status == "failed"
         assert terminal.failure_code == ("deadline_expired" if deadline_only else "operation_failed")
@@ -321,7 +321,7 @@ async def test_worker_retains_late_original_cause_after_durable_call_cohort(
     finally:
         gate.release.set()
         if drive is not None and not drive.done():
-            await asyncio.wait_for(drive, timeout=10)
+            await asyncio.wait_for(drive, timeout=60)
         engine.dispose()
         event.remove(engine, "before_cursor_execute", capture_projection_connection)
 
@@ -380,7 +380,7 @@ async def test_running_stop_and_shutdown_have_distinct_durable_causes(tmp_path, 
         record = await _admit(app, service, authority, operation_id=str(uuid4()))
         worker = _worker(app, authority)
         task = asyncio.create_task(worker.run_until_idle())
-        await asyncio.wait_for(held.entered.wait(), timeout=5)
+        await asyncio.wait_for(held.entered.wait(), timeout=60)
         if cause == "stop":
             authority.request_cancel(
                 session_id=record.session_id, operation_id=record.operation_id, cancelled_failure=request_cancelled_error
@@ -388,7 +388,7 @@ async def test_running_stop_and_shutdown_have_distinct_durable_causes(tmp_path, 
             assert worker.signal_local_cancel(session_id=record.session_id, operation_id=record.operation_id)
         else:
             await worker.stop()
-        await asyncio.wait_for(task, timeout=5)
+        await asyncio.wait_for(task, timeout=60)
         current = authority.get(session_id=record.session_id, operation_id=record.operation_id)
         assert current is not None and current.status == "failed"
         assert current.failure_code == ("request_cancelled" if cause == "stop" else "worker_lost")
@@ -406,7 +406,7 @@ async def test_running_stop_and_shutdown_have_distinct_durable_causes(tmp_path, 
     finally:
         if task is not None and not task.done():
             held.release.set()
-            await asyncio.wait_for(task, timeout=5)
+            await asyncio.wait_for(task, timeout=60)
         engine.dispose()
 
 
@@ -442,7 +442,7 @@ async def test_running_deadline_keeps_truthful_durable_detail(tmp_path) -> None:
     finally:
         if task is not None and not task.done():
             held.release.set()
-            await asyncio.wait_for(task, timeout=5)
+            await asyncio.wait_for(task, timeout=60)
         engine.dispose()
 
 
@@ -615,7 +615,7 @@ async def test_owned_running_timeout_classifies_retained_preexpiry_sql_snapshot(
         if active_task is not None and not active_task.done():
             assert active_held is not None
             active_held.release.set()
-            await asyncio.wait_for(active_task, timeout=5)
+            await asyncio.wait_for(active_task, timeout=60)
         app.state.plugin_snapshot_factory = canonical_snapshot_factory
         engine.dispose()
 
@@ -696,7 +696,7 @@ async def test_poll_loop_normal_shutdown_does_not_report_worker_loss(tmp_path, m
     try:
         with capture_logs() as logs:
             worker.start()
-            await asyncio.wait_for(scanned.wait(), timeout=5)
+            await asyncio.wait_for(scanned.wait(), timeout=60)
             recovery.begin_shutdown()
             if finish_before_stop:
                 # The application awaits membership drain before stopping the worker.
@@ -822,7 +822,7 @@ async def _poll_loop_with_claim_failures(
     return record, worker, worker._process_recovery.watchdog, authority, engine, scans
 
 
-async def _until(predicate, *, seconds: float = 10.0) -> bool:
+async def _until(predicate, *, seconds: float = 60.0) -> bool:
     # A machine that stands still must not use up the wait: one look counts for a
     # fortieth of it at most, so the worker gets its turns before the wait ends.
     loop = asyncio.get_running_loop()

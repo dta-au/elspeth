@@ -773,7 +773,7 @@ def test_scoped_sdk_policy_preserves_concurrent_non_power_automate_diagnostics(m
     def fail_request(*args, **kwargs):
         if threading.current_thread().name == "pa-auth-test":
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
             raise RuntimeError(pa_secret)
         raise RuntimeError(other_secret)
 
@@ -789,7 +789,7 @@ def test_scoped_sdk_policy_preserves_concurrent_non_power_automate_diagnostics(m
     with caplog.at_level(logging.WARNING):
         thread = threading.Thread(target=pa_request, name="pa-auth-test")
         thread.start()
-        assert entered.wait(5)
+        assert entered.wait(60)
         try:
             with (
                 ClientSecretCredential("fake-tenant", "fake-other-client", "fake-other-secret") as other,
@@ -798,7 +798,7 @@ def test_scoped_sdk_policy_preserves_concurrent_non_power_automate_diagnostics(m
                 other.get_token("https://service.flow.microsoft.com/.default")
         finally:
             release.set()
-            thread.join(5)
+            thread.join(60)
         assert not thread.is_alive()
     assert errors == ["authentication_failed"]
     assert pa_secret not in caplog.text

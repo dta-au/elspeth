@@ -266,7 +266,7 @@ async def _exercise_failure_during_drain(tmp_path: Path, execution_fixture: Exec
             finalize.assert_awaited_once()
         hold_release.set()
         await held_work
-        assert await asyncio.to_thread(generation.recovery_finished.wait, 5)
+        assert await asyncio.to_thread(generation.recovery_finished.wait, 60)
         assert (await sessions.get_run(run_id)).status == "running"
 
         assert await sessions.list_run_events(run_id) == []

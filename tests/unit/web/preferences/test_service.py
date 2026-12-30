@@ -768,7 +768,7 @@ def test_concurrent_partial_patches_return_serialized_current_state(tmp_path):
         if not blocked_once and normalized.startswith("INSERT INTO USER_PREFERENCES") and user in repr(parameters):
             blocked_once = True
             advanced_writer_ready.set()
-            if not release_advanced_writer.wait(timeout=5.0):
+            if not release_advanced_writer.wait(timeout=90.0):
                 raise TimeoutError("timed out waiting to release blocked preferences writer")
 
     results: dict[str, object] = {}
@@ -792,12 +792,12 @@ def test_concurrent_partial_patches_return_serialized_current_state(tmp_path):
     )
 
     advanced_thread.start()
-    assert advanced_writer_ready.wait(timeout=5.0), "advanced writer did not reach the upsert gate"
+    assert advanced_writer_ready.wait(timeout=60.0), "advanced writer did not reach the upsert gate"
     intro_thread.start()
     intro_thread.join(timeout=0.3)
     release_advanced_writer.set()
-    advanced_thread.join(timeout=5.0)
-    intro_thread.join(timeout=5.0)
+    advanced_thread.join(timeout=60.0)
+    intro_thread.join(timeout=60.0)
     assert not advanced_thread.is_alive()
     assert not intro_thread.is_alive()
     if errors:

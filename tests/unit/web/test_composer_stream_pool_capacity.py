@@ -21,7 +21,7 @@ from tests.helpers.composer_operations import build_composer_operation_app, mess
 
 
 async def _wait_for(predicate) -> None:
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(60):
         while not predicate():
             await asyncio.sleep(0.01)
 

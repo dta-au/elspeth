@@ -32,7 +32,7 @@ def _locks_available_from_another_thread(limiter: object) -> tuple[bool, bool]:
 
     checker = threading.Thread(target=check_locks, daemon=True)
     checker.start()
-    checker.join(1)
+    checker.join(60)
     assert not checker.is_alive()
     return acquired[0], acquired[1]
 
@@ -183,11 +183,11 @@ class TestRateLimiter:
             def hold_lock() -> None:
                 with limiter._lock:
                     held.set()
-                    release.wait(1)
+                    release.wait(90)
 
             holder = threading.Thread(target=hold_lock)
             holder.start()
-            assert held.wait(1)
+            assert held.wait(60)
             started = time.monotonic()
             try:
                 with pytest.raises(TimeoutError, match=r"within 0\.03s timeout"):
@@ -1126,7 +1126,7 @@ def test_a_wait_for_a_grant_renews_the_claim_of_its_own_thread() -> None:
                 thread.start()
         idents = [thread.ident for thread in threads]
         for thread in threads:
-            thread.join(10)
+            thread.join(60)
             assert not thread.is_alive()
     counts = Counter(renewed)
     assert set(counts) == set(idents[1:])

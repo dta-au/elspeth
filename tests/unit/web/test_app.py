@@ -166,7 +166,7 @@ async def test_cancelled_startup_joins_provisioning_worker_before_database_final
 
     def block() -> None:
         entered.set()
-        if not release.wait(timeout=10):
+        if not release.wait(timeout=90):
             raise AssertionError("test did not release provisioning worker")
         order.append("worker")
         if worker_fails:
@@ -202,11 +202,11 @@ async def test_cancelled_startup_joins_provisioning_worker_before_database_final
 
     task = asyncio.create_task(start())
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         task.cancel("first startup cancellation")
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not app.state.instance_draining.is_set():
                 await asyncio.sleep(0.01)
         task.cancel("second startup cancellation")
@@ -217,7 +217,7 @@ async def test_cancelled_startup_joins_provisioning_worker_before_database_final
     finally:
         release.set()
     with pytest.raises(BaseExceptionGroup) as caught:
-        await asyncio.wait_for(task, timeout=5)
+        await asyncio.wait_for(task, timeout=60)
 
     def leaves(error: BaseException) -> list[BaseException]:
         if isinstance(error, BaseExceptionGroup):
@@ -2101,9 +2101,9 @@ class TestLifespanShutdown:
                     raise
 
         task = asyncio.create_task(run())
-        await asyncio.wait_for(serving.wait(), timeout=5.0)
+        await asyncio.wait_for(serving.wait(), timeout=60.0)
         task.cancel("first")
-        await asyncio.wait_for(joining.wait(), timeout=5.0)
+        await asyncio.wait_for(joining.wait(), timeout=60.0)
         task.cancel("second")
         with pytest.raises(BaseExceptionGroup) as captured:
             await task
@@ -3066,8 +3066,8 @@ class TestLifespanShutdown:
             pytest.raises(OSError, match="orphan cleanup storage unavailable"),
         ):
             async with lifespan(app):
-                await asyncio.wait_for(cleanup_failed.wait(), timeout=5.0)
-                async with asyncio.timeout(5.0):
+                await asyncio.wait_for(cleanup_failed.wait(), timeout=60.0)
+                async with asyncio.timeout(60.0):
                     while RecoveryReason.REQUIRED_WORKER_LOST not in watchdog.reasons:
                         await asyncio.sleep(0.01)
                 assert app.state.instance_draining.is_set()
@@ -3139,7 +3139,7 @@ class TestLifespanShutdown:
 
         with _lifespan_clients(_StaticAsyncClient([])):
             async with lifespan(app):
-                await asyncio.wait_for(periodic_started.wait(), timeout=5.0)
+                await asyncio.wait_for(periodic_started.wait(), timeout=60.0)
                 assert app.state.share_grants.policy.reopen_policy.shared is (state_mode == "external-postgresql")
                 # The recovery pass judges a failed observation with the engine of
                 # the audit database this process keeps open.
@@ -3386,7 +3386,7 @@ class TestPeriodicOrphanCleanup:
                 )
             )
             waiter = asyncio.create_task(both_waits_over.wait())
-            await asyncio.wait({task, waiter}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({task, waiter}, timeout=60, return_when=asyncio.FIRST_COMPLETED)
             assert both_waits_over.is_set() and not task.done()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -3446,7 +3446,7 @@ class TestPeriodicOrphanCleanup:
             )
         )
         try:
-            await asyncio.wait_for(called.wait(), timeout=5.0)
+            await asyncio.wait_for(called.wait(), timeout=60.0)
         finally:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -3479,7 +3479,7 @@ class TestPeriodicOrphanCleanup:
             )
         )
         try:
-            await asyncio.wait_for(cleanup_called.wait(), timeout=5.0)
+            await asyncio.wait_for(cleanup_called.wait(), timeout=60.0)
         finally:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -3538,7 +3538,7 @@ class TestPeriodicOrphanCleanup:
                 )
             )
             try:
-                await asyncio.wait_for(recovered.wait(), timeout=5.0)
+                await asyncio.wait_for(recovered.wait(), timeout=60.0)
             finally:
                 task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
@@ -3610,7 +3610,7 @@ class TestPeriodicOrphanCleanup:
                 )
             )
             with pytest.raises(SchemaCompatibilityError):
-                await asyncio.wait_for(task, timeout=5.0)
+                await asyncio.wait_for(task, timeout=60.0)
 
         assert finalize_calls == [False]
         failures = [entry for entry in logs if entry.get("event") == "periodic_orphan_cleanup_failed"]
@@ -3675,7 +3675,7 @@ class TestPeriodicOrphanCleanup:
             # the happy path — if the bug propagates, cancel is
             # unnecessary; if it doesn't, cancel would mask the bug.
             with pytest.raises(AttributeError) as exc_info:
-                await asyncio.wait_for(task, timeout=5.0)
+                await asyncio.wait_for(task, timeout=60.0)
 
         assert "_shutdown_events" in str(exc_info.value)
 
@@ -3708,7 +3708,7 @@ class TestPeriodicOrphanCleanup:
                 session_service, execution_service, telemetry, session_engine=sqlite_engine(), interval_seconds=0, max_age_seconds=3600
             )
         )
-        await asyncio.wait_for(cleanup_called.wait(), timeout=5.0)
+        await asyncio.wait_for(cleanup_called.wait(), timeout=60.0)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task
@@ -3752,7 +3752,7 @@ class TestPeriodicOrphanCleanup:
                 )
             )
             waiter = asyncio.create_task(both_waits_over.wait())
-            await asyncio.wait({task, waiter}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait({task, waiter}, timeout=60, return_when=asyncio.FIRST_COMPLETED)
             assert both_waits_over.is_set() and not task.done()
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)

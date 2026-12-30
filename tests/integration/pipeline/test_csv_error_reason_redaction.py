@@ -44,6 +44,8 @@ _CREDENTIAL_TEXTS = {
 _UNREADABLE_ADDRESS = "GET http://[bad/x could not be parsed"
 _ERROR_TEXTS = {**_CREDENTIAL_TEXTS, "unreadable-address": _UNREADABLE_ADDRESS}
 _ORDINARY = "The upstream service answered 503."
+_ORDINARY_COVERAGE_VALUE = "textCharacters"
+_ORDINARY_ERROR_TOKEN = "ordinary-transform-token"
 _MODES = [("include_error_reason", "error_reason"), ("include_disposition_reason", "disposition_reason")]
 
 
@@ -62,14 +64,15 @@ def _retention(target: Path, option: str) -> CSVSink:
     )
 
 
-def _reject_rows(monkeypatch: pytest.MonkeyPatch, errors: dict[str, str]) -> None:
+def _reject_rows(monkeypatch: pytest.MonkeyPatch, errors: dict[str, str | dict[str, Any]]) -> None:
     """Let the real passthrough step fail the named rows with the text a provider or driver gave it."""
     accept = PassThrough.process
 
     def process(self: PassThrough, row: Any, ctx: Any) -> TransformResult:
         name = row["id"]
         if name in errors:
-            return TransformResult.error({"reason": "api_error", "error": errors[name]})
+            error = errors[name]
+            return TransformResult.error(error if isinstance(error, dict) else {"reason": "api_error", "error": error})
         return accept(self, row, ctx)
 
     monkeypatch.setattr(PassThrough, "process", process)
@@ -186,6 +189,27 @@ def test_a_credential_in_a_step_error_is_in_neither_the_output_nor_the_audit_sto
     files = [path for path in tmp_path.rglob("*") if path.is_file()]
     assert target in files and tmp_path / "audit.db" in files
     assert not [path for path in files if _VALUE.encode() in path.read_bytes()]
+
+
+def test_step_error_keeps_ordinary_values_under_secret_like_field_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    reason = {
+        "reason": "guardrail_partial_coverage",
+        "coverage_key": _ORDINARY_COVERAGE_VALUE,
+        "token": _ORDINARY_ERROR_TOKEN,
+    }
+    _reject_rows(monkeypatch, {"failed-step": reason})
+    target = tmp_path / "rows.csv"
+    with LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        result, delivered = _run(
+            _source(["kept", "failed-step"], []), _retention(target, "include_error_reason"), db, tmp_path / "payloads"
+        )
+        stored = "\n".join(_stored_texts(db))
+    recorded = json.loads(_records(target)["failed-step"]["error_reason"])
+    assert result.status is RunStatus.COMPLETED_WITH_FAILURES
+    assert delivered.results == [{"id": "kept"}]
+    for field, value in (("coverage_key", _ORDINARY_COVERAGE_VALUE), ("token", _ORDINARY_ERROR_TOKEN)):
+        assert recorded[field] == value
+        assert value in stored
 
 
 @pytest.mark.parametrize("recorded", [REDACTED_SECRET_TEXT, "{'_redaction_status': 'credential_scrub_failure'}"])

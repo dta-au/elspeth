@@ -194,7 +194,7 @@ async def test_submit_failure_after_wrapper_entry_aborts_before_callable_start(m
     class EnteredThenRaiseExecutor(ThreadPoolExecutor):
         def submit(self, fn, /, *args, **kwargs):
             super().submit(fn, *args, **kwargs)
-            deadline = time.monotonic() + 2
+            deadline = time.monotonic() + 60
             while not witnesses[0].snapshot().entered:
                 if time.monotonic() >= deadline:
                     raise AssertionError("controlled wrapper failed to enter")

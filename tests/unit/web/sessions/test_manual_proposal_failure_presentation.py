@@ -121,7 +121,7 @@ async def test_actual_manual_close_outer_original_is_never_filtered_by_old_recei
             )
             if assignments == ("lease_expires_at", "released_at"):
                 entered.set()
-                assert release.wait(5)
+                assert release.wait(90)
 
     event.listen(engine, "before_cursor_execute", actual_fault_and_release_gate)
     request = Request(
@@ -144,13 +144,13 @@ async def test_actual_manual_close_outer_original_is_never_filtered_by_old_recei
         )
     )
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not close_entered.is_set():
                 if task.done():
                     await task
                 await asyncio.sleep(0.01)
         if arrival == "after_release_entered":
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(60):
                 while not entered.is_set():
                     await asyncio.sleep(0.01)
         task.cancel("actual late manual cancellation")

@@ -916,7 +916,7 @@ async def test_preview_audit_follows_initial_checkout_across_preflight(tmp_path:
         await load(first)
     preview = asyncio.create_task(_call_handler(handlers, "preview_pipeline", {}))
     try:
-        await asyncio.wait_for(started.wait(), timeout=3)
+        await asyncio.wait_for(started.wait(), timeout=60)
         if transition == "new_on_failure":
             created = await _call_handler(handlers, "new_session", {"name": "other"})
             assert not created.root.isError

@@ -41,7 +41,7 @@ def _delay_delivery(patch, *, retry):
         emitted.append(result)
         if len(emitted) - 1 == ordinal:
             emitting.set()
-            assert release.wait(10)
+            assert release.wait(90)
         emit(self, token, result, state_id)
 
     def controlled_wait(self, **kwargs):
@@ -53,7 +53,7 @@ def _delay_delivery(patch, *, retry):
             result = wait(self, **kwargs)
             assert result is emitted[attempt]
             return result
-        assert emitting.wait(10)
+        assert emitting.wait(60)
         try:
             return wait(self, **{**kwargs, "timeout": 0.0})
         finally:

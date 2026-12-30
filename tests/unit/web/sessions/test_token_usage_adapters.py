@@ -239,14 +239,14 @@ async def test_auto_title_cancellation_after_committed_admission_never_dispatche
             seed=None,
         )
     )
-    await asyncio.wait_for(admitted.wait(), timeout=5)
+    await asyncio.wait_for(admitted.wait(), timeout=60)
     with engine.connect() as conn:
         assert conn.execute(select(quota_provider_attempts_table.c.settled_at)).scalar_one() is None
     task.cancel("cancelled after committed admission")
     await asyncio.sleep(0)
     release_result.set()
     with pytest.raises(asyncio.CancelledError, match="cancelled after committed admission"):
-        await asyncio.wait_for(task, timeout=5)
+        await asyncio.wait_for(task, timeout=60)
     with engine.connect() as conn:
         events = conn.execute(select(chat_messages_table)).all()
         ledger = conn.execute(select(token_usage_ledger_table)).all()

@@ -1592,7 +1592,7 @@ class TestResumeFinalizesAsFailed:
         )
 
         def _blocked_first_row():
-            if not idle_sweep_seen.wait(0.5):
+            if not idle_sweep_seen.wait(60):
                 raise AssertionError("row_union timeout did not enable idle source polling")
             yield make_source_row({"value": 1}, contract=source_contract)
 

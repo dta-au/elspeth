@@ -194,7 +194,7 @@ def test_dataverse_member_checks_lease_before_every_send(
         replace_owner()
         if takeover == "queued":
             queued.set()
-            if shutdown_event is not None and shutdown_event.wait(5):
+            if shutdown_event is not None and shutdown_event.wait(60):
                 interrupted = True
                 raise InterruptedError("heartbeat lost during admission")
 

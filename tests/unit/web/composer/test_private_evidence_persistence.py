@@ -1346,7 +1346,7 @@ async def test_rejected_receipt_then_fatal_assertion_drains_private_audit_before
             hits += 1
             if mode != "fatal":
                 loop.call_soon_threadsafe(worker_started.set)
-                if not release_worker.wait(5):
+                if not release_worker.wait(90):
                     raise TimeoutError("controlled worker was not released")
             raise original_failure
         return real_execute(tool_name, *args, **kwargs)
@@ -1374,7 +1374,7 @@ async def test_rejected_receipt_then_fatal_assertion_drains_private_audit_before
             assert caught.value.__cause__ is original_cause
         else:
             task = asyncio.create_task(_run(app, job))
-            await asyncio.wait_for(worker_started.wait(), timeout=5)
+            await asyncio.wait_for(worker_started.wait(), timeout=60)
             task.cancel("synthetic caller cancellation")
             await asyncio.sleep(0)
             release_worker.set()

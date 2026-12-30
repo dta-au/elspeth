@@ -474,7 +474,7 @@ async def test_pending_cancel_and_plugin_retain_early_and_committed_effect_failu
     monkeypatch.setattr(tool_batch_module, "execute_tool", execute)
     monkeypatch.setattr(composer._advisor_checkpoint, "_maybe_run_early_checkpoint", early)
     task = asyncio.create_task(_run_one_turn(composer, llm=completion, session_id=result_session_id))
-    await asyncio.wait_for(entered.wait(), timeout=5)
+    await asyncio.wait_for(entered.wait(), timeout=60)
     task.cancel("Synthetic caller cancellation")
     await asyncio.sleep(0)
     release.set()
@@ -3312,7 +3312,7 @@ async def test_overlapping_composes_keep_tool_audits_with_their_own_sessions(
                 )
             )
             first_persist_waiter = asyncio.create_task(first_persisted.wait())
-            done, _pending = await asyncio.wait({first, first_persist_waiter}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+            done, _pending = await asyncio.wait({first, first_persist_waiter}, timeout=60, return_when=asyncio.FIRST_COMPLETED)
             if first in done:
                 first.result()
             assert first_persist_waiter in done, "first compose did not reach turn audit persistence"
@@ -3329,7 +3329,7 @@ async def test_overlapping_composes_keep_tool_audits_with_their_own_sessions(
                 diagnostics=second_diagnostics,
             )
             second_persisted.set()
-            first_result = await asyncio.wait_for(first, timeout=10)
+            first_result = await asyncio.wait_for(first, timeout=60)
 
     assert turns == {"alpha": 2, "beta": 2}
     assert [inv.tool_call_id for inv in first_result.tool_invocations] == ["call_alpha"]
@@ -3444,7 +3444,7 @@ async def test_cancellation_during_sync_tool_waits_for_result_audit_persist(
         worker_invocations += 1
         state = cast(Any, args[2])
         loop.call_soon_threadsafe(worker_started.set)
-        if not release_worker.wait(timeout=5.0):
+        if not release_worker.wait(timeout=90.0):
             raise TimeoutError("test worker was never released")
         worker_finished.set()
         return ToolResult(
@@ -3518,10 +3518,10 @@ async def test_cancellation_during_sync_tool_waits_for_result_audit_persist(
 
     try:
         if worker_started.is_set():
-            await run_sync_in_worker(worker_finished.wait, 5.0)
+            await run_sync_in_worker(worker_finished.wait, 60.0)
         # Only the compose task's own cancellation satisfies the assertion.
-        done, _ = await asyncio.wait({compose_task}, timeout=5.0)
-        assert compose_task in done, "compose turn did not finish within 5 seconds of the worker wait"
+        done, _ = await asyncio.wait({compose_task}, timeout=60.0)
+        assert compose_task in done, "compose turn did not finish within 60 seconds of the worker wait"
         with pytest.raises(asyncio.CancelledError):
             compose_task.result()
     except BaseException as failure:
@@ -3592,11 +3592,11 @@ async def test_deferred_cancellation_survives_child_failure() -> None:
     task.cancel()
     # The helper catches the CancelledError, defers it, and re-awaits the
     # shielded child; cancellation_requested is the deterministic sync point.
-    await asyncio.wait_for(cancellation_requested.wait(), timeout=2.0)
+    await asyncio.wait_for(cancellation_requested.wait(), timeout=60.0)
     proceed_to_fail.set()
 
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=2.0)
+        await asyncio.wait_for(task, timeout=60.0)
 
     exc = captured["exc"]
     assert isinstance(exc, asyncio.CancelledError), f"the child failure replaced the deferred cancellation: {exc!r}"

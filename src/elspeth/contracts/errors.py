@@ -34,6 +34,7 @@ FrameworkBugError = tier_1_error(
 )(_FrameworkBugError)
 
 if TYPE_CHECKING:
+    from elspeth.contracts.call_data import ModelRefusal
     from elspeth.contracts.checkpoint import ResumeRefusalCause
     from elspeth.contracts.coalesce_metadata import CoalesceMetadata
     from elspeth.contracts.coordination import RegisteredWorker
@@ -1087,7 +1088,15 @@ class GracefulShutdownError(Exception):
 
 # TIER-2: Cooperative stop during a continued run's model check.
 class ModelCheckStopped(GracefulShutdownError):
+    def __init__(self, rows_processed: int, run_id: str, *, refusal: ModelRefusal | None = None) -> None:
+        super().__init__(rows_processed, run_id)
+        self.refusal = refusal
+
     def __str__(self) -> str:
+        if self.refusal == "key_refused":
+            return "The model service refused the key during the start-up check. The run was stopped."
+        if self.refusal == "no_credit":
+            return "The model service reported no credit during the start-up check. The run was stopped."
         return "The model service did not answer the start-up check before the run was stopped."
 
 
@@ -2970,9 +2979,8 @@ class ContractMergeError(ValueError):
     - a runtime coalesce fails that row (``contract_type_conflict``, routed
       through the coalesce's error edge): the two branches carry one row's
       data with different types, which is a fact about that row;
-    - the node-evolution writer re-raises it as ``FrameworkBugError``: a node's
-      emissions all carry one declared type per field (ADR-050), so a
-      conflict there is a bug in owned code;
+    - the node-evolution writer raises ``FrameworkBugError`` for a type
+      conflict in the data or a plugin error (ADR-050);
     - the build-time coalesce check translates the underlying
       ``UnionTypeConflictError`` into ``GraphValidationError`` before this
       class is ever built.
@@ -2980,8 +2988,7 @@ class ContractMergeError(ValueError):
     The description join used where several producers meet
     (``SchemaContract.merge_for_batch``) never raises this.
 
-    Inherits from ValueError because it represents an invalid combination
-    of schema contracts, not an external data issue.
+    Inherits from ValueError because the schema contracts conflict.
 
     Attributes:
         field: The field name with conflicting types

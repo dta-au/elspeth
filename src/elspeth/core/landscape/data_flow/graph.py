@@ -422,14 +422,11 @@ class GraphAuditRepository:
             a PostgreSQL row lock at the read. Identical versions are no-ops;
             an emission that adds fields folds into the record
             (``SchemaContract.merge_for_node_evolution``); an emission whose
-            type for a recorded field differs fails before mutation. That
-            failure is a ``FrameworkBugError``, not a data fault: a source
-            locks its types on its first valid row and a transform declares
-            the type of every field it creates before row 1 and stamps it on
-            every emission (ADR-050), so no row can legitimately reach this
-            seam with a different type. The final UPDATE also compares the
-            version read under the lock so a violated locking assumption
-            fails closed.
+            type for a recorded field differs fails before mutation. Rows can
+            reach one step with different types for the same field, for
+            example from two sources or a CSV document in ``blob_csv_expand``.
+            The final UPDATE also compares the version read under the lock
+            so a violated locking assumption fails closed.
 
         Raises:
             FrameworkBugError: If the emitted contract types a recorded field
@@ -472,9 +469,8 @@ class GraphAuditRepository:
                         merged_contract = current_contract.merge_for_node_evolution(contract)
                     except ContractMergeError as conflict:
                         raise FrameworkBugError(
-                            f"Node {node_id!r} in run {run_id!r} emitted a contract that types a recorded field "
-                            f"differently: {conflict}. A node's emissions carry one declared type per field "
-                            f"(ADR-050); an emission that bypassed the declaration stamp is a bug in owned code."
+                            f"At step {node_id!r} in run {run_id!r}, two rows gave field {conflict.field!r} "
+                            f"different types ({conflict.type_a!r} and {conflict.type_b!r})."
                         ) from conflict
 
             if rendered_headers:

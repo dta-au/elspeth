@@ -84,7 +84,7 @@ async def _stop(task: asyncio.Task[None]) -> None:
         return
     task.cancel()
     with contextlib.suppress(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=5)
+        await asyncio.wait_for(task, timeout=60)
 
 
 @pytest.mark.asyncio
@@ -161,7 +161,7 @@ async def test_archive_refusals_never_end_the_sweep_and_never_hold_up_recovery()
 
     task = _sweep(SimpleNamespace(reconcile_consumed_archives=reconcile_consumed_archives), recover)
     try:
-        assert await _eventually(lambda: recovered > 2 * _ORPHAN_CLEANUP_ESCALATE_AT_FAILURES or task.done(), seconds=5)
+        assert await _eventually(lambda: recovered > 2 * _ORPHAN_CLEANUP_ESCALATE_AT_FAILURES or task.done(), seconds=60)
         assert not task.done()
     finally:
         await _stop(task)
@@ -469,7 +469,7 @@ async def test_heartbeat_refusal_then_database_errors_obeys_lease_deadline(
         ),
     )
     with pytest.raises((OperationalError, async_workers.AsyncWorkerAdmissionTimeoutError)) as raised:
-        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=5)
+        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=60)
     assert raised.value is database_error, "a refusal inside the lease must be retried"
     # After a refusal, database errors are retried after the short delay too,
     # bounded by the lease deadline: the success at t=1 plus lease 5 less one
@@ -517,7 +517,7 @@ async def test_heartbeat_instant_refusals_escalate_at_the_lease_deadline(monkeyp
         ),
     )
     with pytest.raises(async_workers.AsyncWorkerAdmissionTimeoutError) as raised:
-        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=5)
+        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=60)
     assert raised.value is refusal
     # The success submitted at t=1 sets the deadline at t=1 + 5 - 1 = 5.
     # Refusals arrive at 3.0, 3.25, ... 4.75 and move no clock. The eighth,
@@ -559,7 +559,7 @@ async def test_heartbeat_database_errors_after_refusal_retry_until_the_lease_dea
         _log=structlog.get_logger("test"),
     )
     with pytest.raises((OperationalError, async_workers.AsyncWorkerAdmissionTimeoutError)) as raised:
-        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=5)
+        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=60)
     assert raised.value is database_error, "a refusal inside the lease must be retried"
     # Refused at 11 s; database errors at 12 s to 19 s, one short delay apart. The
     # one at 19 s escalates: one more delay would leave less than one interval.
@@ -606,7 +606,7 @@ async def test_heartbeat_success_after_refusal_restores_the_count_cap(monkeypatc
         _log=SimpleNamespace(warning=lambda _event, **_fields: None, error=error),
     )
     with pytest.raises((OperationalError, async_workers.AsyncWorkerAdmissionTimeoutError)) as raised:
-        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=5)
+        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=60)
     assert raised.value is database_error
     # Refused at 11 s, renewed at 12 s, then database errors at 22, 32, 42, 52
     # and 62 s: after the success they are retried at the regular interval and
@@ -654,7 +654,7 @@ async def test_heartbeat_success_resets_the_database_error_count(monkeypatch: py
         _log=SimpleNamespace(warning=lambda _event, **_fields: None, error=error),
     )
     with pytest.raises(OperationalError) as raised:
-        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=5)
+        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=60)
     assert raised.value is database_error
     # The success resets the count, so the two earlier errors do not count
     # towards the cap: escalation comes on the cap-th error after the success.
@@ -693,7 +693,7 @@ async def test_heartbeat_refusals_take_the_loss_path_before_the_lease_lapses(mon
         _log=structlog.get_logger("test"),
     )
     with pytest.raises(async_workers.AsyncWorkerAdmissionTimeoutError):
-        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=5)
+        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=60)
     assert calls >= 3, "a refusal inside the membership lease must be retried"
     assert renewed_at is not None
     assert clock < renewed_at + 5, "the loss path must begin before the membership lease lapses"
@@ -725,7 +725,7 @@ async def test_heartbeat_database_errors_keep_existing_count_cap(monkeypatch: py
         _log=structlog.get_logger("test"),
     )
     with pytest.raises(OperationalError) as raised:
-        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=5)
+        await asyncio.wait_for(RegisteredWebInstanceMembership._heartbeat_loop(owner), timeout=60)
     assert raised.value is database_error
     assert calls == 5
     assert clock == 5

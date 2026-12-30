@@ -88,7 +88,7 @@ from elspeth.core.landscape.execution.sink_effect_attempt_results import (
 )
 from elspeth.core.landscape.execution.sink_effect_chain import decode_sink_effect_plan
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_membership_hash
-from elspeth.core.landscape.execution.sink_effect_lifecycle import error_answers
+from elspeth.core.landscape.execution.sink_effect_lifecycle import SinkDeliveryAlreadyBegun, error_answers
 from elspeth.core.landscape.execution.sink_effects import SinkEffectRepository
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.sink_effect_diagnostics import (
@@ -1018,7 +1018,7 @@ class SinkEffectCoordinator:
             self._fault(SinkEffectExecutionSeam.AFTER_FINALIZE_BEFORE_RESPONSE)
             return result
         member_ordinals = frozenset(member.ordinal for member in request.finalization_members)
-        reconciliation, reconcile_attempt_id = self._reconcile(
+        reconciliation, reconcile_attempt_id, require_first_commit = self._reconcile(
             effect, plan, request, sink, ctx, lease, heartbeat, member_ordinals=member_ordinals, coordination_token=coordination_token
         )
         if reconciliation.kind is SinkEffectReconcileKind.UNKNOWN:
@@ -1074,16 +1074,20 @@ class SinkEffectCoordinator:
                 ctx,
             )
             heartbeat.refresh_and_check(coordination_token=coordination_token)
-        commit, commit_attempt_id = self._commit(
-            plan,
-            sink,
-            ctx,
-            lease,
-            heartbeat,
-            member_ordinals=member_ordinals,
-            coordination_token=coordination_token,
-            sink_name=request.finalization_members[0].sink_name if request.finalization_members else None,
-        )
+        try:
+            commit, commit_attempt_id = self._commit(
+                plan,
+                sink,
+                ctx,
+                lease,
+                heartbeat,
+                member_ordinals=member_ordinals,
+                coordination_token=coordination_token,
+                sink_name=request.finalization_members[0].sink_name if request.finalization_members else None,
+                require_first_commit=require_first_commit,
+            )
+        except SinkDeliveryAlreadyBegun:
+            raise self._unknown_write(plan, request, attempt_reference(attempts, reconcile_attempt_id)) from None
         self._fault(SinkEffectExecutionSeam.AFTER_RETURN_BEFORE_FINALIZE)
         heartbeat.refresh_and_check(coordination_token=coordination_token)
         result = self._finalize(
@@ -1197,6 +1201,7 @@ class SinkEffectCoordinator:
                 started_after=None if latest_lost_commit is None else latest_lost_commit.started_at,
                 member_ordinal=member.ordinal,
             )
+            first_only = False
             if returned_reconcile is None:
                 check = self._member_check(sink, history, had_unknown=had_unknown)
                 reconciliation, reconcile_attempt = self._reconcile_member(
@@ -1210,19 +1215,17 @@ class SinkEffectCoordinator:
                     fresh=check is _MemberCheck.FRESH_RECORD,
                     coordination_token=coordination_token,
                 )
-                # The current record could have been deleted. Only the
-                # delivery status can prove absence after a contradiction.
-                if had_unknown and check is _MemberCheck.CURRENT_RECORD and reconciliation.kind is SinkEffectReconcileKind.NOT_APPLIED:
-                    uncertain.add(durable.ingest_sequence, reference=attempt_reference(history, reconcile_attempt.attempt_id))
-                    continue
+                # A missing record could have been deleted after delivery.
+                # Keep the member in flight until the fenced first commit.
+                first_only = (
+                    had_unknown and check is _MemberCheck.CURRENT_RECORD and reconciliation.kind is SinkEffectReconcileKind.NOT_APPLIED
+                )
             else:
                 reconciliation, reconcile_attempt = returned_reconcile
-            self._effects.complete_member_result(
-                reconcile_attempt.attempt_id,
-                reconciliation,
-                lease=lease,
-                coordination_token=coordination_token,
-            )
+            if not first_only:
+                self._effects.complete_member_result(
+                    reconcile_attempt.attempt_id, reconciliation, lease=lease, coordination_token=coordination_token
+                )
             if reconciliation.kind is SinkEffectReconcileKind.UNKNOWN:
                 uncertain.add(durable.ingest_sequence, reference=attempt_reference(history, reconcile_attempt.attempt_id))
                 continue
@@ -1230,16 +1233,13 @@ class SinkEffectCoordinator:
                 last_exact = (reconciliation, reconcile_attempt)
                 continue
 
-            commit_result, commit_attempt = self._commit_member(
-                plan,
-                member,
-                effect_input,
-                sink,
-                ctx,
-                lease,
-                heartbeat,
-                coordination_token=coordination_token,
-            )
+            try:
+                commit_result, commit_attempt = self._commit_member(
+                    plan, member, effect_input, sink, ctx, lease, heartbeat, coordination_token=coordination_token, first_only=first_only
+                )
+            except SinkDeliveryAlreadyBegun:
+                uncertain.add(durable.ingest_sequence, reference=attempt_reference(history, reconcile_attempt.attempt_id))
+                continue
             self._effects.complete_member_result(
                 commit_attempt.attempt_id, commit_result, lease=lease, coordination_token=coordination_token
             )
@@ -1421,6 +1421,7 @@ class SinkEffectCoordinator:
         heartbeat: _SinkEffectLeaseHeartbeat,
         *,
         coordination_token: CoordinationToken,
+        first_only: bool,
     ) -> tuple[SinkEffectCommitResult, SinkEffectAttempt]:
         self._guard_external_effect()
         attempt = self._effects.begin_attempt(
@@ -1431,6 +1432,7 @@ class SinkEffectCoordinator:
                 action=SinkEffectAttemptAction.COMMIT,
                 call_kind=sink.effect_call_type,
                 request_hash=self._member_commit_request_hash(plan, member),
+                require_first_commit=first_only,
             ),
             coordination_token=coordination_token,
         )
@@ -1876,15 +1878,12 @@ class SinkEffectCoordinator:
                     "target": effect.target_json,
                 }
             )
-            attempts = self._effects.get_attempts(effect.effect_id)
-            # A reconciliation in this state found the target changed and
-            # reopened the plan: inspections up to its generation are stale.
-            stale = max((attempt.generation for attempt in attempts if attempt.action is SinkEffectAttemptAction.RECONCILE), default=-1)
-            returned_inspection = self._returned_attempt(
-                [attempt for attempt in attempts if attempt.generation > stale],
-                action=SinkEffectAttemptAction.INSPECT,
-                request_hash=request_hash,
-            )
+            # Every pipeline preparation claim needs its own inspection, including after reopen_plan.
+            returned_inspection = None
+            if effect.input_kind is SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT:
+                returned_inspection = self._returned_attempt(
+                    self._effects.get_attempts(effect.effect_id), action=SinkEffectAttemptAction.INSPECT, request_hash=request_hash
+                )
             if returned_inspection is not None:
                 inspection, _attempt = returned_inspection
             else:
@@ -2032,7 +2031,7 @@ class SinkEffectCoordinator:
         *,
         member_ordinals: frozenset[int],
         coordination_token: CoordinationToken,
-    ) -> tuple[SinkEffectReconcileResult, str]:
+    ) -> tuple[SinkEffectReconcileResult, str, bool]:
         request_hash = self._reconcile_request_hash(plan)
         attempts = self._effects.get_attempts(plan.effect_id)
         latest_lost_commit = self._latest_attempt(
@@ -2055,7 +2054,7 @@ class SinkEffectCoordinator:
         )
         if returned is not None:
             result, attempt = returned
-            return result, attempt.attempt_id
+            return result, attempt.attempt_id, False
         self._guard_external_effect()
         attempt = self._effects.begin_attempt(
             SinkEffectAttemptRequest(
@@ -2091,10 +2090,12 @@ class SinkEffectCoordinator:
         attempt_result = self._build_returned_record(attempt.attempt_id, build, coordination_token=coordination_token)
         self._record_returned(attempt, attempt_result, heartbeat, coordination_token=coordination_token, input_kind=plan.input_kind)
         # In particular an empty, recreated database ledger cannot prove
-        # that a write never happened. Keep the answer, but do not commit.
+        # that a write never happened. Only begin_attempt can rule one out.
         if had_unknown and result.kind is SinkEffectReconcileKind.NOT_APPLIED and not self._needs_new_plan(effect, plan, request, sink):
-            raise self._unknown_write(plan, request, attempt_reference(attempts, attempt.attempt_id))
-        return result, attempt.attempt_id
+            if any(a.action is SinkEffectAttemptAction.COMMIT for a in attempts):
+                raise self._unknown_write(plan, request, attempt_reference(attempts, attempt.attempt_id))
+            return result, attempt.attempt_id, True
+        return result, attempt.attempt_id, False
 
     def _commit(
         self,
@@ -2107,6 +2108,7 @@ class SinkEffectCoordinator:
         member_ordinals: frozenset[int],
         coordination_token: CoordinationToken,
         sink_name: str | None,
+        require_first_commit: bool,
     ) -> tuple[SinkEffectCommitResult, str]:
         request_hash = self._commit_request_hash(plan)
         self._guard_external_effect()
@@ -2118,6 +2120,7 @@ class SinkEffectCoordinator:
                 action=SinkEffectAttemptAction.COMMIT,
                 call_kind=sink.effect_call_type,
                 request_hash=request_hash,
+                require_first_commit=require_first_commit,
             ),
             coordination_token=coordination_token,
         )

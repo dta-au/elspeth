@@ -997,7 +997,7 @@ class TestLifecycle:
 
         drain = threading.Thread(target=drain_check)
         drain.start()
-        drain.join(timeout=5)
+        drain.join(timeout=60)
         thread_obj.stop()
 
         assert drain.is_alive() is False, "drain check hung"

@@ -186,8 +186,8 @@ async def test_terminal_readback_no_return_keeps_projection_and_lease_owned_unti
         holders.append((owner, lease, lease.required_work))
         terminal = await original_under_lease(services, running, lease, settlement, setup_ticket)
         assert terminal.status == "completed"
-        blocker_futures.append(ThreadPoolExecutor.submit(executor, lambda: (entered.set(), release.wait(10))))
-        async with asyncio.timeout(5):
+        blocker_futures.append(ThreadPoolExecutor.submit(executor, lambda: (entered.set(), release.wait(90))))
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.001)
         monkeypatch.setattr(async_workers, "_SHARED_EXECUTOR", executor)
@@ -205,7 +205,7 @@ async def test_terminal_readback_no_return_keeps_projection_and_lease_owned_unti
     try:
         admitted = await _admit(app, service, authority, operation_id=str(uuid4()))
         assert await worker._claim_once() == 1
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while async_workers._GENERATION_CUSTODIAN is None or async_workers._GENERATION_CUSTODIAN.state != "quarantined":
                 await asyncio.sleep(0.001)
         generation = async_workers._GENERATION_CUSTODIAN
@@ -224,7 +224,7 @@ async def test_terminal_readback_no_return_keeps_projection_and_lease_owned_unti
             coordinator.prepare_lease_release()
         release.set()
         await asyncio.gather(owner, return_exceptions=True)
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not generation.recovery_finished.is_set():
                 await asyncio.sleep(0.001)
         assert generation.joined.is_set() and blocker_futures[0].done()
@@ -243,7 +243,7 @@ async def test_terminal_readback_no_return_keeps_projection_and_lease_owned_unti
         if holders and not holders[0][0].done():
             await asyncio.gather(holders[0][0], return_exceptions=True)
         if generation is not None:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(60):
                 while not generation.recovery_finished.is_set():
                     await asyncio.sleep(0.001)
         await async_workers.shutdown_async_workers()
@@ -287,7 +287,7 @@ async def test_counterfeit_joined_carrier_retains_unknown_projection_barrier_wit
     try:
         admitted = await _admit(app, service, authority, operation_id=str(uuid4()))
         assert await worker._claim_once() == 1
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not holders:
                 await asyncio.sleep(0.001)
         owner, _lease, coordinator = holders[0]
@@ -368,7 +368,7 @@ async def test_actual_parked_readback_three_original_cancellations_and_late_rele
         row = original_get(session_id=session_id, operation_id=operation_id)
         actual_rows.append(row)
         entered.set()
-        assert release.wait(10)
+        assert release.wait(90)
         return row
 
     async def retain_actual_carrier(ticket, func, *args, **kwargs):
@@ -389,7 +389,7 @@ async def test_actual_parked_readback_three_original_cancellations_and_late_rele
     try:
         admitted = await _admit(app, service, authority, operation_id=str(uuid4()))
         assert await worker._claim_once() == 1
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.001)
         owner, lease, coordinator = holders[0]

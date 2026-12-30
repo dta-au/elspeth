@@ -147,9 +147,9 @@ async def test_repeated_physical_dispatch_settles_before_next_admission() -> Non
 
     @quota_provider_calls
     async def repeat() -> None:
-        await asyncio.wait_for(_legacy_dispatch(provider), timeout=1)
+        await asyncio.wait_for(_legacy_dispatch(provider), timeout=60)
         terminal(recorder)
-        await asyncio.wait_for(_legacy_dispatch(provider), timeout=1)
+        await asyncio.wait_for(_legacy_dispatch(provider), timeout=60)
 
     with (
         composer_quota_scope(cast(SessionServiceProtocol, service), CONTEXT),
@@ -411,7 +411,7 @@ async def test_cancelled_admission_is_joined_and_disposed_before_provider_dispat
             await _wait_for_legacy_phase(admission_entered, task)
             task.cancel("cancel during admission")
             admission_release.set()
-            await asyncio.wait_for(_wait_for_legacy_phase(disposition_entered, task), timeout=1)
+            await asyncio.wait_for(_wait_for_legacy_phase(disposition_entered, task), timeout=60)
             task.cancel("repeat cancellation during disposition")
             disposition_release.set()
             if fail_disposition:

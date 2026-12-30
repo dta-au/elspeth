@@ -221,6 +221,14 @@ def instantiate_plugins_from_config(
                     component_type="transform",
                 )
             transform = transform_cls(dict(plugin_config.options))
+            if plugin_config.plugin == "llm":
+                from elspeth.plugins.transforms.llm.transform import LLMTransform
+
+                candidate: TransformProtocol | LLMTransform = transform
+                if isinstance(candidate, LLMTransform):
+                    candidate.step_name = plugin_config.name
+                    if candidate.profile_alias is not None:
+                        candidate.key_entry = config.llm_profiles[candidate.profile_alias].credential_ref
             transform.on_success = plugin_config.on_success
             transform.on_error = plugin_config.on_error
             transforms.append(WiredTransform(plugin=transform, settings=plugin_config))

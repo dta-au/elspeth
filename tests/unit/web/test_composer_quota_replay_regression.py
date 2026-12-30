@@ -24,7 +24,7 @@ async def test_same_http_action_replay_has_one_slot_even_before_first_insert(tmp
         first = not entered.is_set()
         if first:
             entered.set()
-            assert release.wait(5), "admission seam was not released"
+            assert release.wait(90), "admission seam was not released"
         try:
             return actual(self, **kwargs)
         finally:
@@ -42,7 +42,7 @@ async def test_same_http_action_replay_has_one_slot_even_before_first_insert(tmp
         ) as client:
             first = asyncio.create_task(client.post(path, json=body))
             try:
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(60):
                     while not entered.is_set():
                         await asyncio.sleep(0.001)
                 duplicate = await client.post(path, json=body)

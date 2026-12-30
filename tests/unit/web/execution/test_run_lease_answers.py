@@ -1549,7 +1549,7 @@ def _witness_all(custody: ExecutionTestCustody, registry: ExecutionLeaseReleaseR
 
 
 async def _tried_again(store: _Store, verb: str, waiting: asyncio.Task[Any], registry: ExecutionLeaseReleaseRegistry) -> None:
-    async with asyncio.timeout(10):
+    async with asyncio.timeout(60):
         while store.tries[verb] < 2:
             if waiting.done():
                 await _the_loop_has_run()
@@ -1610,7 +1610,7 @@ async def _stopped_in_the_pause_after(
 
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(draining, "wait", pausing)
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(60):
             while not pauses.is_set():
                 assert not waiting.done()
                 await asyncio.sleep(0.01)
@@ -1687,7 +1687,7 @@ async def test_the_join_ends_when_a_failure_is_recorded_and_nobody_works_on_what
             assert not joining.done()
             recorded = RuntimeError("a recorded failure")
             registry.record_failure(recorded)
-            await asyncio.wait({joining}, timeout=5)
+            await asyncio.wait({joining}, timeout=60)
             assert joining.done(), "the join waits for an entry that no owner works on"
             ended_with = joining.exception()
             assert isinstance(ended_with, BaseExceptionGroup)
@@ -1714,7 +1714,7 @@ async def test_the_join_waits_for_an_entry_that_an_owner_still_works_on(store: _
         await asyncio.sleep(0.5)
         assert not joining.done()
         await lease.close()
-        await asyncio.wait({joining}, timeout=5)
+        await asyncio.wait({joining}, timeout=60)
         assert joining.done() and joining.exception() is recorded
         _witness_all(execution_fixture, registry)
 

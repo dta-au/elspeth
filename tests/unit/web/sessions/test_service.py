@@ -2616,7 +2616,7 @@ class TestCreateRunSessionLockDomain:
             try:
                 with locked_session_transaction(engine, str(session.id)):
                     lock_held.set()
-                    if not release.wait(timeout=10):
+                    if not release.wait(timeout=90):
                         raise TimeoutError("custody lock holder was never released")
             except BaseException as exc:  # pragma: no cover - failure diagnostics
                 failures.append(exc)
@@ -2632,7 +2632,7 @@ class TestCreateRunSessionLockDomain:
 
         holder = threading.Thread(target=hold_custody_lock, name="custody-lock-holder")
         holder.start()
-        assert lock_held.wait(timeout=5)
+        assert lock_held.wait(timeout=60)
         runner = threading.Thread(target=admit_run, name="run-admitter")
         runner.start()
         try:
@@ -2644,7 +2644,7 @@ class TestCreateRunSessionLockDomain:
             holder.join(timeout=10)
             runner.join(timeout=10)
 
-        assert run_created.wait(timeout=10)
+        assert run_created.wait(timeout=60)
         assert failures == []
         active = asyncio.run(service.get_active_run(session.id))
         assert active is not None

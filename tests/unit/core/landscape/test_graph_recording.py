@@ -1787,7 +1787,7 @@ class TestUpdateNodeOutputContract:
 
             def update(factory: RecorderFactory, contract: SchemaContract) -> None:
                 try:
-                    barrier.wait(timeout=5)
+                    barrier.wait(timeout=60)
                     factory.data_flow.update_node_output_contract(
                         "xfm", contract, member_token=leader_coordination_token(factory, "run-1").membership
                     )
@@ -1801,7 +1801,7 @@ class TestUpdateNodeOutputContract:
             for thread in threads:
                 thread.start()
             for thread in threads:
-                thread.join(timeout=10)
+                thread.join(timeout=90)
 
             assert not any(thread.is_alive() for thread in threads)
             assert failures == []
@@ -1817,9 +1817,10 @@ class TestUpdateNodeOutputContract:
             second_db.close()
             first_db.close()
 
-    def test_incompatible_output_contract_preserves_existing_audit_state(self) -> None:
+    @pytest.mark.parametrize(("first", "second"), [(int, str), (str, int)])
+    def test_incompatible_output_contract_preserves_existing_audit_state(self, first: type, second: type) -> None:
         db, factory = _setup()
-        original = _make_contract(fields=(_make_field("id", int),), locked=True)
+        original = _make_contract(fields=(_make_field("id", first),), locked=True)
         factory.data_flow.register_node(
             coordination_token=leader_coordination_token(factory, "run-1"),
             plugin_name="mapper",
@@ -1831,16 +1832,15 @@ class TestUpdateNodeOutputContract:
             schema_config=_DYNAMIC_SCHEMA,
         )
 
-        # A node's emissions carry one declared type per field (ADR-050), so
-        # an emission typing a recorded field differently is a bug in owned
-        # code: the writer re-raises the neutral ContractMergeError as
-        # FrameworkBugError, value-free (the field and the two type names).
-        with pytest.raises(FrameworkBugError, match="'id' has conflicting types 'int' and 'str'") as raised:
+        with pytest.raises(FrameworkBugError) as raised:
             factory.data_flow.update_node_output_contract(
                 "xfm",
-                _make_contract(fields=(_make_field("id", str),), locked=True),
+                _make_contract(fields=(_make_field("id", second),), locked=True),
                 member_token=leader_coordination_token(factory, "run-1").membership,
             )
+        assert str(raised.value) == (
+            f"At step 'xfm' in run 'run-1', two rows gave field 'id' different types ('{first.__name__}' and '{second.__name__}')."
+        )
         assert isinstance(raised.value.__cause__, ContractMergeError)
 
         _, stored = factory.data_flow.get_node_contracts("run-1", "xfm")
@@ -2016,7 +2016,7 @@ class TestResumeAcrossTheDeclarationChange:
         )
         # A declared ``any`` field's contract type is ``object``; the conflict
         # names it ``any``, the schema vocabulary (G2, 4bb77fbd5).
-        with pytest.raises(FrameworkBugError, match="'copies' has conflicting types 'int' and 'any'"):
+        with pytest.raises(FrameworkBugError, match=r"field 'copies' different types \('int' and 'any'\)"):
             factory.data_flow.update_node_output_contract(
                 "xfm", post_change, member_token=leader_coordination_token(factory, "run-1").membership
             )

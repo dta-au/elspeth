@@ -225,10 +225,14 @@ def test_a_changed_earlier_file_is_replaced(
     assert_delivered_rows_are_in_the_files_once(root / "audit.db", row_names=_NAMES, held={"out": held})
     assert sorted(path.name for path in root.glob(".out*")) == [f".{target.name}.elspeth.lock"]
     attempts = _attempts(root)
-    # The first look at the file, what the resumed run found, and the second look all stay on record.
+    # Both inspections stay on record. Only a bound plan needs reconciliation before replacement.
     assert attempts.count(("inspect", "returned")) == 2
-    # A run that died with the commit begun had looked once more before it.
-    assert attempts.count(("reconcile", "returned")) == 2 + (seam is SinkEffectExecutionSeam.BEFORE_EFFECT)
+    expected_checks = {
+        SinkEffectExecutionSeam.AFTER_INSPECTION: 1,
+        SinkEffectExecutionSeam.AFTER_PLAN_CAS: 2,
+        SinkEffectExecutionSeam.BEFORE_EFFECT: 3,
+    }[seam]
+    assert attempts.count(("reconcile", "returned")) == expected_checks
     assert attempts[-1] == ("commit", "returned")
 
 

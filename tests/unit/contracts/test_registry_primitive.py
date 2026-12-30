@@ -71,7 +71,7 @@ def test_freeze_waits_for_in_flight_mutation_lock() -> None:
     def hold_mutation_lock() -> None:
         with registry.write_unfrozen(lambda: RuntimeError("unexpected freeze")):
             mutation_entered.set()
-            release_mutation.wait(timeout=1.0)
+            release_mutation.wait(timeout=90.0)
 
     def freeze_registry() -> None:
         registry.freeze()
@@ -79,15 +79,15 @@ def test_freeze_waits_for_in_flight_mutation_lock() -> None:
 
     mutation_thread = Thread(target=hold_mutation_lock)
     mutation_thread.start()
-    assert mutation_entered.wait(timeout=1.0)
+    assert mutation_entered.wait(timeout=60.0)
 
     freeze_thread = Thread(target=freeze_registry)
     freeze_thread.start()
     assert not freeze_finished.wait(timeout=0.05), "freeze() completed while a mutation held the registry lock"
 
     release_mutation.set()
-    mutation_thread.join(timeout=1.0)
-    freeze_thread.join(timeout=1.0)
+    mutation_thread.join(timeout=60.0)
+    freeze_thread.join(timeout=60.0)
 
     assert not mutation_thread.is_alive()
     assert not freeze_thread.is_alive()

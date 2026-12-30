@@ -52,6 +52,7 @@ from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.generation import model_refusal
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token
 from elspeth.contracts.malformed_response import (
     MalformedResponseError,
@@ -337,7 +338,7 @@ def _gateway_error_for_code(code: str | None) -> LLMClientError:
     guess at retryability.
     """
     if code in _GATEWAY_NON_RETRYABLE_CONFIG_CODES:
-        return LLMClientError(_STATIC_GATEWAY_ERROR, key_refused=code in ("upstream_unauthorized", "inbound_authentication_failed"))
+        return LLMClientError(_STATIC_GATEWAY_ERROR, refusal=model_refusal(None, gateway_code=code))
     if code == "context_length_exceeded":
         return ContextLengthError(_STATIC_GATEWAY_ERROR)
     if code == "content_policy_rejected":
@@ -367,13 +368,15 @@ def _failure_without_gateway_code(status_code: int) -> LLMClientError:
     with a page or a document of its own. Only the status decides, and nothing
     of that body is kept. A status that names no passing state stays final.
     """
+    if refusal := model_refusal(status_code):
+        return LLMClientError(_STATIC_GATEWAY_ERROR, refusal=refusal)
     if status_code == 429:
         return RateLimitError(_STATIC_GATEWAY_ERROR)
     if status_code in (502, 503, 521, 522, 523, 529):
         return ServerError(_STATIC_GATEWAY_ERROR, service_away=True)
     if status_code in (504, 524):
         return NetworkError(_STATIC_GATEWAY_ERROR)
-    return LLMClientError(_STATIC_GATEWAY_ERROR, key_refused=status_code == 401)
+    return LLMClientError(_STATIC_GATEWAY_ERROR)
 
 
 def _classify_gateway_http_error(response: httpx.Response, contract_major: int, parser: CompletionParser) -> LLMClientError:
@@ -868,7 +871,7 @@ class GatewayLLMProvider:
 
             if not response.is_success:
                 failure = _failure_without_gateway_code(response.status_code)
-                if failure.retryable or failure.key_refused:
+                if failure.wait_for_service:
                     raise failure
                 raise LLMClientError("Gateway reports not ready")
             try:

@@ -577,12 +577,12 @@ def test_protected_document_writers_preserve_process_umask_under_concurrency(
 
     def control_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
         control_entered.set()
-        assert state_entered.wait(timeout=10)
+        assert state_entered.wait(timeout=60)
         return real_mkstemp(*args, **kwargs)  # type: ignore[arg-type]
 
     def state_mkstemp(*args: object, **kwargs: object) -> tuple[int, str]:
         state_entered.set()
-        assert control_finished.wait(timeout=10)
+        assert control_finished.wait(timeout=60)
         return real_mkstemp(*args, **kwargs)  # type: ignore[arg-type]
 
     monkeypatch.setattr(secure_documents, "tempfile", SimpleNamespace(mkstemp=control_mkstemp))
@@ -613,10 +613,10 @@ def test_protected_document_writers_preserve_process_umask_under_concurrency(
         control_thread = threading.Thread(target=write_control)
         state_thread = threading.Thread(target=write_state)
         control_thread.start()
-        assert control_entered.wait(timeout=10)
+        assert control_entered.wait(timeout=60)
         state_thread.start()
-        control_thread.join(timeout=10)
-        state_thread.join(timeout=10)
+        control_thread.join(timeout=90)
+        state_thread.join(timeout=90)
         assert not control_thread.is_alive()
         assert not state_thread.is_alive()
         observed_umask = os.umask(0o022)

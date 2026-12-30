@@ -438,7 +438,7 @@ def test_spawned_identical_writers_converge_and_export_exact_reason(tmp_path: Pa
         assert not process.is_alive()
         assert process.exitcode == 0
 
-    worker_results = [results.get(timeout=10) for _ in range(writer_count)]
+    worker_results = [results.get(timeout=60) for _ in range(writer_count)]
     assert all(result[0] == "ok" for result in worker_results)
     assert len(set(worker_results)) == 1
 

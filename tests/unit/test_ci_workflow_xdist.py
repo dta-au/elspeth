@@ -390,7 +390,7 @@ def test_integration_lane_fails_closed_on_real_test_failures() -> None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=5,
+            timeout=60,
         )
         assert result.returncode == status, (status, result.returncode, result.stdout + result.stderr)
 
@@ -517,7 +517,7 @@ def test_fork_pull_requests_fail_aggregate_statuses_without_checkout(
     )
     environment = os.environ.copy()
     environment["IS_FORK_PR"] = is_fork
-    result = subprocess.run(["bash", "-e", "-c", gate["run"]], env=environment, capture_output=True, text=True, check=False, timeout=5)
+    result = subprocess.run(["bash", "-e", "-c", gate["run"]], env=environment, capture_output=True, text=True, check=False, timeout=60)
     assert result.returncode == expected_status, result.stdout + result.stderr
 
 
@@ -614,7 +614,7 @@ def test_judge_aggregate_still_requires_successful_override_rate(result: str) ->
     run = _step_run(job, "Check all judge gates passed")
     run = _interpolate(run, {"needs": {"check-override-rate": {"result": result}}})
 
-    completed = subprocess.run(["bash", "-e", "-c", run], capture_output=True, text=True, check=False, timeout=5)
+    completed = subprocess.run(["bash", "-e", "-c", run], capture_output=True, text=True, check=False, timeout=60)
 
     assert completed.returncode == (0 if result == "success" else 1), completed.stdout + completed.stderr
 
@@ -996,5 +996,5 @@ def test_active_native_proof_result_remains_required(job_name: str, step_name: s
     needs = {name: {"result": proof_result if name == producer else "success"} for name in job["needs"]}
     run = _interpolate(run, {"needs": needs})
     env = {**os.environ, "RUN_FULL": "true", "INTEGRATION_SKIP_ALLOWED": "false"}
-    result = subprocess.run(["bash", "-e", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=5)
+    result = subprocess.run(["bash", "-e", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=60)
     assert result.returncode == (0 if proof_result == "success" else 1), result.stdout + result.stderr

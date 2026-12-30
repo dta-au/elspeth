@@ -420,7 +420,7 @@ async def test_legacy_retry_settlement_failure_preserves_original_provider_evide
         sql_calls.append(settlement_calls[-1])
         if len(sql_calls) == 1:
             loop.call_soon_threadsafe(settlement_started.set)
-            if cancel and not settlement_release.wait(timeout=15):
+            if cancel and not settlement_release.wait(timeout=90):
                 raise AssertionError("legacy settlement pause was not released")
             raise failure
         return write(conn, **kwargs)
@@ -472,7 +472,7 @@ async def test_legacy_retry_settlement_failure_preserves_original_provider_evide
                 body = None
                 child = None
                 try:
-                    done, _ = await asyncio.wait((task, waiter), timeout=5, return_when=asyncio.FIRST_COMPLETED)
+                    done, _ = await asyncio.wait((task, waiter), timeout=60, return_when=asyncio.FIRST_COMPLETED)
                     if waiter not in done and task not in done:
                         raise TimeoutError("legacy settlement phase timeout")
                     if cancel and waiter in done:

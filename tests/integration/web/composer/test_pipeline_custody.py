@@ -605,7 +605,7 @@ async def test_cancelled_planner_leaves_blocked_custody_to_settle_exactly_once(t
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await settlement
-        assert competitor_entered.wait(5), "session lock was not released after the custody worker finished"
+        assert competitor_entered.wait(60), "session lock was not released after the custody worker finished"
         competitor_thread.join(timeout=5)
     finally:
         release.set()

@@ -186,7 +186,7 @@ def test_authoring_aids_concurrent_cold_builds_are_bounded_and_isolated(
 
     def build(catalog: Any) -> dict[str, str]:
         assert not planner_authoring_aids._AIDS_MEMO_LOCK.locked()
-        barrier.wait(timeout=5)
+        barrier.wait(timeout=60)
         return {"purpose": catalog.snapshot.snapshot_hash}
 
     monkeypatch.setattr(planner_authoring_aids, "_build_planner_authoring_aids", build)

@@ -498,7 +498,7 @@ async def test_repeated_cancellation_joins_actual_sql_outcome_and_retains_failur
 
     def blocked_insert(*args, **kwargs):
         entered.set()
-        if not release.wait(timeout=5):
+        if not release.wait(timeout=90):
             raise AssertionError("SQL barrier was not released")
         if fail_sql:
             raise sql_failure
@@ -517,7 +517,7 @@ async def test_repeated_cancellation_joins_actual_sql_outcome_and_retains_failur
         )
     )
     try:
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.001)
         task.cancel()
@@ -527,7 +527,7 @@ async def test_repeated_cancellation_joins_actual_sql_outcome_and_retains_failur
         assert not task.done()
     finally:
         release.set()
-    completed, _pending = await asyncio.wait({task}, timeout=3)
+    completed, _pending = await asyncio.wait({task}, timeout=60)
     if not completed:
         for pending in asyncio.all_tasks():
             pending.print_stack()

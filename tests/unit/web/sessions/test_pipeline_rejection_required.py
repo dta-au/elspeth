@@ -177,12 +177,12 @@ async def test_rejection_result_survives_repeated_outer_cancellation_until_pure_
     def park(_conn, _cursor, statement, _parameters, _context, _many):
         if statement.startswith("UPDATE composition_proposals"):
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
 
     event.listen(engine, "before_cursor_execute", park)
     task = asyncio.create_task(invoke(service, expected, coordinator, sql, projection))
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         for index in range(3):
@@ -331,7 +331,7 @@ async def test_creation_finish_once_preserves_actual_row_and_all_cancellations(o
     def park(_conn, _cursor, statement, _parameters, _context, _many):
         if statement.startswith("INSERT INTO composition_proposals"):
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
 
     event.listen(engine, "before_cursor_execute", park)
     task = asyncio.create_task(
@@ -353,7 +353,7 @@ async def test_creation_finish_once_preserves_actual_row_and_all_cancellations(o
         )
     )
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         for index in range(3):

@@ -140,7 +140,7 @@ def test_already_gone(tmp_path: Path) -> None:
     proc = _start_group("sleep 0.1 & wait")
     path = _pidfile(tmp_path, proc)
     proc.wait()
-    deadline = time.monotonic() + 10
+    deadline = time.monotonic() + 60
     while stop_run.group_members(proc.pid) and time.monotonic() < deadline:
         time.sleep(0.05)
     result = _run("--pidfile", str(path))

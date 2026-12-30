@@ -331,7 +331,7 @@ class TestTerminalStateProperty:
                     assert conn.in_transaction()
                     held_connections.append(conn)
                     reached.set()
-                    assert release.wait(10), "controller did not release heartbeat"
+                    assert release.wait(90), "controller did not release heartbeat"
 
             def observe_audit_read(
                 conn: Connection, cursor: object, statement: str, parameters: object, context: object, executemany: bool
@@ -352,12 +352,12 @@ class TestTerminalStateProperty:
             thread = threading.Thread(target=beat, name="controlled-real-heartbeat")
             thread.start()
             try:
-                assert reached.wait(10), "heartbeat update did not reach held boundary"
+                assert reached.wait(60), "heartbeat update did not reach held boundary"
                 original_check(db, run_id, graph)
                 assert audit_read.is_set(), "the real bound-group audit query did not execute"
             finally:
                 release.set()
-                thread.join(10)
+                thread.join(60)
                 event.remove(db.engine, "after_cursor_execute", hold_heartbeat)
                 event.remove(db.engine, "before_cursor_execute", observe_audit_read)
                 assert not thread.is_alive(), "heartbeat controller thread did not finish"

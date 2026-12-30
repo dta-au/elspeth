@@ -100,6 +100,7 @@ def test_track_operation_scrubs_structured_input_metadata_before_persisting() ->
     factory = _FakeFactory()
     ctx = make_context(run_id="run-001")
     secret = "sk-or-v1-" + ("B" * 40)
+    nested_secret = "ghp_" + "a" * 36
 
     with track_operation(
         recorder=cast(ExecutionRepository, factory),
@@ -110,14 +111,14 @@ def test_track_operation_scrubs_structured_input_metadata_before_persisting() ->
         input_data={
             "source": "api",
             "headers": {"Authorization": f"Bearer {secret}"},
-            "nested": [{"password": "operator-password"}],
+            "nested": [{"password": nested_secret}],
         },
     ):
         pass
 
     persisted_input = factory.begin_calls[0]["input_data"]
     assert secret not in repr(persisted_input)
-    assert "operator-password" not in repr(persisted_input)
+    assert nested_secret not in repr(persisted_input)
     assert persisted_input == {
         "source": "api",
         "headers": {"Authorization": _REDACTED},

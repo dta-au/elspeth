@@ -28,7 +28,7 @@ reference it was admitted with.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Literal
@@ -37,10 +37,12 @@ from elspeth.contracts.secrets import (
     AdmittedSecretSite,
     AdmittedSecretSites,
     DocumentPathSegment,
+    NamedListEntry,
     OptionSecretReference,
     SecretRefPlacementViolation,
     WebSecretResolver,
 )
+from elspeth.core.dag.wiring import WiredTransform
 from elspeth.core.secrets import collect_disallowed_secret_ref_markers, collect_option_secret_references
 from elspeth.plugins.infrastructure.azure_auth import azure_blob_managed_identity_requested
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
@@ -57,6 +59,19 @@ from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, secret_wiring_
 SecretSiteRefusalKind = Literal["unaccounted", "unaddressable", "outside_options"]
 
 _Locator = Callable[[tuple[str | int, ...]], tuple[DocumentPathSegment, ...] | None]
+
+
+def bind_model_wait_entries(transforms: Sequence[WiredTransform], admitted: AdmittedSecretSites) -> None:
+    """Bind only the admitted credential name, once per step before execution."""
+    from elspeth.contracts import TransformProtocol
+    from elspeth.plugins.transforms.llm.transform import LLMTransform
+
+    entries = {site.document_path: site.secret_name for site in admitted.sites}
+    for wired in transforms:
+        plugin: TransformProtocol | LLMTransform = wired.plugin
+        if isinstance(plugin, LLMTransform):
+            path = ("transforms", NamedListEntry(wired.settings.name), "options")
+            plugin.key_entry = entries.get((*path, "api_key")) or entries.get((*path, "aws_secret_access_key"))
 
 
 @dataclass(frozen=True, slots=True)

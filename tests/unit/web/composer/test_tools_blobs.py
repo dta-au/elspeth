@@ -1837,12 +1837,12 @@ class TestBlobCustodySessionIsolation:
         try:
             with _blob_custody_session_lock(engine, session_id):
                 worker.start()
-                assert started.wait(2), "contender never started"
+                assert started.wait(60), "contender never started"
                 if same_session:
                     assert not entered.wait(0.2), "same-session contender bypassed shared custody"
                 else:
-                    assert entered.wait(2), "unrelated session was blocked by shared custody"
-            worker.join(2)
+                    assert entered.wait(60), "unrelated session was blocked by shared custody"
+            worker.join(60)
             assert not worker.is_alive(), "contender did not finish after custody release"
             assert errors == []
             assert entered.is_set()
@@ -4306,7 +4306,7 @@ class TestGetBlobContentReaderMixedVersion:
                     # transaction (old row) has not committed yet.  Hold the
                     # window open so the reader thread can attempt its read.
                     swapped.set()
-                    if not release_update.wait(timeout=10):
+                    if not release_update.wait(timeout=90):
                         raise TimeoutError("update thread was never released from the swap window")
 
             monkeypatch.setattr("os.replace", pausing_replace)
@@ -4356,7 +4356,7 @@ class TestGetBlobContentReaderMixedVersion:
 
             update_thread = stdlib_threading.Thread(target=updater, name="blob-updater", daemon=True)
             update_thread.start()
-            assert swapped.wait(timeout=5), "update never reached its file swap"
+            assert swapped.wait(timeout=60), "update never reached its file swap"
 
             reader_thread = stdlib_threading.Thread(target=reader, name="blob-reader", daemon=True)
             reader_thread.start()
@@ -4365,8 +4365,8 @@ class TestGetBlobContentReaderMixedVersion:
             # here; an unserialised reader pairs the old row with the new bytes.
             time.sleep(0.5)
             release_update.set()
-            update_thread.join(timeout=10)
-            reader_thread.join(timeout=10)
+            update_thread.join(timeout=60)
+            reader_thread.join(timeout=60)
             assert not update_thread.is_alive() and not reader_thread.is_alive()
 
             assert update_failures == [], f"update_blob raised: {update_failures}"

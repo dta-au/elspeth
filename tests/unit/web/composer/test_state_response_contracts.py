@@ -67,7 +67,12 @@ def state_cases():
                 options={
                     "path": "/internal/blobs/session/data.csv",
                     "blob_ref": "blob-123",
-                    "source_authoring": {"origin": "uploaded"},
+                    "source_authoring": {
+                        "modality": "llm_generated",
+                        "content_hash": "a" * 64,
+                        "review_event_id": None,
+                        "resolved_kind": None,
+                    },
                     "schema": {"mode": "observed"},
                 },
             )
@@ -219,8 +224,11 @@ LEGACY_WIRES = {
     '"observed"}, "custom": [null, true, 1, 1.5, "\\u00e9"]}, "on_validation_failure": '
     '"discard", "description": null}}}',
     "blob_full": '{"sources": {"source": {"plugin": "csv", "on_success": "rows", "options": {"path": '
-    '"<redacted-blob-source-path>", "blob_ref": "blob-123", "source_authoring": {"origin": '
-    '"uploaded"}, "schema": {"mode": "observed"}}, "on_validation_failure": "discard", '
+    '"<redacted-blob-source-path>", "blob_ref": "blob-123", "source_authoring": {"modality": '
+    '"llm_generated", "content_hash": "'
+    + "a"
+    * 64
+    + '", "review_event_id": null, "resolved_kind": null}, "schema": {"mode": "observed"}}, "on_validation_failure": "discard", '
     '"description": "Read source"}}, "nodes": [{"id": "t1", "node_type": "transform", "plugin": '
     '"passthrough", "input": "rows", "on_success": "out", "on_error": "discard", "options": '
     '{"schema": {"mode": "observed"}}, "condition": null, "routes": null, "fork_to": null, '

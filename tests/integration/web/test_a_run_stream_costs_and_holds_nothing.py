@@ -278,7 +278,7 @@ async def test_a_page_is_told_since_when_its_run_waits_for_the_audit_database(
                     answer = await run.client.post(f"/api/runs/{run.run_id}/cancel", headers=run.headers)
                     assert answer.status_code == 200, answer.text
                     async with await _watch(run, port) as second:
-                        assert json.loads(await asyncio.wait_for(second.recv(), 10))["event_type"] == "progress"
+                        assert json.loads(await asyncio.wait_for(second.recv(), 60))["event_type"] == "progress"
                         assert await next_waiting(second) == since
                     # The wait goes on, and nothing new is said of it.
                     with pytest.raises(TimeoutError):

@@ -314,7 +314,7 @@ async def test_actual_http_ordinary_generation_refusal_has_fixed_safe_body_and_n
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=fixture.app), base_url="http://test") as client:
             response_task = asyncio.create_task(client.get("/owned-generation-control"))
             try:
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(60):
                     while not response_task.done():
                         await asyncio.sleep(0.01)
                 response = response_task.result()

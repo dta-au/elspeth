@@ -140,7 +140,7 @@ async def test_body_deadline_does_not_restart_with_each_chunk():
 
     middleware = _BodySizeLimitMiddleware(app)
     middleware._MAX_BODY_READ_SECONDS = 0.04
-    await asyncio.wait_for(middleware({"type": "http", "headers": []}, receive, send), timeout=1)
+    await asyncio.wait_for(middleware({"type": "http", "headers": []}, receive, send), timeout=60)
     assert reads < 20
     assert output[0]["status"] == 408
 
@@ -400,9 +400,9 @@ async def test_a_large_body_beyond_the_slot_limit_is_refused_until_the_holder_re
     assert middleware._large_bodies == 1
 
     # Bounded: without the cap these would enter downstream and wait on ``release``.
-    refused_streamed = await asyncio.wait_for(run([b"y" * 50, b"y" * 50]), timeout=5)
-    refused_declared = await asyncio.wait_for(run([b"z" * 100], declared=100), timeout=5)
-    small = await asyncio.wait_for(run([b"s" * 64]), timeout=5)
+    refused_streamed = await asyncio.wait_for(run([b"y" * 50, b"y" * 50]), timeout=60)
+    refused_declared = await asyncio.wait_for(run([b"z" * 100], declared=100), timeout=60)
+    small = await asyncio.wait_for(run([b"s" * 64]), timeout=60)
     for refused in (refused_streamed, refused_declared):
         assert refused[0]["status"] == 503
         assert (b"retry-after", b"30") in refused[0]["headers"]

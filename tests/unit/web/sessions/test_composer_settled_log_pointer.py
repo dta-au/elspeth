@@ -171,7 +171,7 @@ async def test_integrity_failure_held_only_by_required_work_is_the_one_logged(tm
     try:
         record = await _admit(app, service, authority, operation_id=str(uuid4()))
         assert await worker._claim_once() == 1
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(60):
             while not owners:
                 await asyncio.sleep(0.001)
             await asyncio.gather(owners[0], return_exceptions=True)

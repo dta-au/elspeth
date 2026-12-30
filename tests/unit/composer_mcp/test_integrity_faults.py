@@ -136,7 +136,7 @@ async def test_preview_in_preflight_cannot_dispatch_after_another_tool_stops_ser
     sidecar = await _open(server, tmp_path)
     preview = asyncio.create_task(_sdk_call(server, "preview_pipeline"))
     try:
-        await asyncio.wait_for(started.wait(), timeout=3)
+        await asyncio.wait_for(started.wait(), timeout=60)
         with patch.object(composer, "execute_tool", side_effect=AuditIntegrityError("private diagnostic")):
             failed = await _sdk_call(server, "get_pipeline_state")
         assert failed.isError and _text(failed) == _STOP

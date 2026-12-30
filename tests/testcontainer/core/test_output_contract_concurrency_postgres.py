@@ -187,7 +187,7 @@ def test_postgres_type_conflict_at_node_evolution_is_a_framework_bug_and_preserv
         )
         member = leader_coordination_token(factory, "run-conflict").membership
 
-        with pytest.raises(FrameworkBugError, match="'id' has conflicting types 'int' and 'str'") as raised:
+        with pytest.raises(FrameworkBugError, match=r"field 'id' different types \('int' and 'str'\)") as raised:
             factory.data_flow.update_node_output_contract("xfm", _contract("id", str), member_token=member)
         assert isinstance(raised.value.__cause__, ContractMergeError)
 

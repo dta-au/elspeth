@@ -680,7 +680,7 @@ class TestPendingHandoffOutstandingFindings:
 
         deadline = asyncio.get_running_loop().time() + 0.1 if abandon == "timeout" else None
         first = asyncio.create_task(check(first_context, deadline=deadline))
-        await asyncio.wait_for(started.wait(), timeout=5)
+        await asyncio.wait_for(started.wait(), timeout=60)
         if abandon == "cancel":
             first.cancel()
             with pytest.raises(asyncio.CancelledError):
@@ -694,7 +694,7 @@ class TestPendingHandoffOutstandingFindings:
             # first worker, whose lifetime survives its cancelled caller.
             await asyncio.sleep(0)
             release.set()
-            result = await asyncio.wait_for(second, timeout=5)
+            result = await asyncio.wait_for(second, timeout=60)
         finally:
             release.set()
         if has_blob and not same_operation:

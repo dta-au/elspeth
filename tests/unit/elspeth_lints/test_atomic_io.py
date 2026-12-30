@@ -167,7 +167,7 @@ def test_concurrent_writer_raises_conflict_error(tmp_path: Path) -> None:
             atomic_write_text(target, "payload\n")
     finally:
         child.terminate()
-        child.wait(timeout=2)
+        child.wait(timeout=60)
 
 
 def test_lock_false_skips_locking(tmp_path: Path) -> None:
@@ -189,7 +189,7 @@ def test_atomic_update_text_serializes_read_modify_write(tmp_path: Path) -> None
     observed_lock = threading.Lock()
 
     def append(label: str) -> None:
-        start_barrier.wait(timeout=5)
+        start_barrier.wait(timeout=60)
 
         def update(current: str | None) -> str:
             with observed_lock:
@@ -202,7 +202,7 @@ def test_atomic_update_text_serializes_read_modify_write(tmp_path: Path) -> None
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(labels)) as executor:
         futures = [executor.submit(append, label) for label in labels]
         for future in futures:
-            future.result(timeout=10)
+            future.result(timeout=90)
 
     written = target.read_text(encoding="utf-8")
     assert set(written.splitlines()) == set(labels)
@@ -306,11 +306,11 @@ def test_mid_write_kill_leaves_original_intact(tmp_path: Path) -> None:
             time.sleep(0.05)
         assert temp_seen, "child failed to create temp file in time"
         child.kill()
-        child.wait(timeout=2)
+        child.wait(timeout=60)
     finally:
         if child.poll() is None:
             child.kill()
-            child.wait(timeout=2)
+            child.wait(timeout=60)
 
     # The Tier-1 invariant: original file is byte-identical to
     # pre-attempt state. ``ORIGINAL\n`` survives the crash.

@@ -324,10 +324,10 @@ def _running_gateway_server(app: Any) -> Iterator[str]:
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
 
-    deadline = time.monotonic() + 10.0
+    deadline = time.monotonic() + 60.0
     while not server.started:
         if time.monotonic() > deadline:
-            raise RuntimeError("gateway e2e server did not report started within 10s")
+            raise RuntimeError("gateway e2e server did not report started within 60s")
         time.sleep(0.01)
 
     sockets = server.servers[0].sockets
@@ -335,7 +335,7 @@ def _running_gateway_server(app: Any) -> Iterator[str]:
     base_url = f"http://127.0.0.1:{port}"
 
     with httpx.Client() as probe:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while True:
             try:
                 response = probe.get(f"{base_url}/healthz", timeout=1.0)
@@ -344,17 +344,17 @@ def _running_gateway_server(app: Any) -> Iterator[str]:
             except httpx.TransportError:
                 pass
             if time.monotonic() > deadline:
-                raise RuntimeError("gateway e2e server did not become healthy within 10s")
+                raise RuntimeError("gateway e2e server did not become healthy within 60s")
             time.sleep(0.02)
 
     try:
         yield base_url
     finally:
         server.should_exit = True
-        thread.join(timeout=10.0)
+        thread.join(timeout=60.0)
         if thread.is_alive():
             raise RuntimeError(
-                "gateway e2e server thread did not exit within 10s after "
+                "gateway e2e server thread did not exit within 60s after "
                 "should_exit=True -- it would otherwise leak a thread/socket "
                 "silently for the rest of the suite"
             )

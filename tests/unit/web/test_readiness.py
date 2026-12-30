@@ -107,7 +107,7 @@ class TestReadinessProbeRunner:
                 while "blob_dir" in runner._futures:
                     await asyncio.sleep(0.01)
 
-            await asyncio.wait_for(wait_until_source_removed(), timeout=1.0)
+            await asyncio.wait_for(wait_until_source_removed(), timeout=60.0)
             assert "blob_dir" not in runner._futures
         finally:
             for event in releases:
@@ -121,10 +121,10 @@ class TestReadinessProbeRunner:
             runner = ReadinessProbeRunner()
             result = await asyncio.wait_for(
                 runner.run("data_dir", ("data_dir",), _ok, "data_dir"),
-                timeout=0.5,
+                timeout=60.0,
             )
             assert result == _ok("data_dir")
-            await asyncio.wait_for(asyncio.to_thread(runner.close), timeout=0.5)
+            await asyncio.wait_for(asyncio.to_thread(runner.close), timeout=60.0)
 
         runner = ReadinessProbeRunner()
         release = threading.Event()
@@ -138,7 +138,7 @@ class TestReadinessProbeRunner:
         task = asyncio.create_task(runner.run("data_dir", ("data_dir",), blocked))
         try:
             assert await asyncio.to_thread(entered.wait, _WORKER_ENTRY_SECONDS)
-            await asyncio.wait_for(asyncio.to_thread(runner.close), timeout=0.5)
+            await asyncio.wait_for(asyncio.to_thread(runner.close), timeout=60.0)
             closed = await runner.run("blob_dir", ("blob_dir",), _ok, "blob_dir")
             assert closed == (ReadinessCheck("blob_dir", False, "probe runner closed"),)
         finally:

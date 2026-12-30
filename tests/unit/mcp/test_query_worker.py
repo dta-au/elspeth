@@ -306,7 +306,7 @@ async def test_cancellation_drains_paused_response_pipe(monkeypatch: pytest.Monk
     monkeypatch.setattr(asyncio.StreamReader, "readexactly", pause_before_body)
     task = asyncio.create_task(RawQueryWorker("unused-controlled-worker").execute("SELECT 1", None, 1))
     try:
-        await asyncio.wait_for(body_boundary.wait(), 5)
+        await asyncio.wait_for(body_boundary.wait(), 60)
         assert processes[0].stdout is not None
         reader = processes[0].stdout
         for _ in range(100):

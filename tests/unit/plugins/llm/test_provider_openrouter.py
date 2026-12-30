@@ -959,6 +959,22 @@ class TestExecuteQuery:
 class TestHTTPErrorMapping:
     """Tests for HTTP status code → exception mapping."""
 
+    @pytest.mark.parametrize("valid", [True, False])
+    def test_credit_code_requires_a_valid_document(self, provider: OpenRouterLLMProvider, valid: bool) -> None:
+        # The parser observes the code even when a non-finite number invalidates the document.
+        body = '{"error":{"code":"insufficient_quota"},"number":' + ("1" if valid else "NaN") + "}"
+        response = _make_error_response(429, body)
+        with _provider_http_client(provider, FakeHTTPClient(response=response)), pytest.raises(LLMClientError) as caught:
+            provider.execute_query(
+                messages=[ChatMessage(role="user", content="hi")],
+                model="gpt-4o",
+                temperature=0.0,
+                max_tokens=100,
+                audit_parent=LLMAuditParent.for_row(member_token=_MEMBER_TOKEN, work_item=_WORK_ITEM, state_id="state-1", token_id="tok-1"),
+            )
+        assert caught.value.category == ("no_credit" if valid else "rate_limit")
+        assert caught.value.retryable is not valid
+
     def test_429_raises_rate_limit_error(self, provider: OpenRouterLLMProvider) -> None:
         http_client = FakeHTTPClient(response=_make_error_response(429))
         with _provider_http_client(provider, http_client), pytest.raises(RateLimitError):

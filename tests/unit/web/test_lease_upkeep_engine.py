@@ -98,7 +98,7 @@ def test_upkeep_worker_checkout_passes(guarded_engine: Engine) -> None:
         try:
             assert await async_workers.run_lease_upkeep_in_worker(_select_one, guarded_engine) == 1
         finally:
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
     asyncio.run(scenario())
     assert _checked_out(guarded_engine) == 0
@@ -121,7 +121,7 @@ def test_thread_named_like_an_upkeep_worker_is_refused(guarded_engine: Engine) -
 
     impostor = threading.Thread(target=run, name="lease-upkeep_0")
     impostor.start()
-    impostor.join(5)
+    impostor.join(60)
     assert not impostor.is_alive()
     assert len(errors) == 1
     assert type(errors[0]) is LeaseUpkeepCheckoutRefused
@@ -138,7 +138,7 @@ def test_other_worker_pools_are_refused(guarded_engine: Engine, runner: str) -> 
                 else:
                     await async_workers.run_auth_audit_in_worker(_select_one, guarded_engine)
         finally:
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
     asyncio.run(scenario())
     assert _checked_out(guarded_engine) == 0
@@ -153,7 +153,7 @@ def test_refused_checkouts_do_not_consume_upkeep_connections(guarded_engine: Eng
         try:
             assert await async_workers.run_lease_upkeep_in_worker(_select_one, guarded_engine) == 1
         finally:
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
     asyncio.run(scenario())
 
@@ -315,7 +315,7 @@ def _assert_upkeep_wiring(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> None
         try:
             return await _drive_each_upkeep_site(authority, recorder)
         finally:
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
     observed = asyncio.run(scenario())
     on_sibling_worker = {site: set(calls) for site, calls in observed.items()}

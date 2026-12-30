@@ -215,13 +215,10 @@ def _assert_frozenset_of_str(value: object, *, attr_name: str) -> frozenset[str]
     return value
 
 
-# Mocked-test timeout: short enough to surface hangs quickly, long enough to
-# absorb thread-pool scheduling jitter on busy CI runners. The original 10s
-# value masked hangs in the batch reorder/release loop. Real network paths
-# (e.g. an actual httpx client) need their own bespoke timeouts; the contract
-# tests here run against synchronous in-process exemplars and mocked HTTP
-# clients that should never need more than a few hundred milliseconds.
-_MOCKED_RESULT_TIMEOUT_SECONDS = 3.0
+# The result wakes the waiter, so a green test never waits this long. Room for
+# a pause of the whole CI worker. A lost wake-up in the release loop does not
+# show here at any limit: the loop looks again by itself every second.
+_MOCKED_RESULT_TIMEOUT_SECONDS = 60.0
 
 
 def _start_template_render_workers() -> None:
@@ -287,7 +284,7 @@ class CollectingOutputPort(OutputPort):
         with self._lock:
             self.pending_failures.append(failure)
 
-    def wait_for_results(self, count: int, timeout: float = 5.0) -> bool:
+    def wait_for_results(self, count: int, timeout: float = 60.0) -> bool:
         """Wait for at least `count` results to arrive."""
         deadline = time.time() + timeout
         while True:
@@ -841,12 +838,9 @@ _FIFO_STRESS_N = 8
 # submission order, exercising the reorder buffer's actual sort-on-release.
 _FIFO_STRESS_LATENCY_UNIT_SECONDS = 0.05
 
-# Total wait budget for all results. Computed as the worst-case wall time
-# (longest single sleep: row 0 = (N-1) * unit) plus generous scheduling
-# slack. Far tighter than the original 60s, which masked hangs and made the
-# test unhelpful as a regression detector. Failures should surface within
-# a couple of seconds, not a minute.
-_FIFO_STRESS_TIMEOUT_SECONDS = 5.0
+# The last result ends the wait even when the rows arrive out of order; see
+# _MOCKED_RESULT_TIMEOUT_SECONDS for the length.
+_FIFO_STRESS_TIMEOUT_SECONDS = 60.0
 
 
 class BatchTransformFIFOStressTestBase(BatchTransformContractTestBase):

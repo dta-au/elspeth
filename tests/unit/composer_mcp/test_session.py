@@ -36,7 +36,7 @@ def _race_session_save(
         manager = SessionManager(Path(scratch_dir))
         checkout = manager.checkout(session_id)
         candidate = checkout.state.with_metadata({"name": candidate_name})
-        ready.wait(timeout=15)  # type: ignore[attr-defined]
+        ready.wait(timeout=60)  # type: ignore[attr-defined]
         manager.save_if_current(session_id, candidate, expected_token=checkout.token)
     except StaleSessionVersionError:
         results.put(("conflict", candidate_name))  # type: ignore[attr-defined]
@@ -210,7 +210,7 @@ class TestSessionManager:
 
         def save_candidate(manager: SessionManager, candidate_name: str, expected_token: SessionToken) -> tuple[str, str]:
             candidate = first_candidate if candidate_name == "first" else second_candidate
-            ready.wait(timeout=15)
+            ready.wait(timeout=60)
             try:
                 manager.save_if_current(sid, candidate, expected_token=expected_token)
             except StaleSessionVersionError:
@@ -219,7 +219,7 @@ class TestSessionManager:
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             outcomes = [
-                future.result(timeout=15)
+                future.result(timeout=90)
                 for future in (
                     executor.submit(save_candidate, first_manager, "first", first_checkout.token),
                     executor.submit(save_candidate, second_manager, "second", second_checkout.token),
@@ -274,13 +274,13 @@ class TestSessionManager:
         try:
             for process in processes:
                 process.start()
-            ready.wait(timeout=15)
+            ready.wait(timeout=60)
             for process in processes:
-                process.join(timeout=15)
+                process.join(timeout=60)
 
             assert all(not process.is_alive() for process in processes)
             assert [process.exitcode for process in processes] == [0, 0]
-            outcomes = [results.get(timeout=5) for _process in processes]
+            outcomes = [results.get(timeout=60) for _process in processes]
         finally:
             for process in processes:
                 if process.is_alive():

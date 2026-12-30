@@ -269,7 +269,7 @@ def test_effect_token_is_thread_bound_and_expires_after_success(engine: Engine) 
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(RepositoryApprovalLifecycleAuthority().apply, token, event)
             with pytest.raises(RuntimeError, match="owning callback thread"):
-                future.result(timeout=5)
+                future.result(timeout=60)
         RepositoryApprovalLifecycleAuthority().apply(token, event)
 
     authority = RepositoryIdentityAuthority(engine, lifecycle_effect=effect)

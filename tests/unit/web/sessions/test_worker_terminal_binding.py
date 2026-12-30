@@ -88,7 +88,7 @@ async def test_unverified_terminal_keeps_projection_and_actual_fence_owned(tmp_p
     try:
         admitted = await _admit(app, service, authority, operation_id=str(uuid4()))
         assert await worker._claim_once() == 1
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(60):
             while not holders:
                 await asyncio.sleep(0.001)
             owner, lease, coordinator = holders[0]

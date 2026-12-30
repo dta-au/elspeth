@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
+
+from elspeth.core.config import sanitize_node_config_for_audit
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
-from elspeth.plugins.infrastructure.secret_declarations import declared_plugin_secret_config_paths
+from elspeth.plugins.infrastructure.secret_declarations import PluginClass, declared_plugin_secret_config_paths
 
 PluginId = tuple[str, str]
 SecretPath = tuple[str, ...]
@@ -146,3 +149,29 @@ def test_web_discovery_requirements_are_backed_by_shared_secret_declarations() -
     for plugin in plugins:
         top_level_secret_fields = {path[0] for path in declared_plugin_secret_config_paths(plugin) if len(path) == 1}
         assert set(plugin.discovery_secret_requirements) <= top_level_secret_fields, plugin.name
+
+
+def test_every_declared_secret_path_is_removed_from_audit_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    manager = get_shared_plugin_manager()
+    plugins: tuple[PluginClass, ...] = (*manager.get_sources(), *manager.get_transforms(), *manager.get_sinks())
+    secret_value = "invented declared option material"
+    ordinary_value = "ordinary option material"
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "invented test fingerprint key")
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+
+    for plugin in plugins:
+        for path in declared_plugin_secret_config_paths(plugin):
+            options: dict[str, object] = {"ordinary_option": ordinary_value}
+            target = options
+            for field in path[:-1]:
+                child: dict[str, object] = {}
+                target[field] = child
+                target = child
+            # Declaration metadata has no address kind, so database.url is the one named placement-specific case.
+            address = f"postgresql://reader:{secret_value}@db.example.test/app"  # secret-scan: allow-this-line
+            target[path[-1]] = address if (plugin.name, path) == ("database", ("url",)) else secret_value
+
+            sanitized = sanitize_node_config_for_audit(options, plugin_name=plugin.name)
+
+            assert secret_value not in repr(sanitized), (plugin.name, path)
+            assert sanitized["ordinary_option"] == ordinary_value

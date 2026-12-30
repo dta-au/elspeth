@@ -72,7 +72,7 @@ async def test_actual_worker_cancelled_post_start_adoption_retains_sql_custody_a
 
     def failed_cas(context):
         entered.set()
-        assert release.wait(timeout=10)
+        assert release.wait(timeout=60)
         raise failure
 
     monkeypatch.setattr(service.session_operation_authority, "compare_and_swap", failed_cas)
@@ -104,7 +104,7 @@ async def test_actual_worker_cancelled_post_start_adoption_retains_sql_custody_a
         assert not owned[0].done() and len(worker._jobs) == 1
         assert outstanding_admissions() >= baseline + 1 and composer.calls == 0
         release.set()
-        await asyncio.wait_for(task, timeout=5)
+        await asyncio.wait_for(task, timeout=60)
         terminal = authority.get(session_id=record.session_id, operation_id=record.operation_id)
         assert terminal is not None and terminal.status == "failed"
         error = ComposerOperationError.model_validate_json(terminal.result_json)
