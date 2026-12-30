@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import delete, func, select, update
 
 from elspeth.contracts import CallType, NodeStateStatus, NodeType, TerminalOutcome, TerminalPath
-from elspeth.contracts.audit import NodeAttempt
+from elspeth.contracts.audit import NodeAttempt, SinkEffect
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
@@ -21,6 +21,8 @@ from elspeth.contracts.sink_effects import (
     SinkEffectDescriptorMode,
     SinkEffectInputKind,
     SinkEffectInspectionMode,
+    SinkEffectLease,
+    SinkEffectMember,
     SinkEffectPlan,
     SinkEffectReconcileKind,
     SinkEffectReconcileResult,
@@ -78,7 +80,7 @@ def _prepared(
     count: int = 2,
     replacing_target: bool = False,
     descriptor_mode: SinkEffectDescriptorMode = SinkEffectDescriptorMode.PRECOMPUTED,
-) -> tuple[object, tuple[object, ...], object]:
+) -> tuple[SinkEffect, tuple[SinkEffectMember, ...], SinkEffectLease]:
     run_id, sink_id, members = _pipeline_members(factory, count)
     effect = factory.execution.sink_effects.reserve(
         _pipeline_request(run_id, sink_id, members, replacing_target=replacing_target),
@@ -119,7 +121,7 @@ def _prepared(
 
 
 def _diverting_request(
-    factory: RecorderFactory, effect: object, members: tuple[object, ...], lease: object, *, attributed: bool = True
+    factory: RecorderFactory, effect: SinkEffect, members: tuple[SinkEffectMember, ...], lease: SinkEffectLease, *, attributed: bool = True
 ) -> SinkEffectFinalizeRequest:
     """A result that accepts member 0 and diverts member 1, recorded as the returned attempt and asked to be finalized."""
     evidence: dict[str, object] = {
@@ -148,9 +150,9 @@ def _damage_stored_attempt(db: LandscapeDB, attempt_id: str, **change: object) -
 
 def _request(
     factory: RecorderFactory,
-    effect: object,
-    members: tuple[object, ...],
-    lease: object,
+    effect: SinkEffect,
+    members: tuple[SinkEffectMember, ...],
+    lease: SinkEffectLease,
     *,
     evidence: dict[str, object] | None = None,
     attempt_evidence: dict[str, object] | None = None,
