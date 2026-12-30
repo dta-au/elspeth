@@ -41,7 +41,7 @@ from elspeth.plugins.infrastructure.templates import (
     TemplateSourceTooLarge,
     TemplateTooDeeplyNested,
 )
-from elspeth.plugins.llm.config_validation import MaxTokens
+from elspeth.plugins.llm.config_validation import GATEWAY_MAX_TOKENS_LIMIT, MaxTokens
 from elspeth.plugins.transforms.llm.templates import PromptTemplate
 
 
@@ -297,7 +297,10 @@ class QueryDefinition(BaseModel):
 
     max_tokens: MaxTokens | None = Field(
         default=None,
-        description="Per-query max_tokens override (None = use the config-level max_tokens).",
+        description=(
+            "Per-query max_tokens override (None = use the config-level max_tokens). "
+            f"Gateway queries allow at most {GATEWAY_MAX_TOKENS_LIMIT} tokens."
+        ),
     )
 
     @field_validator("max_tokens", mode="wrap")

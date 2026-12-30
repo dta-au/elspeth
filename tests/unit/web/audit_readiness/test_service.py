@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, get_args
 from uuid import UUID
@@ -246,6 +247,7 @@ class _InterpretationEventRecordsDispatch:
     "scoped": [...]}`` describing what each read should return. The
     dispatch routes by the ``sources`` kwarg (if AUTO_INTERPRETED_OPT_OUT
     is in the filter, route to the opt-out bucket; otherwise to scoped).
+    A history bucket exercises state and approval ID selection across drafts.
     """
 
     def __init__(self, events_by_source_and_state: dict[str, list[InterpretationEventRecord]]) -> None:
@@ -268,12 +270,22 @@ class _InterpretationEventRecordsDispatch:
                 {"status": status, "composition_state_id": composition_state_id, "sources": sources, "published_only": published_only},
             )
         )
-        # `status` and `composition_state_id` accepted for signature
-        # parity with the real method; the dispatch routes solely on
-        # the `sources` argument (opt-out probe vs. scoped events).
-        del status, composition_state_id
         if sources is not None and InterpretationSource.AUTO_INTERPRETED_OPT_OUT in sources:
             return list(self.events_by_source_and_state.get("opt_out", []))
+        if "history" in self.events_by_source_and_state:
+            return [
+                event
+                for event in self.events_by_source_and_state["history"]
+                if (status != "pending" or event.choice is InterpretationChoice.PENDING)
+                and (
+                    composition_state_id is None
+                    or event.composition_state_id == composition_state_id
+                    or (
+                        str(event.id) in or_resolved_event_ids
+                        and event.choice in (InterpretationChoice.ACCEPTED_AS_DRAFTED, InterpretationChoice.AMENDED)
+                    )
+                )
+            ]
         return list(self.events_by_source_and_state.get("scoped", []))
 
     def assert_not_called(self) -> None:
@@ -330,6 +342,7 @@ _UNSET: object = object()
 def _make_event(
     *,
     choice: InterpretationChoice,
+    kind: InterpretationKind = InterpretationKind.VAGUE_TERM,
     interpretation_source: InterpretationSource = InterpretationSource.USER_APPROVED,
     affected_node_id: str | None = "llm_node",
     user_term: str | None = "cool",
@@ -417,7 +430,7 @@ def _make_event(
         affected_node_id=affected_node_id,
         tool_call_id="tc_1",
         user_term=user_term,
-        kind=InterpretationKind.VAGUE_TERM,
+        kind=kind,
         llm_draft="something cool",
         accepted_value="something cool" if resolved else None,
         choice=choice,
@@ -1410,7 +1423,7 @@ def test_incomplete_history_keeps_pending_review_and_component() -> None:
 
     row = _build_llm_interpretations_row(
         has_llm_transform=True,
-        llm_node_ids={"j"},
+        llm_nodes={"j": make_node_spec("j", "llm")},
         has_llm_source=False,
         opted_out=False,
         events=[_make_event(choice=InterpretationChoice.PENDING, affected_node_id="j", user_term="cool")],
@@ -1421,6 +1434,92 @@ def test_incomplete_history_keeps_pending_review_and_component() -> None:
     assert "Unreadable records omitted: 2" in row.summary
     assert row.detail == "- cool (node j)"
     assert row.component_ids == ("j",)
+
+
+def _interpretation_row(state: CompositionState, *events: InterpretationEventRecord) -> ReadinessRow:
+    svc = _make_service(state, _OK, interpretation_events={"history": list(events)})
+    snap = asyncio.run(svc.compute_snapshot(session_id=_TEST_SESSION_ID, user_id="alice", session_operation_context=_blob_read_context()))
+    return _row(snap, "llm_interpretations")
+
+
+@pytest.mark.parametrize("changed", [False, True], ids=["second-card-still-open", "approved-prompt-changed"])
+def test_readiness_counts_open_reviews_carried_from_the_previous_state(changed: bool) -> None:
+    from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
+    from tests.unit.web.test_open_unfit_reviews import _with, _with_row
+
+    previous = UUID(int=10)
+    prompt = _make_event(
+        choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+        affected_node_id="code_themes",
+        composition_state_id=previous,
+        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+        user_term="llm_prompt_template:code_themes",
+    )
+    model = _make_event(
+        choice=InterpretationChoice.ACCEPTED_AS_DRAFTED if changed else InterpretationChoice.PENDING,
+        affected_node_id="code_themes",
+        composition_state_id=previous,
+        event_id=UUID(int=11),
+        kind=InterpretationKind.LLM_MODEL_CHOICE,
+        user_term="llm_model_choice:code_themes",
+    )
+    state = _with_row(_approved_state(), "llm_prompt_template", event_id=str(prompt.id))
+    if changed:
+        state = _with_row(state, "llm_model_choice", event_id=str(model.id))
+        assert _interpretation_row(state, prompt, model).summary == "2 interpretation(s) resolved"
+        state = _with(state, system_prompt="Classify by urgency.")
+        owed = "llm_prompt_template"
+    else:
+        state = _with_row(
+            state, "llm_model_choice", status="pending", event_id=None, accepted_value=None, resolved_prompt_template_hash=None
+        )
+        owed = "llm_model_choice"
+    row = _interpretation_row(state, prompt, model)
+    assert (row.status, row.summary) == ("warning", "1 pending interpretation review")
+    assert row.detail == f"- {owed}:code_themes (node code_themes)"
+    assert row.component_ids == ("code_themes",)
+    if not changed:
+        current = replace(model, composition_state_id=_TEST_COMPOSITION_STATE_ID)
+        assert _interpretation_row(state, prompt, current) == row
+        assert _interpretation_row(state) == row
+
+
+def test_readiness_ignores_an_open_card_from_an_abandoned_draft() -> None:
+    state = _state(transforms=(("j", "llm"),))
+    old = _make_event(choice=InterpretationChoice.PENDING, affected_node_id="j", composition_state_id=UUID(int=10))
+    assert _interpretation_row(state, old).status == "not_applicable"
+    assert _interpretation_row(state, replace(old, composition_state_id=_TEST_COMPOSITION_STATE_ID)).status == "warning"
+
+
+@pytest.mark.parametrize("choice", [InterpretationChoice.SUPERSEDED, InterpretationChoice.ABANDONED])
+def test_retired_card_is_not_a_resolution(choice: InterpretationChoice) -> None:
+    pending = _make_event(choice=InterpretationChoice.PENDING, affected_node_id="j")
+    retired = replace(pending, choice=choice, resolved_at=pending.created_at)
+    assert _interpretation_row(_state(transforms=(("j", "llm"),)), retired).status == "not_applicable"
+
+
+def test_profiled_step_names_the_current_profile_without_claiming_a_review_time_model() -> None:
+    state = _state(transforms=(("j", "llm"),))
+    state = state.with_node(replace(state.nodes[0], options={"profile": "standard"}))
+    approval = _make_event(
+        choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+        affected_node_id="j",
+        runtime_model_identifier_at_resolve=None,
+        runtime_model_version_at_resolve=None,
+    )
+    assert _interpretation_row(state, approval).detail == "j — Current profile standard. Runtime model not recorded at review."
+
+
+def test_model_line_keeps_the_amendment_and_distinguishes_steps() -> None:
+    state = _state(transforms=(("j", "llm"), ("k", "llm")))
+    prompt = _make_event(choice=InterpretationChoice.ACCEPTED_AS_DRAFTED, affected_node_id="j", runtime_model_identifier_at_resolve="m")
+    model = replace(
+        prompt, id=UUID(int=4), kind=InterpretationKind.LLM_MODEL_CHOICE, choice=InterpretationChoice.AMENDED, accepted_value="new"
+    )
+    other = replace(prompt, id=UUID(int=5), affected_node_id="k")
+    assert _interpretation_row(state, model, prompt, other).detail == (
+        "j — Runtime model at review m (version 2026-01-01). Amended to new.\nk — Runtime model at review m (version 2026-01-01)"
+    )
 
 
 def test_llm_interpretations_ok_when_all_events_resolved():
@@ -1451,6 +1550,7 @@ def test_llm_interpretations_ok_when_all_events_resolved():
     row = _row(snap, "llm_interpretations")
     assert row.status == "ok"
     assert row.summary == "2 interpretation(s) resolved"
+    assert row.detail == "j — Runtime model at review anthropic/claude-opus-4-7 (version 2026-01-01)"
     assert row.component_ids == ("j",)
 
 

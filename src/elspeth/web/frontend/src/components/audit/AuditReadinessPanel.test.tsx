@@ -1495,9 +1495,10 @@ describe("AuditReadinessPanel", () => {
     act(() => useInterpretationEventsStore.setState({ resolvedBySession: { [SESSION_ID]: [] } }));
     expect(row).toHaveTextContent("all 0 resolved");
     act(() => useInterpretationEventsStore.setState({
-      refreshOrderBySession: { [SESSION_ID]: { started: 2, applied: 1, history: { request: 2, result: "failed" } } },
+      refreshOrderBySession: { [SESSION_ID]: { started: 2, applied: 1, history: { request: 2, result: "failed" }, lastOmitted: 2 } },
     }));
     expect(row).toHaveTextContent("Could not load decision history. Retry in Approvals.");
+    expect(screen.getByText("Incomplete history. Unreadable records omitted: 2.")).toBeVisible();
   });
 
   it("renders '{P} pending review ({R} resolved)' when status=warning (Phase 5b.18b.7 §3)", async () => {

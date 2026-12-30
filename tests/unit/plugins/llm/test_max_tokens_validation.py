@@ -7,6 +7,7 @@ import pytest
 from pydantic import ValidationError
 
 from elspeth.contracts.hashing import CANONICAL_SAFE_INTEGER_MAX
+from elspeth.core.llm_profiles import LLMProfileSettings
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.llm.config_validation import GATEWAY_MAX_TOKENS_LIMIT
 from elspeth.plugins.sources.llm.config import GatewayLLMSourceConfig, LLMSourceConfig
@@ -31,6 +32,18 @@ def _config_options(value: object, location: Literal["node", "mapping", "list"])
 
 
 _GATEWAY = {"provider": "gateway", "endpoint": "https://gateway.example/v1", "model": "summariser", "api_key": "test-api-key"}
+
+
+def test_operator_profile_rejects_true_as_a_token_budget() -> None:
+    profile = {"provider": "openrouter", "model": "openai/gpt-4o", "credential_scope": "server", "credential_ref": "MODEL_KEY"}
+    assert LLMProfileSettings.model_validate({**profile, "max_tokens": 1}).max_tokens == 1
+    with pytest.raises(ValidationError, match="max_tokens"):
+        LLMProfileSettings.model_validate({**profile, "max_tokens": True})
+
+
+def test_gateway_query_schema_names_the_gateway_ceiling() -> None:
+    description = GatewayConfig.model_json_schema()["$defs"]["QueryDefinition"]["properties"]["max_tokens"]["description"]
+    assert "gateway" in description.lower() and "131072" in description
 
 
 @pytest.mark.parametrize("location", ["mapping", "list"])

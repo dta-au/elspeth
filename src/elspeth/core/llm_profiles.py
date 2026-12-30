@@ -127,7 +127,7 @@ class LLMProfileSettings(BaseModel):
     contract_major: int | None = Field(default=None, repr=False)
     required_capabilities: tuple[str, ...] | None = Field(default=None, repr=False)
     timeout_seconds: float = Field(default=60.0, gt=0, le=300, repr=False)
-    max_tokens: int | None = Field(default=None, gt=0, le=131072, repr=False)
+    max_tokens: int | None = Field(default=None, gt=0, le=131072, strict=True, repr=False)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0, strict=True, allow_inf_nan=False, repr=False)
     pool_size: int | None = Field(default=None, ge=1, strict=True, repr=False)
 

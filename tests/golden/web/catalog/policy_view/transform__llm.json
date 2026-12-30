@@ -232,7 +232,7 @@
               }
             ],
             "default": null,
-            "description": "Per-query max_tokens override (None = use the config-level max_tokens).",
+            "description": "Per-query max_tokens override (None = use the config-level max_tokens). Gateway queries allow at most 131072 tokens.",
             "title": "Max Tokens"
           },
           "name": {
