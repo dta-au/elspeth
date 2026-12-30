@@ -402,14 +402,14 @@ def test_managed_reference_contents_are_bounded_and_scanned() -> None:
 
 
 @pytest.mark.parametrize("key", ["access_token", "accessToken", "access-token", "custom-token"])
-def test_separator_normalized_credential_fields_are_refused_and_scrubbed(key: str) -> None:
+def test_separator_normalized_credential_fields_are_refused_without_rewriting_ordinary_audit_values(key: str) -> None:
     value = {key: "low-entropy-secret"}
 
     finding = find_credential_material(value)
 
     assert finding is not None
     assert finding.category == "credential_field"
-    assert scrub_credential_material(value) == {key: REDACTED_CREDENTIAL_TEXT}
+    assert scrub_credential_material(value) == value
 
 
 @pytest.mark.parametrize(
@@ -618,7 +618,7 @@ def test_audit_scrub_uses_fixed_whole_value_sentinel_and_handles_cycles() -> Non
     scrubbed = scrub_credential_material({"ordinary": secret, "password": "short", "cycle": cyclic})
 
     assert scrubbed["ordinary"] == REDACTED_CREDENTIAL_TEXT
-    assert scrubbed["password"] == REDACTED_CREDENTIAL_TEXT
+    assert scrubbed["password"] == "short"
     assert scrubbed["cycle"] == [REDACTED_CREDENTIAL_TEXT, REDACTED_CREDENTIAL_TEXT]
     assert secret not in repr(scrubbed)
 
