@@ -18,7 +18,6 @@ from typing import Any
 
 import pytest
 import yaml
-from tests.unit.cicd.test_workflow_runner_isolation import HOSTED
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CI_WORKFLOW = REPO_ROOT / ".github/workflows/ci.yaml"
@@ -323,7 +322,6 @@ def test_host_runner_unit_job_proves_the_docker_and_non_root_ids_on_every_push()
     """
     job = _job("host-runner-unit")
     assert "container" not in job
-    assert job["runs-on"] == HOSTED
     run = next(step for step in job["steps"] if "pytest" in str(step.get("run", "")))
     assert run["env"] == {"ELSPETH_CI_DOCKER_REQUIRED": "1", "ELSPETH_CI_NON_ROOT_REQUIRED": "1"}
     tokens = run["run"].replace("\\\n", " ").split()

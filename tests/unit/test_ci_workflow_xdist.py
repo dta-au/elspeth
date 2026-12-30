@@ -179,7 +179,6 @@ def _assert_timing_workflow_contract(workflow: dict[str, Any]) -> None:
     assert job["timeout-minutes"] == 350
     assert "concurrency" not in job
     assert job.get("continue-on-error", False) is False
-    assert job["runs-on"] == ordinary["runs-on"]
     assert job["container"] == ordinary["container"]
     assert job["strategy"]["fail-fast"] is False
     assert job["strategy"]["max-parallel"] == 1

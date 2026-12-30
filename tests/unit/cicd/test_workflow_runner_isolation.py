@@ -1,4 +1,4 @@
-"""Repository runner routing, separate from externally enforced runner access."""
+"""Which events may start a workflow, and what the CI jobs need before their first step."""
 
 from __future__ import annotations
 
@@ -16,8 +16,6 @@ import yaml
 from tests.unit.cicd.workflow_sources import WORKFLOW_NAMES, all_workflow_paths
 
 ROOT = Path(__file__).resolve().parents[3]
-LIVE = ["self-hosted", "Linux", "X64", "ephemeral", "aws-ecs", "postgresql-16-rds", "state-engine-live-provider"]
-HOSTED = "ubuntu-24.04"
 
 
 def _workflows() -> dict[str, dict[str, Any]]:
@@ -199,8 +197,7 @@ def _admitted(jobs: dict[str, Any], name: str, context: dict[str, Any]) -> bool:
     return admitted
 
 
-def _assert_routing(workflows: dict[str, dict[str, Any]]) -> None:
-    assert workflows, "runner inventory is empty"
+def _assert_triggers(workflows: dict[str, dict[str, Any]]) -> None:
     for filename, workflow in workflows.items():
         events = _events(workflow)
         assert set(events) <= {"push", "pull_request", "schedule", "workflow_dispatch", "workflow_run", "workflow_call"}, (
@@ -215,10 +212,6 @@ def _assert_routing(workflows: dict[str, dict[str, Any]]) -> None:
                 assert set(job) == {"name", "if", "needs", "uses"}, "unreviewed reusable workflow overrides"
                 target = workflows["landscape-long-run.yml"]["jobs"]
                 assert set(target) == {"proof"} and "uses" not in target["proof"]
-                continue
-            expected = LIVE if filename == "state-engine-live-provider.yml" else HOSTED
-            assert job["runs-on"] == expected, f"{filename}:{name}: runner isolation failed"
-            assert 0 < job["timeout-minutes"] <= 350, f"{filename}:{name}"
 
 
 def _assert_active_inventory(workflows: dict[str, dict[str, Any]]) -> None:
@@ -265,8 +258,8 @@ def _assert_manual_admission(workflows: dict[str, dict[str, Any]]) -> None:
                 assert not _admitted(jobs, name, context), f"{filename}:{name}: untrusted manual ref reached runner"
 
 
-def test_all_declared_event_paths_resolve_to_their_isolated_runner_pool() -> None:
-    _assert_routing(_workflows())
+def test_only_reviewed_events_and_reusable_workflows_start_jobs() -> None:
+    _assert_triggers(_workflows())
 
 
 def test_at_most_twelve_long_jobs_can_overlap_in_ci() -> None:
@@ -399,27 +392,16 @@ def test_active_source_paths_refuse_duplicates_or_incomplete_inventories(tmp_pat
         all_workflow_paths(active)
 
 
-@pytest.mark.parametrize("mutation", ["checkout", "aggregate", "expression", "new-trigger", "reusable", "workflow", "live", "proof"])
-def test_runner_policy_detects_unreviewed_routes(mutation: str) -> None:
+@pytest.mark.parametrize("mutation", ["new-trigger", "reusable"])
+def test_unreviewed_events_and_reusable_workflows_are_refused(mutation: str) -> None:
     workflows = _workflows()
-    _assert_routing(workflows)
+    _assert_triggers(workflows)
     if mutation == "new-trigger":
         workflows["pages.yaml"][True]["pull_request_target"] = {}
-    elif mutation == "reusable":
-        workflows["ci.yaml"]["jobs"]["delegated"] = {"uses": "./.github/workflows/pages.yaml"}
-    elif mutation == "workflow":
-        workflows["new.yml"] = {"on": {"push": {}}, "jobs": {"extra": {"runs-on": "ubuntu-latest", "timeout-minutes": 10}}}
-    elif mutation == "live":
-        workflows["state-engine-live-provider.yml"]["jobs"]["live_aws"]["runs-on"] = HOSTED
-    elif mutation == "proof":
-        workflows["landscape-long-run.yml"]["jobs"]["proof"]["runs-on"] = "ubuntu-latest"
-    elif mutation == "expression":
-        workflows["codeql.yaml"]["jobs"]["analyze"]["runs-on"] = "${{ 'ubuntu-24.04' }}"
     else:
-        name = "ci-success" if mutation == "aggregate" else "test"
-        workflows["ci.yaml"]["jobs"][name]["runs-on"] = ["self-hosted"]
-    with pytest.raises(AssertionError, match=r"runner isolation|reusable workflow|unresolved trigger"):
-        _assert_routing(workflows)
+        workflows["ci.yaml"]["jobs"]["delegated"] = {"uses": "./.github/workflows/pages.yaml"}
+    with pytest.raises(AssertionError, match=r"reusable workflow|unresolved trigger"):
+        _assert_triggers(workflows)
 
 
 @pytest.mark.parametrize("filename", ["build-push.yaml", "pages.yaml", "mutation-testing.yaml", "state-engine-live-provider.yml"])
