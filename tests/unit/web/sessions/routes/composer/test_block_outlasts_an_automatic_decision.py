@@ -36,10 +36,12 @@ from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draf
 from tests.unit.web.sessions.routes.composer.test_decision_rows_when_a_step_changes_kind_in_a_turn import _accept
 from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import (
     NODE,
+    PROMPT_SITE,
     _Harness,
     _only_pending_proposal,
     _upload_prompt_file,
 )
+from tests.unit.web.sessions.routes.composer.test_term_cards_and_proposal_lines import _accept_shield_review
 from tests.unit.web.sessions.test_routes import _settled_composer_response_async
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
@@ -158,6 +160,7 @@ async def _blocked_with_an_open_card(
     assert (await _message(harness, await change(harness))).status_code == 200
     for proposal in await harness.service.list_composition_proposals(harness.session_id, status="pending"):
         assert (await _accept(harness, proposal)).status_code == 200
+    await _accept_shield_review(harness, PROMPT_SITE)
     before = await harness.service.get_current_state(harness.session_id)
     advisor.answer = answer
     await _ask_only(harness)

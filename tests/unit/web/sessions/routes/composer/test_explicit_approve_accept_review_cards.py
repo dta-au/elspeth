@@ -80,6 +80,7 @@ from elspeth.web.sessions.models import interpretation_events_table
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
+    CompositionStateRecord,
     InterpretationDraftMismatchError,
     InterpretationPlaceholderConsumedError,
     PromptFileTooLargeError,
@@ -551,17 +552,22 @@ async def test_accepted_proposal_commits_head_with_its_review_card(
     assert accepted.json()["status"] == "committed"
     assert harness.provider.calls == provider_calls_for_proposal
 
-    # Transition 3, head: the committed state owes one prompt review and has its card.
+    # The committed head owes a prompt review and a shield decision.
     head = await harness.service.get_current_state(harness.session_id)
     assert head.id != harness.seed_state_id
     assert str(head.id) == accepted.json()["committed_state_id"]
     node = next(item for item in head.nodes if item["id"] == NODE)
     assert isinstance(node["options"]["prompt_template"], str) is not file_bound
-    assert _state_sites(state_from_record(head)) == {PROMPT_SITE}
+    await _assert_prompt_and_shield_cards(harness, head)
+
+
+async def _assert_prompt_and_shield_cards(harness: _Harness, head: CompositionStateRecord) -> None:
+    assert _state_sites(state_from_record(head)) == {PROMPT_SITE, SHIELD_SITE}
     cards = await _pending_cards(harness)
-    assert _card_sites(cards) == [PROMPT_SITE], "the accepted head owes a prompt review but has no pending review card"
-    assert cards[0].composition_state_id == head.id
-    assert cards[0].tool_call_id is not None and cards[0].tool_call_id.startswith(BACKEND_AUTO_SURFACE_TOOL_CALL_PREFIX)
+    assert _card_sites(cards) == [PROMPT_SITE, SHIELD_SITE]
+    for card in cards:
+        assert card.composition_state_id == head.id
+        assert card.tool_call_id is not None and card.tool_call_id.startswith(BACKEND_AUTO_SURFACE_TOOL_CALL_PREFIX)
 
 
 @pytest.mark.asyncio
@@ -579,10 +585,7 @@ async def test_auto_commit_turn_stages_the_same_card(
     assert head.id != harness.seed_state_id
     node = next(item for item in head.nodes if item["id"] == NODE)
     assert isinstance(node["options"]["prompt_template"], str) is not file_bound
-    cards = await _pending_cards(harness)
-    assert _card_sites(cards) == [PROMPT_SITE]
-    assert cards[0].composition_state_id == head.id
-    assert cards[0].tool_call_id is not None and cards[0].tool_call_id.startswith(BACKEND_AUTO_SURFACE_TOOL_CALL_PREFIX)
+    await _assert_prompt_and_shield_cards(harness, head)
 
 
 def _storage_fault(_original: Any) -> Any:
@@ -645,9 +648,7 @@ async def test_fault_while_recording_the_card_leaves_no_new_head(
     assert retried.status_code == 200, retried.text
     head = await harness.service.get_current_state(harness.session_id)
     assert str(head.id) == retried.json()["committed_state_id"]
-    cards = await _pending_cards(harness)
-    assert _card_sites(cards) == [PROMPT_SITE]
-    assert cards[0].composition_state_id == head.id
+    await _assert_prompt_and_shield_cards(harness, head)
 
 
 @pytest.mark.asyncio
@@ -707,9 +708,7 @@ async def test_prompt_file_unverifiable_at_accept_is_a_conflict_and_leaves_no_ne
     assert refusals == [(PromptFileReviewStale, InlineBlobNotAdmittedError)]
     head = await harness.service.get_current_state(harness.session_id)
     assert str(head.id) == retried.json()["committed_state_id"]
-    cards = await _pending_cards(harness)
-    assert _card_sites(cards) == [PROMPT_SITE]
-    assert cards[0].composition_state_id == head.id
+    await _assert_prompt_and_shield_cards(harness, head)
 
 
 @pytest.mark.asyncio
@@ -737,7 +736,7 @@ async def test_accept_shows_model_choice_while_a_query_waits_for_text(tmp_path: 
     accepted = await _accept(harness, proposal.id)
     assert accepted.status_code == 200, accepted.text
     cards = await _pending_cards(harness)
-    assert _card_sites(cards) == [MODEL_SITE]
+    assert _card_sites(cards) == [MODEL_SITE, SHIELD_SITE]
     assert cards[0].llm_draft == OTHER_MODEL
 
 
@@ -764,9 +763,9 @@ async def test_refused_card_that_is_not_a_prompt_review_is_left_out(tmp_path: Pa
     assert accepted.status_code == 200, accepted.text
     head = await harness.service.get_current_state(harness.session_id)
     assert str(head.id) == accepted.json()["committed_state_id"]
-    assert _state_sites(state_from_record(head)) == {PROMPT_SITE, MODEL_SITE}
-    assert attempted == [InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE]
-    assert _card_sites(await _pending_cards(harness)) == [PROMPT_SITE]
+    assert _state_sites(state_from_record(head)) == {PROMPT_SITE, MODEL_SITE, SHIELD_SITE}
+    assert attempted == [InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE, InterpretationKind.PIPELINE_DECISION]
+    assert _card_sites(await _pending_cards(harness)) == [PROMPT_SITE, SHIELD_SITE]
     # The card left out leaves the same one line the post-commit surfacer
     # writes for a refused card: identifiers and the exception class, never
     # the refusal message.
@@ -865,7 +864,7 @@ async def test_review_tool_is_refused_for_a_row_inside_a_pending_proposal(tmp_pa
     accepted = await _accept(harness, proposal.id)
 
     assert accepted.status_code == 200, accepted.text
-    assert sorted(_card_sites(await _pending_cards(harness))) == sorted([PROMPT_SITE, MODEL_SITE])
+    assert sorted(_card_sites(await _pending_cards(harness))) == sorted([PROMPT_SITE, MODEL_SITE, SHIELD_SITE])
     assert harness.provider.calls == calls_before_accept
 
 
@@ -907,7 +906,7 @@ async def test_accepted_routing_only_rewire_commits_the_reopened_shield_review_w
     cards = await _pending_cards(harness)
     assert _card_sites(cards) == [SHIELD_SITE], "the accepted rewire re-opened the shield review but has no pending review card"
     assert cards[0].composition_state_id == head.id
-    assert cards[0].llm_draft == SHIELD_DRAFT
+    assert cards[0].llm_draft == "Whoever writes the text could steer the model toward a decision that benefits them. You can go on."
 
 
 def _edit_against(state_id: UUID, text: str, seen: dict[str, Any], call_id: str) -> Script:
@@ -968,12 +967,14 @@ async def test_opted_out_accept_appends_the_auto_resolved_head_and_names_the_acc
     head = await harness.service.get_current_state(harness.session_id)
     assert (head.id, head.version) == (versions[2].id, 3)
     assert head.id != reported
-    # The card was auto-resolved against the accepted state, and nothing is left pending.
+    # Only the prompt is covered by opt-out. The shield decision stays open.
     events = await harness.service.list_interpretation_events(harness.session_id)
     assert [(event.kind, event.choice, event.composition_state_id) for event in events if event.kind is not None] == [
-        (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationChoice.OPTED_OUT, reported)
+        (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationChoice.OPTED_OUT, reported),
+        (InterpretationKind.PIPELINE_DECISION, InterpretationChoice.PENDING, reported),
     ]
-    assert await _pending_cards(harness) == []
+    assert _state_sites(state_from_record(head)) == {SHIELD_SITE}
+    assert _card_sites(await _pending_cards(harness)) == [SHIELD_SITE]
 
     # (c) An edit that names the reported state as its inspected state is refused as changed.
     text = state_from_record(head).nodes[0].options["prompt_template"]
@@ -997,7 +998,7 @@ async def test_opted_out_accept_appends_the_auto_resolved_head_and_names_the_acc
 
 
 @pytest.mark.asyncio
-async def test_two_owed_reviews_get_two_cards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_three_owed_reviews_get_three_cards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Control for the tolerance cases: with nothing refused, every owed site gets its card."""
     harness = await _harness(tmp_path, monkeypatch, "explicit_approve")
     await _compose_turn(harness, _patch_prompt_and_model(_assess_prompt_text))
@@ -1007,9 +1008,9 @@ async def test_two_owed_reviews_get_two_cards(tmp_path: Path, monkeypatch: pytes
 
     assert accepted.status_code == 200, accepted.text
     head = await harness.service.get_current_state(harness.session_id)
-    assert _state_sites(state_from_record(head)) == {PROMPT_SITE, MODEL_SITE}
+    assert _state_sites(state_from_record(head)) == {PROMPT_SITE, MODEL_SITE, SHIELD_SITE}
     cards = await _pending_cards(harness)
-    assert _card_sites(cards) == [PROMPT_SITE, MODEL_SITE]
+    assert _card_sites(cards) == [PROMPT_SITE, MODEL_SITE, SHIELD_SITE]
     assert {card.composition_state_id for card in cards} == {head.id}
 
 
@@ -1021,7 +1022,7 @@ async def test_unsurfaceable_site_is_left_out_as_the_surfacer_leaves_it_out(
     """A site the backend cannot turn into a card never fails the accept.
 
     The seed already owes such a review, unrelated to the proposal. Both
-    modes end in the same place: the prompt card written, nothing for the
+    modes write the prompt and shield cards, with nothing for the
     unsurfaceable site.
     """
     harness = await _harness(tmp_path, monkeypatch, trust_mode, _seed_legacy_vague_placeholder)
@@ -1036,13 +1037,13 @@ async def test_unsurfaceable_site_is_left_out_as_the_surfacer_leaves_it_out(
     head = await harness.service.get_current_state(harness.session_id)
     assert head.id != harness.seed_state_id
     head_state = state_from_record(head)
-    assert _state_sites(head_state) == {PROMPT_SITE, LEGACY_SITE}
+    assert _state_sites(head_state) == {PROMPT_SITE, LEGACY_SITE, SHIELD_SITE}
     assert {(site.component_id, site.user_term, site.kind) for site in unsurfaceable_pending_interpretation_review_sites(head_state)} == {
         LEGACY_SITE
     }
     cards = await _pending_cards(harness)
-    assert _card_sites(cards) == [PROMPT_SITE]
-    assert cards[0].composition_state_id == head.id
+    assert _card_sites(cards) == [PROMPT_SITE, SHIELD_SITE]
+    assert {card.composition_state_id for card in cards} == {head.id}
 
 
 @pytest.mark.asyncio
@@ -1080,7 +1081,7 @@ async def test_oversize_prompt_file_refused_before_patch_proposal(tmp_path: Path
 async def test_oversize_prompt_file_commits_the_head_without_its_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise the card writer when the tool reports an incorrect size.
 
-    The accept still commits, and the other owed site gets its card. The
+    The accept still commits, and the other owed sites get their cards. The
     oversize site is the one head this change still leaves owing a review with
     no card, so the test pins what protects the user there: the run gate and
     runtime validation both refuse, no later surfacing pass raises a card
@@ -1102,10 +1103,10 @@ async def test_oversize_prompt_file_commits_the_head_without_its_card(tmp_path: 
     head = await harness.service.get_current_state(harness.session_id)
     assert str(head.id) == accepted.json()["committed_state_id"]
     head_state = state_from_record(head)
-    assert _state_sites(head_state) == {PROMPT_SITE, MODEL_SITE}
+    assert _state_sites(head_state) == {PROMPT_SITE, MODEL_SITE, SHIELD_SITE}
     cards = await _pending_cards(harness)
-    assert _card_sites(cards) == [MODEL_SITE]
-    assert cards[0].composition_state_id == head.id
+    assert _card_sites(cards) == [MODEL_SITE, SHIELD_SITE]
+    assert {card.composition_state_id for card in cards} == {head.id}
     assert [(line["kind"], line["error_class"], line["composition_state_id"]) for line in _skip_lines(events)] == [
         (InterpretationKind.LLM_PROMPT_TEMPLATE.value, "PromptFileTooLargeError", str(head.id))
     ]
@@ -1135,7 +1136,7 @@ async def test_oversize_prompt_file_commits_the_head_without_its_card(tmp_path: 
             only_missing_evidence=True,
             session_operation_context=repair_context,
         )
-    assert _card_sites(await _pending_cards(harness)) == [MODEL_SITE]
+    assert _card_sites(await _pending_cards(harness)) == [MODEL_SITE, SHIELD_SITE]
 
     # The way out: a prompt file under the cap. Its accept raises the card.
     small = await _upload_prompt_file(harness, FILE_TEXT.encode("utf-8"))
@@ -1145,6 +1146,6 @@ async def test_oversize_prompt_file_commits_the_head_without_its_card(tmp_path: 
     assert replaced.status_code == 200, replaced.text
     final = await harness.service.get_current_state(harness.session_id)
     final_cards = await _pending_cards(harness)
-    assert sorted(_card_sites(final_cards)) == sorted([PROMPT_SITE, MODEL_SITE])
+    assert sorted(_card_sites(final_cards)) == sorted([PROMPT_SITE, MODEL_SITE, SHIELD_SITE])
     prompt_card = next(card for card in final_cards if card.kind is InterpretationKind.LLM_PROMPT_TEMPLATE)
     assert prompt_card.composition_state_id == final.id

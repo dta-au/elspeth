@@ -27,9 +27,11 @@ from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.test_routes import _make_app
 
 from elspeth.contracts.blobs import BlobServiceProtocol
+from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
+    PROMPT_SHIELD_USER_TERM,
     InterpretationReviewPending,
     materialize_state_for_execution,
     model_choice_artifact_hash,
@@ -98,7 +100,7 @@ async def _pass_preflight(state, *, settings, secret_service, user_id, session_i
 
 @pytest.mark.asyncio
 async def test_import_without_requirement_rows_stages_pending_reviews(tmp_path: Path) -> None:
-    """Control: the legitimate import stages both reviews and leaves the run gate pending."""
+    """The import stages prompt, model and shield reviews and leaves the run gate pending."""
     app, service = _make_app(tmp_path)
     client = TestClient(app)
     session = await service.create_session("alice", "Import control", "local")
@@ -108,7 +110,11 @@ async def test_import_without_requirement_rows_stages_pending_reviews(tmp_path: 
 
     assert response.status_code == 200, response.text
     events = await service.list_interpretation_events(session.id, status="pending")
-    assert len(events) == 2
+    assert sorted((event.affected_node_id, event.user_term, event.kind) for event in events) == [
+        ("score", "llm_model_choice:score", InterpretationKind.LLM_MODEL_CHOICE),
+        ("score", "llm_prompt_template:score", InterpretationKind.LLM_PROMPT_TEMPLATE),
+        ("score", PROMPT_SHIELD_USER_TERM, InterpretationKind.PIPELINE_DECISION),
+    ]
     record = await service.get_current_state(session.id)
     assert record is not None
     assert isinstance(materialize_state_for_execution(_state_from_record(record)), InterpretationReviewPending)

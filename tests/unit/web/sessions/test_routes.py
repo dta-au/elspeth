@@ -2459,6 +2459,7 @@ async def test_cancel_after_pipeline_commit_still_surfaces_durable_review_eviden
 ) -> None:
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
     from elspeth.web.composer.protocol import ComposerResult, PipelineCommitIntent
+    from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
     from elspeth.web.plugin_policy.availability import build_plugin_snapshot
     from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
     from elspeth.web.plugin_policy.profiles import RuntimeWebPluginConfig
@@ -2672,10 +2673,14 @@ async def test_cancel_after_pipeline_commit_still_surfaces_durable_review_eviden
         assert events == []
         assert await service.get_current_state(session_id) is None
         events = await service.list_interpretation_events(session_id, status="all")
-        assert [event.choice for event in events] == [InterpretationChoice.SUPERSEDED]
-    assert len(events) == 1
-    assert events[0].kind is InterpretationKind.LLM_PROMPT_TEMPLATE
-    assert events[0].composition_state_id == persisted.row.committed_state_id
+    expected_choice = InterpretationChoice.SUPERSEDED if durable_stop else InterpretationChoice.PENDING
+    assert sorted((event.affected_node_id, event.user_term, event.kind) for event in events) == [
+        ("rate_node", "llm_prompt_template:rate_node", InterpretationKind.LLM_PROMPT_TEMPLATE),
+        ("rate_node", PROMPT_SHIELD_USER_TERM, InterpretationKind.PIPELINE_DECISION),
+    ]
+    for event in events:
+        assert event.choice is expected_choice
+        assert event.composition_state_id == persisted.row.committed_state_id
 
 
 def test_manual_canonical_pipeline_accept_records_origin_chat_ingress(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
