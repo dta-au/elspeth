@@ -34,6 +34,7 @@ from elspeth.contracts import RunStatus
 from elspeth.contracts.run_result import RunResult
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.security.command_accesses import command_accesses
 from tests.unit.cli.test_signed_export_fresh_preflight import _export_settings
 
 
@@ -129,6 +130,7 @@ def _patched_interactive_execution(db: object, run_result: object | BaseExceptio
     )
 
     with (
+        command_accesses("run"),
         patch("elspeth.core.landscape.LandscapeDB", new=_LandscapeDBFactory(db)),
         patch("elspeth.cli.open_run_store", new=lambda _db, config: _FakePayloadStore(config.payload_store.base_path)),
         patch("elspeth.cli._orchestrator_context", new=lambda *_args, **_kwargs: _FakeContextManager(ctx)),
@@ -256,20 +258,20 @@ def test_cli_runtime_requires_the_landscape_export_contract() -> None:
         )
 
 
-def test_explain_exit_not_masked_by_db_close_failure():
+def test_explain_exit_not_masked_by_db_close_failure(tmp_path: Path):
     """The explain command's intended CLI exit must survive database close failure."""
     db = _CloseRaises(RuntimeError("close failed"))
+    database = tmp_path / "audit.db"
+    database.touch()
 
     with (
-        patch("elspeth.cli_helpers.resolve_database_url", new=lambda _database, _settings_path: ("sqlite:///audit.db", None)),
-        patch("elspeth.cli_helpers.resolve_audit_passphrase", new=lambda _landscape_settings: None),
         patch("elspeth.cli_helpers.resolve_run_id", new=lambda _run_id, _factory: None),
         patch("elspeth.core.landscape.LandscapeDB", new=_LandscapeDBFactory(db)),
         patch("elspeth.core.landscape.factory.RecorderFactory.read_only", return_value=SimpleNamespace()),
     ):
         result = CliRunner().invoke(
             app,
-            ["explain", "--run", "latest", "--row", "row-1", "--no-tui", "--database", "audit.db"],
+            ["explain", "--run", "latest", "--row", "row-1", "--no-tui", "--database", str(database)],
         )
 
     assert result.exit_code == 1
@@ -278,6 +280,7 @@ def test_explain_exit_not_masked_by_db_close_failure():
     assert isinstance(result.exception, SystemExit)
     assert result.exception.code == 1
     assert "No runs found in database" in result.output
+    assert db.closed
     assert "close failed" not in str(result.exception)
 
 

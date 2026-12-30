@@ -430,7 +430,7 @@ describe("prompt card — each slot by state (i)-(vi)", () => {
     // The OLD category review is still in the list; the null slot must not take its value.
     setEvents([redrafted], [CATEGORY_EVENT, AUDIENCE_EVENT]);
     const region = await openCard(structuredSurface(TWO_TERMS, [{ ...CAT_REQ, event_id: null }, AUD_REQ]));
-    expect(slotTexts(region)).toEqual([ownCard("category", "status not shown here"), amended("audience", AUDIENCE_AMENDED)]);
+    expect(slotTexts(region)).toEqual([ownCard("category", "pending"), amended("audience", AUDIENCE_AMENDED)]);
     expect(region).not.toHaveTextContent(CATEGORY_DRAFT);
     expect(region).not.toHaveTextContent("narrow categories v2");
     expect(notes(region)).toEqual([DEFINED_COPY, MIXED_OWN_CARD_COPY]);

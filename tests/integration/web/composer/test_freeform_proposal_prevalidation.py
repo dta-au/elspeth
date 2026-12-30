@@ -42,7 +42,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import pipeline_custody, tool_batch
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
-from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
+from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner, AdvisorCheckpointVerdict
 from elspeth.web.composer.anti_anchor import AntiAnchorTracker
 from elspeth.web.composer.audit import BufferingRecorder, ComposerToolFailure
 from elspeth.web.composer.authority_hashing import composer_authority_hash
@@ -1114,9 +1114,10 @@ async def test_unavailable_prompt_file_keeps_the_finding_and_other_cards(tmp_pat
         responses.append(_raw_tool_turn("call_edit", "patch_node_options", wire))
     if turn == "advisor":
         harness.service._advisor_checkpoint._run_advisor_checkpoint = AsyncMock(
+            spec=AdvisorCheckpointOwner._run_advisor_checkpoint,
             return_value=AdvisorCheckpointVerdict(
                 ok=True, blocking=True, findings_text="FLAGGED: requested behavior was removed", note="Requested behavior was removed"
-            )
+            ),
         )
     provider = _ScriptedProvider(*responses)
     with (

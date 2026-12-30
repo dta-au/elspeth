@@ -41,7 +41,7 @@ def _prepare(db, operation, receive, *, existing=False, deferred=False):
     else:
         member = leader_coordination_token(factory, "run-1").membership
     item = _claim_state(factory, "state-1", member_token=member)
-    sdk = DeferredAWSClient(receive) if deferred else Mock(**{operation + ".side_effect": receive})
+    sdk = DeferredAWSClient(receive) if deferred else Mock(spec_set=[operation], **{operation + ".side_effect": receive})
     if operation == "analyze_document":
         client = inline._client(sdk)[0]
     elif operation == "apply_guardrail":
