@@ -10,6 +10,27 @@ from types import MappingProxyType
 from typing import Final, Literal
 
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.open_mappings import PluginOptions
+from elspeth.contracts.schema import SchemaConfig, get_raw_schema_config
+
+
+def validate_csv_headers(schema: SchemaConfig, headers: Mapping[str, str] | None) -> None:
+    """A custom CSV mapping must cover even optional columns before any rows arrive."""
+    if headers is not None and schema.fields and any(field.name not in headers for field in schema.fields):
+        raise ValueError("Map every declared CSV field in headers or use headers: normalized.")
+
+
+def validate_raw_csv_headers(plugin: str, options: PluginOptions) -> None:
+    """Check the same rule in settings and frozen drafts before plugin construction."""
+    if plugin in ("azure_blob", "aws_s3"):
+        if "format" in options and options["format"] != "csv":
+            return
+    elif plugin != "csv":
+        return
+    if "headers" in options and isinstance(headers := options["headers"], Mapping):
+        schema = get_raw_schema_config(options, owner=plugin)
+        if schema is not None:
+            validate_csv_headers(schema, headers)
 
 
 @dataclass(frozen=True, slots=True)

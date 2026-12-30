@@ -158,8 +158,6 @@ allowed_dict_patterns:
   - "src/elspeth/plugins/sinks/csv_sink.py:CSVSink._get_field_names_and_display:row"
   - "src/elspeth/plugins/sinks/json_sink.py:JSONSink.write:rows (list)"
   - "src/elspeth/plugins/sinks/power_automate.py:PowerAutomateSink.write:rows (list)"
-  - "src/elspeth/plugins/infrastructure/display_headers.py:apply_display_headers:rows (list)"
-  - "src/elspeth/plugins/infrastructure/display_headers.py:apply_display_headers:return (list)"
 
   # Source plugins - row validation
   - "src/elspeth/plugins/sources/text_source.py:TextSource._validate_and_yield:row"

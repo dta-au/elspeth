@@ -22,8 +22,8 @@ State attributes set by init_display_headers():
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING, Any
+from collections.abc import Iterable
+from typing import TYPE_CHECKING
 
 from elspeth.contracts.header_modes import HeaderMode, merge_original_header_contracts, resolve_headers
 from elspeth.contracts.plugin_protocols import DisplayHeaderHost
@@ -257,12 +257,45 @@ def missing_header_reason(sink: DisplayHeaderHost, fields: Iterable[str], schema
     return f"Row has fields without a custom header: {', '.join(missing)}. Add them to `headers`, or remove them before this output."
 
 
-def fallback_column_name(field: str, display_map: Mapping[str, str]) -> str:
-    """Keep the field's own name unless a configured header already uses it."""
-    return f"{field}__fallback" if field in display_map.values() else field
+def fallback_headers(display_map: dict[str, str]) -> dict[str, str]:
+    """Only an unmapped field hidden by a display name needs a generated label."""
+    hidden = {name: f"{name}__fallback" for name in display_map.values() if name not in display_map}
+    return hidden | display_map
 
 
-def apply_display_headers(sink: DisplayHeaderHost, rows: list[dict[str, Any]], *, fallback: bool = False) -> list[dict[str, Any]]:
+def outside_columns_reason(fields: Iterable[str]) -> str:
+    return "CSV row contains fields outside the established columns: " + ", ".join(sorted(fields))
+
+
+class HeaderCollision(ValueError):
+    def __init__(self, key: str) -> None:
+        self.key = key
+        super().__init__(
+            f"Header collision: multiple fields map to output key '{key}'. Check display_headers mapping for duplicate targets."
+        )
+
+
+def map_display_row[V](row: dict[str, V], display_map: dict[str, str] | None, *, require_mapping: bool) -> dict[str, V]:
+    """Apply one write's resolved names, retaining extra fields on fallback rows."""
+    if display_map is None:
+        return row
+    mapped: dict[str, V] = {}
+    for key, value in row.items():
+        if require_mapping and key not in display_map:
+            raise ValueError(
+                f"CUSTOM header mode has no mapping for field '{key}'. "
+                f"All fields must be explicitly mapped — silent fallback to normalized "
+                f"names risks data corruption in external system handover. "
+                f"Mapped fields: {sorted(display_map.keys())}"
+            )
+        display_key = display_name_for(display_map, key)
+        if display_key in mapped:
+            raise HeaderCollision(display_key)
+        mapped[display_key] = value
+    return mapped
+
+
+def apply_display_headers[V](sink: DisplayHeaderHost, rows: list[dict[str, V]], *, fallback: bool = False) -> list[dict[str, V]]:
     """Apply display header mapping to row keys.
 
     Args:
@@ -281,33 +314,7 @@ def apply_display_headers(sink: DisplayHeaderHost, rows: list[dict[str, Any]], *
     if display_map is None:
         return rows
 
-    # Transform each row's keys to display names
-    # In ORIGINAL mode, fields not in the mapping keep their original names
-    # (transform-added fields that weren't in the source contract).
-    # Fallback rows carry additional fields from the refusing output.
     is_custom = sink._headers_mode == HeaderMode.CUSTOM
-    result_rows = []
-    for row in rows:
-        mapped: dict[str, Any] = {}
-        for k, v in row.items():
-            if k in display_map:
-                display_key = display_map[k]
-            elif is_custom and fallback:
-                display_key = fallback_column_name(k, display_map)
-            elif is_custom:
-                raise ValueError(
-                    f"CUSTOM header mode has no mapping for field '{k}'. "
-                    f"All fields must be explicitly mapped — silent fallback to normalized "
-                    f"names risks data corruption in external system handover. "
-                    f"Mapped fields: {sorted(display_map.keys())}"
-                )
-            else:
-                display_key = k
-            if display_key in mapped:
-                raise ValueError(
-                    f"Header collision: multiple fields map to output key '{display_key}'. "
-                    f"Check display_headers mapping for duplicate targets."
-                )
-            mapped[display_key] = v
-        result_rows.append(mapped)
-    return result_rows
+    if is_custom and fallback:
+        display_map = fallback_headers(display_map)
+    return [map_display_row(row, display_map, require_mapping=is_custom and not fallback) for row in rows]

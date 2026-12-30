@@ -45,8 +45,9 @@ def _fallback(**fields: object) -> Row:
 class _File:
     """One output written effect by effect, each time by a new sink, as after a cut."""
 
-    def __init__(self, path: Path, **options: Any) -> None:
+    def __init__(self, path: Path, *, resolution: dict[str, str] | None = None, **options: Any) -> None:
         self.path = path
+        self.resolution = resolution
         self.options = {"path": str(path), "schema": _OBSERVED, **options}
         self._written: list[Any] = []
         self._last: SinkEffectCommitResult | None = None
@@ -65,6 +66,8 @@ class _File:
         snapshot = tuple(replace(member, ordinal=ordinal) for ordinal, member in enumerate((*self._written, *members)))
         effect_id = f"{self._effects:064x}"
         sink = inject_write_failure(CSVSink(self.options))
+        if self.resolution is not None:
+            sink.set_resume_field_resolution(self.resolution)
         if self._last is not None:
             sink.configure_for_resume()
             assert sink.validate_output_target().valid
@@ -98,16 +101,76 @@ class _File:
 
     def rows(self, *, delimiter: str = ",", encoding: str = "utf-8") -> list[dict[str, str]]:
         text = self.path.read_bytes().decode(encoding)
-        rows = list(csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True))
+        reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+        header = reader.fieldnames
+        assert header is not None and len(header) == len(set(header))
+        rows = list(reader)
         # No record has more or fewer cells than the header.
         assert all(None not in row and None not in row.values() for row in rows)
         return rows
 
 
-def test_fallback_keeps_declared_field_without_a_custom_header(tmp_path: Path) -> None:
+def test_fallback_only_output_requires_all_declared_headers_in_settings(tmp_path: Path) -> None:
     output = _File(tmp_path / "out.csv", schema=_FLEXIBLE, headers={"id": "ID"})
-    assert output.write(_fallback(id="1", name="Ada")) == []
-    assert output.rows() == [{"ID": "1", "name": "Ada", **_WHY}]
+    with pytest.raises(ValidationError, match="Map every declared CSV field in headers or use headers: normalized"):
+        CSVSinkConfig.model_validate(output.options)
+    assert not output.path.exists()
+    for headers in ("normalized", {"id": "ID", "name": "Name"}):
+        CSVSinkConfig.model_validate({**output.options, "headers": headers})
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+def test_only_first_writable_direct_row_locks_columns(tmp_path: Path, mode: str) -> None:
+    output = _File(tmp_path / "out.csv", mode=mode, encoding="ascii")
+    assert output.write({"id": "1", "b": "é"}, {"id": "2"}, {"id": "3", "b": "x"}) == [0, 2]
+    assert output.rows() == [{"id": "2"}]
+    assert output.write({"id": "4"}, {"id": "5", "b": "later"}) == [1]
+    assert output.rows() == [{"id": "2"}, {"id": "4"}]
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+@pytest.mark.parametrize("bad", [_fallback(id="2", note="é"), _fallback(id="2", **{"é": "bad"}), {"id": "2", "é": "bad"}])
+def test_unwritable_row_adds_no_heading(tmp_path: Path, mode: str, bad: Row) -> None:
+    output = _File(tmp_path / "out.csv", mode=mode, encoding="ascii")
+    sink, plan, _ = output.plan(bad, {"id": "3"})
+    assert plan.safe_evidence["diverted_ordinals"] == (0,)
+    assert sink._get_diversions()[0].reason == "CSV encoding (ascii) failed: UnicodeEncodeError"
+    sink.commit_effect(plan, _CTX)
+    assert output.rows() == [{"id": "3"}]
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+def test_failed_fallback_cannot_widen_an_established_header(tmp_path: Path, mode: str) -> None:
+    output = _File(tmp_path / "out.csv", mode=mode, encoding="ascii")
+    assert output.write({"id": "1"}) == []
+    assert output.write(_fallback(id="2", note="é"), {"id": "3"}) == [0]
+    assert output.write({"id": "4", "note": "no"}, {"id": "5"}) == [0]
+    assert output.rows() == [{"id": "1"}, {"id": "3"}, {"id": "5"}]
+
+
+@pytest.mark.parametrize("headers", [{"id": "Café"}, {"id": "ID", "extra": "Café"}])
+def test_configured_heading_is_not_a_row_error(tmp_path: Path, headers: dict[str, str]) -> None:
+    output = _File(tmp_path / "out.csv", encoding="ascii", headers=headers)
+    with pytest.raises(UnicodeEncodeError):
+        output.write({"id": "1", "extra": "x"}, {"id": "2"})
+    assert not output.path.exists()
+
+
+def test_unencodable_declared_optional_heading_stops_publication(tmp_path: Path) -> None:
+    schema = {"mode": "flexible", "fields": ["id: str", "café: str?"]}
+    output = _File(tmp_path / "out.csv", encoding="ascii", schema=schema)
+    with pytest.raises(UnicodeEncodeError):
+        output.write({"id": "1"})
+    assert not output.path.exists()
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+@pytest.mark.parametrize("has_id", [True, False])
+def test_original_heading_keeps_earlier_fallback_value(tmp_path: Path, mode: str, has_id: bool) -> None:
+    output = _File(tmp_path / "out.csv", mode=mode, headers="original", resolution={"x": "id"})
+    assert output.write(_fallback(id="1", x="keep") if has_id else _fallback(x="keep")) == []
+    assert output.write({"id": "2", "x__fallback": "bad"}, {"x": "bad"}, {"id": "3", "x": "bad"}, {"id": "4"}) == [0, 1, 2]
+    assert [(row["x"], row["x__fallback"]) for row in output.rows()] == [("1" if has_id else "", "keep"), ("4", "")]
 
 
 def test_append_first_mapped_direct_row_after_fallback_sets_columns(tmp_path: Path) -> None:
@@ -174,7 +237,7 @@ def test_csv_encoding_refusal_keeps_structured_row(tmp_path: Path) -> None:
 def test_csv_json_refusal_keeps_the_other_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, azure: bool) -> None:
     from tests.unit.plugins.sinks.test_remote_object_sink_effects import _azure, _AzureStore
 
-    bad = {"id": 1, "payload": {"x": "private"}}
+    bad = {"id": 1, "payload": {"x": "private"}, "note": "refused"}
     good = {"id": 2, "payload": ["ok"]}
     encode = json.JSONEncoder.encode
 
@@ -257,21 +320,23 @@ def test_sparse_after_encoding_refusal(tmp_path: Path, schema: dict[str, Any], f
         assert file.write(_fallback(id="9", **{fallback: "from fallback"})) == []
     before = file.path.read_bytes()
     refused = file.write({"id": "3", "name": "c", "extra": "kept"}, {"id": "4", "name": "d"})
-    assert refused == ([0] if fallback == "extra" else [])
+    assert refused == [0]
     assert file.path.read_bytes().startswith(before)
     expected = [("2", "")]
     if fallback:
         expected.append(("9", "from fallback" if fallback == "extra" else ""))
-    if fallback != "extra":
-        expected.append(("3", "kept"))
     expected.append(("4", ""))
-    assert [(row["ID" if custom else "id"], row["Extra" if custom else "extra"]) for row in file.rows()] == expected
+    extra = "Extra" if custom else "extra"
+    rows = file.rows()
+    assert (extra in rows[0]) == (fallback == "extra")
+    assert [(row["ID" if custom else "id"], row.get(extra, "")) for row in rows] == expected
 
 
-def test_later_fallback_carries_the_last_unresolved_column(tmp_path: Path) -> None:
+def test_only_a_writable_fallback_can_add_the_refused_column(tmp_path: Path) -> None:
     file = _File(tmp_path / "out.csv", mode="append", encoding="ascii")
     assert file.write({"id": "1", "extra": "é"}, {"id": "2"}) == [0]
     assert file.write(_fallback(id="3", other="first")) == []
+    assert "extra" not in file.rows()[0]
     assert file.write(_fallback(id="4", extra="later")) == []
     assert file.write({"id": "5", "extra": "refused"}, {"id": "6"}) == [0]
     assert [(row["id"], row["extra"]) for row in file.rows()] == [("2", ""), ("3", ""), ("4", "later"), ("6", "")]
@@ -305,7 +370,8 @@ def test_a_real_field_ending_in_fallback_keeps_its_values(tmp_path: Path, custom
 def test_two_unmapped_fallback_fields_needing_the_same_label_cost_only_the_row(tmp_path: Path, mode: str) -> None:
     file = _File(tmp_path / "out.csv", mode=mode, schema=_FIXED, headers={"id": "ID", "name": "x"})
     assert file.write({"id": "1", "name": "a"}) == []
-    assert file.write(_fallback(id="2", x="left", x__fallback="right"), _fallback(id="3", x="good")) == [0]
+    assert file.write(_fallback(id="2", x="left", x__fallback="right", note="bad"), _fallback(id="3", x="good")) == [0]
+    assert "note" not in file.rows()[0]
     assert [(row["ID"], row["x"], row["x__fallback"]) for row in file.rows()] == [("1", "a", ""), ("3", "", "good")]
 
 

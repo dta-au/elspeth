@@ -44,7 +44,7 @@ from elspeth.contracts.emitted_option import ENV_VAR_REFERENCE_PATTERN
 from elspeth.contracts.enums import UNIQUE_NODE_NAMES_RULE, OutputMode, RunMode
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.security import SecretFingerprintError as SecretFingerprintError
-from elspeth.contracts.sink import FAILSINK_ELIGIBLE_PLUGIN_TEXT
+from elspeth.contracts.sink import FAILSINK_ELIGIBLE_PLUGIN_TEXT, validate_raw_csv_headers
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core import dynaconf_normalization, template_materialization
 from elspeth.core.dependency_config import CollectionProbeConfig, CommencementGateConfig, DependencyConfig
@@ -1613,6 +1613,11 @@ class SinkSettings(BaseModel):
             f"(must be {FAILSINK_ELIGIBLE_PLUGIN_TEXT} plugin)."
         ),
     )
+
+    @model_validator(mode="after")
+    def _validate_csv_headers(self) -> "SinkSettings":
+        validate_raw_csv_headers(self.plugin, self.options)
+        return self
 
     @field_validator("on_write_failure")
     @classmethod
