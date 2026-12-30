@@ -694,6 +694,8 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     """Only the last complete check is needed to replay or verify the resumed rows."""
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
     options: dict[str, object] = {**_LLM}
+    if case == "refused":
+        options["api_key"] = "test-key-of-the-provider"
     gateway = case.startswith("gateway")
     if gateway:
         options.update(provider="gateway", endpoint="https://gateway.example/v1", model="standard")
@@ -708,18 +710,22 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     audit = case.startswith("audit")
     starting = not case.startswith("fresh")
     failures = 0
+    repeated_key: str | None = None
 
     def stop_after_row(*args: Any, **kwargs: Any) -> None:
         accumulate_row_outcomes(*args, **kwargs)
         clock.set()
 
     def answer(request: httpx.Request) -> httpx.Response:
-        nonlocal failures
+        nonlocal failures, repeated_key
         check = request.url.path == "/readyz" if gateway else _is_check(request)
         if not starting and check and failures < {"long": 122, "gateway": 3}.get(case, 2 if refusal else 4):
             failures += 1
             if case == "moderated":
                 return httpx.Response(403, json={"error": {"message": "Input flagged by moderation"}})
+            if refusal == 401 and case == "refused":
+                repeated_key = request.headers["authorization"].removeprefix("Bearer ")
+                return httpx.Response(refusal, json={"error": {"message": repeated_key}})
             return httpx.Response(refusal or 503)
         if gateway:
             return _gateway_response(_readyz_body() if check else _completion_body(content="7"))
@@ -806,6 +812,12 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         pipeline.settings["replay_from"] = run_id
         _completed(pipeline.replay())
         assert _checks(pipeline, pipeline.last_run()) == ["completed"]
+        if case == "refused":
+            assert repeated_key is not None
+            with pipeline.database() as db, db.connection() as conn:
+                response_refs = conn.execute(select(calls_table.c.response_ref).where(calls_table.c.response_ref.is_not(None))).scalars()
+                retained = [FilesystemPayloadStore(tmp_path / "payloads").retrieve(ref) for ref in response_refs]
+            assert retained and all(repeated_key.encode() not in payload for payload in retained)
         if case == "gateway":
             # Verify must see the same final round: one 503, then readiness and a smoke completion.
             failures = 2

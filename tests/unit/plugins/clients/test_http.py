@@ -28,6 +28,7 @@ from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallRequest, HTTPCallResponse
 from elspeth.contracts.call_mode import ReplayCallEvidence, VerificationDecision
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.enums import CallEffect, RunMode, RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, VerificationMismatchError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
@@ -298,6 +299,50 @@ def http_client(mock_execution, mock_telemetry_emit):
     )
 
 
+@pytest.mark.parametrize("path", ["direct", "pinned", "policy", "write"])
+@pytest.mark.parametrize("status", [200, 401, 429, 503])
+@respx.mock
+def test_response_replaces_sent_credentials_before_status_policy_or_audit(
+    path: str, status: int, mock_execution, mock_telemetry_emit, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "response-replacement-test-key")
+    credential = "transport-key-123456"
+    sent = f"Bearer {credential}"
+    safe_request = _pinned_request()
+    pinned = path in {"pinned", "policy"}
+    url = safe_request.connection_url if pinned else safe_request.original_url
+    method = "POST" if path == "write" else "GET"
+    body = json.dumps({"echo": credential}).encode()
+    respx.request(method, url).respond(
+        status,
+        content=body,
+        headers={"content-type": "application/json", "retry-after": "7", "x-echo": sent},
+    )
+    policy = HTTPAuditPolicy.POWER_AUTOMATE_V1 if path == "policy" else HTTPAuditPolicy.GENERIC
+    client = AuditedHTTPClient(
+        post_effect=CallEffect.CHANGES,
+        **mock_audit_authority(),
+        execution=mock_execution,
+        state_id="state",
+        run_id="run",
+        telemetry_emit=mock_telemetry_emit,
+        audit_policy=policy,
+        max_response_body_bytes=1024 if policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 else None,
+    )
+    with closing(client):
+        if pinned:
+            response, _, _ = client.request_ssrf_safe(
+                method, safe_request, headers={"Authorization": sent}, response_classifier=accept_http_response
+            )
+        elif path == "write":
+            response = client.post(safe_request.original_url, headers={"Authorization": sent}, response_classifier=accept_http_response)
+        else:
+            response = client.get(safe_request.original_url, headers={"Authorization": sent}, response_classifier=accept_http_response)
+    retained = repr((response.content, response.headers, mock_execution.record_call.call_args, mock_telemetry_emit.call_args))
+    assert response.status_code == status and response.headers["retry-after"] == "7"
+    assert REDACTED_CREDENTIAL_TEXT in retained and credential not in retained
+
+
 @pytest.mark.parametrize("pinned", [False, True], ids=["ordinary", "pinned"])
 @pytest.mark.parametrize("replay", [False, True], ids=["live", "replay"])
 @pytest.mark.parametrize("outcome", ["usable", "classifier-crash", "classifier-and-telemetry-crash", "malformed"])
@@ -510,6 +555,57 @@ def test_http_audit_keeps_exact_replay_transport(http_client, mock_execution):
         "headers": [["content-type", "application/json"], ["x-item", "one"], ["x-item", "two"], ["content-length", "26"]],
         "request_url": "https://api.example.com/raw",
     }
+
+
+@pytest.mark.parametrize("mode", [RunMode.REPLAY, RunMode.VERIFY])
+@respx.mock
+def test_recorded_credential_replacement_is_the_live_replay_and_verify_answer(mode: RunMode, mock_execution, mock_telemetry_emit) -> None:
+    credential = "comparison-key-123456"
+    marker = REDACTED_CREDENTIAL_TEXT.encode()
+    route = respx.get("https://api.example.com/compare").respond(200, content=credential.encode())
+    kwargs = {
+        **mock_audit_authority(),
+        "execution": mock_execution,
+        "state_id": "state",
+        "run_id": "run",
+        "telemetry_emit": mock_telemetry_emit,
+    }
+    with closing(AuditedHTTPClient(post_effect=CallEffect.CHANGES, **kwargs)) as live_client:
+        live = live_client.get(
+            "https://api.example.com/compare",
+            headers={"Authorization": credential},
+            response_classifier=accept_http_response,
+        )
+    source = mock_execution.record_call.call_args.kwargs
+    payload = source["response_data"].to_dict()
+    verified: list[dict[str, Any]] = []
+
+    class Session:
+        source_run_id = "source-run"
+
+        def __init__(self) -> None:
+            self.mode = mode
+
+        def replay_call(self, **_kwargs: Any) -> ReplayCallEvidence:
+            return ReplayCallEvidence("source-call", CallStatus.SUCCESS, payload, None, 1.0)
+
+        def admit_verify_call(self, **_kwargs: Any) -> str:
+            return "source-call"
+
+        def verify_call(self, **current: Any) -> VerificationDecision:
+            verified.append(current)
+            return VerificationDecision("call-1", "source-call", True)
+
+    with closing(AuditedHTTPClient(post_effect=CallEffect.CHANGES, **kwargs, call_mode_session=Session())) as current_client:
+        current = current_client.get(
+            "https://api.example.com/compare",
+            headers={"Authorization": credential},
+            response_classifier=accept_http_response,
+        )
+    assert live.content == current.content == marker
+    assert route.call_count == (1 if mode is RunMode.REPLAY else 2)
+    assert [item["live_response_data"] for item in verified] == ([payload] if mode is RunMode.VERIFY else [])
+    assert credential not in repr((payload, mock_execution.record_call.call_args_list, mock_telemetry_emit.call_args_list))
 
 
 @pytest.mark.parametrize("pinned", [False, True], ids=["ordinary", "pinned"])
@@ -870,6 +966,7 @@ def test_ssrf_redirect_uses_admitted_headers_and_fresh_client(
 
     monkeypatch.setenv("no_proxy", "*")
     requests = []
+    credential = "redirect-key-123456"
 
     def respond(self, request):
         requests.append(request)
@@ -877,7 +974,7 @@ def test_ssrf_redirect_uses_admitted_headers_and_fresh_client(
             return httpx.Response(302, headers={"Location": location, "Set-Cookie": "page=one"})
         if len(requests) == 2:
             return httpx.Response(301, headers={"Location": "/final", "Set-Cookie": "page=two"})
-        return httpx.Response(200, content=b"ok")
+        return httpx.Response(200, content=credential.encode())
 
     def resolve(name):
         assert name == hostname
@@ -904,11 +1001,12 @@ def test_ssrf_redirect_uses_admitted_headers_and_fresh_client(
         result, _, _ = live.request_ssrf_safe(
             "GET",
             _pinned_request(),
-            headers={"Accept": "text/plain", "X-Test": "one  two"},
+            headers={"Accept": "text/plain", "Authorization": credential, "X-Test": "one  two"},
             follow_redirects=True,
             response_classifier=accept_http_response,
         )
-    assert result.status_code == 200
+    assert result.status_code == 200 and result.content == REDACTED_CREDENTIAL_TEXT.encode()
+    assert credential not in repr((mock_execution.record_call.call_args_list, mock_telemetry_emit.call_args_list))
     primary, first, second = requests
     assert primary.headers["Accept"] == "text/plain" and primary.headers["X-Test"] == "one  two"
     for hop in (first, second):

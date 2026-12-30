@@ -14,6 +14,7 @@ import respx
 
 from elspeth.contracts import limiter_wait
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallResponse, HTTPDecodedBodyEvidence
+from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.http_policy import HTTPAuditPolicy
@@ -307,18 +308,22 @@ def test_slow_trickle_obeys_total_deadline(monkeypatch, step, fails):
 @respx.mock
 def test_invalid_encoding_and_partial_read_keep_safe_evidence():
     instance, execution, _ = client()
+    credential = b"partial-key-123456"
 
     class Broken(httpx.SyncByteStream):
         def __iter__(self):
-            yield b"prefix"
+            yield credential
             raise httpx.ReadError("fake-non-url-cursor-secret")
 
     respx.get(request().connection_url).mock(return_value=httpx.Response(200, stream=Broken()))
     with pytest.raises(HTTPPolicyError, match="transport_failed") as raised:
-        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
+        instance.request_ssrf_safe(
+            "GET", request(), headers={"Authorization": credential.decode()}, response_classifier=accept_http_response
+        )
     assert raised.value.__context__ is None
     evidence = captured(execution)["decoded_body"]
-    assert base64.b64decode(evidence["body_b64"]) == b"prefix"
+    assert base64.b64decode(evidence["body_b64"]) == REDACTED_CREDENTIAL_TEXT.encode()
+    assert credential not in repr(execution.record_call.call_args).encode()
     assert evidence["complete"] is False
 
 

@@ -45,6 +45,7 @@ from elspeth.contracts.call_data import (
 )
 from elspeth.contracts.call_dispatch import InvalidCallRequest, PendingCall
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted, TransformErrorReason
 from elspeth.contracts.events import ExternalCallCompleted
@@ -446,7 +447,24 @@ class _ResponseBodyReader:
     def evidence(self, failure: HTTPFailureCode | None = None) -> HTTPDecodedBodyEvidence:
         return HTTPDecodedBodyEvidence(base64.b64encode(self.captured).decode("ascii"), len(self.captured), failure is None, failure)
 
+    def _redact_sent_credentials(self) -> None:
+        """Put the marker in place of a whole credential that this request sent."""
+        marker = REDACTED_CREDENTIAL_TEXT.encode()
+        for name, value in self.response.request.headers.raw:
+            if not _is_sensitive_header_fn(name.decode("ascii")):
+                continue
+            scheme, _, bare = value.partition(b" ")
+            credential = bare if scheme.isalpha() and len(bare) >= 16 else value
+            if len(credential) < 16:
+                continue
+            if credential in self.captured:
+                self.captured = self.captured.replace(credential, marker)
+            headers = self.response.headers.raw
+            if any(credential in answer for _, answer in headers):
+                self.response.headers = httpx.Headers([(key, answer.replace(credential, marker)) for key, answer in headers])
+
     def incomplete_payload(self, failure: HTTPFailureCode) -> HTTPCallResponse:
+        self._redact_sent_credentials()
         return HTTPCallResponse(
             status_code=self.response.status_code,
             headers=self.audit_headers(self.response),
@@ -456,6 +474,7 @@ class _ResponseBodyReader:
         )
 
     def _refuse(self, reason: HTTPBodyReason, *, size: int | None = None, limit: int | None = None) -> Never:
+        self._redact_sent_credentials()
         if self.policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
             payload = self.incomplete_payload(HTTP_BODY_POLICY_CODES[reason])
         else:
@@ -588,6 +607,7 @@ class _ResponseBodyReader:
     def read(self) -> None:
         self._check_deadline()
         if has_no_content(self.response):
+            self._redact_sent_credentials()
             return
         codings = self._codings()
         chunks = self._encoded_chunks()
@@ -603,6 +623,7 @@ class _ResponseBodyReader:
         self._check_deadline()
         if codings and self.ratio is not None and len(self.captured) > self.encoded_size * self.ratio:
             self._refuse(ResponseRefusedReason.DECOMPRESSION_RATIO)
+        self._redact_sent_credentials()
 
 
 class HTTPResponseAuditRejectedError(httpx.HTTPError):
@@ -2015,8 +2036,8 @@ class AuditedHTTPClient(AuditedClientBase):
         headers = httpx.Headers(response.headers)
         if "content-encoding" in headers:
             del headers["content-encoding"]
-            if "content-length" in headers and not has_no_content(response):
-                headers["content-length"] = str(len(reader.captured))
+        if "content-length" in headers and not has_no_content(response):
+            headers["content-length"] = str(len(reader.captured))
         decoded = httpx.Response(response.status_code, content=bytes(reader.captured), request=response.request, extensions=extensions)
         decoded.headers = headers
         return decoded
