@@ -897,9 +897,9 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
 
 
 @pytest.mark.asyncio
-# The byte estimate is ceil(163,120 / (0.9 * 145,761 / 40,000)).
-# At 100,000 tokens the anchored estimate wins, adding 163,120 - 145,735.
-@pytest.mark.parametrize(("anchor_tokens", "estimate", "mode"), [(100_000, 117_385, "anchored"), (40_000, 49_738, "authored_prefix")])
+# The byte estimate is ceil(163,177 / (0.9 * 145,818 / 40,000)).
+# At 100,000 tokens the anchored estimate wins, adding 163,177 - 145,792.
+@pytest.mark.parametrize(("anchor_tokens", "estimate", "mode"), [(100_000, 117_385, "anchored"), (40_000, 49_736, "authored_prefix")])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
     tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, estimate: int, mode: str
 ) -> None:
