@@ -13,7 +13,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, create_autospec
 from uuid import UUID
 
 import pytest
@@ -609,17 +609,17 @@ async def test_refused_settlement_defers_both_the_visit_and_worker(
         execution, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
         monkeypatch.setattr(execution, "_session_service", sessions)
         monkeypatch.setattr(execution, "_audit_engine", engine)
-        report = Mock()
-        monkeypatch.setattr(execution, "_takeover_got_no_answer", report)
         failure = sqlite_driver_error(tmp_path, "read-only")
         coordinator = RunRecoveryCoordinator(
             sessions, execution, Mock(spec=BlobServiceImpl), landscape_url=str(engine.url), create_tables=False, audit_engine=engine
         )
+        report = create_autospec(coordinator.takeover_got_no_answer)
+        monkeypatch.setattr(execution, "_takeover_got_no_answer", report)
         with pytest.raises(RunRecoveryDeferred) as deferred:
             coordinator._defer_if_unanswered(failure)
         assert deferred.value.cause is RecoveryDeferralCause.STORE_WRITE_REFUSED
         with monkeypatch.context() as refusal:
-            refusal.setattr(sessions, "get_run", AsyncMock(side_effect=failure))
+            refusal.setattr(sessions, "get_run", create_autospec(sessions.get_run, side_effect=failure))
             result = await execution._settle_worker_recovery_refusal(before.id, Mock(spec=SessionOperationLease), None)
         assert result is WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
         report.assert_called_once_with(str(before.id), RecoveryDeferralCause.STORE_WRITE_REFUSED)
