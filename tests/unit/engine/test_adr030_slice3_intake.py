@@ -126,19 +126,19 @@ class TestBackdatedAcceptTiming:
     """§H 476 — the trigger anchor is a pure function of durable state."""
 
     def test_timeout_anchor_is_blocked_at_even_when_adoption_is_delayed(self) -> None:
-        """A takeover leader adopting a row 5 s after it blocked inherits the original anchor.
+        """A takeover leader adopting a row 500 s after it blocked inherits the original anchor.
 
         The intake-pending row blocked at T0; the (resume-shaped) leader's
-        first intake runs at T0+5. With live-clock anchoring the timeout
-        (10 s) would fire at T0+15; the §E.2 backdated accept anchors it at
-        T0, so it fires at T0+10 — invariant under takeover (§H 476).
+        first intake runs at T0+500. With live-clock anchoring the timeout
+        (1000 s) would fire at T0+1500; the §E.2 backdated accept anchors it
+        at T0, so it fires at T0+1000 — invariant under takeover (§H 476).
         """
         clock = MockClock(start=1_700_000_000.0)
         db, factory = _make_factory()
         transform = _passthrough_flush_transform()
         processor = _agg_processor(
             factory,
-            trigger={"timeout_seconds": 10},
+            trigger={"timeout_seconds": 1000},
             transform=transform,
             clock=clock,
             barrier_restore=BarrierJournalRestoreContext(
@@ -160,25 +160,26 @@ class TestBackdatedAcceptTiming:
             factory, processor, token, node_id=AGG_NODE, barrier_key=str(AGG_NODE), adopted=False
         )
 
-        # T0+5: the new leader's first intake adopts with the backdated anchor.
+        # T0+500: the new leader's first intake adopts with the backdated anchor.
         # The hold's age is measured on the Landscape database clock (ADR-047),
-        # which the mock clock cannot move: the five seconds are written into
-        # the row's past while the mock clock paces the trigger.
-        clock.advance(5.0)
-        age_barrier_hold(db.engine, work_item_id, seconds_ago=5.0)
+        # which the mock clock cannot move: the 500 seconds are written into
+        # the row's past while the mock clock paces the trigger. Real time
+        # that passes before the intake adds to the age, hence the wide times.
+        clock.advance(500.0)
+        age_barrier_hold(db.engine, work_item_id, seconds_ago=500.0)
         intake_results = processor.run_barrier_intake(ctx)
         [arrival] = intake_results
         assert (arrival.token.token_id, arrival.outcome, arrival.path) == (token.token_id, None, TerminalPath.BUFFERED)
         assert processor.run_barrier_intake(ctx) == []
         assert processor.get_aggregation_buffer_count(AGG_NODE) == 1
 
-        # T0+9.5: not yet — anchored at T0, not at adoption (T0+5).
-        clock.advance(4.5)
+        # T0+900: not yet — anchored at T0, not at adoption (T0+500).
+        clock.advance(400.0)
         should_flush, _ = processor.check_aggregation_timeout(AGG_NODE)
         assert should_flush is False
 
-        # T0+10.5: fires. (Live-clock anchoring would not fire until T0+15.)
-        clock.advance(1.0)
+        # T0+1050: fires. (Live-clock anchoring would not fire until T0+1500.)
+        clock.advance(150.0)
         should_flush, trigger_type = processor.check_aggregation_timeout(AGG_NODE)
         assert should_flush is True
         assert trigger_type is TriggerType.TIMEOUT

@@ -60,8 +60,10 @@ from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import CSVDelimiter, HeaderModeOption, OutputCollisionPolicy, SinkPathConfig, TextEncoding
 from elspeth.plugins.infrastructure.display_headers import (
     display_name_for,
+    fallback_column_name,
     get_effective_display_headers,
     init_display_headers,
+    missing_header_reason,
     set_resume_field_resolution,
 )
 from elspeth.plugins.infrastructure.output_paths import (
@@ -86,6 +88,7 @@ from elspeth.plugins.sinks._audit_export_bundle_effects import (
     prepare_audit_export_bundle,
     reconcile_audit_export_bundle,
 )
+from elspeth.plugins.sinks._csv_cells import CSVCellError, csv_cell
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._local_file_effects import (
     commit_local_effect,
@@ -142,7 +145,7 @@ _APPEND_GUIDANCE = "When appending to an existing file, direct rows may use its 
 
 def _fallback_headers(display_map: dict[str, str]) -> dict[str, str]:
     """Only an unmapped field hidden by a display name needs a generated label."""
-    hidden = {name: name + _FALLBACK_SUFFIX for name in display_map.values() if name not in display_map}
+    hidden = {name: fallback_column_name(name, display_map) for name in display_map.values() if name not in display_map}
     return hidden | display_map
 
 
@@ -425,7 +428,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:da020614794cae97"
+    source_file_hash: str | None = "sha256:6d310f90c5357c06"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -780,7 +783,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                     rows[-1]["disposition_kind"] = "error" if type(routing.disposition_reason) is SinkEffectErrorReason else "gate_route"
                     rows[-1]["disposition_reason"] = routing.disposition_reason.text
         else:
-            rows = [deep_thaw(member.row) for member in emitted_members]
+            rows = [dict(member.row) for member in emitted_members]
 
         if baseline_nonempty:
             validation = self._validate_header(existing_headers)
@@ -852,7 +855,10 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                     current_member = None
                 extra_fields = set(row) - (all_fields if snapshot_member.primary_effect_id is not None else columns.direct_fields)
                 if extra_fields:
-                    reason = "CSV row contains fields outside the established columns: " + ", ".join(
+                    missing = None
+                    if snapshot_member.primary_effect_id is None:
+                        missing = missing_header_reason(self, extra_fields, self._schema_config)
+                    reason = missing or "CSV row contains fields outside the established columns: " + ", ".join(
                         sorted(str(field) for field in extra_fields)
                     )
                     if current_member is None:
@@ -865,9 +871,9 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                 writer = csv.DictWriter(row_buffer, fieldnames=data_fields, delimiter=self._delimiter)
                 try:
                     if self._neutralize_formulas:
-                        writer.writerow({key: neutralize_csv_formula(value) for key, value in row.items()})
+                        writer.writerow({key: neutralize_csv_formula(csv_cell(value)) for key, value in row.items()})
                     else:
-                        writer.writerow(row)
+                        writer.writerow({key: csv_cell(value) for key, value in row.items()})
                     row_text = row_buffer.getvalue()
                     row_text.encode(self._encoding)
                 except UnicodeEncodeError:
@@ -885,8 +891,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue
-                except csv.Error:
-                    reason = "CSV serialization failed: csv.Error"
+                except (csv.Error, CSVCellError) as exc:
+                    reason = str(exc) if type(exc) is CSVCellError else "CSV serialization failed: csv.Error"
                     if current_member is None:
                         raise ValueError(f"Predecessor CSV snapshot is incompatible: {reason}") from None
                     self._divert_row(row, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.ENCODING)
@@ -936,6 +942,12 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         del rows, ctx
         raise RuntimeError("CSVSink publication requires the recoverable sink effect coordinator") from None
 
+    def _first_direct(self, members: Sequence[SinkEffectMember]) -> SinkEffectMember | None:
+        for member in members:
+            if member.primary_effect_id is None and missing_header_reason(self, member.row, self._schema_config) is None:
+                return member
+        return None
+
     def _columns(
         self,
         existing: Sequence[str],
@@ -961,13 +973,16 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             direct = [display_name_for(by_header, header) for header in labels]
         else:
             # Fallback-only batches need no direct permissions or history scan.
-            if any(member.primary_effect_id is None for member in emitted):
-                first = next(member for member in snapshot if member.primary_effect_id is None)
+            has_direct = any(member.primary_effect_id is None for member in emitted)
+            if has_direct:
+                # A row without a header for one of its fields is refused and
+                # cannot decide the columns.
+                first = self._first_direct(snapshot)
             row = dict(first.row) if first is not None else {}
             if existing and self._schema_config.mode == "flexible" and self._headers_mode is HeaderMode.CUSTOM:
                 # Leave unmapped extras to the per-row check against direct_fields.
                 row = {key: value for key, value in row.items() if key in display_map}
-            direct, labels = self._get_field_names_and_display(row)
+            direct, labels = self._get_field_names_and_display(row, fallback_only=not has_direct)
 
         # Resolve known keys forwards. A literal x__fallback is a real key,
         # never an instruction to strip a suffix from a header.
@@ -1008,7 +1023,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                 allowed = allowed.union(undecided)
         return _Columns(keys, ordered, allowed)
 
-    def _get_field_names_and_display(self, row: dict[str, Any]) -> tuple[list[str], list[str]]:
+    def _get_field_names_and_display(self, row: dict[str, Any], *, fallback_only: bool = False) -> tuple[list[str], list[str]]:
         """Get data field names and display names for CSV output.
 
         Field selection depends on schema mode:
@@ -1048,6 +1063,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             return data_fields, data_fields
 
         if self._headers_mode == HeaderMode.CUSTOM:
+            if fallback_only:
+                return data_fields, [display_map[f] if f in display_map else fallback_column_name(f, display_map) for f in data_fields]
             for field in data_fields:
                 if field not in display_map:
                     raise ValueError(

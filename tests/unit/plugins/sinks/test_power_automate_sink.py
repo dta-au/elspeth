@@ -110,6 +110,36 @@ def _prepared(count: int = 2) -> tuple[PowerAutomateSink, SinkEffectPipelineMemb
     return sink, effect_input, plan, ctx
 
 
+@pytest.mark.parametrize("limit", [1, 512])
+def test_oversized_write_diverts_only_after_a_valid_status_answer(limit: int) -> None:
+    sink = PowerAutomateSink({**_config(), "max_request_body_bytes": limit})
+    sink._on_write_failure = "discard"
+    row = {"record_id": "one", "result": "x" * 1024}
+    member = replace(_member(0), row=row, payload_hash=stable_hash(row))
+    effect_input = SinkEffectPipelineMembersInput((member,), (member,), 1)
+    flow = _Flow()
+    ctx = RestrictedSinkEffectContext("run", datetime(2026, 10, 1, tzinfo=UTC), "operation", "sink", http_post=flow)
+    inspection = sink.inspect_effect(SinkEffectInspectionRequest("a" * 64, "safe-target", None), ctx)
+    plan = sink.prepare_effect(SinkEffectPrepareRequest("a" * 64, effect_input, inspection), ctx)
+    if limit == 1:
+        with pytest.raises(ValueError, match=r"^power_automate_request_too_large$"):
+            sink.reconcile_member_effect(plan, member, effect_input, ctx)
+        assert flow.requests == []
+        assert not sink._get_diversions()
+        return
+    status = sink.reconcile_member_effect(plan, member, effect_input, ctx)
+    assert status.kind is SinkEffectReconcileKind.NOT_APPLIED
+    assert status.evidence["state"] == "not_applied"
+    result = sink.commit_member_effect(plan, member, effect_input, ctx)
+    assert result.diverted_ordinals == (0,)
+    [refusal] = sink._get_diversions()
+    assert refusal.kind.value == "output_rejected"
+    assert refusal.reason == "Request for this row is larger than max_request_body_bytes."
+    [request] = flow.requests
+    assert request["operation"] == "status"
+    assert "data" not in request
+
+
 def test_status_precedes_initial_write_and_uses_only_selected_data() -> None:
     sink, effect_input, plan, ctx = _prepared()
     flow = _Flow()

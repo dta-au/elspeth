@@ -118,7 +118,8 @@ def test_state_engine_validation_job_pins_actions_and_frozen_install() -> None:
 def test_suites_report_independently_and_ci_success_requires_static_analysis() -> None:
     """Python suites report independently, and the aggregate requires every job."""
     assert _job("test")["needs"] == ["release-gate"]
-    assert _job("testcontainer")["needs"] == ["release-gate"]
+    assert _job("testcontainer-shard")["needs"] == ["release-gate"]
+    assert _job("testcontainer")["needs"] == ["release-gate", "testcontainer-shard"]
     assert _job("integration")["needs"] == ["release-gate", "test"]
     assert _job("timing-sensitive")["needs"] == ["release-gate", "test"]
     for dependant in ("state-engine-validation", "azure-container-apps-bicep", "supply-chain-audit"):
@@ -210,8 +211,8 @@ def test_no_job_restates_the_marker_selection_except_required_partition_override
                 marker_expressions.setdefault(job_name, []).extend(markers)
     assert len(steps_with_pytest) >= 6, steps_with_pytest  # never pass by finding nothing to check
     assert sum(job_name == "landscape-proof/proof" for job_name, _ in steps_with_pytest) == 1
-    assert set(marker_expressions) == {"testcontainer", "timing-sensitive"}, marker_expressions
-    assert marker_expressions["testcontainer"] == ["testcontainer"], marker_expressions
+    assert set(marker_expressions) == {"testcontainer-shard", "timing-sensitive"}, marker_expressions
+    assert marker_expressions["testcontainer-shard"] == ["testcontainer"], marker_expressions
     addopts = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"]["pytest"]["ini_options"]["addopts"]
     default_expression = addopts[addopts.index("-m") + 1]
     assert default_expression.count("not timing_sensitive") == 1
@@ -220,7 +221,7 @@ def test_no_job_restates_the_marker_selection_except_required_partition_override
 
 
 def test_testcontainer_job_selects_the_postgresql_matrix() -> None:
-    """The testcontainer job is the ONLY run of the ``testcontainer`` ids.
+    """The testcontainer matrix is the ONLY run of the ``testcontainer`` ids.
 
     pyproject addopts deselect the marker, so the default selection (the
     ``test`` job) never sees them (elspeth-d8749aeaa3: a PostgreSQL-only
@@ -238,8 +239,17 @@ def test_testcontainer_job_selects_the_postgresql_matrix() -> None:
     * the junit report is emitted and uploaded, so a run URL can carry the
       P0 pin test as evidence.
     """
-    job = _job("testcontainer")
+    job = _job("testcontainer-shard")
+    assert job["strategy"] == {"matrix": {"shard": [0, 1, 2, 3]}, "fail-fast": False, "max-parallel": 1}
+    assert "container" not in job and job["timeout-minutes"] == 120
+    assert job["if"] == _job("test")["if"]
+    assert "continue-on-error" not in job
     commands = _run_lines(job)
+    assert "docker info" in commands and "docker compose version" in commands
+    assert "-p scripts.ci_test_shards" in commands
+    assert "--ci-partition=testcontainer" in commands
+    assert "--ci-shard-count=4 --ci-shard-index=${{ matrix.shard }}" in commands
+    assert "--ci-shard-report=shard-manifest.json" in commands
     assert re.search(r"pytest tests/\s", commands), "selection must be the whole tree"
     assert "pytest tests/testcontainer/" not in commands
     assert "-m testcontainer" in commands
@@ -248,7 +258,24 @@ def test_testcontainer_job_selects_the_postgresql_matrix() -> None:
     sequential_fixture = (REPO_ROOT / "tests" / "testcontainer" / "web" / "conftest.py").read_text(encoding="utf-8")
     assert "-n 0" in sequential_fixture, "the job's serial flag mirrors the shared-container fixture's own rule"
     uploads = [step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/upload-artifact@")]
-    assert any(step.get("if") == "always()" and "testcontainer-junit.xml" in str(step.get("with", {}).get("path")) for step in uploads)
+    assert len(uploads) == 2
+    for step, kind, filename in zip(uploads, ("junit", "shard"), ("testcontainer-junit.xml", "shard-manifest.json"), strict=True):
+        assert step["if"] == "always()"
+        assert step["with"]["name"] == "testcontainer-" + kind + "-${{ matrix.shard }}-attempt-${{ github.run_attempt }}"
+        assert step["with"]["path"] == "${{ env.CI_CHECKOUT_PATH }}/" + filename
+        assert step["with"]["if-no-files-found"] == "error"
+    closing = _job("testcontainer")
+    assert closing["name"] == "Testcontainer (PostgreSQL contention proofs)"
+    assert closing["if"] == _job("coverage")["if"]
+    assert "continue-on-error" not in closing
+    assert all("if" not in step and "continue-on-error" not in step for step in closing["steps"])
+    download, validate = closing["steps"][-2:]
+    assert download["uses"].startswith("actions/download-artifact@")
+    assert download["with"] == {"pattern": "testcontainer-shard-*", "path": "${{ env.CI_CHECKOUT_PATH }}/postgres-evidence"}
+    assert validate["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}"
+    assert validate["run"] == (
+        "uv run python scripts/ci_test_shards.py --artifact-dir postgres-evidence --shard-count 4 --testcontainer --python-version 3.14"
+    )
     assert "testcontainer" in _job("ci-success")["needs"]
 
 

@@ -2,7 +2,7 @@
 
 The ``testcontainer``-marked suites are the only proofs of PostgreSQL contention
 behaviour in the tree (``pytest tests/`` deselects them), and CI's required
-``Testcontainer (PostgreSQL contention proofs)`` job is their only standing run.
+``Testcontainer (PostgreSQL contention proofs)`` shards are their only standing run.
 An acceptance run against a provisioned PostgreSQL re-runs the SAME selection
 there and stores the outcome as a receipt of kind ``testcontainer-run``: the
 selection (pinned token-for-token to the CI job, so a driver cannot quietly
@@ -58,7 +58,7 @@ TESTCONTAINER_RUN_RECEIPT_KIND: Final = "testcontainer-run"
 """The receipt kind both provider bindings store the run under."""
 
 TESTCONTAINER_SELECTION: Final[tuple[str, ...]] = ("tests/", "-m", "testcontainer", "-n", "0", "--junitxml=testcontainer-junit.xml")
-"""The pytest arguments of the run a receipt may record — exactly CI's testcontainer job.
+"""The pytest arguments of the run a receipt may record — exactly what CI's shards run together.
 
 ``tests/`` (never ``tests/testcontainer/``: marked ids live outside that directory
 too), ``-m testcontainer``, ``-n 0`` (``tests/testcontainer/web/conftest.py``

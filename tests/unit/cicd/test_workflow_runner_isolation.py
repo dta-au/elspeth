@@ -447,12 +447,14 @@ def test_ci_uv_jobs_use_their_own_interpreter_never_a_managed_download() -> None
             assert setup and setup[0] < first_uv, f"{name} runs uv on the host without setting up Python first"
             assert steps[setup[0]]["with"]["python-version"] == "${{ env.PYTHON_VERSION }}", name
         checked.append(name)
-    assert {"testcontainer", "host-runner-unit", "state-engine-validation", "azure-container-apps-bicep", "e2e-frontend"} <= set(checked)
+    assert {"testcontainer-shard", "testcontainer"} <= set(checked)
+    assert {"host-runner-unit", "state-engine-validation", "azure-container-apps-bicep", "e2e-frontend"} <= set(checked)
 
 
 def test_nyx_prerequisites_are_explicit_without_a_hosted_fallback() -> None:
     jobs = _workflows()["ci.yaml"]["jobs"]
-    for name in ("testcontainer", "host-runner-unit", "state-engine-validation", "azure-container-apps-bicep", "e2e-frontend"):
+    hosts = ("host-runner-unit", "state-engine-validation", "azure-container-apps-bicep", "e2e-frontend")
+    for name in ("testcontainer-shard", "testcontainer", *hosts):
         step = next(step for step in jobs[name]["steps"] if step.get("name") == "Install system dependencies")
         assert "github-hosted" not in step["run"]
         assert "dpkg-query -W libsqlcipher-dev" in step["run"]
