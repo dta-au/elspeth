@@ -454,10 +454,10 @@ class _ResponseBodyReader:
             if _is_sensitive_header_fn(name.decode("ascii")):
                 bare = value.partition(b" ")[2] if name.lower() in (b"authorization", b"proxy-authorization") else b""
                 yield bare if len(bare) >= 16 else value
-        if self.policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 and "sig" in request.url.params:
+        if self.policy is HTTPAuditPolicy.POWER_AUTOMATE_V1:
             # The signature in the address of a flow is its credential, as sent and as read.
-            yield request.url.params["sig"].encode()
-            yield from (field[4:] for field in request.url.query.split(b"&") if field.startswith(b"sig="))
+            yield from (value.encode() for name, value in request.url.params.multi_items() if name.casefold() == "sig")
+            yield from (field[4:] for field in request.url.query.split(b"&") if field[:4].lower() == b"sig=")
 
     def _redact_sent_credentials(self) -> None:
         """Put the marker in place of a whole credential that this request sent."""
