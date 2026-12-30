@@ -128,7 +128,7 @@ a single summary line. From
 
 ```
 [DATABASE] Connecting...
-Rate limits: 60/min default, no wait cap; 0 services configured
+Rate limits: 200/min default, no wait cap; 0 services configured
 [DATABASE] ✓ Completed in 0.17s
 [GRAPH] Building...
 [GRAPH] ✓ Completed in 0.00s

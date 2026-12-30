@@ -21,7 +21,7 @@ from elspeth.core.rate_limit import RateLimitRegistry
 @pytest.mark.parametrize(
     ("settings", "line"),
     [
-        (RateLimitSettings(), "Rate limits: 60/min default, no wait cap; 0 services configured"),
+        (RateLimitSettings(), "Rate limits: 200/min default, no wait cap; 0 services configured"),
         (RateLimitSettings(enabled=False), "Rate limits: disabled"),
         (
             RateLimitSettings(default_requests_per_minute=81, default_limiter_wait_seconds=2.5, services={"api": ServiceRateLimit()}),

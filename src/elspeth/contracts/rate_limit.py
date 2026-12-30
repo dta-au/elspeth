@@ -8,6 +8,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from elspeth.contracts.hashing import canonical_json
 
+DEFAULT_REQUESTS_PER_MINUTE = 200
+
 
 class ServiceRateLimitPolicy(BaseModel):
     """Each override has independent provenance, even when equal to the default."""
@@ -67,5 +69,10 @@ class RateLimitPolicy(BaseModel):
 
 
 NO_RATE_LIMIT_REGISTRY = RateLimitPolicy(
-    version=1, enabled=False, default_requests_per_minute=60, default_limiter_wait_seconds=None, persistence_enabled=False, services=()
+    version=1,
+    enabled=False,
+    default_requests_per_minute=DEFAULT_REQUESTS_PER_MINUTE,
+    default_limiter_wait_seconds=None,
+    persistence_enabled=False,
+    services=(),
 )

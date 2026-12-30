@@ -117,13 +117,13 @@ telemetry:
 
 **Example output (pretty format):**
 ```
-[2026-01-30T10:15:30.123456] RunStarted: run-abc123 (config_hash=def456, rate_limit_policy=RateLimitSummary(enabled=True, default_requests_per_minute=60, default_limiter_wait_seconds=None, service_count=0, services=(), truncated=False), source_plugin=csv)
+[2026-01-30T10:15:30.123456] RunStarted: run-abc123 (config_hash=def456, rate_limit_policy=RateLimitSummary(enabled=True, default_requests_per_minute=200, default_limiter_wait_seconds=None, service_count=0, services=(), truncated=False), source_plugin=csv)
 [2026-01-30T10:15:30.234567] RowCreated: run-abc123 (row_id=row-001, token_id=tok-001)
 ```
 
 **Example output (json format):**
 ```json
-{"event_type": "RunStarted", "timestamp": "2026-01-30T10:15:30.123456", "run_id": "run-abc123", "config_hash": "def456", "source_plugin": "csv", "rate_limit_policy": {"enabled": true, "default_requests_per_minute": 60, "default_limiter_wait_seconds": null, "service_count": 0, "services": [], "truncated": false}}
+{"event_type": "RunStarted", "timestamp": "2026-01-30T10:15:30.123456", "run_id": "run-abc123", "config_hash": "def456", "source_plugin": "csv", "rate_limit_policy": {"enabled": true, "default_requests_per_minute": 200, "default_limiter_wait_seconds": null, "service_count": 0, "services": [], "truncated": false}}
 ```
 
 ### OTLP Exporter
