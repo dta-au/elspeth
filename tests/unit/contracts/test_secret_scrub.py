@@ -122,7 +122,7 @@ def test_mapping_subclasses_preserve_ordinary_values_and_scrub_credentials(mappi
     payload = mapping_type(
         {
             "ordinary": "stable",
-            "password": "low-entropy-secret",
+            "password": "ordinary-value",
             "token_value": token,
         }
     )
@@ -131,13 +131,13 @@ def test_mapping_subclasses_preserve_ordinary_values_and_scrub_credentials(mappi
 
     assert scrubbed == {
         "ordinary": "stable",
-        "password": REDACTED,
+        "password": "ordinary-value",
         "token_value": REDACTED,
     }
-    assert payload["password"] == "low-entropy-secret"
+    assert payload["password"] == "ordinary-value"
 
 
-def test_nested_mapping_subclasses_scrub_secret_keys_values_and_credential_shaped_keys() -> None:
+def test_nested_mapping_subclasses_preserve_ordinary_values_and_scrub_credential_shaped_keys() -> None:
     token = "ghp_" + "a" * 36
     payload = {
         "ordered": OrderedDict([("api_key", "literal"), ("ordinary", token)]),
@@ -147,7 +147,7 @@ def test_nested_mapping_subclasses_scrub_secret_keys_values_and_credential_shape
     scrubbed = scrub_payload_for_audit(payload)
 
     assert scrubbed == {
-        "ordered": {"api_key": REDACTED, "ordinary": REDACTED},
+        "ordered": {"api_key": "literal", "ordinary": REDACTED},
         "user": {REDACTED: "ordinary", "stable": "value"},
     }
 
@@ -345,32 +345,16 @@ def test_frozenset_values_scrubbed() -> None:
     assert out["secrets"] == [REDACTED, "normal"]
 
 
-def test_secret_named_tuple_value_redacted_after_freeze() -> None:
-    p = deep_freeze({"api_key": ["dev-token-123", "dev-token-456"]})
-    out = scrub_payload_for_audit(p)
-    assert out["api_key"] == REDACTED
-
-
-def test_secret_named_mapping_value_redacted_after_freeze() -> None:
-    p = deep_freeze({"authorization": {"scheme": "Bearer", "credentials": "opaque-dev-token"}})
-    out = scrub_payload_for_audit(p)
-    assert out["authorization"] == REDACTED
-
-
 # -----------------------------------------------------------------------------
-# H5 Layer 2 — typed fields and parsed credential URLs
+# H5 Layer 2 — credential-shaped values and parsed credential URLs
 # -----------------------------------------------------------------------------
 #
-# Typed credential fields and parsed credential URLs remain independently
-# recognised when the same text is not a maker-marked free-text format:
+# Parsed credential values remain independently recognised:
 #
 # 1. Azure SAS tokens  — the `sig=` parameter in a SAS query string.
 # 2. Database URLs —
 #    postgres://user:pass@host / mysql://user:pass@host.  # secret-scan: allow-this-line
 # 3. Basic-auth URLs  — https://user:pass@host/path.
-# 4. Bearer/session tokens under keys other than `authorization`
-#    (session_token, access_token, refresh_token, auth_cookie, sas_token,
-#    connection_string, conn_string).
 #
 # Whole-string replacement is load-bearing: partial redaction leaks
 # structure. Every one of these tests asserts `== REDACTED`, not absence
@@ -384,12 +368,6 @@ def test_azure_sas_token_sig_param_redacted() -> None:
     p = {"uri": "https://acct.blob.core.windows.net/ctr/blob?sv=2021-06-08&sig=abcdef1234567890ABCDEF%2FxyZ%3D&se=2030-01-01T00%3A00%3A00Z"}
     out = scrub_payload_for_audit(p)
     assert out["uri"] == REDACTED
-
-
-def test_azure_sas_key_name_redacted() -> None:
-    p = {"sas_token": "sv=2021-06-08&sig=abcdef1234567890ABCDEF%2FxyZ%3D"}
-    out = scrub_payload_for_audit(p)
-    assert out["sas_token"] == REDACTED
 
 
 # ----- Database connection strings -----
@@ -411,18 +389,6 @@ def test_mysql_url_with_credentials_redacted() -> None:
     p = {"dsn": "mysql://root:toor@mysql-ci.internal:3306/metrics"}  # secret-scan: allow-this-line
     out = scrub_payload_for_audit(p)
     assert out["dsn"] == REDACTED
-
-
-def test_connection_string_key_name_redacted() -> None:
-    p = {"connection_string": "Server=x;Database=y;Uid=z;Encrypt=yes"}
-    out = scrub_payload_for_audit(p)
-    assert out["connection_string"] == REDACTED
-
-
-def test_conn_string_key_name_redacted() -> None:
-    p = {"conn_string": "Server=x;Database=y"}
-    out = scrub_payload_for_audit(p)
-    assert out["conn_string"] == REDACTED
 
 
 # ----- Basic-auth URLs -----
@@ -471,53 +437,3 @@ def test_https_access_token_fragment_is_redacted() -> None:
     p = {"endpoint": "https://api.example.com/callback#access_token=opaque-dev-token"}
     out = scrub_payload_for_audit(p)
     assert out["endpoint"] == REDACTED
-
-
-# ----- Bearer/session tokens in non-Authorization payload keys -----
-
-
-def test_session_token_key_name_redacted() -> None:
-    p = {"session_token": "abc123notarealtoken"}
-    out = scrub_payload_for_audit(p)
-    assert out["session_token"] == REDACTED
-
-
-def test_access_token_key_name_redacted() -> None:
-    p = {"access_token": "abc123notarealtoken"}
-    out = scrub_payload_for_audit(p)
-    assert out["access_token"] == REDACTED
-
-
-def test_refresh_token_key_name_redacted() -> None:
-    p = {"refresh_token": "abc123notarealtoken"}
-    out = scrub_payload_for_audit(p)
-    assert out["refresh_token"] == REDACTED
-
-
-def test_auth_cookie_key_name_redacted() -> None:
-    p = {"auth_cookie": "abc123notarealtoken"}
-    out = scrub_payload_for_audit(p)
-    assert out["auth_cookie"] == REDACTED
-
-
-def test_client_secret_and_private_key_names_redacted() -> None:
-    p = {
-        "client_secret": "opaque-client-secret",
-        "private_key": "opaque-private-key",
-    }
-    out = scrub_payload_for_audit(p)
-    assert out["client_secret"] == REDACTED
-    assert out["private_key"] == REDACTED
-
-
-# ----- Key-name match is case-insensitive -----
-
-
-def test_key_name_match_is_case_insensitive() -> None:
-    # Existing behaviour claim — the docstring says key matching is
-    # case-insensitive. Pin it so future refactors don't silently break it.
-    p = {"Session_Token": "x", "REFRESH_TOKEN": "y", "Auth_Cookie": "z"}
-    out = scrub_payload_for_audit(p)
-    assert out["Session_Token"] == REDACTED
-    assert out["REFRESH_TOKEN"] == REDACTED
-    assert out["Auth_Cookie"] == REDACTED

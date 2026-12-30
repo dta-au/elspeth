@@ -139,7 +139,7 @@ class TestExecutionError:
         from elspeth.contracts import ExecutionError
 
         secret = "ghp_" + "a" * 36
-        external = mapping_type({"password": "low-entropy-secret", "ordinary": secret, "safe": "stable"})
+        external = mapping_type({"password": secret, "ordinary": secret, "safe": "stable"})
         context: Mapping[str, object] = {"nested": external, "outer": "stable"} if nested else external
 
         error = ExecutionError(
@@ -158,7 +158,7 @@ class TestExecutionError:
             "ordinary": "<redacted-secret>",
             "safe": "stable",
         }
-        assert external["password"] == "low-entropy-secret"
+        assert external["password"] == secret
         assert secret not in repr(audit)
 
     @pytest.mark.parametrize("container_kind", ["namedtuple", "list", "set", "str"])

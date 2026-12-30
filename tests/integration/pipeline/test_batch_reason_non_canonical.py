@@ -51,6 +51,7 @@ from tests.integration.pipeline.test_aggregation_recovery import _CountingPassTr
 from tests.integration.pipeline.test_batch_flush_recovery_and_redaction import _audit, _crash_sequence, _pipeline, _resume, _run_id
 
 _CASES = ["nan", "integer", "unprintable", "surrogate", "size", "depth", "early", "late", "secret"]
+_KNOWN_CREDENTIAL = "ghp_" + "a" * 36
 
 
 @dataclass(frozen=True)
@@ -69,7 +70,7 @@ def _reason(kind: str | _EchoField, category: TransformErrorCategory) -> Transfo
             return {"reason": category, "response": response}
         return {"response": response, "reason": category}
     if kind == "secret":
-        return {"reason": category, "response": {"item": {"password": "synthetic"}}}
+        return {"reason": category, "response": {"item": {"password": _KNOWN_CREDENTIAL}}}
     detail: Any
     if kind == "depth":
         detail = 1
@@ -118,7 +119,7 @@ def _assert_recorded_reason(conn: Connection, state_id: str, text: str, divert_s
         assert "field" in envelope or envelope["__non_canonical__"] is True
     elif kind == "secret":
         assert envelope["response"] == {"item": {"password": "<redacted-secret>"}}
-        assert "synthetic" not in text
+        assert _KNOWN_CREDENTIAL not in text
     elif kind in ("size", "depth"):
         detail: Any = {"__evidence_redacted__": "width", "path": "/detail"}
         if kind == "depth":

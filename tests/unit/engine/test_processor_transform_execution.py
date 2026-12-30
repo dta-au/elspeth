@@ -731,7 +731,7 @@ class TestExecuteTransformNoRetry:
         setup, payload_store = _error_routing_run(tmp_path, "run-returned-error-scrub")
         factory = setup.factory
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
-        api_key = "FAKE_TOKEN_PLACEHOLDER"
+        api_key = "ghp_" + "a" * 36
         transform = _make_mock_transform(
             node_id="t1",
             on_error="error-sink",
