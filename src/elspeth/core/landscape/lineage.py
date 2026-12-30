@@ -52,6 +52,8 @@ class LineageParentReadPort(Protocol):
 
     def get_token_parents(self, token_id: str) -> list[TokenParent]: ...
 
+    def require_coalesce_parents(self, run_id: str, token_id: str, parent_ids: tuple[str, ...]) -> None: ...
+
     def get_tokens_by_ids(self, token_ids: Sequence[str]) -> list[Token]: ...
 
 
@@ -74,7 +76,7 @@ class LineageIntegrityValidator:
             )
         parents = query.get_token_parents(token.token_id)
         kind = self._lineage_kind_for(token)
-        self._validate_parent_link_shape(token.token_id, kind, parents)
+        self._validate_parent_link_shape(query, token, kind, parents)
         return self._hydrate_parent_tokens(query, token.token_id, run_id, parents)
 
     @staticmethod
@@ -89,17 +91,14 @@ class LineageIntegrityValidator:
 
     @staticmethod
     def _validate_parent_link_shape(
-        token_id: str,
+        query: LineageParentReadPort,
+        token: Token,
         kind: str | None,
         parents: list[TokenParent],
     ) -> None:
+        token_id = token.token_id
         if kind == "join":
-            if len(parents) < 2:
-                raise AuditIntegrityError(
-                    f"Audit integrity violation: token '{token_id}' has join_group_id set (a merge event) "
-                    f"but has {len(parents)} parent relationships in token_parents table; a join requires "
-                    f"at least 2. This indicates missing join metadata or audit corruption."
-                )
+            query.require_coalesce_parents(token.run_id, token_id, tuple(parent.parent_token_id for parent in parents))
         elif kind in ("fork", "expand"):
             if len(parents) != 1:
                 raise AuditIntegrityError(

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from unittest.mock import patch
 
 import pytest
 
@@ -29,6 +30,9 @@ from elspeth.contracts.enums import FrameKind, NodeStateStatus, TerminalOutcome,
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame
 from elspeth.core.landscape.lineage import LineageIntegrityValidator, LineageResult, explain
+from elspeth.testing import make_row
+from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run
+from tests.fixtures.merged_row import fork_for_merge, record_merge
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -45,7 +49,6 @@ class _FakeQuery:
     token_parents: list[TokenParent] = field(default_factory=list)
     token_side_effect: Callable[[str], Token | None] | None = None
     get_token_calls: list[str] = field(default_factory=list)
-    get_tokens_by_ids_calls: list[tuple[str, ...]] = field(default_factory=list)
     explain_row_calls: list[tuple[str, str]] = field(default_factory=list)
 
     def get_token(self, token_id: str) -> Token | None:
@@ -65,7 +68,6 @@ class _FakeQuery:
         return token
 
     def get_tokens_by_ids(self, token_ids: list[str]) -> list[Token]:
-        self.get_tokens_by_ids_calls.append(tuple(token_ids))
         tokens: list[Token] = []
         for token_id in token_ids:
             if self.token_side_effect is not None:
@@ -169,16 +171,12 @@ def _make_token(
     *,
     run_id: str = "run-1",
     fork_group_id: str | None = None,
-    join_group_id: str | None = None,
     expand_group_id: str | None = None,
     member_key: str = "member",
 ) -> Token:
     """Build a Token. fork_group_id/expand_group_id are convenience params that
     build a one-frame lineage_path (WS1b flip: they are no longer stored Token
-    fields — ruling 21). At most one of fork_group_id/expand_group_id may be set;
-    join_group_id is the orthogonal merge-event axis (ruling 20) and may coexist
-    with either, though production writers never do so (a coalesced token's
-    lineage_path is always popped empty)."""
+    fields — ruling 21). At most one of fork_group_id/expand_group_id may be set."""
     from datetime import UTC, datetime
 
     assert fork_group_id is None or expand_group_id is None, "at most one of fork_group_id/expand_group_id"
@@ -193,7 +191,6 @@ def _make_token(
         row_id=row_id,
         created_at=datetime(2026, 1, 15, tzinfo=UTC),
         run_id=run_id,
-        join_group_id=join_group_id,
         lineage_path=lineage_path,
     )
 
@@ -462,6 +459,23 @@ class TestExplainTier1Corruption:
 # ===========================================================================
 
 
+@pytest.fixture
+def materialized_merge() -> tuple[RecorderSetup, Token, list[str]]:
+    setup = make_recorder_with_run()
+    payload = make_row({"id": 1})
+    _, root = setup.data_flow.create_row_with_token(
+        source_node_id=setup.source_node_id,
+        row_index=0,
+        source_row_index=0,
+        ingest_sequence=0,
+        data=payload.to_dict(),
+        coordination_token=setup.coordination_token,
+    )
+    parents = fork_for_merge(setup.factory, root)
+    merged = record_merge(setup.factory, parents, payload)
+    return setup, merged, [parent.token_id for parent in parents]
+
+
 class TestExplainParentIntegrity:
     """Tests for explain() parent token validation."""
 
@@ -519,44 +533,29 @@ class TestExplainParentIntegrity:
         with pytest.raises(AuditIntegrityError, match="Cross-run parent lineage"):
             explain(factory.query, factory.data_flow, "run-1", token_id="child-1")
 
-    def test_parent_tokens_are_hydrated_in_one_batch(self) -> None:
+    def test_parent_tokens_are_hydrated_in_one_batch(self, materialized_merge: tuple[RecorderSetup, Token, list[str]]) -> None:
         """Parent hydration must not call get_token once per parent."""
-        child_token = _make_token(token_id="child-1", join_group_id="join-1")
-        parent_1 = _make_token(token_id="parent-1", row_id="row-parent-1")
-        parent_2 = _make_token(token_id="parent-2", row_id="row-parent-2")
-        parent_refs = [
-            TokenParent(token_id="child-1", parent_token_id="parent-1", ordinal=0),
-            TokenParent(token_id="child-1", parent_token_id="parent-2", ordinal=1),
-        ]
-        factory = _make_factory(
-            token=child_token,
-            row_lineage=_make_row_lineage(),
-            token_parents=parent_refs,
-        )
-        tokens_by_id = {
-            child_token.token_id: child_token,
-            parent_1.token_id: parent_1,
-            parent_2.token_id: parent_2,
-        }
-        factory.query.token_side_effect = tokens_by_id.get
-
-        result = explain(factory.query, factory.data_flow, "run-1", token_id="child-1")
-
+        setup, child, ids = materialized_merge
+        query = setup.query
+        with (
+            patch.object(query, "get_tokens_by_ids", wraps=query.get_tokens_by_ids) as batch,
+            patch.object(query, "get_token", wraps=query.get_token) as single,
+            patch.object(query, "get_token_for_run", wraps=query.get_token_for_run) as scoped,
+        ):
+            result = explain(query, setup.data_flow, setup.run_id, token_id=child.token_id)
         assert result is not None
-        assert [token.token_id for token in result.parent_tokens] == ["parent-1", "parent-2"]
-        assert factory.query.get_tokens_by_ids_calls == [("parent-1", "parent-2")]
-        assert factory.query.get_token_calls == ["child-1"]
+        assert [token.token_id for token in result.parent_tokens] == ids
+        batch.assert_called_once_with(ids)
+        scoped.assert_called_once_with(setup.run_id, child.token_id)
+        single.assert_not_called()
 
-    def test_join_token_without_parents_raises(self) -> None:
+    def test_join_token_without_parents_raises(self, materialized_merge: tuple[RecorderSetup, Token, list[str]]) -> None:
         """Token with join_group_id but no parents is audit corruption."""
-        token = _make_token(join_group_id="jg-1")
-        factory = _make_factory(
-            token=token,
-            row_lineage=_make_row_lineage(),
-            token_parents=[],
-        )
-        with pytest.raises(AuditIntegrityError, match=r"join_group_id set.*0 parent relationships"):
-            explain(factory.query, factory.data_flow, "run-1", token_id="tok-1")
+        setup, child, _ = materialized_merge
+        with setup.db.engine.begin() as conn:
+            assert conn.exec_driver_sql("DELETE FROM token_parents WHERE token_id=?", (child.token_id,)).rowcount == 2
+        with pytest.raises(AuditIntegrityError, match=r"token_parents.*coalesce_effects"):
+            explain(setup.query, setup.data_flow, setup.run_id, token_id=child.token_id)
 
     def test_expand_token_without_parents_raises(self) -> None:
         """Token with an innermost EXPAND lineage frame but no parents is audit corruption."""
@@ -591,39 +590,28 @@ class TestExplainParentIntegrity:
 class TestLineageIntegrityValidator:
     """Tests for the reusable parent-lineage integrity boundary."""
 
-    def test_checked_parent_tokens_are_available_without_explain(self) -> None:
+    def test_checked_parent_tokens_are_available_without_explain(self, materialized_merge: tuple[RecorderSetup, Token, list[str]]) -> None:
         """Parent-lineage policy is reusable outside the query composer."""
-        child_token = _make_token(token_id="child-1", join_group_id="join-1")
-        parent_1 = _make_token(token_id="parent-1", row_id="row-parent-1")
-        parent_2 = _make_token(token_id="parent-2", row_id="row-parent-2")
-        parent_refs = [
-            TokenParent(token_id="child-1", parent_token_id="parent-1", ordinal=0),
-            TokenParent(token_id="child-1", parent_token_id="parent-2", ordinal=1),
-        ]
-        query = _FakeQuery(token_parents=parent_refs)
-        tokens_by_id = {
-            child_token.token_id: child_token,
-            parent_1.token_id: parent_1,
-            parent_2.token_id: parent_2,
-        }
-        query.token_side_effect = tokens_by_id.get
+        setup, child, ids = materialized_merge
+        query = setup.query
+        with (
+            patch.object(query, "get_tokens_by_ids", wraps=query.get_tokens_by_ids) as batch,
+            patch.object(query, "get_token", wraps=query.get_token) as single,
+            patch.object(query, "get_token_for_run", wraps=query.get_token_for_run) as scoped,
+        ):
+            parents = LineageIntegrityValidator().get_parent_tokens_checked(query, child, setup.run_id)
+        assert [token.token_id for token in parents] == ids
+        batch.assert_called_once_with(ids)
+        single.assert_not_called()
+        scoped.assert_not_called()
 
-        parent_tokens = LineageIntegrityValidator().get_parent_tokens_checked(query, child_token, "run-1")
-
-        assert [token.token_id for token in parent_tokens] == ["parent-1", "parent-2"]
-        assert query.get_tokens_by_ids_calls == [("parent-1", "parent-2")]
-        assert query.get_token_calls == []
-
-    def test_checked_parent_tokens_rejects_mismatched_child_run_context(self) -> None:
+    def test_checked_parent_tokens_rejects_mismatched_child_run_context(
+        self, materialized_merge: tuple[RecorderSetup, Token, list[str]]
+    ) -> None:
         """Reusable callers cannot weaken the child-token run binding."""
-        child_token = _make_token(token_id="child-1", join_group_id="join-1", run_id="run-1")
-        parent_token = _make_token(token_id="parent-1", row_id="row-parent-1", run_id="run-2")
-        parent_ref = TokenParent(token_id="child-1", parent_token_id="parent-1", ordinal=0)
-        query = _FakeQuery(token_parents=[parent_ref])
-        query.token_side_effect = {parent_token.token_id: parent_token}.get
-
+        setup, child, _ = materialized_merge
         with pytest.raises(AuditIntegrityError, match=r"requested run.*child token"):
-            LineageIntegrityValidator().get_parent_tokens_checked(query, child_token, "run-2")
+            LineageIntegrityValidator().get_parent_tokens_checked(setup.query, child, "run-2")
 
 
 # ===========================================================================
@@ -675,11 +663,7 @@ class TestExplainGroupIdValidation:
     merge-event carrier with no LineageFrame constructor of its own) — see
     ``tests/unit/core/landscape/test_token_recording.py::TestCreateToken::test_rejects_empty_string_join_group_id``.
 
-    "Two group IDs set" is retired outright, not relocated: join_group_id and
-    lineage_path are now orthogonal axes (ruling 20), and a coalesced token's
-    lineage_path is always popped empty by the strict-pop discipline (rulings
-    24/28), so "join_group_id set AND a non-empty lineage_path" is unreachable
-    from any production writer — there is no invariant left to pin here.
+    A nested merge keeps its enclosing lineage frames alongside join_group_id.
     """
 
     def test_none_group_ids_accepted(self) -> None:

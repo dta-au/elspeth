@@ -4,7 +4,9 @@ from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.enums import FrameKind, NodeType, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.identity import LineageFrame
 from elspeth.mcp.analyzers.reports import get_outcome_analysis, get_run_summary
+from elspeth.testing import make_row
 from tests.fixtures.landscape import leader_token_for, make_recorder_with_run, register_test_node
+from tests.fixtures.merged_row import fork_for_merge, record_merge
 
 
 def _record_token(
@@ -87,33 +89,15 @@ def test_outcome_analysis_fork_and_join_counts_read_lineage_frames_and_tokens() 
         ingest_sequence=0,
         coordination_token=leader_token_for(setup.data_flow._db, setup.run_id),
     )
-    # The source token is the fork parent; it carries its transient outcome
-    # because a run is never stamped successful over an outcomeless token (QR-4).
-    setup.data_flow.record_token_outcome_leader(
-        ref=TokenRef(token_id=initial_token.token_id, run_id=setup.run_id),
-        outcome=TerminalOutcome.TRANSIENT,
-        path=TerminalPath.FORK_PARENT,
-        coordination_token=leader_token_for(setup.data_flow._db, setup.run_id),
-    )
-
     # One fork group with two children — DISTINCT group_id at kind=fork must count
     # this as ONE fork operation, not two rows.
-    branch_a = setup.data_flow.create_token(
-        row.row_id,
-        lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fg-1", member_key="path_a"),),
-        coordination_token=setup.coordination_token,
-    )
-    branch_b = setup.data_flow.create_token(
-        row.row_id,
-        lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fg-1", member_key="path_b"),),
-        coordination_token=setup.coordination_token,
-    )
-    for token in (branch_a, branch_b):
+    parents = fork_for_merge(setup.factory, initial_token)
+    merged = record_merge(setup.factory, parents, make_row({"row": 0}))
+    for token in parents:
         setup.data_flow.record_token_outcome_leader(
             ref=TokenRef(token_id=token.token_id, run_id=setup.run_id),
             outcome=TerminalOutcome.SUCCESS,
-            path=TerminalPath.DEFAULT_FLOW,
-            sink_name="sink-0",
+            path=TerminalPath.COALESCED,
             coordination_token=leader_token_for(setup.data_flow._db, setup.run_id),
         )
 
@@ -131,10 +115,6 @@ def test_outcome_analysis_fork_and_join_counts_read_lineage_frames_and_tokens() 
         coordination_token=leader_token_for(setup.data_flow._db, setup.run_id),
     )
 
-    # One merged token carrying join_group_id — the crafted-token seam is legal here
-    # because join_operations reads tokens.join_group_id directly, not a coalesce
-    # transaction's derived state.
-    merged = setup.data_flow.create_token(row.row_id, join_group_id="jg-1", coordination_token=setup.coordination_token)
     setup.data_flow.record_token_outcome_leader(
         ref=TokenRef(token_id=merged.token_id, run_id=setup.run_id),
         outcome=TerminalOutcome.SUCCESS,
