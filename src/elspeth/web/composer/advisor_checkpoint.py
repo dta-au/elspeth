@@ -117,6 +117,7 @@ from elspeth.web.composer.provider_errors import (
     ProviderRequestFailure,
     ProviderTransportEncodingFailure,
     classify_provider_failure,
+    public_provider_error_class,
     request_size_rejection,
 )
 from elspeth.web.composer.provider_gateway import (
@@ -528,7 +529,7 @@ class AdvisorCheckpointOwner:
                         exc, failure.request_rejection, recorder=recorder, attempt_call_offset=attempt_call_offset
                     ),
                 )
-            return _AdvisorProviderFailure(error_class=type(exc).__name__)
+            return _AdvisorProviderFailure(error_class=public_provider_error_class(exc))
         except Exception as exc:
             return _AdvisorFirstPartyFailure(original_exc=exc)
         if is_abandonment:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 from elspeth.contracts.prompt_guard import PromptGuardRole
-from elspeth.core.litellm_policy import configure_litellm_pricing
+from elspeth.core.litellm_policy import configure_litellm_clients, configure_litellm_pricing
 from elspeth.core.provider_environment import require_provider_namespace
 
 configure_litellm_pricing()
@@ -70,6 +70,7 @@ class ProviderRouteMismatch(Exception):
 
 
 def _require_provider_route(provider: str, model: str, api_base: str | None) -> None:
+    configure_litellm_clients()
     import litellm
     from litellm.exceptions import BadRequestError
 

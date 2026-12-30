@@ -29,6 +29,7 @@ import os
 from typing import TYPE_CHECKING, Literal
 
 from elspeth.contracts.audit import SecretDeclaration
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 
 if TYPE_CHECKING:
     from elspeth.core.config import SecretsConfig
@@ -280,6 +281,8 @@ def load_secrets_from_config(
                 ) from e
             if azure_error_kind == "request":
                 attempt.failure("transport_error", source="keyvault")
+                if configured_address_response(e):
+                    raise SecretLoadError(CONFIGURED_ADDRESS_ERROR) from e
                 raise SecretLoadError(
                     f"Failed to load secret '{keyvault_secret_name}' from Key Vault ({config.vault_url})\n"
                     f"Mapped from: {env_var_name}\n"

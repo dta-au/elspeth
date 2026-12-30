@@ -20,6 +20,7 @@ from pydantic import ValidationError
 
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import CompletionCheck
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.contracts.errors import RuntimePreflightFailedError
 from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
@@ -521,6 +522,21 @@ class TestErrorClassification:
         result = transform._process_row(row, ctx)
         assert result.status == "error"
         assert result.retryable is False
+
+    def test_configured_address_failure_ends_one_row_and_the_next_row_runs(self) -> None:
+        transform, mock_provider = _make_transform_with_mock_provider()
+        mock_provider.execute_query.side_effect = [
+            LLMClientError(CONFIGURED_ADDRESS_ERROR, retryable=False),
+            LLMClientError("second row failure", retryable=False),
+        ]
+
+        first = transform._process_row(_make_row({"text": "first"}), _make_ctx())
+        second = transform._process_row(_make_row({"text": "second"}), _make_ctx())
+
+        assert first.status == "error" and first.retryable is False
+        assert first.reason == {"reason": "llm_call_failed", "error": CONFIGURED_ADDRESS_ERROR}
+        assert second.status == "error"
+        assert mock_provider.execute_query.call_count == 2
 
 
 # ---------------------------------------------------------------------------

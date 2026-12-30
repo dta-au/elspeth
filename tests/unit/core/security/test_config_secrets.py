@@ -22,6 +22,7 @@ from unittest.mock import patch
 import pytest
 
 from elspeth.contracts.audit import SecretAuditActivity, SecretResolution
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.core.config import SecretsConfig
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.database import LandscapeDB
@@ -451,6 +452,26 @@ class TestErrorHandling:
         assert expected_host in error_msg
         assert "debug-secret-name" in error_msg
         assert "DEBUG_KEY" in error_msg
+
+    def test_redirect_uses_the_owned_operator_message(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        azure_errors = _install_fake_azure_exceptions(monkeypatch)
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+        failure = azure_errors["HttpResponseError"]("provider-controlled text")
+        cast(Any, failure).status_code = 307
+        client = _KeyVaultClientDouble(side_effect=failure)
+        config = SecretsConfig(
+            source="keyvault",
+            vault_url="https://debug-vault.vault.azure.net",
+            mapping={"DEBUG_KEY": "debug-secret-name"},
+        )
+
+        with (
+            patch("elspeth.core.security.secret_loader._get_keyvault_client", return_value=client),
+            pytest.raises(SecretLoadError) as caught,
+        ):
+            load_secrets_from_config(config)
+
+        assert str(caught.value) == CONFIGURED_ADDRESS_ERROR
 
     def test_missing_fingerprint_key_fails_before_keyvault_call(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Missing ELSPETH_FINGERPRINT_KEY causes SecretLoadError before any Key Vault call.

@@ -40,6 +40,7 @@ _REVIEWED = {
     "plugins/infrastructure/clients/llm.py:AuditedLLMClient._provider_headers_admissible": ("_provider_header_check",),
     "plugins/infrastructure/clients/llm.py:AuditedLLMClient._header_audited_request": ("_header_options_admissible",),
     "plugins/infrastructure/clients/llm.py:AuditedLLMClient._header_options_admissible": ("require_provider_headers",),
+    "plugins/infrastructure/clients/llm.py:AuditedLLMClient._provider_headers_admissible": ("_provider_header_check",),
     "plugins/transforms/llm/providers/azure.py:AzureLLMProvider.__init__": ("require_http_header_value",),
     "plugins/transforms/llm/providers/azure.py:AzureLLMProvider._get_underlying_client": ("deadline_bound_client", "openai.AzureOpenAI"),
     "plugins/transforms/llm/providers/bedrock.py:BedrockCredentials.check_environment": ("require_provider_namespace",),
@@ -155,6 +156,18 @@ def test_sdk_header_senders() -> None:
     for parsed in iter_gate_sources(_ROOT):
         actual.update(_sites(parsed.path.relative_to(_ROOT).as_posix(), parsed.tree))
     _check(actual, _REVIEWED)
+
+
+def test_litellm_completion_senders_are_exactly_the_two_dispatch_boundaries() -> None:
+    actual: Counter[Site] = Counter()
+    for parsed in iter_gate_sources(_ROOT):
+        actual.update(_sites(parsed.path.relative_to(_ROOT).as_posix(), parsed.tree))
+    assert Counter({site: count for site, count in actual.items() if site[1].startswith("litellm.")}) == Counter(
+        {
+            ("plugins/transforms/llm/providers/bedrock.py:_LiteLLMSDKAdapter.create", "litellm.completion"): 1,
+            ("web/composer/provider_gateway.py:_litellm_acompletion", "litellm.acompletion"): 1,
+        }
+    )
 
 
 @pytest.mark.parametrize("sender", sorted(_SENDERS))

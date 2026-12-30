@@ -9,12 +9,16 @@ release are in test_azure_blob_sink_serialization.py -- not duplicated here.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
+import httpx
 import pytest
 
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from elspeth.plugins.sinks._remote_object_effects import RemoteObjectEffectError, RemoteObjectPreconditionError
 from elspeth.plugins.sinks.azure_blob_sink import AzureBlobSink, AzureBlobSinkConfig
 from tests.fixtures.base_classes import inject_write_failure
 
@@ -65,6 +69,7 @@ class _CallRecorder:
 class _BlobClientFake:
     def __init__(self) -> None:
         self.upload_blob = _CallRecorder()
+        self.get_blob_properties = _CallRecorder()
 
 
 class _ContainerClientFake:
@@ -223,6 +228,61 @@ class TestAzureBlobSinkLifecycle:
     def test_flush_is_noop(self) -> None:
         sink = inject_write_failure(AzureBlobSink(_base_config()))
         sink.flush()  # Should not raise, returns None
+
+    def test_output_redirect_reaches_the_sink_error(self, tmp_path: Any) -> None:
+        sink = inject_write_failure(AzureBlobSink(_base_config()))
+        blob_client = _BlobClientFake()
+        sink._container_client = _ContainerClientFake(blob_client)
+        request = httpx.Request("PUT", "https://configured.example/output.csv")
+        blob_client.upload_blob.side_effect = httpx.HTTPStatusError(
+            "redirect",
+            request=request,
+            response=httpx.Response(307, request=request),
+        )
+        stage = tmp_path / "body"
+        stage.write_bytes(b"row\n")
+        evidence = SimpleNamespace(
+            target="azure://testaccount/test-container/output.csv",
+            staged_hash="hash",
+            checksum_b64="AAAAAAAAAAAAAAAAAAAAAA==",
+            precondition="if_none_match",
+            predecessor_etag=None,
+        )
+        plan: Any = SimpleNamespace(effect_id="effect", plan_hash="plan")
+        ctx: Any = SimpleNamespace()
+
+        with (
+            patch("elspeth.plugins.sinks.azure_blob_sink.validate_remote_plan", return_value=(evidence, stage)),
+            patch("elspeth.plugins.sinks.azure_blob_sink.require_commit_authority"),
+            patch("elspeth.plugins.sinks.azure_blob_sink._azure_provider_exception_types", return_value=(httpx.HTTPStatusError,)),
+            patch.object(sink, "_effect_target", return_value=evidence.target),
+            pytest.raises(RemoteObjectEffectError) as caught,
+        ):
+            sink.commit_effect(plan, ctx)
+        assert str(caught.value) == (
+            "The service answered with a redirect, and ELSPETH does not follow it. Put the service's final address in the settings."
+        )
+
+    def test_output_inspection_redirect_reaches_the_sink_error(self) -> None:
+        sink = inject_write_failure(AzureBlobSink(_base_config()))
+        blob_client = _BlobClientFake()
+        sink._container_client = _ContainerClientFake(blob_client)
+        request = httpx.Request("HEAD", "https://configured.example/output.csv")
+        blob_client.get_blob_properties.side_effect = httpx.HTTPStatusError(
+            "provider-controlled text",
+            request=request,
+            response=httpx.Response(307, request=request),
+        )
+
+        with (
+            patch("elspeth.plugins.sinks.azure_blob_sink._azure_provider_exception_types", return_value=(httpx.HTTPStatusError,)),
+            pytest.raises(RemoteObjectPreconditionError) as caught,
+        ):
+            sink._observe_effect_target("output.csv")
+
+        assert str(caught.value) == (
+            "The service answered with a redirect, and ELSPETH does not follow it. Put the service's final address in the settings."
+        )
 
 
 # ============================================================================

@@ -56,6 +56,7 @@ from elspeth.contracts.composer_planner_audit import (
     ComposerPlannerInformationClass,
 )
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
@@ -5345,6 +5346,23 @@ async def test_exhausted_provider_error_is_wrapped_class_only_after_audit(
     assert raw_canary not in str(caught.value)
     assert raw_canary not in canonical_json([call.to_dict() for call in recorder.llm_calls])
     assert recorder.llm_calls[0].error_class == "APIError"
+
+
+@pytest.mark.asyncio
+async def test_redirect_provider_error_reaches_the_planner_error(tmp_path: Path, tool_context: ToolContext) -> None:
+    raw_canary = "RAW_PROVIDER_REDIRECT_CANARY"
+    failure = LiteLLMAPIError(
+        status_code=307,
+        message=raw_canary,
+        llm_provider="test-provider",
+        model="anthropic/claude-planner",
+    )
+
+    with pytest.raises(PipelinePlannerError) as caught:
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=_ScriptedCompletion(failure))
+
+    assert str(caught.value) == f"planner provider call failed ({CONFIGURED_ADDRESS_ERROR})"
+    assert raw_canary not in str(caught.value)
 
 
 @pytest.mark.asyncio

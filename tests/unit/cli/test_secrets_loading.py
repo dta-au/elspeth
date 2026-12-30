@@ -8,8 +8,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from azure.core.exceptions import HttpResponseError
 from typer.testing import CliRunner
 
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.core.security.secret_loader import SecretRef
 
 runner = CliRunner()
@@ -135,6 +137,38 @@ landscape:
 
             assert result.exit_code == 1
             assert "nonexistent-secret" in result.output or "Secret" in result.output
+
+    def test_run_with_keyvault_redirect_uses_the_owned_operator_message(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.cli import app
+
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
+        settings_file = tmp_path / "settings.yaml"
+        settings_file.write_text(f"""
+secrets:
+  source: keyvault
+  vault_url: https://test-vault.vault.azure.net
+  mapping:
+    TEST_SECRET: test-secret
+sources:
+  primary:
+    plugin: null
+    options:
+      on_success: output
+sinks:
+  output:
+    plugin: null
+landscape:
+  url: sqlite:///{tmp_path / "audit.db"}
+""")
+        failure = HttpResponseError("provider-controlled text")
+        failure.status_code = 307
+        with patch("elspeth.core.security.secret_loader.KeyVaultSecretLoader") as loader_class:
+            loader_class.return_value = _KeyVaultLoaderFake(_GetSecretRecorder(error=failure))
+            result = runner.invoke(app, ["--no-dotenv", "run", "--settings", str(settings_file), "--dry-run"])
+
+        assert result.exit_code == 1
+        assert f"Error loading secrets: {CONFIGURED_ADDRESS_ERROR}\n" in result.output
+        assert "provider-controlled text" not in result.output
 
     def test_run_with_env_source_skips_keyvault(self, tmp_path: Path) -> None:
         """source: env should not attempt Key Vault connection."""

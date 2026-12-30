@@ -16,6 +16,7 @@ from openai import RateLimitError as OpenAIRateLimitError
 from elspeth.contracts.composer_audit import PrivateFailureFacts
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus, ComposerRefusalCostSource
 from elspeth.contracts.composer_progress import ProviderSizeReason
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.json_parser import parse_json_strict
@@ -90,7 +91,9 @@ def refusal_cost_source(status: ComposerLLMCallStatus, failure: BaseException, *
 
 
 def public_provider_error_class(exc: BaseException) -> str:
-    """Keep environment-specific header diagnostics on the configuration boundary."""
+    """Return a safe class name, or the configured-address operator sentence."""
+    if configured_address_response(exc):
+        return CONFIGURED_ADDRESS_ERROR
     return InvalidHTTPHeaderValue.__name__ if isinstance(exc, InvalidHTTPHeaderValue) else type(exc).__name__
 
 
@@ -539,6 +542,8 @@ def classify_provider_failure(exc: BaseException) -> ProviderFailure | None:
 
     if not isinstance(exc, OpenAIError):
         return None
+    if configured_address_response(exc):
+        return ProviderFailure(ComposerLLMCallStatus.API_ERROR, "unavailable", False)
     disposition = _provider_error_disposition(type(exc))
     if disposition == "auth":
         return ProviderFailure(ComposerLLMCallStatus.AUTH_ERROR, "auth", False)
