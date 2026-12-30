@@ -8195,6 +8195,8 @@ def _check_schema_contracts(
         if sink_locked_input is not None:
             seen_sink_boundaries: set[str] = set()
             for sink_producer in sink_producers:
+                if sink_producer.is_divert:
+                    continue
                 sink_boundary = _producer_entry_row_union_boundary(sink_producer)
                 if sink_boundary is None:
                     continue
@@ -8213,7 +8215,9 @@ def _check_schema_contracts(
                     errors.append(sink_extras_error)
 
         seen_sink_contract_producers: set[str] = set()
-        for sink_producer in sink_producers:
+        # Resolve live routes first: a gate can lead back to the same producer
+        # as a direct DIVERT. Only the required-name vote applies to both.
+        for sink_producer in sorted(sink_producers, key=lambda entry: entry.is_divert):
             actual_producer = _walk_producer_entry_to_real_producer(
                 sink_producer,
                 connection_name=output.name,
@@ -8241,7 +8245,7 @@ def _check_schema_contracts(
             # Field-TYPE conflict on the producer -> sink edge. Direct typed
             # declarations and safely forwarded ancestor types share the same
             # resolver as node consumers above.
-            sink_type_error = _edge_field_type_conflict(actual_producer, output)
+            sink_type_error = None if sink_producer.is_divert else _edge_field_type_conflict(actual_producer, output)
             if sink_type_error is not None:
                 errors.append(sink_type_error)
 
@@ -8296,7 +8300,7 @@ def _check_schema_contracts(
             # Same predicate as Rule A but routed at the sink boundary; runtime
             # surface is the auto-generated sink Pydantic model with
             # ``extra="forbid"`` triggered by ``mode: fixed`` on the sink schema.
-            if sink_locked_input is not None:
+            if sink_locked_input is not None and not sink_producer.is_divert:
                 # See Rule A above: _effective_producer_guarantees(actual_producer)
                 # already succeeded for this producer in this iteration, so its
                 # contract config parsed cleanly. _producer_emit_profile walks the
@@ -8577,6 +8581,8 @@ def _check_schema_contracts(
 
         The builder's non-DIVERT edges; a source registers only its ``on_success``.
         """
+        if connection in sink_names:
+            return not entry.is_divert
         if is_source_producer_id(entry.producer_id):
             return True
         node = node_by_id[entry.producer_id]
@@ -8829,8 +8835,7 @@ def _check_schema_contracts(
             sink_spelling_producers = () if direct_producer is None else (direct_producer,)
         seen_spelling_producers: set[str] = set()
         for sink_producer in sink_spelling_producers:
-            # An ``on_error`` edge delivers an error envelope, not the
-            # producer's row: the builder's ``_live_predecessors`` skips it.
+            # The builder's ``_live_predecessors`` skips error routes.
             if not _publishes_live(sink_producer, output.name):
                 continue
             real_producer = _walk_producer_entry_to_real_producer(
