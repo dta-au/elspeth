@@ -320,7 +320,7 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
     ),
     _pattern(
         "authorization_bearer",
-        r"""(?:\\*["']?(?:Proxy-)?Authorization\\*["']?\s*:\s*\\*["']?)Bearer\s+[A-Za-z0-9._~+/=-]{20,}""",
+        r"""(?:(?:Proxy-)?Authorization\\*["']?\s*:\s*\\*["']?)Bearer\s+[A-Za-z0-9._~+/=-]{20,}""",
         "Authorization: Bearer",
         "Authorization bearer credential",
         "containing",
