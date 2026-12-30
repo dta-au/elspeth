@@ -54,7 +54,7 @@ jobs:
           prune-cache: true
 
       - name: Install dependencies
-        run: uv sync --frozen --extra dev
+        run: uv sync --frozen --all-extras
 
       - name: Run mutation testing on canonical.py (critical)
         run: |
@@ -116,7 +116,7 @@ jobs:
           prune-cache: true
 
       - name: Install dependencies
-        run: uv sync --frozen --extra dev
+        run: uv sync --frozen --all-extras
 
       - name: Run mutation testing on landscape package
         run: |
