@@ -144,7 +144,11 @@ def test_ci_success_depends_on_every_required_and_heavy_producer() -> None:
     assert gate_hold.startswith("!(") and _expression_body(aggregate["if"]) == f"always() && {gate_hold}"
     assert set(aggregate["needs"]) == set(jobs) - {"ci-success"}
     for check_name, name in REQUIRED_PRODUCERS.items():
-        assert name in aggregate["needs"] and _interpolate(jobs[name]["name"], runner_context("")) == check_name
+        # GitHub adds the matrix values to the name and leaves an expression as it is
+        # when the job is skipped. Either way the branch rule would wait for ever.
+        assert name in aggregate["needs"] and jobs[name]["name"] == check_name
+        strategy = jobs[name].get("strategy", {})
+        assert "matrix" not in (_expression(strategy, runner_context("")) if isinstance(strategy, str) else strategy)
 
 
 def _scalars(value: Any, location: str) -> Iterator[tuple[str, str]]:

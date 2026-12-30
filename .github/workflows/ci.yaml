@@ -1075,9 +1075,9 @@ jobs:
   # Stage 5: Integration Tests for protected-branch qualification
   # ===========================================================================
   integration:
-    # The branch rule asks for exactly "Integration Tests". GitHub appends the matrix value
-    # to a plain name, but not to a name that holds an expression.
-    name: Integration Tests${{ vars.ELSPETH_CI_RUNNERS == 'github' && format(' ({0})', matrix.part) || '' }}
+    # The branch rule asks for exactly "Integration Tests", also when the job is skipped.
+    # A matrix would add its value to the name, so there is none on Nyx.
+    name: Integration Tests
     # The limit covers the whole job. The selection (8,071 tests, 459 files)
     # needs about 8 hours of test time on a busy machine (measured
     # 2026-12-29), which is about 2 hours with four workers.
@@ -1095,10 +1095,7 @@ jobs:
        (github.event_name == 'pull_request' && needs.release-gate.outputs.integration_skip_allowed != 'true'))
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-integration${{ vars.ELSPETH_CI_RUNNERS == 'github' && format('-{0}', matrix.part) || '' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        part: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '[0,1,2]' || '[0]') }}
+    strategy: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '{"fail-fast":false,"matrix":{"part":[0,1,2]}}' || '{"fail-fast":false}') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -1175,7 +1172,7 @@ jobs:
           # --basetemp: see the Test job.
           uv run python -m pytest tests/integration/ -n "${{ vars.ELSPETH_CI_RUNNERS == 'github' && 2 || 4 }}" -v \
             -p scripts.ci_test_shards --ci-exclude-engine-long-run \
-            --ci-shard-count=${{ strategy.job-total }} --ci-shard-index=${{ matrix.part }} \
+            --ci-shard-count=${{ strategy.job-total }} --ci-shard-index=${{ strategy.job-index }} \
             --basetemp="$RUNNER_TEMP/test-files/run"
 
       - name: Remove the test files

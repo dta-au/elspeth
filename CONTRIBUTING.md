@@ -63,7 +63,9 @@ The root suite is scoped to `testpaths = ["tests"]`, so it does **not** cover
 
 GitHub Actions uses self-hosted runners for every workflow. Automated CI,
 release, website and mutation-testing jobs use the local labels
-`self-hosted, Linux, X64, nyx-ci, trusted`; there is no GitHub-hosted fallback.
+`self-hosted, Linux, X64, nyx-ci, trusted`; there is no automatic fallback. A
+copy of the repository can run its CI on GitHub's runners by setting the
+repository variable `ELSPETH_CI_RUNNERS` to `github`.
 Manual live-provider acceptance retains its specialized self-hosted cloud
 runners because it proves ECS execution and managed-identity behavior.
 Pull requests from repository branches run locally. Fork pull requests skip

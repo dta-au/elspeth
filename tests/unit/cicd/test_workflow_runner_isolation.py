@@ -311,11 +311,7 @@ def test_ci_job_order_names_and_time_limits_in_both_pools() -> None:
         ("timing-sensitive", "Timing-sensitive tests (Python ${{ matrix.python-version }})", (120, 350)),
         ("landscape-proof", "Landscape long-run proofs", None),
         ("coverage", "Combined coverage", (20, 40)),
-        (
-            "integration",
-            "Integration Tests${{ vars.ELSPETH_CI_RUNNERS == 'github' && format(' ({0})', matrix.part) || '' }}",
-            (240, 350),
-        ),
+        ("integration", "Integration Tests", (240, 350)),
         ("testcontainer-shard", "PostgreSQL (shard ${{ matrix.shard }})", (120, 350)),
         ("testcontainer", "Testcontainer (PostgreSQL contention proofs)", (20, 40)),
         ("host-runner-unit", "Host-runner unit (docker CLI, non-root filesystem)", (15, 30)),
@@ -327,15 +323,6 @@ def test_ci_job_order_names_and_time_limits_in_both_pools() -> None:
         ("lean-install", "Isolated lean profile install", (20, 40)),
         ("ci-success", "CI Success", (5, 10)),
     ]
-
-
-def test_every_matrix_job_names_itself_with_an_expression() -> None:
-    # GitHub appends the matrix values to a plain job name, so a required check
-    # would report under another name and the branch rule would wait for ever.
-    for filename, workflow in _workflows().items():
-        for name, job in workflow["jobs"].items():
-            if "matrix" in job.get("strategy", {}):
-                assert "${{" in job.get("name", name), f"{filename}:{name}: GitHub would append the matrix values"
 
 
 def test_all_manual_paths_reject_nondefault_or_unprotected_refs_before_runner_allocation() -> None:

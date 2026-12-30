@@ -287,13 +287,13 @@ def test_timing_job_contract_rejects_isolation_or_evidence_regressions(mutation:
 def _integration_run(setting: str, part: int) -> str:
     job = _ci_workflow()["jobs"]["integration"]
     context = runner_context(setting)
-    strategy = job["strategy"]
-    parts = _expression(strategy["matrix"]["part"], context)
-    assert strategy["fail-fast"] is False
-    assert set(strategy["matrix"]) == {"part"}
-    assert parts == ([0, 1, 2] if setting == "github" else [0])
-    assert part in parts
-    context.update(matrix={"part": part}, strategy={"job-total": len(parts)}, github={"run_id": 42, "run_attempt": 1})
+    strategy = _expression(job["strategy"], context)
+    assert strategy == ({"fail-fast": False, "matrix": {"part": [0, 1, 2]}} if setting == "github" else {"fail-fast": False})
+    total = 3 if setting == "github" else 1
+    assert part < total
+    if setting == "github":
+        context["matrix"] = {"part": part}
+    context.update(strategy={"job-total": total, "job-index": part}, github={"run_id": 42, "run_attempt": 1})
     suffix = f"-{part}" if setting == "github" else ""
     assert _interpolate(job["env"]["CI_CHECKOUT_PATH"], context) == f"ci-42-1-integration{suffix}"
     return _interpolate(_step_run(job, "Run integration tests"), context)

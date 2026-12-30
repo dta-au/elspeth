@@ -6,7 +6,10 @@ CI, Landscape proofs, CodeQL and judge gates use the trusted Nyx pool by default
 Set the repository variable `ELSPETH_CI_RUNNERS` to `github` to run them on
 GitHub's `ubuntu-24.04` runners with the same pull request rules.
 GitHub runs three Integration jobs and uses two pytest workers per Integration
-job and per ordinary shard.
+job and per ordinary shard. They report as `Integration Tests (0)` to `(2)`, so
+a branch rule in such a repository asks for `CI Success` instead. GitHub passes
+no repository variables to fork pull requests: there the small jobs without a
+checkout wait for the default labels.
 Runner labels and contributor-edited YAML are not an external trust boundary;
 the repository's contributor permissions and fork-approval policy remain
 separate from these source checks. See the
