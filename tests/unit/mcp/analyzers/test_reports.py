@@ -28,6 +28,7 @@ from elspeth.mcp.analyzers.reports import (
     get_outcome_analysis,
     get_performance_report,
 )
+from elspeth.mcp.limits import MCP_RESULT_LIMIT_MAX
 from elspeth.mcp.types import ErrorAnalysisReport, ErrorResult, LLMUsageReport
 
 
@@ -457,8 +458,8 @@ class TestErrorAnalysisValidationGrouping:
 
     def test_groups_validation_errors_by_plugin_and_schema_mode(self) -> None:
         db, factory = _make_db_and_factory()
-        val_row_1 = _mock_row(plugin_name="csv_source", schema_mode="strict", count=5)
-        val_row_2 = _mock_row(plugin_name="csv_source", schema_mode="coerce", count=2)
+        val_row_1 = _mock_row(node_id="a", plugin_name="csv_source", schema_mode="strict", count=5)
+        val_row_2 = _mock_row(node_id="b", plugin_name="csv_source", schema_mode="coerce", count=2)
         _wire_conn(db, val_rows=[val_row_1, val_row_2], trans_rows=[], sample_val=[], sample_trans=[])
 
         result = get_error_analysis(db, factory, "run-val")
@@ -484,10 +485,19 @@ class TestErrorAnalysisValidationGrouping:
 class TestErrorAnalysisTransformGrouping:
     """Transform errors are grouped by transform plugin_name."""
 
+    def test_node_limit_preserves_full_plugin_counts(self) -> None:
+        db, factory = _make_db_and_factory()
+        groups = [_mock_row(node_id=f"n{i:05}", plugin_name="mapper", count=1) for i in range(MCP_RESULT_LIMIT_MAX + 1)]
+        _wire_conn(db, val_rows=[], trans_rows=groups, sample_val=[], sample_trans=[])
+        result = get_error_analysis(db, factory, "many")
+        assert "error" not in result
+        assert len(result["transform_errors"]["by_node"]) == MCP_RESULT_LIMIT_MAX
+        assert result["transform_errors"]["by_transform"] == [{"transform_plugin": "mapper", "count": len(groups)}]
+
     def test_groups_transform_errors_by_plugin(self) -> None:
         db, factory = _make_db_and_factory()
-        trans_row_1 = _mock_row(plugin_name="llm_classifier", count=3)
-        trans_row_2 = _mock_row(plugin_name="field_mapper", count=1)
+        trans_row_1 = _mock_row(node_id="a", plugin_name="llm_classifier", count=3)
+        trans_row_2 = _mock_row(node_id="b", plugin_name="field_mapper", count=1)
         _wire_conn(db, val_rows=[], trans_rows=[trans_row_1, trans_row_2], sample_val=[], sample_trans=[])
 
         result = get_error_analysis(db, factory, "run-trans")

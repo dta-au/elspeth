@@ -420,7 +420,7 @@ class PerformanceReport(TypedDict):
 class ValidationErrorGroup(TypedDict):
     """Validation error group by source plugin."""
 
-    source_plugin: str
+    source_plugin: str | None
     schema_mode: ValidationErrorSchemaMode
     count: int
 
@@ -437,11 +437,20 @@ class TransformErrorGroup(TypedDict):
     count: int
 
 
+class ValidationNodeGroup(ValidationErrorGroup):
+    node_id: str | None
+
+
+class TransformNodeGroup(TransformErrorGroup):
+    node_id: str
+
+
 class ValidationErrorSummary(TypedDict):
     """Validation errors sub-dict in ``ErrorAnalysisReport``."""
 
     total: int
     by_source: list[ValidationErrorGroup]
+    by_node: list[ValidationNodeGroup]
     sample_data: list[dict[str, Any] | None]
 
 
@@ -455,6 +464,7 @@ class TransformErrorSummary(TypedDict):
 
     total: int
     by_transform: list[TransformErrorGroup]
+    by_node: list[TransformNodeGroup]
     sample_details: list[dict[str, Any] | None]
 
 

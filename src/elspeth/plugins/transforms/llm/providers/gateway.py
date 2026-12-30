@@ -91,13 +91,13 @@ from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissi
 from elspeth.plugins.infrastructure.telemetry import emit_resource_cleanup_failed
 from elspeth.plugins.llm.config_validation import (
     GATEWAY_MAX_TOKENS_LIMIT,
-    GATEWAY_MAX_TOKENS_MIN_EXCLUSIVE,
     GATEWAY_MODEL_MAX_LENGTH,
     GATEWAY_MODEL_MIN_LENGTH,
     GATEWAY_TIMEOUT_MAX_SECONDS,
     GATEWAY_TIMEOUT_MIN_EXCLUSIVE,
     GATEWAY_VALUE_SOURCES,
     GATEWAY_VERSIONED_BASE,
+    GatewayMaxTokens,
     validate_gateway_capabilities,
     validate_gateway_contract_major,
     validate_gateway_endpoint,
@@ -191,12 +191,7 @@ class GatewayConfig(LLMConfig):
             "These waits have no time limit unless the operator sets a default or per-service cap."
         ),
     )
-    max_tokens: int | None = Field(
-        default=None,
-        gt=GATEWAY_MAX_TOKENS_MIN_EXCLUSIVE,
-        le=GATEWAY_MAX_TOKENS_LIMIT,
-        description="Maximum tokens in response",
-    )
+    max_tokens: GatewayMaxTokens | None = Field(default=None, description="Maximum tokens in response")
     tracing: dict[str, Any] | None = Field(
         default=None,
         description="Tier 2 tracing configuration",
@@ -226,8 +221,8 @@ class GatewayConfig(LLMConfig):
         return validate_gateway_capabilities(value)
 
     @model_validator(mode="after")
-    def _validate_structured_output_capability(self) -> GatewayConfig:
-        """Reject a structured request the declared gateway cannot be trusted to serve.
+    def _validate_gateway_queries(self) -> GatewayConfig:
+        """Validate token limits and structured output against the gateway contract.
 
         Multi-query mode declares ``response_format`` per query; single-prompt
         mode declares it at the config top level. Both lower ``output_fields``
@@ -241,7 +236,11 @@ class GatewayConfig(LLMConfig):
                 self.required_capabilities,
             )
             return self
-        structured = tuple(spec.name for spec in self.resolved_queries() if spec.response_format is ResponseFormat.STRUCTURED)
+        queries = self.resolved_queries()
+        for spec in queries:
+            if spec.max_tokens is not None and spec.max_tokens > GATEWAY_MAX_TOKENS_LIMIT:
+                raise ValueError(f"Query {spec.name!r} max_tokens must be at most {GATEWAY_MAX_TOKENS_LIMIT}")
+        structured = tuple(spec.name for spec in queries if spec.response_format is ResponseFormat.STRUCTURED)
         validate_gateway_structured_output_capability(structured, self.required_capabilities)
         return self
 

@@ -1380,7 +1380,7 @@ Options common to all providers:
 | `pricing_model` | string or null | No | (none) | LiteLLM catalogue identity used for cost calculation without changing the routed model. For profile-bound nodes, configure this in the operator's `llm_profiles` entry; it cannot be overridden in node options |
 | `system_prompt` | string | No | (none) | Optional system message |
 | `temperature` | float or null | No | `null` | Sampling temperature, `0.0`–`2.0`. Omitted or `null` leaves the provider default. Explicit numbers are sent unchanged and must be supported by the model and reasoning mode. Before 0.8.5, non-Azure providers implicitly sent `0.0`; set `temperature: 0.0` explicitly to retain that request behavior where supported. |
-| `max_tokens` | int | No | (provider default) | Maximum response tokens; must be > 0. The `azure` provider sends it as `max_completion_tokens`, which also counts reasoning tokens |
+| `max_tokens` | int | No | (provider default) | Maximum response tokens, from 1 to 9007199254740991 (up to 131072 for `gateway`). The `azure` provider sends it as `max_completion_tokens`, which also counts reasoning tokens |
 | `response_field` | string | No | `llm_response` | Row field for the model response; must be a valid Python identifier |
 | `queries` | list or mapping | No | (none) | Multi-query specs; omit for single-query mode |
 | `query_input_mode` | `upstream` \| `ordered` | No | `upstream` | Query input binding mode; `ordered` requires uniquely named list-form queries and `pool_size: 1`, and permits explicit bindings to earlier validated outputs |
@@ -1693,7 +1693,7 @@ recovery details.
 | `output_fields` | list | No | (none) | Typed structured-output definitions; omit for an unstructured response |
 | `structured_output_prefix` | string or null | No | null | Structured row-field stem: null uses the query name; empty emits bare suffixes; an ASCII identifier of at most 64 characters emits `<stem>_<suffix>` |
 | `template` | string | No | (the node's `prompt_template`) | Per-query Jinja2 template override |
-| `max_tokens` | int | No | (the node's `max_tokens`) | Per-query override |
+| `max_tokens` | int | No | (the node's `max_tokens`) | Per-query override from 1 to 9007199254740991 (up to 131072 for `gateway`) |
 
 Each `output_fields` entry:
 

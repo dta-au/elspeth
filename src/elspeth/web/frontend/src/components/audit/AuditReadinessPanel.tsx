@@ -586,7 +586,10 @@ export function AuditReadinessPanel({
                 status: decisionsFailed ? "warning" : status,
                 heading,
                 summaryText: loadingHistory && status !== "warning" ? "Loading decision history…"
-                  : decisionsFailed && historyResult === "failed" ? "Could not load decision history. Retry in Approvals."
+                  : decisionsFailed && historyResult === "failed"
+                  ? (pendingCount && !refreshFailed ? `${pendingCount} pending review. ` : "") + "Could not load decision history. Retry in Approvals."
+                  : status === "ok" && !decisionsFailed && !optedOut && row.detail
+                  ? `In this session, ${formatted.summaryText}. For this composition, ${row.summary}. ${row.detail}`
                   : formatted.summaryText,
                 icon: formatted.icon,
                 ariaStatusLabel: formatted.ariaStatusLabel,

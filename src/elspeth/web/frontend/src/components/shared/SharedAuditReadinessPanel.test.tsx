@@ -75,6 +75,15 @@ const _snapshot: AuditReadinessSnapshot = {
 };
 
 describe("SharedAuditReadinessPanel", () => {
+  it("shows the frozen runtime model detail without opening a drawer", () => {
+    const detail = "classify — No runtime model pinned at review";
+    const rows = _snapshot.rows.map((r) =>
+      r.id === "llm_interpretations" ? { ...r, status: "ok" as const, summary: "1 interpretation resolved", detail } : r,
+    );
+    render(<SharedAuditReadinessPanel snapshot={{ ..._snapshot, rows }} />);
+    expect(screen.getByTestId("shared-inspect-readiness-row-llm_interpretations")).toHaveTextContent(detail);
+  });
+
   it("renders all six rows with the spec'd shared-inspect test ids", () => {
     render(<SharedAuditReadinessPanel snapshot={_snapshot} />);
     expect(

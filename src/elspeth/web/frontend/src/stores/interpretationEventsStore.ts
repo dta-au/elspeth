@@ -106,6 +106,7 @@ interface RefreshOrder {
   started: number;
   applied: number;
   history?: { request: number; result: "loading" | "failed" | number };
+  lastOmitted?: number; // Follows the displayed history even while a newer request is loading.
 }
 
 interface InterpretationEventsState {
@@ -283,6 +284,7 @@ async function loadSnapshot(
       [sessionId]: {
         started: request, applied: prior?.applied ?? 0,
         history: status === "all" ? { request, result: "loading" } : prior?.history,
+        lastOmitted: prior?.lastOmitted,
       },
     },
   });
@@ -316,6 +318,7 @@ async function loadSnapshot(
       refreshOrderBySession: { ...state.refreshOrderBySession, [sessionId]: {
         ...order, applied: Math.max(request, order.applied),
         history: latestHistory ? { request, result: omitted.length } : order.history,
+        lastOmitted: status === "all" ? omitted.length : order.lastOmitted,
       } },
       // An earlier list may lack the card the failed newest request was for,
       // so only the newest request takes the notice away.

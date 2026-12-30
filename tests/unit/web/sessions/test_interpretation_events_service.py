@@ -53,6 +53,8 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
+from elspeth.web.audit_readiness.models import ReadinessRow
+from elspeth.web.audit_readiness.service import ReadinessService
 from elspeth.web.composer.interpretation_surfacing import _auto_surface_prompt_template_reviews_for_state
 from elspeth.web.composer.state import (
     CompositionRestoreError,
@@ -107,9 +109,11 @@ from elspeth.web.sessions.service import (
 )
 from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from elspeth.web.shareable_reviews.service import _public_audit_readiness
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.prompt_review import reviewed_anchor_for, reviewed_anchor_kwargs
 from tests.helpers.stage_entry import require_stage_entry
+from tests.unit.web.audit_readiness.test_service import _OK, _ExecutionServiceDouble, _ScopedSecretResolverDouble
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # --------------------------------------------------------------------------- #
@@ -1831,6 +1835,53 @@ async def test_04_resolve_amended_uses_amended_value(service) -> None:
     patched_template = patched["options"]["prompt_template"]
     assert "Strikingly original" in patched_template
     assert "{{interpretation:cool}}" not in patched_template
+
+
+async def _review_row(service, sid: UUID, *, shared: bool = False) -> ReadinessRow:
+    panel = ReadinessService(
+        execution_service=_ExecutionServiceDouble(_OK), session_service=service, scoped_secret_resolver=_ScopedSecretResolverDouble(())
+    )
+    kind = SessionOperationKind.COMPOSE if shared else SessionOperationKind.BLOB_READ
+    async with _compose_operation(service, sid, kind) as context:
+        snapshot = await panel.compute_snapshot(session_id=sid, user_id="alice", session_operation_context=context, fresh=shared)
+    if shared:
+        snapshot = _public_audit_readiness(snapshot)
+    return next(row for row in snapshot.rows if row.id == "llm_interpretations")
+
+
+@pytest.mark.asyncio
+async def test_readiness_tracks_only_approvals_carried_by_the_current_composition(service) -> None:
+    sid, original, event = await _create_prompt_template_interpretation_event(service)
+    resolved, head = await service.resolve_interpretation_event(
+        session_id=sid,
+        event_id=event.id,
+        choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+        amended_value=None,
+        actor="user:alice",
+        reviewed_anchor=await reviewed_anchor_for(service, sid, event.id),
+    )
+    assert resolved.composition_state_id == original.id != head.id
+    row = await _review_row(service, sid)
+    assert row.status == "ok" and row.summary == "1 interpretation resolved"
+    assert row.detail == "identify_colour — No runtime model pinned at review"
+    assert head.nodes
+    edited = await service.save_composition_state(
+        sid, CompositionStateData(nodes=[*head.nodes, _llm_node()], metadata_=head.metadata_, is_valid=True), provenance="tool_call"
+    )
+    assert await _review_row(service, sid, shared=True) == row
+    await _create_term_card(service, edited)
+    mixed = await _review_row(service, sid)
+    assert mixed.status == "warning" and mixed.summary == "1 pending interpretation review"
+    assert mixed.component_ids == ("identify_colour", "llm_transform_1")
+    assert mixed.detail == "- cool (node llm_transform_1)"
+    await service.save_composition_state(
+        sid, CompositionStateData(nodes=[_llm_node(node_id="other")], metadata_=head.metadata_, is_valid=True), provenance="tool_call"
+    )
+    assert (await _review_row(service, sid)).status == "not_applicable"
+    other, state, pending = await _create_prompt_template_interpretation_event(service)
+    assert await service.list_interpretation_events(other, composition_state_id=state.id, or_resolved_event_ids=(str(event.id),)) == [
+        pending
+    ]
 
 
 @pytest.mark.asyncio
@@ -5077,6 +5128,7 @@ async def test_resolve_llm_model_choice_amended_patches_options_model(service) -
         event_id=event.id,
         choice=InterpretationChoice.AMENDED,
         amended_value=chosen,
+        runtime_model_identifier=drafted,
         actor="user:alice",
     )
 
@@ -5087,6 +5139,8 @@ async def test_resolve_llm_model_choice_amended_patches_options_model(service) -
     # Drift guard must follow the amended model, not the drafted one.
     node_spec = next(n for n in state_from_record(new_state).nodes if n.id == "rate_node")
     _validate_model_choice_review(node_spec, chosen)  # must not raise
+    row = await _review_row(service, session_id)
+    assert row.detail == f"rate_node — Runtime model at review {drafted} (no version pinned). Amended to {chosen}."
 
 
 @pytest.mark.asyncio

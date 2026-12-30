@@ -1451,7 +1451,8 @@ describe("AuditReadinessPanel", () => {
         makeAbortablePromise(
           snapshotWithLlmRow(1, {
             status: "ok",
-            summary: "2 interpretations resolved",
+            summary: "1 interpretation resolved",
+            detail: "classify — No runtime model pinned at review",
           }),
           { signal },
         ),
@@ -1465,7 +1466,21 @@ describe("AuditReadinessPanel", () => {
       "audit-readiness-row-llm-interpretations",
     );
     expect(row.textContent).toMatch(/all 2 resolved/i);
+    expect(row).toHaveTextContent("For this composition, 1 interpretation resolved. classify — No runtime model pinned at review");
     expect(row.querySelector('[data-icon="status-ready"]')).toHaveAttribute("aria-hidden", "true");
+  });
+
+  it("shows the newer pending count when only the history failed", async () => {
+    useInterpretationEventsStore.setState({
+      pendingBySession: { [SESSION_ID]: { "evt-1": makeInterpretationEvent(), "evt-2": makeInterpretationEvent({ id: "evt-2" }) } },
+      refreshOrderBySession: { [SESSION_ID]: { started: 2, applied: 2, history: { request: 1, result: "failed" } } },
+      refreshFailedBySession: { [SESSION_ID]: false },
+    });
+    vi.mocked(api.fetchAuditReadiness).mockResolvedValueOnce(snapshotWithLlmRow(1, { status: "warning" }));
+    render(<AuditReadinessPanel />);
+    const row = await screen.findByTestId("audit-readiness-row-llm-interpretations");
+    expect(row).toHaveTextContent("2 pending review");
+    expect(row).toHaveTextContent("Could not load decision history. Retry in Approvals.");
   });
 
   it("shows loading only until the first history, even if that history was empty", async () => {

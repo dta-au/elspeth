@@ -11,13 +11,14 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 
-from elspeth.contracts.audit import validate_limiter_wait_ms
+from elspeth.contracts.audit import ValidationErrorSchemaMode, validate_limiter_wait_ms
 from elspeth.contracts.enums import CallStatus, NodeType, RoutingMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.landscape.data_flow.serialization import read_transform_verdict
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
+from elspeth.mcp.limits import MCP_RESULT_LIMIT_MAX
 from elspeth.mcp.types import (
     CollectorGroupFailureGroup,
     DAGStructureReport,
@@ -409,16 +410,18 @@ def get_error_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id: s
         # Validation errors by source node using composite key
         val_by_node = (
             select(
+                validation_errors_table.c.node_id,
                 nodes_table.c.plugin_name,
                 validation_errors_table.c.schema_mode,
-                func.count(validation_errors_table.c.error_id).label("count"),
+                func.count(validation_errors_table.c.error_id).label("failures"),
             )
             .outerjoin(
                 nodes_table,
                 (validation_errors_table.c.node_id == nodes_table.c.node_id) & (validation_errors_table.c.run_id == nodes_table.c.run_id),
             )
             .where(validation_errors_table.c.run_id == run_id)
-            .group_by(nodes_table.c.plugin_name, validation_errors_table.c.schema_mode)
+            .group_by(validation_errors_table.c.node_id, nodes_table.c.plugin_name, validation_errors_table.c.schema_mode)
+            .order_by(validation_errors_table.c.node_id.nulls_first(), validation_errors_table.c.schema_mode)
         )
         val_rows = conn.execute(val_by_node).fetchall()
 
@@ -446,8 +449,9 @@ def get_error_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id: s
         deciding = deciding_transform_errors((run_id,)).subquery()
         trans_by_node = (
             select(
+                deciding.c.transform_id.label("node_id"),
                 nodes_table.c.plugin_name,
-                func.count(func.distinct(deciding.c.token_id)).label("count"),
+                func.count(func.distinct(deciding.c.token_id)).label("failures"),
             )
             .select_from(
                 deciding.join(
@@ -455,7 +459,8 @@ def get_error_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id: s
                     (deciding.c.transform_id == nodes_table.c.node_id) & (deciding.c.run_id == nodes_table.c.run_id),
                 )
             )
-            .group_by(nodes_table.c.plugin_name)
+            .group_by(deciding.c.transform_id, nodes_table.c.plugin_name)
+            .order_by(deciding.c.transform_id)
         )
         trans_rows = conn.execute(trans_by_node).fetchall()
 
@@ -477,15 +482,6 @@ def get_error_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id: s
             for row in conn.execute(select(nodes_table.c.node_id, nodes_table.c.plugin_name).where(nodes_table.c.run_id == run_id))
         }
 
-    validation_summary = [
-        {
-            "source_plugin": row.plugin_name,
-            "schema_mode": row.schema_mode,
-            "count": row.count,
-        }
-        for row in val_rows
-    ]
-
     # Corruption guard: transform_errors always reference a transform node.
     if orphaned_token_count:
         msg = (
@@ -495,7 +491,13 @@ def get_error_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id: s
         )
         raise AuditIntegrityError(msg)
 
-    transform_summary = [{"transform_plugin": row.plugin_name, "count": row.count} for row in trans_rows]
+    # Roll up every group before bounding the node lists.
+    sources: Counter[tuple[str | None, ValidationErrorSchemaMode]] = Counter()
+    transforms: Counter[str] = Counter()
+    for validation in val_rows:
+        sources[validation.plugin_name, validation.schema_mode] += validation.failures
+    for transform in trans_rows:
+        transforms[transform.plugin_name] += transform.failures
 
     groups_by_collector = Counter((str(group.collector_node_id), str(group.failure_reason)) for group in failed_groups)
     members_by_collector = Counter((member.collector_node_id, member.failure_reason.value) for member in member_failures)
@@ -516,13 +518,20 @@ def get_error_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id: s
     return {
         "run_id": run_id,
         "validation_errors": {
-            "total": sum(r["count"] for r in validation_summary),
-            "by_source": validation_summary,  # type: ignore[typeddict-item]
+            "total": sources.total(),
+            "by_source": [{"source_plugin": p, "schema_mode": m, "count": n} for (p, m), n in sources.items()],
+            "by_node": [
+                {"node_id": r.node_id, "source_plugin": r.plugin_name, "schema_mode": r.schema_mode, "count": r.failures}
+                for r in val_rows[:MCP_RESULT_LIMIT_MAX]
+            ],
             "sample_data": [canonical_json_loads(r[0]) if r[0] else None for r in sample_val],
         },
         "transform_errors": {
-            "total": sum(r["count"] for r in transform_summary),
-            "by_transform": transform_summary,  # type: ignore[typeddict-item]
+            "total": transforms.total(),
+            "by_transform": [{"transform_plugin": p, "count": n} for p, n in transforms.items()],
+            "by_node": [
+                {"node_id": r.node_id, "transform_plugin": r.plugin_name, "count": r.failures} for r in trans_rows[:MCP_RESULT_LIMIT_MAX]
+            ],
             "sample_details": [read_transform_verdict(r[0]) for r in sample_trans],
         },
         "collector_group_failures": {

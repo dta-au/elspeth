@@ -3370,6 +3370,7 @@ class SessionServiceProtocol(Protocol):
         sources: Sequence[InterpretationSource] | None = None,
         kind: InterpretationKind | None = None,
         or_created_since: datetime | None = None,
+        or_resolved_event_ids: Sequence[str] = (),
         published_only: bool = False,
     ) -> list[InterpretationEventRecord]:
         """Read-back of interpretation events for the session.
@@ -3387,6 +3388,9 @@ class SessionServiceProtocol(Protocol):
 
         ``or_created_since``: with ``composition_state_id``, rows of the
         session's other states are returned too when they are not older.
+
+        ``or_resolved_event_ids``: include approvals carried by this state
+        even when the card was raised on another state of the same session.
 
         ``published_only`` hides pending cards on a turn's working revisions
         from the page. The turn itself still reads its own surfacing evidence.

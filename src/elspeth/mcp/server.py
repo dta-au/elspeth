@@ -454,6 +454,7 @@ _TOOLS: dict[str, _ToolDef] = {
     "get_error_analysis": _ToolDef(
         description=(
             "Analyze errors by type and node with samples. Validation and transform counts group by plugin. "
+            f"Each by_node list shows up to {MCP_RESULT_LIMIT_MAX} groups in node ID order, missing IDs first. "
             "transform_errors.total and by_transform count terminally failed tokens. "
             "transform_errors.sample_details shows up to five deciding errors. "
             "collector_group_failures counts failed collector groups and the member tokens they failed, "
