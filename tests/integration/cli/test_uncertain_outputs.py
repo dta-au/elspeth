@@ -13,8 +13,9 @@ import pytest
 from typer.testing import CliRunner
 
 from elspeth.cli import app
+from elspeth.contracts.audit import SinkEffectAttempt
 from elspeth.contracts.errors import GracefulShutdownError
-from elspeth.contracts.sink_effects import SinkEffectTargetUnavailableError
+from elspeth.contracts.sink_effects import SinkEffectAttemptAction, SinkEffectAttemptState, SinkEffectTargetUnavailableError
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.execution.sink_effects import SinkEffectRepository
 from elspeth.core.landscape.factory import RecorderFactory
@@ -23,7 +24,14 @@ from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEff
 from elspeth.mcp.analyzers.queries import get_sink_effect_history
 from elspeth.plugins.sinks.csv_sink import CSVSink
 from tests.integration.cli.test_an_earlier_file_never_blocks_a_replacement import _release_leases
-from tests.integration.cli.test_dataverse_command_line_resume import StoredTable, _command, _dataverse_settings, _recorded, _sent
+from tests.integration.cli.test_dataverse_command_line_resume import (
+    StoredTable,
+    _assert_finished,
+    _command,
+    _dataverse_settings,
+    _recorded,
+    _sent,
+)
 from tests.integration.cli.test_resume_finishes_open_writes_first import (
     _effects,
     _fallback_pipeline,
@@ -94,6 +102,9 @@ def test_whole_file_waits_while_an_independent_output_finishes(tmp_path: Path) -
         assert _effects(root, "out", status="failed") == [(effect_id, "in_flight")]
         assert _names(root / "aux.csv") == ["third"]
         assert "out.csv" in message and "rows 1-2" in message and "person must check" in message
+        # The file was published before the answer was lost. Both instructions apply here too.
+        assert "Without proof, resuming cannot finish this write." in message
+        assert "For a separate repair run, include only the rows you verified are missing." in message
         assert "start a new run" not in message
 
     target.write_bytes(original)
@@ -345,7 +356,14 @@ def test_a_lookup_with_no_answer_is_not_a_second_contradiction(tmp_path: Path, m
         assert "row 3" not in message and "rows 2" not in message and "sink_out_" not in message
 
 
-def test_dataverse_advice_after_two_matches_at_the_first_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _commits(root: Path, effect_id: str) -> list[SinkEffectAttempt]:
+    with LandscapeDB.from_url(f"sqlite:///{root / 'audit.db'}", create_tables=False) as db:
+        attempts = RecorderFactory(db).execution.sink_effects.get_attempts(effect_id)
+        return [a for a in attempts if a.action is SinkEffectAttemptAction.COMMIT]
+
+
+@pytest.mark.parametrize("missing", [False, True], ids=["exact", "absent"])
+def test_dataverse_advice_after_two_matches_at_the_first_lookup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: bool) -> None:
     settings = _dataverse_settings(tmp_path)
     path = tmp_path / "table.json"
     path.write_text(json.dumps({"b": {"emailaddress1": "b", "fullname": "other"}}))
@@ -364,25 +382,103 @@ def test_dataverse_advice_after_two_matches_at_the_first_lookup(tmp_path: Path, 
     code, output = _command(monkeypatch, tmp_path, settings, resume=True)
     assert code == 4 and "row 2" in output and _sent(tmp_path) == ["a", "c", "d"]
     assert check and f"first check {check})" in output
+    [(effect_id, state)] = _effects(tmp_path, "out", status="failed")
+    assert state == "in_flight"
+    assert [a.member_ordinal for a in _commits(tmp_path, effect_id)] == [0, 2, 3]
     table = json.loads(path.read_text())
+    assert table["b"] == {"emailaddress1": "b", "fullname": "other"}
+    if missing:
+        # Neither lookup began delivery for b. Absence now permits its first PATCH.
+        table.pop("b")
+    else:
+        # An exact record supplied by the owner still finishes without a PATCH.
+        table["b"] = {"emailaddress1": "b", "fullname": "B"}
+    path.write_text(json.dumps(table))
+    code, output = _command(monkeypatch, tmp_path, settings, resume=True)
+    assert code == 0, output
+    assert _sent(tmp_path) == (["a", "c", "d", "b"] if missing else ["a", "c", "d"])
+    assert [a.member_ordinal for a in _commits(tmp_path, effect_id)] == ([0, 2, 3, 1] if missing else [0, 2, 3])
+    _assert_finished(tmp_path)
+
+
+@pytest.mark.parametrize("unknown_first", [False, True], ids=["no-verdict-yet", "after-unknown"])
+def test_a_record_deleted_after_its_answer_was_lost(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unknown_first: bool) -> None:
+    settings = _dataverse_settings(tmp_path)
+    code, output = _command(monkeypatch, tmp_path, settings, resume=False, answer_lost_at="b")
+    assert (code, _sent(tmp_path)) == (4, ["a", "b"]), output
+    path = tmp_path / "table.json"
+    table = json.loads(path.read_text())
+    if unknown_first:
+        table["b"]["fullname"] = "another person's edit"
+        path.write_text(json.dumps(table))
+        assert _command(monkeypatch, tmp_path, settings, resume=True)[0] == 4
+        table = json.loads(path.read_text())
     table.pop("b")
     path.write_text(json.dumps(table))
-    code, output = _command(monkeypatch, tmp_path, settings, resume=True)
-    assert code == 4 and "row 2" in output
-    table["b"] = {"emailaddress1": "b", "fullname": "B"}
-    path.write_text(json.dumps(table))
-    code, output = _command(monkeypatch, tmp_path, settings, resume=True)
-    assert code == 0 and _sent(tmp_path) == ["a", "c", "d"], output
+    if not unknown_first:
+        # The write is an update by key, so sending it again cannot make a second record.
+        code, output = _command(monkeypatch, tmp_path, settings, resume=True)
+        assert (code, _sent(tmp_path)) == (0, ["a", "b", "b", "c", "d"]), output
+        _assert_finished(tmp_path)
+        return
+    # After a recorded attempt and an UNKNOWN answer, a missing record proves nothing.
+    for _ in range(2):
+        code, output = _command(monkeypatch, tmp_path, settings, resume=True)
+        [(effect_id, state)] = _effects(tmp_path, "out", status="failed")
+        assert (code, state) == (4, "in_flight"), output
+        assert _sent(tmp_path) == ["a", "b", "c", "d"]
+        assert [a.member_ordinal for a in _commits(tmp_path, effect_id)] == [0, 1, 2, 3]
+        assert "row 2" in " ".join(output.split())
+        assert "b" not in json.loads(path.read_text())
+
+
+def _append_settings(root: Path, rows: list[tuple[str, str]]) -> Path:
+    settings = _fallback_pipeline(root, rows, order=("out", "aux"), mode="write")
+    settings.write_text(settings.read_text().replace("encoding: ascii", "mode: append, collision_policy: append_or_create"))
+    return settings
+
+
+def test_an_unattempted_append_waits_for_the_original_file_then_finishes(tmp_path: Path) -> None:
+    root = tmp_path / "cut"
+    settings = _append_settings(root, [("out", "missing"), ("aux", "finished")])
+    target = root / "out.csv"
+    target.write_text("id,dest,name\n0,out,old\n")
+    run_id, effect_id = _stop_and_die(root, settings, stop_after=0, seam=SinkEffectExecutionSeam.AFTER_PLAN_CAS, nth=1)
+    assert _commits(root, effect_id) == []
+    aside = root / "aside.csv"
+    target.rename(aside)
+    args = ["resume", run_id, "--settings", str(settings), "--execute"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 4, result.output
+    assert "first check " in result.output
+    assert "Without proof, resuming cannot finish this write" in result.output
+    assert "For a separate repair run, include only the rows you verified are missing." in result.output
+    assert not target.exists() and _names(aside) == ["old"]
+    assert _commits(root, effect_id) == []
+    assert _names(root / "aux.csv") == ["finished"]
+
+    # With no commit attempt, the restored file lets the run use the original append plan.
+    _release_leases(root)
+    aside.rename(target)
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert _effects(root, "out") == [(effect_id, "finalized")]
+    assert [a.state for a in _commits(root, effect_id)] == [SinkEffectAttemptState.RETURNED]
+    assert _names(target) == ["old", "missing"]
+    assert _names(root / "aux.csv") == ["finished"]
 
 
 def test_only_missing_rows_go_to_a_separate_run_when_proof_is_impossible(tmp_path: Path) -> None:
     root = tmp_path / "cut"
     rows = [("out", "missing"), ("aux", "finished")]
-    settings = _fallback_pipeline(root, rows, order=("out", "aux"), mode="write")
-    settings.write_text(settings.read_text().replace("encoding: ascii", "mode: append, collision_policy: append_or_create"))
+    settings = _append_settings(root, rows)
     target = root / "out.csv"
     target.write_text("id,dest,name\n0,out,old\n")
-    run_id, _ = _stop_and_die(root, settings, stop_after=0, seam=SinkEffectExecutionSeam.AFTER_PLAN_CAS, nth=1)
+    # A durable commit intent leaves delivery uncertain even after the original file returns.
+    run_id, effect_id = _stop_and_die(root, settings, stop_after=0, seam=SinkEffectExecutionSeam.BEFORE_EFFECT, nth=1)
+    (attempt,) = _commits(root, effect_id)
+    assert attempt.state is SinkEffectAttemptState.INTENT
+    assert _names(target) == ["old"]
     aside = root / "aside.csv"
     target.rename(aside)
     for _ in range(2):
@@ -391,9 +487,13 @@ def test_only_missing_rows_go_to_a_separate_run_when_proof_is_impossible(tmp_pat
         assert result.exit_code == 4, result.output
         assert "Without proof, resuming cannot finish this write" in result.output
         assert "For a separate repair run, include only the rows you verified are missing." in result.output
-        assert "first check " in result.output
+        # The advice now identifies the lost write itself instead of the first inconclusive check.
+        assert f"affected write attempt {attempt.attempt_id}" in result.output
+        (lost,) = _commits(root, effect_id)
+        assert (lost.attempt_id, lost.state) == (attempt.attempt_id, SinkEffectAttemptState.RESPONSE_LOST)
         assert _names(root / "aux.csv") == ["finished"]
         if aside.exists():
+            assert not target.exists()
             aside.rename(target)
     assert _names(target) == ["old"]
     repair = tmp_path / "repair"
