@@ -28,6 +28,7 @@ from elspeth.contracts.freeze import freeze_fields
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape import explain as explain_lineage
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.lineage import DamagedAttemptError
 from elspeth.tui.lineage_view import TuiLineageView, build_lineage_view_model
 from elspeth.tui.types import NodeStateInfo, SelectionDetailInfo, TokenDisplayInfo, TokenOutcomeDisplayInfo, TreeSelection, TuiArtifactInfo
 from elspeth.tui.widgets.lineage_tree import LineageTree
@@ -232,7 +233,7 @@ class ExplainScreen:
                         row_id=self._row_id,
                         sink=self._sink,
                     )
-                except ValueError as e:
+                except (ValueError, DamagedAttemptError) as e:
                     return LoadingFailedState(db=db, run_id=run_id, error=str(e))
                 if lineage_result is None:
                     return LoadingFailedState(

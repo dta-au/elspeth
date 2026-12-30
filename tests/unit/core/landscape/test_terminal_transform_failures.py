@@ -448,6 +448,9 @@ def test_the_category_is_the_deciding_attempts_not_every_attempts() -> None:
     assert _error_created_order(setup, token) == ["xform", "xform"]
 
     counts = _counts(setup)
+    analysis = get_error_analysis(setup.db, setup.factory, setup.run_id)
+    assert "error" not in analysis
+    assert analysis["transform_errors"]["sample_details"] == [{"reason": "validation_failed"}]
 
     assert counts.categories == [("xform", "validation_failed", 1)]
     assert counts.discarded == {"xform": 1}

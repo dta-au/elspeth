@@ -40,7 +40,6 @@ from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt, TokenRef
 from elspeth.contracts.call_data import LLMCallError, RawCallPayload
 from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind
 from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, LimiterWaitExceeded, TransformErrorReason
-from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.sink_effects import SinkEffectAttemptAction, SinkEffectAttemptRequest
 from elspeth.core.canonical import canonical_json
@@ -80,13 +79,6 @@ from tests.unit.core.landscape.test_sink_effect_finalization import _prepared
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-
-def _assert_value_fingerprint(fingerprint: dict[str, Any], *, value_type: str) -> None:
-    assert set(fingerprint) == {"value_hash", "value_type"}
-    assert fingerprint["value_type"] == value_type
-    assert isinstance(fingerprint["value_hash"], str)
-    assert len(fingerprint["value_hash"]) == 64
 
 
 def _build_linear_pipeline(
@@ -1254,7 +1246,8 @@ class TestGetFailureContext:
 
         assert "error" not in result
         assert len(result["failed_node_states"]) == 2
-        assert result["patterns"]["failure_count"] == 2
+        assert result["sample_limit"] == 2
+        assert result["patterns"]["failure_count"] == 5
 
     def test_failure_context_plugins_failing_pattern(self) -> None:
         """get_failure_context identifies which plugins are failing."""
@@ -1937,6 +1930,7 @@ class TestErrorAnalysisCorruptionGuard:
         control = get_error_analysis(db, factory, "corrupt-delivered")
         assert "error" not in control
         assert control["transform_errors"]["total"] == 0, "control: the delivered token is not a failure"
+        assert control["transform_errors"]["sample_details"] == []
 
         _delete_node(db, "corrupt-delivered", "xform")
 
@@ -2371,8 +2365,20 @@ class TestNonCanonicalTransformFailure:
 
         setup, envelope = _record_non_canonical_transform_failure()
         result = get_errors(setup.db, setup.factory, setup.run_id, error_type="transform")
+        assert "error" not in result
         (error,) = result["transform_errors"]
         assert error["error_details"] == envelope
+        assert error["destination"] == "discard"
+        token = setup.factory.query.get_token(error["token_id"])
+        assert token is not None and error["row_id"] == token.row_id
+
+    def test_transform_discard_is_not_a_source_quarantine(self) -> None:
+        from elspeth.mcp.analyzers.diagnostics import diagnose
+
+        setup, _ = _record_non_canonical_transform_failure()
+        report = diagnose(setup.db, setup.factory)
+        assert all(p["type"] != "quarantined_rows" for p in report["problems"])
+        assert not any("source" in advice for advice in report["recommendations"])
 
     def test_get_node_states_preserves_envelope_with_context(self) -> None:
         from elspeth.mcp.analyzers.queries import get_node_states
@@ -2429,6 +2435,39 @@ class TestGetNodeStatesIncludeContext:
 class TestGetErrorsCanonicalDoubles:
     """get_errors reads stored error rows back with the canonical decoder."""
 
+    def test_unknown_clean_and_sampled_runs_are_distinct(self) -> None:
+        from elspeth.mcp.analyzers.queries import get_errors
+
+        setup = make_recorder_with_run(run_id="known", source_node_id="src")
+        assert get_errors(setup.db, setup.factory, "missing") == {"error": "Run 'missing' not found"}
+        clean = get_errors(setup.db, setup.factory, "known")
+        assert "error" not in clean
+        assert clean["validation_errors"] == clean["transform_errors"] == []
+        assert clean["validation_error_count"] == clean["transform_error_count"] == 0
+        for index in range(2):
+            row, _ = setup.data_flow.create_row_with_token(
+                "src",
+                index,
+                {"i": index},
+                source_row_index=index,
+                ingest_sequence=index,
+                coordination_token=setup.coordination_token,
+            )
+            setup.data_flow.record_validation_error(
+                "src",
+                {"i": index},
+                "bad field",
+                "observed",
+                "rejects",
+                row_id=row.row_id,
+                coordination_token=setup.coordination_token,
+            )
+        listing = get_errors(setup.db, setup.factory, "known", limit=1)
+        assert "error" not in listing
+        assert listing["sample_limit"] == 1 and listing["validation_error_count"] == 2
+        (error,) = listing["validation_errors"]
+        assert error["row_id"] and error["error"] == "bad field" and error["destination"] == "rejects"
+
     def test_validation_row_double_beyond_2_53_reads_back_as_the_double(self) -> None:
         from elspeth.mcp.analyzers.queries import get_errors
 
@@ -2445,7 +2484,10 @@ class TestGetErrorsCanonicalDoubles:
 
         result = get_errors(db, factory, "err-double", error_type="validation")
 
+        assert "error" not in result
         (error,) = result["validation_errors"]
+        assert error["row_id"] is None
+        assert error["error"] == "amount out of range" and error["destination"] == "quarantine"
         assert error["row_data"] == {"amount": float(2**60)}
         assert type(error["row_data"]["amount"]) is float
 
@@ -2477,8 +2519,8 @@ class TestListCollisions:
 
         assert results == []
 
-    def test_branch_only_collision_records_remain_queryable_without_value_material(self) -> None:
-        """New collision records expose branches and winner, never value fingerprints."""
+    @pytest.mark.parametrize("damage", [None, "values", "mixed", "nested", "single", "winner"])
+    def test_branch_only_collision_records(self, damage: str | None) -> None:
         from sqlalchemy import text
 
         from elspeth.mcp.analyzers.queries import list_collisions
@@ -2506,12 +2548,21 @@ class TestListCollisions:
             input_data={"x": 1},
             member_token=leader_coordination_token(setup.factory, "branch-only").membership,
         )
-        context_json = json.dumps(
-            {
-                "union_field_collisions": {"score": ["branch1", "branch2"]},
-                "union_field_origins": {"score": "branch2"},
-            }
-        )
+        context: dict[str, Any] = {
+            "union_field_collisions": {"score": ["branch1", "branch2"]},
+            "union_field_origins": {"score": "branch2"},
+        }
+        if damage in ("values", "mixed"):
+            context["union_field_collision_values"] = {"score": [["branch1", float(2**60)], ["branch2", {"x": 1}]]}
+            if damage == "values":
+                del context["union_field_collisions"]
+        elif damage == "nested":
+            context["union_field_collisions"]["score"] = [["branch1", 1], ["branch2", 2]]
+        elif damage == "single":
+            context["union_field_collisions"]["score"] = ["branch2"]
+        elif damage == "winner":
+            context["union_field_origins"]["score"] = "other"
+        context_json = json.dumps(context)
         with setup.db.write_connection() as conn:
             conn.execute(
                 text(
@@ -2530,6 +2581,10 @@ class TestListCollisions:
                 },
             )
 
+        if damage is not None:
+            with pytest.raises(AuditIntegrityError):
+                list_collisions(setup.db, setup.factory, "branch-only")
+            return
         results = list_collisions(setup.db, setup.factory, "branch-only")
 
         assert len(results) == 1
@@ -2538,21 +2593,13 @@ class TestListCollisions:
             "field": "score",
             "contributing_branches": ["branch1", "branch2"],
             "winner_branch": "branch2",
-            "winner_value_fingerprint": None,
-            "competing_value_fingerprints": [],
         }
         serialized = json.dumps(results, sort_keys=True)
         assert "value_hash" not in serialized
         assert "value_type" not in serialized
 
     def test_matches_plain_coalesce_plugin_name(self) -> None:
-        """list_collisions must find collisions with plain 'coalesce' plugin_name.
-
-        Regression: The query used plugin_name.like('coalesce:%') which only
-        matched named coalesce nodes like 'coalesce:merge_results'. Plain 'coalesce'
-        from older/manual runs was silently ignored, returning [] even when
-        context_after_json contained union_field_collision_values.
-        """
+        """Manually assembled pipelines can use the plain coalesce name."""
         from sqlalchemy import text
 
         from elspeth.mcp.analyzers.queries import list_collisions
@@ -2597,7 +2644,7 @@ class TestListCollisions:
                 text(
                     """
                     UPDATE node_states
-                    SET status = 'COALESCED',
+                    SET status = 'completed',
                         completed_at = datetime('now'),
                         context_after_json = :context_after
                     WHERE state_id = :state_id
@@ -2605,7 +2652,9 @@ class TestListCollisions:
                 ),
                 {
                     "state_id": ns.state_id,
-                    "context_after": '{"union_field_collision_values": {"status": [["branch1", "active"], ["branch2", "inactive"]]}}',
+                    "context_after": json.dumps(
+                        {"union_field_collisions": {"status": ["branch1", "branch2"]}, "union_field_origins": {"status": "branch1"}}
+                    ),
                 },
             )
 
@@ -2617,186 +2666,6 @@ class TestListCollisions:
         result_json = json.dumps(results, sort_keys=True)
         assert "active" not in result_json
         assert "inactive" not in result_json
-
-    def test_legacy_collision_double_beyond_2_53_is_fingerprinted_as_the_double(self) -> None:
-        """A raw legacy value stored as a canonical double is fingerprinted as that float, not as an int."""
-        from sqlalchemy import text
-
-        from elspeth.mcp.analyzers.queries import list_collisions
-
-        setup = make_recorder_with_run(run_id="large-double")
-        db = setup.db
-        factory = setup.factory
-        register_test_node(factory.data_flow, "large-double", "coalesce-node", node_type=NodeType.COALESCE, plugin_name="coalesce:merge")
-        _row, token = factory.data_flow.create_row_with_token(
-            setup.source_node_id,
-            row_index=0,
-            data={"x": 1},
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "large-double"),
-        )
-        ns = factory.execution.begin_node_state(
-            token.token_id,
-            "coalesce-node",
-            step_index=1,
-            input_data={"x": 1},
-            member_token=leader_coordination_token(factory, "large-double").membership,
-        )
-        context_after = canonical_json(
-            {
-                "union_field_collision_values": {"amount": [["branch1", float(2**60)], ["branch2", "small"]]},
-                "union_field_origins": {"amount": "branch1"},
-            }
-        )
-        with db.write_connection() as conn:
-            conn.execute(
-                text(
-                    """
-                    UPDATE node_states
-                    SET status = 'COALESCED',
-                        completed_at = datetime('now'),
-                        context_after_json = :context_after
-                    WHERE state_id = :state_id
-                    """
-                ),
-                {"state_id": ns.state_id, "context_after": context_after},
-            )
-
-        results = list_collisions(db, factory, "large-double")
-
-        assert len(results) == 1
-        (field,) = results[0]["collision_fields"]
-        expected = {"value_hash": stable_hash(float(2**60)), "value_type": "float"}
-        assert field["winner_branch"] == "branch1"
-        assert field["winner_value_fingerprint"] == expected
-        assert field["competing_value_fingerprints"][0] == ("branch1", expected)
-
-    def test_legacy_collision_container_holding_a_double_beyond_2_53_gets_the_canonical_hash(self) -> None:
-        """A raw legacy container holding a canonical double is fingerprinted with the canonical hash of that container."""
-        from sqlalchemy import text
-
-        from elspeth.mcp.analyzers.queries import list_collisions
-
-        setup = make_recorder_with_run(run_id="nested-double")
-        db = setup.db
-        factory = setup.factory
-        register_test_node(factory.data_flow, "nested-double", "coalesce-node", node_type=NodeType.COALESCE, plugin_name="coalesce:merge")
-        _row, token = factory.data_flow.create_row_with_token(
-            setup.source_node_id,
-            row_index=0,
-            data={"x": 1},
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "nested-double"),
-        )
-        ns = factory.execution.begin_node_state(
-            token.token_id,
-            "coalesce-node",
-            step_index=1,
-            input_data={"x": 1},
-            member_token=leader_coordination_token(factory, "nested-double").membership,
-        )
-        nested = {"amount": float(2**60)}
-        context_after = canonical_json(
-            {
-                "union_field_collision_values": {"detail": [["branch1", nested], ["branch2", "small"]]},
-                "union_field_origins": {"detail": "branch1"},
-            }
-        )
-        with db.write_connection() as conn:
-            conn.execute(
-                text(
-                    """
-                    UPDATE node_states
-                    SET status = 'COALESCED',
-                        completed_at = datetime('now'),
-                        context_after_json = :context_after
-                    WHERE state_id = :state_id
-                    """
-                ),
-                {"state_id": ns.state_id, "context_after": context_after},
-            )
-
-        results = list_collisions(db, factory, "nested-double")
-
-        assert len(results) == 1
-        (field,) = results[0]["collision_fields"]
-        assert field["winner_branch"] == "branch1"
-        winner = field["winner_value_fingerprint"]
-        assert winner is not None
-        assert winner["value_type"] == "dict"
-        assert winner["value_hash"] == stable_hash({"amount": float(2**60)})
-        assert field["competing_value_fingerprints"][0] == ("branch1", winner)
-
-    def test_filters_out_overlap_only_fields(self) -> None:
-        """list_collisions filters fields where all branches have identical values.
-
-        Regression: union_field_collision_values contains ALL overlapping fields,
-        even when values are the same. Without filtering, common pass-through fields
-        like 'id' drown out actual conflicts.
-        """
-        from sqlalchemy import text
-
-        from elspeth.mcp.analyzers.queries import list_collisions
-
-        setup = make_recorder_with_run(run_id="overlap-only")
-        db = setup.db
-        factory = setup.factory
-
-        register_test_node(
-            factory.data_flow,
-            "overlap-only",
-            "coalesce-node",
-            node_type=NodeType.COALESCE,
-            plugin_name="coalesce:merge",
-        )
-
-        _row, token = factory.data_flow.create_row_with_token(
-            setup.source_node_id,
-            row_index=0,
-            data={"x": 1},
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "overlap-only"),
-        )
-
-        ns = factory.execution.begin_node_state(
-            token.token_id,
-            "coalesce-node",
-            step_index=1,
-            input_data={"x": 1},
-            member_token=leader_coordination_token(factory, "overlap-only").membership,
-        )
-
-        # Set up overlap-only collision values — all branches have same value
-        context_json = json.dumps(
-            {
-                "union_field_collision_values": {
-                    "id": [["branch1", 42], ["branch2", 42]],  # Same value — NOT a collision
-                },
-                "union_field_origins": {"id": "branch1"},
-            }
-        )
-
-        with db.write_connection() as conn:
-            conn.execute(
-                text(
-                    """
-                    UPDATE node_states
-                    SET status = 'COALESCED',
-                        completed_at = datetime('now'),
-                        context_after_json = :context_after
-                    WHERE state_id = :state_id
-                    """
-                ),
-                {"state_id": ns.state_id, "context_after": context_json},
-            )
-
-        results = list_collisions(db, factory, "overlap-only")
-
-        # Should return empty — overlap-only fields are not real collisions
-        assert results == [], f"Expected no collisions for overlap-only fields, got {results}"
 
     def test_respects_first_wins_policy(self) -> None:
         """list_collisions uses union_field_origins to determine winner, not entry order.
@@ -2840,9 +2709,7 @@ class TestListCollisions:
         # Simulate first_wins: branch1 wins even though branch2 comes last in merge order
         context_json = json.dumps(
             {
-                "union_field_collision_values": {
-                    "score": [["branch1", 10], ["branch2", 99]],  # branch1 first, branch2 last
-                },
+                "union_field_collisions": {"score": ["branch1", "branch2"]},
                 "union_field_origins": {"score": "branch1"},  # first_wins → branch1 won
             }
         )
@@ -2852,7 +2719,7 @@ class TestListCollisions:
                 text(
                     """
                     UPDATE node_states
-                    SET status = 'COALESCED',
+                    SET status = 'completed',
                         completed_at = datetime('now'),
                         context_after_json = :context_after
                     WHERE state_id = :state_id
@@ -2872,20 +2739,14 @@ class TestListCollisions:
         assert score_field["winner_branch"] == "branch1", (
             f"Expected winner_branch='branch1' (from union_field_origins), got '{score_field['winner_branch']}'"
         )
-        winner_fingerprint = score_field["winner_value_fingerprint"]
-        assert winner_fingerprint is not None
-        _assert_value_fingerprint(winner_fingerprint, value_type="int")
-        competing = score_field["competing_value_fingerprints"]
         assert score_field["contributing_branches"] == ["branch1", "branch2"]
-        assert [branch for branch, _fingerprint in competing] == ["branch1", "branch2"]
-        assert competing[0][1]["value_hash"] != competing[1][1]["value_hash"]
 
     def test_failed_merge_reports_no_winner(self) -> None:
         """list_collisions reports no winner when merge failed (union_collision_policy='fail').
 
         Regression: When status is 'failed' (NodeStateStatus.FAILED.value), the code
         compared against uppercase "FAILED" which never matched. This caused failed
-        merges to incorrectly populate winner_branch/winner_value_fingerprint from
+        merges to incorrectly populate winner_branch from
         the pre-failure union_field_origins, making it appear a winner was selected
         when no merge happened.
         """
@@ -2929,9 +2790,7 @@ class TestListCollisions:
         # may still be present from partial processing.
         context_json = json.dumps(
             {
-                "union_field_collision_values": {
-                    "score": [["branch1", 100], ["branch2", 200]],
-                },
+                "union_field_collisions": {"score": ["branch1", "branch2"]},
                 # This would normally indicate branch1 won, but since status is 'failed',
                 # no winner should be reported — the merge was aborted.
                 "union_field_origins": {"score": "branch1"},
@@ -2965,9 +2824,6 @@ class TestListCollisions:
 
         # Winner should be None for failed merges — no winner was selected
         assert score_field["winner_branch"] is None, f"Expected winner_branch=None for failed merge, got '{score_field['winner_branch']}'"
-        assert score_field["winner_value_fingerprint"] is None, (
-            f"Expected winner_value_fingerprint=None for failed merge, got '{score_field['winner_value_fingerprint']}'"
-        )
 
     def test_returns_separate_records_for_each_node_state(self) -> None:
         """list_collisions returns one record per node_states row with real collisions.
@@ -3017,9 +2873,7 @@ class TestListCollisions:
         # Both tokens get node_states with identical context_after_json (same collision pattern)
         context_json = json.dumps(
             {
-                "union_field_collision_values": {
-                    "status": [["branch1", "active"], ["branch2", "inactive"]],
-                },
+                "union_field_collisions": {"status": ["branch1", "branch2"]},
                 "union_field_origins": {"status": "branch2"},
             }
         )
@@ -3045,7 +2899,7 @@ class TestListCollisions:
                     text(
                         """
                         UPDATE node_states
-                        SET status = 'COALESCED',
+                        SET status = 'completed',
                             completed_at = datetime('now'),
                             context_after_json = :context_after
                         WHERE state_id = :state_id
@@ -3063,13 +2917,8 @@ class TestListCollisions:
             assert len(r["collision_fields"]) == 1
             assert r["collision_fields"][0]["field"] == "status"
 
-    def test_limit_applied_after_filtering_overlap_only(self) -> None:
-        """list_collisions applies limit AFTER filtering overlap-only rows.
-
-        Regression: If SQL LIMIT is applied before Python filters out overlap-only
-        fields, a run with many recent overlap-only merges could return fewer than
-        `limit` real collisions even when more exist in the database.
-        """
+    def test_limit_applied_after_filtering_noncollisions(self) -> None:
+        """A field name matching the SQL prefilter is not a collision event."""
         from sqlalchemy import text
 
         from elspeth.mcp.analyzers.queries import list_collisions
@@ -3086,7 +2935,7 @@ class TestListCollisions:
             plugin_name="coalesce:merge",
         )
 
-        # Create 3 rows: first 2 are overlap-only (same values), third is a real collision
+        # Create 3 rows: first 2 have no collision, third is a real collision
         rows_and_tokens = []
         for i in range(3):
             row, token = factory.data_flow.create_row_with_token(
@@ -3099,7 +2948,7 @@ class TestListCollisions:
             )
             rows_and_tokens.append((row, token))
 
-        # Create node_states: first 2 with overlap-only data (more recent), third with real collision (older).
+        # Only the oldest state records a collision.
         # begin_node_state opens its own write transaction — it must run BEFORE
         # the db.connection() block (nesting a repo write inside an open
         # write connection on the in-memory StaticPool nests transactions under the
@@ -3117,24 +2966,14 @@ class TestListCollisions:
         with db.write_connection() as conn:
             for i, ns in enumerate(node_states):
                 if i < 2:
-                    # Overlap-only: same value on both branches (NOT a real collision)
-                    context = json.dumps(
-                        {
-                            "union_field_collision_values": {
-                                "id": [["branch1", 42], ["branch2", 42]],
-                            },
-                            "union_field_origins": {"id": "branch1"},
-                        }
-                    )
+                    context = json.dumps({"union_field_origins": {"union_field_collisions": "branch1"}})
                     # More recent timestamp
                     completed_at = f"datetime('now', '+{10 - i} minutes')"
                 else:
-                    # Real collision: different values
+                    # Both branches supplied the field.
                     context = json.dumps(
                         {
-                            "union_field_collision_values": {
-                                "status": [["branch1", "active"], ["branch2", "inactive"]],
-                            },
+                            "union_field_collisions": {"status": ["branch1", "branch2"]},
                             "union_field_origins": {"status": "branch2"},
                         }
                     )
@@ -3145,7 +2984,7 @@ class TestListCollisions:
                     text(
                         f"""
                         UPDATE node_states
-                        SET status = 'COALESCED',
+                        SET status = 'completed',
                             completed_at = {completed_at},
                             context_after_json = :context_after
                         WHERE state_id = :state_id
@@ -3154,90 +2993,9 @@ class TestListCollisions:
                     {"state_id": ns.state_id, "context_after": context},
                 )
 
-        # With limit=2, if LIMIT was in SQL, we'd only get the 2 overlap-only rows
-        # and filter them out, returning 0 results. With limit after filter, we
-        # should get the real collision even though it's older.
-        results = list_collisions(db, factory, "limit-after-filter", limit=2)
-
-        assert len(results) >= 1, (
-            f"Expected at least 1 real collision even with limit=2 and 2 newer overlap-only rows. Got {len(results)} results."
-        )
-        # Verify we got the real collision, not overlap-only
-        assert any(r["collision_fields"][0]["field"] == "status" for r in results), "Expected to find the 'status' field collision"
-
-    def test_canonical_comparison_for_nested_values(self) -> None:
-        """list_collisions uses canonical comparison for structurally equal nested values.
-
-        Regression: Using repr() for equality misclassifies structurally equal dicts
-        with different key ordering as different, creating false collision reports.
-        """
-        from sqlalchemy import text
-
-        from elspeth.mcp.analyzers.queries import list_collisions
-
-        setup = make_recorder_with_run(run_id="canonical-test")
-        db = setup.db
-        factory = setup.factory
-
-        register_test_node(
-            factory.data_flow,
-            "canonical-test",
-            "coalesce-node",
-            node_type=NodeType.COALESCE,
-            plugin_name="coalesce:merge",
-        )
-
-        _row, token = factory.data_flow.create_row_with_token(
-            setup.source_node_id,
-            row_index=0,
-            data={"x": 1},
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "canonical-test"),
-        )
-
-        ns = factory.execution.begin_node_state(
-            token.token_id,
-            "coalesce-node",
-            step_index=1,
-            input_data={"x": 1},
-            member_token=leader_coordination_token(factory, "canonical-test").membership,
-        )
-
-        # Two dicts that are structurally equal but may have different repr()
-        # due to key ordering. They should NOT be reported as a collision.
-        # Note: In Python 3.7+ dicts preserve insertion order, but JSON
-        # serialization and deserialization may not preserve it.
-        context_json = json.dumps(
-            {
-                "union_field_collision_values": {
-                    "metadata": [
-                        ["branch1", {"name": "Alice", "age": 30}],
-                        ["branch2", {"age": 30, "name": "Alice"}],  # Same content, different key order
-                    ],
-                },
-                "union_field_origins": {"metadata": "branch1"},
-            }
-        )
-
-        with db.write_connection() as conn:
-            conn.execute(
-                text(
-                    """
-                    UPDATE node_states
-                    SET status = 'COALESCED',
-                        completed_at = datetime('now'),
-                        context_after_json = :context_after
-                    WHERE state_id = :state_id
-                    """
-                ),
-                {"state_id": ns.state_id, "context_after": context_json},
-            )
-
-        results = list_collisions(db, factory, "canonical-test")
-
-        # Should return EMPTY — the dicts are structurally equal, so no real collision
-        assert results == [], f"Expected no collisions for structurally equal nested dicts, got {len(results)} records"
+        results = list_collisions(db, factory, "limit-after-filter", limit=1)
+        assert len(results) == 1
+        assert results[0]["collision_fields"][0]["field"] == "status"
 
     def test_pagination_stability_with_same_timestamp(self) -> None:
         """Pagination must return stable results when completed_at timestamps collide.
@@ -3292,9 +3050,7 @@ class TestListCollisions:
             # All records get the SAME timestamp — this is the trigger for instability
             context_json = json.dumps(
                 {
-                    "union_field_collision_values": {
-                        "status": [["branch1", "active"], ["branch2", "inactive"]],
-                    },
+                    "union_field_collisions": {"status": ["branch1", "branch2"]},
                     "union_field_origins": {"status": "branch1"},
                 }
             )
@@ -3304,7 +3060,7 @@ class TestListCollisions:
                     text(
                         """
                         UPDATE node_states
-                        SET status = 'COALESCED',
+                        SET status = 'completed',
                             completed_at = :timestamp,
                             context_after_json = :context_after
                         WHERE state_id = :state_id

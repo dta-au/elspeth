@@ -464,9 +464,7 @@ def get_error_analysis(db: LandscapeDB, factory: AnalyzerRepositories, run_id: s
             select(validation_errors_table.c.row_data_json).where(validation_errors_table.c.run_id == run_id).limit(5)
         ).fetchall()
 
-        sample_trans = conn.execute(
-            select(transform_errors_table.c.error_details_json).where(transform_errors_table.c.run_id == run_id).limit(5)
-        ).fetchall()
+        sample_trans = conn.execute(select(deciding.c.error_details_json).order_by(deciding.c.token_id).limit(5)).fetchall()
 
         # Collector groups that FAILED as a whole: G from the verdict rows (a
         # group no member reached still counts), M from the members'

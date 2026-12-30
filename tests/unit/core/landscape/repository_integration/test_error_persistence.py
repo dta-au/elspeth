@@ -309,7 +309,7 @@ class TestErrorEventExplainQuery:
             schema_config=DYNAMIC_SCHEMA,
         )
 
-        # Create a row that will have the same hash as the error
+        # Accepted and quarantined rows have identical content.
         row_data = {"id": "row-42", "value": "not_a_number"}
         _, token = factory.data_flow.create_row_with_token(
             coordination_token=leader_coordination_token(factory, run_id),
@@ -320,12 +320,20 @@ class TestErrorEventExplainQuery:
             ingest_sequence=0,
         )
 
-        # Record validation error using same data (for matching hash)
+        rejecting = factory.data_flow.register_node(
+            coordination_token=leader_coordination_token(factory, run_id),
+            plugin_name="json_source",
+            node_type=NodeType.SOURCE,
+            plugin_version="1.0.0",
+            config={},
+            sequence=1,
+            schema_config=SchemaConfig.from_dict({"mode": "fixed", "fields": ["id: str", "value: int"]}),
+        )
         ctx = make_context(
             run_id=run_id,
             landscape=factory.plugin_audit_writer(),
             coordination_token=leader_coordination_token(factory, run_id),
-            node_id=source_node.node_id,
+            node_id=rejecting.node_id,
         )
 
         error_token = ctx.record_validation_error(
@@ -335,12 +343,24 @@ class TestErrorEventExplainQuery:
             destination="quarantine",
         )
 
-        # Act: Query lineage for this row
+        rejected = ingest_quarantine_row_for_test(
+            factory,
+            run_id=run_id,
+            source_node_id=rejecting.node_id,
+            row=row_data,
+            error="Expected int for 'value'",
+            validation_error_id=error_token.error_id,
+            sink_name="quarantine",
+            row_index=1,
+            ingest_sequence=1,
+        ).token
+        accepted = explain(query=factory.query, data_flow=factory.data_flow, run_id=run_id, token_id=token.token_id)
+        assert accepted is not None and accepted.validation_errors == ()
         lineage = explain(
             query=factory.query,
             data_flow=factory.data_flow,
             run_id=run_id,
-            token_id=token.token_id,
+            token_id=rejected.token_id,
         )
 
         # Assert: Lineage includes validation error

@@ -18,6 +18,7 @@ from sqlalchemy.exc import OperationalError
 from elspeth.contracts import Artifact, NodeStateCompleted, NodeStateStatus, NodeType, TerminalOutcome, TerminalPath, TokenOutcome
 from elspeth.contracts.audit import CallVerification
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.lineage import DamagedAttemptError
 from elspeth.tui.screens.explain_screen import (
     ExplainScreen,
     InvalidStateTransitionError,
@@ -359,6 +360,22 @@ class TestExplainScreenLoading:
         assert screen.state.error is not None
         assert "connection refused" in screen.state.error
         assert screen.state.db is db
+
+    def test_damaged_attempt_evidence_is_named_on_the_screen(self) -> None:
+        """The screen shows the refusal that the text and JSON answers give."""
+        message = "Run run-123 has damaged attempt evidence for token tok-1."
+        with (
+            patch(
+                "elspeth.tui.screens.explain_screen.RecorderFactory",
+                autospec=True,
+                return_value=FakeRecorderFactory(data_flow=FakeDataFlow()),
+            ),
+            patch("elspeth.tui.screens.explain_screen.explain_lineage", side_effect=DamagedAttemptError(message)),
+        ):
+            screen = ExplainScreen(db=_fake_db(), run_id="run-123", token_id="tok-1")
+
+        assert isinstance(screen.state, LoadingFailedState)
+        assert screen.state.error == message
 
     def test_load_classifies_processing_node_types(self) -> None:
         """Gates, aggregations, and coalesces appear in transforms list."""

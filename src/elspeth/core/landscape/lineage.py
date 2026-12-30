@@ -26,6 +26,10 @@ from elspeth.core.landscape.data_flow import serialization
 from elspeth.core.landscape.query_repository import QueryRepository
 
 
+class DamagedAttemptError(AuditIntegrityError):
+    """An attempt cannot be explained from its recorded evidence."""
+
+
 class LineageDataFlowReadPort(Protocol):
     """Read-only data-flow methods needed to compose lineage."""
 
@@ -34,9 +38,8 @@ class LineageDataFlowReadPort(Protocol):
     def get_validation_errors_for_row(
         self,
         run_id: str,
-        row_hash: str | None = None,
         *,
-        row_id: str | None = None,
+        row_id: str,
     ) -> list[ValidationErrorRecord]: ...
 
     def get_transform_errors_for_token(self, token_id: str) -> list[TransformErrorRecord]: ...
@@ -312,12 +315,16 @@ def explain(
             f"— foreign key violation, database corruption (Tier 1 violation)"
         )
 
-    # Get node states for this token, sorted by step_index
-    node_states = sorted(query.get_node_states_for_token(token_id), key=lambda s: s.step_index)
-    # CLI and MCP serialize the complete records, including the original error text.
-    for state in node_states:
-        if isinstance(state, NodeStateFailed):
-            serialization.read_node_error(state.error_json)
+    try:
+        node_states = sorted(query.get_node_states_for_token(token_id), key=lambda s: s.step_index)
+        transform_errors = data_flow.get_transform_errors_for_token(token_id)
+        for state in node_states:
+            if isinstance(state, NodeStateFailed):
+                serialization.read_node_error(state.error_json)
+        for error in transform_errors:
+            serialization.read_transform_verdict(error.error_details_json)
+    except AuditIntegrityError as exc:
+        raise DamagedAttemptError(f"Run {run_id} has damaged attempt evidence for token {token_id}.") from exc
 
     # Batch query: Get routing events and calls for all states at once (N+1 fix)
     state_ids = [s.state_id for s in node_states]
@@ -327,17 +334,7 @@ def explain(
     # TIER 1 TRUST: token_parents is audit data - crash on any anomaly.
     parent_tokens = LineageIntegrityValidator().get_parent_tokens_checked(query, token, run_id)
 
-    # Get validation errors for this row (by hash)
-    validation_errors = data_flow.get_validation_errors_for_row(
-        run_id,
-        source_row.source_data_hash,
-        row_id=source_row.row_id,
-    )
-
-    # Get transform errors for this token
-    transform_errors = data_flow.get_transform_errors_for_token(token_id)
-    for error in transform_errors:
-        serialization.read_transform_verdict(error.error_details_json)
+    validation_errors = data_flow.get_validation_errors_for_row(run_id, row_id=source_row.row_id)
 
     # Get durable scheduler transition history for this token.
     scheduler_events = query.get_scheduler_events(run_id=run_id, token_id=token_id)

@@ -142,11 +142,10 @@ class DataFlowReadRepository:
     def get_validation_errors_for_row(
         self,
         run_id: str,
-        row_hash: str | None = None,
         *,
-        row_id: str | None = None,
+        row_id: str,
     ) -> list[Any]:
-        return self._repo.get_validation_errors_for_row(run_id, row_hash, row_id=row_id)
+        return self._repo.get_validation_errors_for_row(run_id, row_id=row_id)
 
     def get_validation_errors_for_run(self, run_id: str) -> list[Any]:
         return self._repo.get_validation_errors_for_run(run_id)

@@ -25,6 +25,7 @@ def call_to_export_record(run_id: str, call: Call) -> CallExportRecord:
         "record_type": "call",
         "run_id": run_id,
         "call_id": call.call_id,
+        "source_call_id": call.source_call_id,
         "state_id": call.state_id,
         "operation_id": call.operation_id,
         "call_index": call.call_index,

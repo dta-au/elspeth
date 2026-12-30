@@ -87,6 +87,11 @@ def test_export_contains_exact_verification_evidence(verified_exporter, export_f
         derivation_config=replace(exporter.derive_run_bundle("verify", sign=signed).config, export_format=export_format),
     )
     records = [json.loads(line) for chunk in bundle.chunk_bytes for line in chunk.splitlines()]
+    (run,) = (record for record in records if record["record_type"] == "run")
+    assert (run["run_mode"], run["replay_from_run_id"]) == ("verify", "source")
+    assert {record["call_id"]: record["source_call_id"] for record in records if record["record_type"] == "call"} == {
+        decision.current_call_id: decision.source_call_id for decision in decisions
+    }
     verdicts = [record for record in records if record["record_type"] == "call_verification"]
     if signed:
         for verdict in verdicts:

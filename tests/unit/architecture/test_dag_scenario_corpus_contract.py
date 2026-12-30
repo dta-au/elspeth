@@ -3979,6 +3979,17 @@ def test_completed_coalesce_projection_requires_exact_lost_branch_complement() -
         corpus_schema.StableRunProjection.model_validate(values)
 
 
+def test_completed_union_projection_refuses_value_material() -> None:
+    values = _completed_coalesce_projection().model_dump(mode="python")
+    for state in values["node_states"]:
+        if state["status"] == "completed" and state["node_key"].startswith("coalesce:"):
+            context = json.loads(state["context_after"])
+            context["union_field_collision_values"] = {"id": [["path_a", {}], ["path_b", {}]]}
+            state["context_after"] = json.dumps(context, sort_keys=True, separators=(",", ":"))
+    with pytest.raises(ValidationError, match="collision values"):
+        corpus_schema.StableRunProjection.model_validate(values)
+
+
 def test_completed_union_projection_rejects_provenance_from_lost_branch() -> None:
     values = _completed_coalesce_projection(lost_branch=True).model_dump(mode="python")
     states = cast(tuple[dict[str, object], ...], values["node_states"])
