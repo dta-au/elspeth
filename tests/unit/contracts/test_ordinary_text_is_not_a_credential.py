@@ -16,7 +16,12 @@ import time
 import pytest
 
 from elspeth.contracts import credential_material as credential_material_module
-from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT, find_credential_material, scrub_credential_material
+from elspeth.contracts.credential_material import (
+    REDACTED_CREDENTIAL_TEXT,
+    find_credential_material,
+    redact_credential_urls,
+    scrub_credential_material,
+)
 from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
 from elspeth.contracts.sink_effects import _freeze_bounded_evidence
 from elspeth.core.landscape.execution.sink_effect_identity import compute_sink_effect_target_hash
@@ -189,7 +194,7 @@ def test_a_database_address_with_a_password_is_found_and_hidden(address: str) ->
 
     assert finding is not None and finding.category == "credential_url"
     assert scrub_credential_material(text) == REDACTED_CREDENTIAL_TEXT
-    assert _redact_sensitive_content(text) == "The step could not reach <redacted-sensitive:credential_url>db.example.test:6379/0 at noon"
+    assert _redact_sensitive_content(text) == "The step could not reach <redacted-sensitive:credential_url> at noon"
     with pytest.raises(ValueError, match="credential-free"):
         _freeze_bounded_evidence({"target": text}, "evidence")
 
@@ -202,7 +207,84 @@ def test_a_password_in_an_address_inside_json_text_is_found(address: str) -> Non
     finding = find_credential_material(text)
 
     assert finding is not None and finding.category == "credential_url"
-    assert _redact_sensitive_content(text) == '{"store":"<redacted-sensitive:credential_url>cache:6379","owner":"ops@example.test"}'
+    assert _redact_sensitive_content(text) == '{"store":"<redacted-sensitive:credential_url>","owner":"ops@example.test"}'
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        (
+            "postgresql://reader:invented@db.example.test/app?again=invented",  # secret-scan: allow-this-line
+            "<redacted-sensitive:credential_url>",
+        ),
+        (
+            'postgresql://reader:invented@db.example.test/app"tail',  # secret-scan: allow-this-line
+            '<redacted-sensitive:credential_url>"tail',
+        ),
+        (
+            'postgresql://reader:invented@db.example.test/app\\"tail',  # secret-scan: allow-this-line
+            '<redacted-sensitive:credential_url>\\"tail',
+        ),
+        (
+            "See postgresql://reader:invented@db.example.test/app.)",  # secret-scan: allow-this-line
+            "See <redacted-sensitive:credential_url>.)",
+        ),
+        (
+            "See postgresql://reader:invented@db.example.test/app",  # secret-scan: allow-this-line
+            "See <redacted-sensitive:credential_url>",
+        ),
+        (
+            "redis://:invented@cache.example.test/0",
+            "<redacted-sensitive:credential_url>",
+        ),
+        (
+            "postgresql+psycopg://reader:invented@db.example.test/app",
+            "<redacted-sensitive:credential_url>",
+        ),
+        (
+            "First postgresql://reader:invented@db.example.test/a then redis://:invented@cache.example.test/0.",  # secret-scan: allow-this-line
+            "First <redacted-sensitive:credential_url> then <redacted-sensitive:credential_url>.",
+        ),
+        ("postgresql://reader:invented@", "<redacted-sensitive:credential_url>"),  # secret-scan: allow-this-line
+        ("redis://:invented@", "<redacted-sensitive:credential_url>"),
+        ("postgresql://reader:in'vented@db.example.test/app", "<redacted-sensitive:credential_url>"),  # secret-scan: allow-this-line
+        ("postgresql://reader:in<vented@db.example.test/app", "<redacted-sensitive:credential_url>"),  # secret-scan: allow-this-line
+        ("postgresql://reader:in>vented@db.example.test/app", "<redacted-sensitive:credential_url>"),  # secret-scan: allow-this-line
+        (
+            "postgresql://a:b@h1,postgresql://c:Kiwi'Plum7@h2/x",  # secret-scan: allow-this-line
+            "<redacted-sensitive:credential_url>,<redacted-sensitive:credential_url>",
+        ),
+        (
+            "redis://:Pear1@h1;redis://:Kiwi<Plum7@h2",
+            "<redacted-sensitive:credential_url>;<redacted-sensitive:credential_url>",
+        ),
+    ],
+)
+def test_database_credential_address_redaction_covers_the_complete_address(text: str, expected: str) -> None:
+    assert redact_credential_urls(text) == expected
+
+
+@pytest.mark.parametrize("ending", (".", ",", ";", ":", "!", "?", ")", "]", "}", "\\"))
+def test_database_credential_address_redaction_keeps_trailing_sentence_text(ending: str) -> None:
+    address = "postgresql://reader:invented@db.example.test/app"  # secret-scan: allow-this-line
+
+    assert redact_credential_urls(address + ending) == "<redacted-sensitive:credential_url>" + ending
+
+
+def test_database_credential_address_redaction_work_grows_linearly_for_a_long_near_miss() -> None:
+    def measured_cpu_seconds(size: int) -> float:
+        runs = []
+        for _ in range(7):
+            candidate = "postgresql://reader:" + "a" * size
+            started = time.process_time()
+            assert redact_credential_urls(candidate) == candidate
+            runs.append(time.process_time() - started)
+        return min(runs)
+
+    short_seconds = measured_cpu_seconds(100_000)
+    long_seconds = measured_cpu_seconds(200_000)
+
+    assert long_seconds < short_seconds * 3.5, (short_seconds, long_seconds)
 
 
 @pytest.mark.parametrize(
