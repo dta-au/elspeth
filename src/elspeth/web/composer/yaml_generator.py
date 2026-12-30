@@ -50,7 +50,6 @@ from elspeth.contracts.errors import PipelineLoweringError
 from elspeth.contracts.secrets import DocumentPathSegment, NamedListEntry
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.config import render_pipeline_yaml
-from elspeth.web import interpretation_state as reviews
 from elspeth.web.composer.state import (
     COMPOSER_NODE_TYPES,
     CompositionState,
@@ -60,7 +59,13 @@ from elspeth.web.composer.state import (
     on_error_guidance,
     queue_node_contract_error,
 )
-from elspeth.web.interpretation_state import AUTHORING_METADATA_OPTION_KEYS
+from elspeth.web.interpretation_state import (
+    AUTHORING_METADATA_OPTION_KEYS,
+    _prompt_parts,
+    _render_prompt_parts,
+    _requirements_by_id,
+    open_decisions,
+)
 from elspeth.web.paths import (
     NESTED_LOCAL_PATH_OPTION_KEYS,
     SINK_LOCAL_PATH_OPTION_KEYS,
@@ -764,10 +769,10 @@ def generate_public_composition_dict(state: CompositionState) -> CompositionStat
             strip_bind_source_mode=True,
         )
     for step, node in zip(state.nodes, projected["nodes"], strict=True):
-        if step.plugin == "llm" and (parts := reviews._prompt_parts(step.options)):
-            rows = reviews._requirements_by_id(step.options)
+        if step.plugin == "llm" and (parts := _prompt_parts(step.options)):
+            rows = _requirements_by_id(step.options)
             if any(p["kind"] == "interpretation_ref" and rows[p["requirement_id"]]["status"] == "pending" for p in parts):
-                node["options"]["prompt_template"] = reviews._render_prompt_parts(
+                node["options"]["prompt_template"] = _render_prompt_parts(
                     parts, rows, unresolved_text=lambda r: "{{interpretation:" + r["user_term"].replace("{", "(").replace("}", ")") + "}}"
                 )
         node["options"] = _recursive_public_option_projection(node["options"])
@@ -976,7 +981,7 @@ def public_export_notice(state: CompositionState) -> tuple[PublicExportRedaction
     redaction = _storage_redaction(state)
     files = uploaded_file_options(state)
     omitted = omitted_options(state)
-    decisions = "".join(f"# {line}\n" for line in reviews.open_decisions(state))
+    decisions = "".join(f"# {line}\n" for line in open_decisions(state))
     if not redaction["sources"] and not redaction["outputs"] and not files and not omitted:
         return redaction, decisions, ""
     guidance = PUBLIC_EXPORT_REBIND_GUIDANCE

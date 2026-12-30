@@ -31,7 +31,7 @@ from functools import partial, wraps
 from itertools import batched
 from pathlib import Path, PurePath
 from types import CoroutineType, MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Never, Protocol, TypeVar, cast
 from uuid import UUID
 
 import structlog
@@ -1727,12 +1727,15 @@ def _log_run_not_continued_for_its_owner(run_id: UUID, decided: WorkerRecoveryRe
 
 
 type _ReportHold = Callable[[str, settlement.RecoveryDeferralCause | None], None]
-type _SettleRefusal = Callable[
-    [ExecutionServiceImpl, UUID, SessionOperationLease, ResumeRefusalCause | None], Coroutine[Any, Any, WorkerRecoveryRefusalResult]
-]
 
 
-def _defers_a_refused_write(settle: _SettleRefusal) -> _SettleRefusal:
+def _defers_a_refused_write(
+    settle: Callable[
+        [ExecutionServiceImpl, UUID, SessionOperationLease, ResumeRefusalCause | None], Coroutine[Never, Never, WorkerRecoveryRefusalResult]
+    ],
+) -> Callable[
+    [ExecutionServiceImpl, UUID, SessionOperationLease, ResumeRefusalCause | None], Coroutine[Never, Never, WorkerRecoveryRefusalResult]
+]:
     """A store that refuses the settlement decides nothing: the run waits for the next pass."""
 
     @wraps(settle)
