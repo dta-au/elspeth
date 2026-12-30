@@ -158,7 +158,7 @@ def test_canonical_row_reaches_sink(tmp_path: Path, sink: str, trigger: str, byt
     elif sink == "json":
         assert landed == [{"id": 1, "payload": expected}], landed
     else:
-        assert landed == [{"id": "1", "payload": expected if isinstance(expected, str) else str(expected)}], landed
+        assert landed == [{"id": "1", "payload": expected if isinstance(expected, str) else json.dumps(expected)}], landed
 
 
 def test_reserved_mapping_reaches_quarantine_sink(tmp_path: Path) -> None:
