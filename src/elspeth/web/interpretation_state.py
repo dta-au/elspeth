@@ -4959,6 +4959,11 @@ def _reconcile_source_options(
 ) -> Mapping[str, Any]:
     proposed_index = _validated_review_index(proposed.options)
     previous_index = _validated_review_index(previous.options) if previous is not None and previous.plugin == proposed.plugin else {}
+    omitted_server_rows: set[_ReviewIdentity] = set()
+    for identity, stored_row in previous_index.items():
+        if identity[1] is InterpretationKind.SOURCE_DATA_CONTRACT and identity not in proposed_index:
+            proposed_index[identity] = stored_row
+            omitted_server_rows.add(identity)
     proposed_authoring = _source_authoring_metadata(proposed.options)
     previous_authoring = _source_authoring_metadata(previous.options) if previous is not None else None
     proposed_invented = _requirement_for_kind(tuple(proposed_index.values()), InterpretationKind.INVENTED_SOURCE)
@@ -5029,6 +5034,9 @@ def _reconcile_source_options(
         shell = _pending_authoring_shell(proposed_requirement)
         previous_requirement = previous_index[identity] if identity in previous_index else None
         if kind is InterpretationKind.SOURCE_DATA_CONTRACT:
+            if identity in omitted_server_rows and previous_requirement is not None and previous_requirement["status"] != "resolved":
+                reconciled.append(previous_requirement.copy())
+                continue
             # The acknowledged artifact binds the contract semantics and
             # demand FIELD SET, which are facts about the whole graph rather
             # than about this source's own options, so this per-source
