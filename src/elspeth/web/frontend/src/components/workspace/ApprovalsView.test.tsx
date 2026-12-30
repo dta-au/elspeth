@@ -146,6 +146,21 @@ describe("ApprovalsView", () => {
     expect(screen.getByRole("status")).toHaveTextContent("Nothing has been approved");
   });
 
+  it("reports a failed refresh alongside the last known omissions", async () => {
+    seed([]);
+    vi.mocked(fetchInterpretationHistory).mockResolvedValueOnce({ events: [event], omitted_ids: ["a", "b"] })
+      .mockRejectedValueOnce(new Error("offline"));
+    const { refreshAll } = useInterpretationEventsStore.getState();
+    await refreshAll("session-1");
+    render(<ApprovalsView />);
+    expect(screen.getByRole("status")).toHaveTextContent("Omitted 2 unreadable records");
+    await act(async () => { await expect(refreshAll("session-1")).rejects.toThrow("offline"); });
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("Could not load approval history");
+    expect(alert).toHaveTextContent("Omitted 2 unreadable records");
+    expect(screen.getByRole("table")).toBeVisible();
+  });
+
   it("retires a previously visible value and reports the gap even when every event is unreadable", async () => {
     seed([event]);
     vi.mocked(fetchInterpretationHistory).mockResolvedValueOnce({ events: [], omitted_ids: [event.id] });

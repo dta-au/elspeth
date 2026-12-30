@@ -307,6 +307,8 @@ export function AuditReadinessPanel({
       (row.status === "not_applicable" && compositionHasLlmTransform(compositionState))
     ),
   ) === true;
+  const lastOmitted = useInterpretationEventsStore((s) => activeSessionId ? s.refreshOrderBySession[activeSessionId]?.lastOmitted : undefined);
+  const omittedRecords = typeof historyResult === "number" ? historyResult : lastOmitted ?? 0;
   const decisionsFailed = usesHistory && (refreshFailed || historyResult === "failed");
   const loadingHistory = usesHistory && !hasHistory && historyResult === "loading";
 
@@ -643,8 +645,8 @@ export function AuditReadinessPanel({
             );
           })}
         </ul>
-        {typeof historyResult === "number" && historyResult > 0 && (
-          <p role="status">Incomplete history. Unreadable records omitted: {historyResult}.</p>
+        {omittedRecords > 0 && (
+          <p role="status">Incomplete history. Unreadable records omitted: {omittedRecords}.</p>
         )}
         {activeSessionId && (optedOut || automaticCount > 0) && (
           <AutomaticSummary key={activeSessionId} sessionId={activeSessionId} />

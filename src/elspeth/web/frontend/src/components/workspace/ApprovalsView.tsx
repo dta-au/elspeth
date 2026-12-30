@@ -39,6 +39,7 @@ export function ApprovalsView(): JSX.Element {
   }, [id, history, result, retry]);
   const { approved, automatic, damaged } = useMemo(() => interpretationHistory(history ?? []), [history]);
   const omitted = damaged + (typeof result === "number" ? result : lastOmitted ?? 0);
+  const omissionNotice = omitted ? ` Omitted ${omitted} unreadable ${omitted === 1 ? "record" : "records"}.` : "";
   const loading = id !== null && history === undefined;
 
   return (
@@ -48,9 +49,9 @@ export function ApprovalsView(): JSX.Element {
           <div>
             <h2 className="audit-readiness-title">Approvals</h2>
             <p ref={status} tabIndex={-1} role={result === "failed" ? "alert" : "status"} className="audit-readiness-freshness">
-              {result === "failed" ? "Could not load approval history. Any entries shown may be out of date."
+              {result === "failed" ? "Could not load approval history. Any entries shown may be out of date." + omissionNotice
                 : loading ? "Loading approval history…"
-                : omitted ? `Incomplete history. Omitted ${omitted} unreadable ${omitted === 1 ? "record" : "records"}.`
+                : omitted ? "Incomplete history." + omissionNotice
                 : !approved.length && !automatic.length ? "Nothing has been approved for this pipeline yet."
                 : `${approved.length} approved, ${automatic.length} automatic.` + (approved.length && compositionState ? " “Now” shows the current configuration." : "")}
             </p>

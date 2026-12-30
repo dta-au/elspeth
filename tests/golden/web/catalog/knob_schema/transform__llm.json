@@ -192,7 +192,7 @@
             },
             {
               "default": null,
-              "description": "Per-query max_tokens override (None = use the config-level max_tokens).",
+              "description": "Per-query max_tokens override (None = use the config-level max_tokens). Gateway queries allow at most 131072 tokens.",
               "kind": "number-int",
               "label": "max_tokens",
               "name": "max_tokens",
@@ -800,7 +800,7 @@
             },
             {
               "default": null,
-              "description": "Per-query max_tokens override (None = use the config-level max_tokens).",
+              "description": "Per-query max_tokens override (None = use the config-level max_tokens). Gateway queries allow at most 131072 tokens.",
               "kind": "number-int",
               "label": "max_tokens",
               "name": "max_tokens",
@@ -1396,7 +1396,7 @@
             },
             {
               "default": null,
-              "description": "Per-query max_tokens override (None = use the config-level max_tokens).",
+              "description": "Per-query max_tokens override (None = use the config-level max_tokens). Gateway queries allow at most 131072 tokens.",
               "kind": "number-int",
               "label": "max_tokens",
               "name": "max_tokens",
@@ -2021,7 +2021,7 @@
             },
             {
               "default": null,
-              "description": "Per-query max_tokens override (None = use the config-level max_tokens).",
+              "description": "Per-query max_tokens override (None = use the config-level max_tokens). Gateway queries allow at most 131072 tokens.",
               "kind": "number-int",
               "label": "max_tokens",
               "name": "max_tokens",
