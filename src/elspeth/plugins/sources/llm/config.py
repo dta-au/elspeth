@@ -7,7 +7,6 @@ from typing import Annotated, Any, ClassVar, Literal
 from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts.emitted_option import EmittedToOutput
-from elspeth.contracts.hashing import CANONICAL_SAFE_INTEGER_MAX
 from elspeth.contracts.http_header_values import require_bearer_token, require_http_header_value
 from elspeth.contracts.identifiers import validate_field_name
 from elspeth.contracts.value_source import ValueSource
@@ -39,8 +38,6 @@ from elspeth.plugins.llm.config_validation import (
     BEDROCK_SECRET_ACCESS_KEY_MAX_LENGTH,
     BEDROCK_SESSION_TOKEN_MAX_LENGTH,
     BEDROCK_VALUE_SOURCES,
-    GATEWAY_MAX_TOKENS_LIMIT,
-    GATEWAY_MAX_TOKENS_MIN_EXCLUSIVE,
     GATEWAY_MODEL_MAX_LENGTH,
     GATEWAY_MODEL_MIN_LENGTH,
     GATEWAY_TIMEOUT_MAX_SECONDS,
@@ -48,6 +45,8 @@ from elspeth.plugins.llm.config_validation import (
     GATEWAY_VALUE_SOURCES,
     OPENROUTER_BASE_URL,
     OPENROUTER_MODEL_VALUE_SOURCES,
+    GatewayMaxTokens,
+    MaxTokens,
     derive_azure_model,
     validate_azure_api_version,
     validate_azure_endpoint,
@@ -94,7 +93,7 @@ class LLMSourceConfig(DataPluginConfig):
             "the provider, model and reasoning mode; check the provider's documentation before setting an explicit value."
         ),
     )
-    max_tokens: int | None = Field(default=None, gt=0, le=CANONICAL_SAFE_INTEGER_MAX, description="Maximum tokens in response")
+    max_tokens: MaxTokens | None = Field(default=None, description="Maximum tokens in response")
     response_field: str = Field(default="llm_response", description="Field name for LLM response in output")
 
     # Top-level structured output — the same pair the single-prompt LLM
@@ -396,12 +395,7 @@ class GatewayLLMSourceConfig(LLMSourceConfig):
             "These waits have no time limit unless the operator sets a default or per-service cap."
         ),
     )
-    max_tokens: int | None = Field(
-        default=None,
-        gt=GATEWAY_MAX_TOKENS_MIN_EXCLUSIVE,
-        le=GATEWAY_MAX_TOKENS_LIMIT,
-        description="Maximum tokens in response",
-    )
+    max_tokens: GatewayMaxTokens | None = Field(default=None, description="Maximum tokens in response")
     tracing: dict[str, Any] | None = Field(
         default=None,
         description="Tier 2 tracing configuration",

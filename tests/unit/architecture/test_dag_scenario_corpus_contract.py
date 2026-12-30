@@ -6389,6 +6389,8 @@ def test_manifest_pytest_evidence_batch_collects_without_running_suites() -> Non
             "0",
             "-p",
             "no:cacheprovider",
+            "-p",
+            "no:dotenv",
             *(reference.locator for reference in manifest.evidence if reference.kind == "pytest"),
         ],
         cwd=REPOSITORY_ROOT,

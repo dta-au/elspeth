@@ -14,6 +14,7 @@ from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFind
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
+    InterpretationKind,
     InterpretationSource,
 )
 from elspeth.contracts.enums import Determinism
@@ -44,6 +45,7 @@ from elspeth.web.execution.schemas import (
     CHECK_OUTCOME_SKIPPED_AFTER_FAILURE,
     ValidationResult,
 )
+from elspeth.web.interpretation_state import parse_interpretation_requirements
 from elspeth.web.plugin_policy.compiler import REQUIRED_WEB_PLUGIN_IDS
 from elspeth.web.plugin_policy.models import (
     PluginAvailabilitySnapshot,
@@ -485,6 +487,7 @@ class _SessionServiceLike(Protocol):
         *,
         status: Literal["pending", "all"] = "all",
         composition_state_id: UUID | None = None,
+        or_resolved_event_ids: Sequence[str] = (),
         sources: Sequence[InterpretationSource] | None = None,
         published_only: bool = False,
     ) -> list[InterpretationEventRecord]: ...
@@ -580,8 +583,15 @@ class ReadinessService:
                 sources=(InterpretationSource.AUTO_INTERPRETED_OPT_OUT,),
             )
             opted_out = any(event.kind is None for event in opt_out_rows)
+            # Resolution advances the state. The card retains its surfacing state.
+            approvals = {
+                review["event_id"]
+                for options in (*(source.options for source in state.sources.values()), *(node.options for node in state.nodes))
+                for review in parse_interpretation_requirements(options) or ()
+                if review["status"] == "resolved" and review["event_id"] is not None
+            }
             interpretation_events = await self._session_service.list_interpretation_events(
-                session_id, published_only=not fresh, composition_state_id=composition_state_id
+                session_id, published_only=not fresh, composition_state_id=composition_state_id, or_resolved_event_ids=tuple(approvals)
             )
             for group in (opt_out_rows, interpretation_events):
                 if isinstance(group, PublishedInterpretations):
@@ -593,6 +603,7 @@ class ReadinessService:
             _build_retention_row(),
             _build_llm_interpretations_row(
                 has_llm_transform=has_llm_transform,
+                llm_node_ids={n.id for n in state.nodes if n.node_type in PLUGIN_HOSTING_NODE_TYPES and n.plugin == "llm"},
                 has_llm_source=has_llm_source,
                 opted_out=opted_out,
                 events=interpretation_events,
@@ -1085,6 +1096,7 @@ def _composition_has_llm_source(state: CompositionState) -> bool:
 def _build_llm_interpretations_row(
     *,
     has_llm_transform: bool,
+    llm_node_ids: set[str],
     has_llm_source: bool,
     opted_out: bool,
     events: Sequence[InterpretationEventRecord],
@@ -1137,16 +1149,17 @@ def _build_llm_interpretations_row(
             detail=None,
             component_ids=(),
         )
-    if omitted:
+    pending = [e for e in events if e.choice == InterpretationChoice.PENDING]
+    incomplete = f"Incomplete interpretation history. Unreadable records omitted: {omitted}."
+    if omitted and not pending:
         return ReadinessRow(
             id="llm_interpretations",
             label="LLM interpretations",
             status="warning",
-            summary=f"Incomplete interpretation history. Unreadable records omitted: {omitted}.",
+            summary=incomplete,
             detail=None,
             component_ids=(),
         )
-    pending = [e for e in events if e.choice == InterpretationChoice.PENDING]
     if opted_out and not pending:
         return ReadinessRow(
             id="llm_interpretations",
@@ -1167,11 +1180,12 @@ def _build_llm_interpretations_row(
         )
     component_ids = tuple(sorted({e.affected_node_id for e in events if e.affected_node_id is not None}))
     if pending:
+        summary = f"{len(pending)} pending interpretation review(s)" if len(pending) != 1 else "1 pending interpretation review"
         return ReadinessRow(
             id="llm_interpretations",
             label="LLM interpretations",
             status="warning",
-            summary=(f"{len(pending)} pending interpretation review(s)" if len(pending) != 1 else "1 pending interpretation review"),
+            summary=f"{summary}. {incomplete}" if omitted else summary,
             detail="\n".join(
                 f"- {e.user_term} (node {e.affected_node_id})"
                 for e in pending
@@ -1187,18 +1201,29 @@ def _build_llm_interpretations_row(
             or None,
             component_ids=component_ids,
         )
-    # ``model_identifier`` is the composer model that drafted the
-    # interpretation surface; ``runtime_model_identifier_at_resolve`` is the
-    # pipeline model that will execute the resolved prompt. They are different
-    # roles, so comparing them would produce false "rotated model" warnings.
-    # A future same-role drift signal must capture the runtime model at both
-    # surfacing and resolve time before warning here.
+    # The route captures the runtime pin before applying amendments.
+    # The composer model that drafted the text plays no part in this snapshot.
+    details = []
+    for event in events:
+        if event.choice not in (InterpretationChoice.ACCEPTED_AS_DRAFTED, InterpretationChoice.AMENDED):
+            continue
+        if event.affected_node_id not in llm_node_ids:
+            continue
+        model = event.runtime_model_identifier_at_resolve
+        version = event.runtime_model_version_at_resolve
+        pin = "No runtime model pinned at review"
+        if model is not None:
+            version_text = "no version pinned" if version is None else f"version {version}"
+            pin = f"Runtime model at review {model} ({version_text})"
+        if event.kind is InterpretationKind.LLM_MODEL_CHOICE and event.choice is InterpretationChoice.AMENDED:
+            pin += f". Amended to {event.accepted_value}."
+        details.append(f"{event.affected_node_id} — {pin}")
     return ReadinessRow(
         id="llm_interpretations",
         label="LLM interpretations",
         status="ok",
         summary=(f"{len(events)} interpretation(s) resolved" if len(events) != 1 else "1 interpretation resolved"),
-        detail=None,
+        detail="\n".join(details) or None,
         component_ids=component_ids,
     )
 

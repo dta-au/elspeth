@@ -1,4 +1,4 @@
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchInterpretationHistory } from "@/api/interpretationHistory";
@@ -128,6 +128,22 @@ describe("ApprovalsView", () => {
     expect(screen.getByRole("table")).not.toHaveTextContent("recorded");
     expect(screen.getByText("recorded")).toBeInTheDocument();
     expect(screen.queryByText(/Nothing has been approved/)).toBeNull();
+  });
+
+  it.each([false, true])("keeps omissions until replacement history arrives (overlapping reads %s)", async overlapping => {
+    seed([]);
+    let finish!: () => void;
+    vi.mocked(fetchInterpretationHistory).mockResolvedValueOnce({ events: [], omitted_ids: [event.id] })
+      .mockImplementationOnce(() => new Promise(resolve => { finish = () => resolve({ events: [], omitted_ids: [] }); }));
+    const { refreshAll } = useInterpretationEventsStore.getState();
+    const first = refreshAll("session-1");
+    if (!overlapping) await first;
+    const refresh = refreshAll("session-1");
+    await first;
+    render(<ApprovalsView />);
+    expect(screen.getByRole("status")).toHaveTextContent("Omitted 1 unreadable record");
+    await act(async () => { finish(); await refresh; });
+    expect(screen.getByRole("status")).toHaveTextContent("Nothing has been approved");
   });
 
   it("retires a previously visible value and reports the gap even when every event is unreadable", async () => {

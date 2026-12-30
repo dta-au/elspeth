@@ -30,7 +30,6 @@ import { isRunGatingReadinessRow } from "../sidebar/ExecuteButton";
 import type {
   AuditReadinessSnapshot,
   ReadinessRow,
-  ReadinessRowId,
   ReadinessStatus,
 } from "../../types/api";
 
@@ -58,34 +57,6 @@ function statusIcon(status: ReadinessStatus): { icon: IconName | null; aria: str
   }
 }
 
-/**
- * Linda-vocabulary heading per row id. Used only as a fallback when
- * the backend-supplied label is empty (Phase 2A's `Field(min_length=1)`
- * rules this out for live snapshots — but a frozen snapshot from an
- * older mark-time might have any shape, and the exhaustive switch
- * documents which row ids the renderer knows about).
- */
-function rowHeading(id: ReadinessRowId): string {
-  switch (id) {
-    case "validation":
-      return "Validation";
-    case "plugin_trust":
-      return "Plugin trust";
-    case "provenance":
-      return "Provenance";
-    case "retention":
-      return "Retention";
-    case "llm_interpretations":
-      return "LLM interpretations";
-    case "secrets":
-      return "Secrets";
-    default: {
-      const _exhaustive: never = id;
-      throw new Error(`unknown readiness row id: ${String(_exhaustive)}`);
-    }
-  }
-}
-
 function presentationForSharedRow(
   row: ReadinessRow,
   validationExecutionReady: boolean,
@@ -94,8 +65,10 @@ function presentationForSharedRow(
   return {
     id: row.id,
     status: row.status,
-    heading: row.label || rowHeading(row.id),
-    summaryText: row.summary,
+    heading: row.label,
+    summaryText: row.id === "llm_interpretations" && row.status === "ok" && row.detail
+      ? `${row.summary}. ${row.detail}`
+      : row.summary,
     icon,
     ariaStatusLabel: aria,
     blocksRun: isRunGatingReadinessRow(row.id, validationExecutionReady),

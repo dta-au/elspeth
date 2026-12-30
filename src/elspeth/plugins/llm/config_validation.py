@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Annotated, Any
 from urllib.parse import urlsplit, urlunsplit
 
+from pydantic import BeforeValidator, Field
+
+from elspeth.contracts.hashing import CANONICAL_SAFE_INTEGER_MAX
 from elspeth.contracts.http_header_values import require_bearer_token, require_http_header_value
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.value_source import CatalogValueSource, DerivedFromSiblingValueSource, ValueSource
@@ -109,9 +112,20 @@ GATEWAY_MODEL_MIN_LENGTH = 1
 GATEWAY_MODEL_MAX_LENGTH = 512
 GATEWAY_TIMEOUT_MIN_EXCLUSIVE = 0
 GATEWAY_TIMEOUT_MAX_SECONDS = 300
-GATEWAY_MAX_TOKENS_MIN_EXCLUSIVE = 0
 GATEWAY_MAX_TOKENS_LIMIT = 131072
 GATEWAY_VALUE_SOURCES: tuple[ValueSource, ...] = ()
+
+
+def _reject_boolean_max_tokens(value: object) -> object:
+    if isinstance(value, bool):
+        raise ValueError("max_tokens must be an integer, not a boolean")
+    return value
+
+
+# Apply bounds before wrapping the integer so both limits appear in JSON Schema.
+_TokenRange = Annotated[int, Field(gt=0, le=CANONICAL_SAFE_INTEGER_MAX)]
+MaxTokens = Annotated[_TokenRange, BeforeValidator(_reject_boolean_max_tokens)]
+GatewayMaxTokens = Annotated[_TokenRange, Field(le=GATEWAY_MAX_TOKENS_LIMIT), BeforeValidator(_reject_boolean_max_tokens)]
 
 
 def validate_azure_endpoint(value: str) -> str:
@@ -366,7 +380,6 @@ __all__ = [
     "BEDROCK_VALUE_SOURCES",
     "GATEWAY_LOOPBACK_HOST",
     "GATEWAY_MAX_TOKENS_LIMIT",
-    "GATEWAY_MAX_TOKENS_MIN_EXCLUSIVE",
     "GATEWAY_MODEL_MAX_LENGTH",
     "GATEWAY_MODEL_MIN_LENGTH",
     "GATEWAY_STRUCTURED_OUTPUT_CAPABILITY",
@@ -379,6 +392,8 @@ __all__ = [
     "OPENROUTER_BASE_URL",
     "OPENROUTER_BASE_URL_APPLIES_WHEN",
     "OPENROUTER_MODEL_VALUE_SOURCES",
+    "GatewayMaxTokens",
+    "MaxTokens",
     "derive_azure_model",
     "normalize_openrouter_base_url",
     "validate_azure_endpoint",

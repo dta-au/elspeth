@@ -6194,6 +6194,7 @@ class SessionServiceImpl:
         sources: Sequence[InterpretationSource] | None = None,
         kind: InterpretationKind | None = None,
         or_created_since: datetime | None = None,
+        or_resolved_event_ids: Sequence[str] = (),
         published_only: bool = False,
     ) -> list[InterpretationEventRecord]:
         """Read-back of interpretation events for the session.
@@ -6229,6 +6230,10 @@ class SessionServiceImpl:
                 stmt = stmt.where(interpretation_events_table.c.choice == InterpretationChoice.PENDING.value)
             if cs_id is not None:
                 in_scope = interpretation_events_table.c.composition_state_id == cs_id
+                if or_resolved_event_ids:
+                    events = interpretation_events_table.c
+                    approved = events.choice.in_((InterpretationChoice.ACCEPTED_AS_DRAFTED.value, InterpretationChoice.AMENDED.value))
+                    in_scope = or_(in_scope, and_(events.id.in_(or_resolved_event_ids), approved))
                 if or_created_since is not None:
                     in_scope = or_(in_scope, interpretation_events_table.c.created_at >= or_created_since)
                 stmt = stmt.where(in_scope)

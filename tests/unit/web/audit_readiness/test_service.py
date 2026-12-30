@@ -258,6 +258,7 @@ class _InterpretationEventRecordsDispatch:
         *,
         status="all",
         composition_state_id=None,
+        or_resolved_event_ids=(),
         sources=None,
         published_only=False,
     ) -> list[InterpretationEventRecord]:
@@ -1404,6 +1405,24 @@ def test_llm_interpretations_warning_when_pending_events_present():
     assert "cool" in row.detail
 
 
+def test_incomplete_history_keeps_pending_review_and_component() -> None:
+    from elspeth.web.audit_readiness.service import _build_llm_interpretations_row
+
+    row = _build_llm_interpretations_row(
+        has_llm_transform=True,
+        llm_node_ids={"j"},
+        has_llm_source=False,
+        opted_out=False,
+        events=[_make_event(choice=InterpretationChoice.PENDING, affected_node_id="j", user_term="cool")],
+        omitted=2,
+    )
+    assert row.status == "warning"
+    assert "1 pending interpretation review" in row.summary
+    assert "Unreadable records omitted: 2" in row.summary
+    assert row.detail == "- cool (node j)"
+    assert row.component_ids == ("j",)
+
+
 def test_llm_interpretations_ok_when_all_events_resolved():
     """All events resolved (USER_APPROVED + accepted) → ok."""
     events = {
@@ -1554,7 +1573,7 @@ def test_llm_interpretations_ok_when_composer_and_runtime_models_differ():
     )
     row = _row(snap, "llm_interpretations")
     assert row.status == "ok"
-    assert row.detail is None
+    assert row.detail == "j — Runtime model at review anthropic/claude-sonnet-4-5 (version 2026-01-01)"
     assert row.component_ids == ("j",)
 
 

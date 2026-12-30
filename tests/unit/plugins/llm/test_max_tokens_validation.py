@@ -1,13 +1,18 @@
 """Token budgets must reject booleans before integer coercion."""
 
+from pathlib import Path
 from typing import Any, Literal
 
 import pytest
 from pydantic import ValidationError
 
+from elspeth.contracts.hashing import CANONICAL_SAFE_INTEGER_MAX
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from elspeth.plugins.llm.config_validation import GATEWAY_MAX_TOKENS_LIMIT
+from elspeth.plugins.sources.llm.config import GatewayLLMSourceConfig, LLMSourceConfig
 from elspeth.plugins.transforms.llm.base import LLMConfig
 from elspeth.plugins.transforms.llm.multi_query import QueryDefinition, resolve_queries
+from elspeth.plugins.transforms.llm.providers.gateway import GatewayConfig
 
 
 def _config_options(value: object, location: Literal["node", "mapping", "list"]) -> dict[str, Any]:
@@ -23,6 +28,42 @@ def _config_options(value: object, location: Literal["node", "mapping", "list"])
         query = {"input_fields": {"text": "text"}, "max_tokens": value}
         options["queries"] = {"classify": query} if location == "mapping" else [{"name": "classify", **query}]
     return options
+
+
+_GATEWAY = {"provider": "gateway", "endpoint": "https://gateway.example/v1", "model": "summariser", "api_key": "test-api-key"}
+
+
+@pytest.mark.parametrize("location", ["mapping", "list"])
+def test_gateway_query_obeys_node_ceiling(location: Literal["mapping", "list"]) -> None:
+    config = GatewayConfig.from_dict({**_config_options(131072, location), **_GATEWAY})
+    assert config.resolved_queries()[0].max_tokens == 131072
+    with pytest.raises(PluginConfigError, match=r"classify.*max_tokens.*131072"):
+        GatewayConfig.from_dict({**_config_options(131073, location), **_GATEWAY})
+
+
+@pytest.mark.parametrize("source", [LLMSourceConfig, GatewayLLMSourceConfig])
+def test_source_rejects_true_before_integer_coercion(source: type[LLMSourceConfig]) -> None:
+    options = {"prompt_template": "Summarise", "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+    provider = _GATEWAY if source is GatewayLLMSourceConfig else {"provider": "azure"}
+    with pytest.raises(PluginConfigError, match="max_tokens must be an integer, not a boolean"):
+        source.from_dict({**options, **provider, "max_tokens": True})
+
+
+@pytest.mark.parametrize("location", ["mapping", "list"])
+def test_query_budget_names_query_and_advertises_minimum(location: Literal["mapping", "list"]) -> None:
+    with pytest.raises(PluginConfigError, match=r"classify.*max_tokens"):
+        LLMConfig.from_dict(_config_options(0, location))
+    choices = QueryDefinition.model_json_schema()["properties"]["max_tokens"]["anyOf"]
+    assert next(item for item in choices if item["type"] == "integer")["exclusiveMinimum"] == 0
+
+
+def test_configuration_reference_gives_node_and_query_token_limits() -> None:
+    reference = Path("docs/reference/configuration.md").read_text(encoding="utf-8")
+    rows = [line for line in reference.splitlines() if line.startswith("| `max_tokens` |")]
+    assert len(rows) == 2
+    for row in rows:
+        assert str(CANONICAL_SAFE_INTEGER_MAX) in row
+        assert "gateway" in row and str(GATEWAY_MAX_TOKENS_LIMIT) in row
 
 
 @pytest.mark.parametrize("value", [True, False])

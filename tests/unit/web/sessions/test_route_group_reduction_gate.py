@@ -575,7 +575,7 @@ def test_call_place_resolves_and_test_node_collects(route_sources: dict[str, ast
 
     targets = sorted({place.test for place in CALL_PLACES})
     result = subprocess.run(
-        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-n", "0", "-p", "no:cacheprovider", *targets],
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-n", "0", "-p", "no:cacheprovider", "-p", "no:dotenv", *targets],
         cwd=_ROOT,
         env=child_environment(),
         capture_output=True,

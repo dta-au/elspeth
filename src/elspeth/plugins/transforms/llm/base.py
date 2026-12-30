@@ -15,7 +15,6 @@ from jinja2 import TemplateSyntaxError
 from pydantic import Field, ValidationError, field_validator, model_validator
 
 from elspeth.contracts.emitted_option import EmittedToOutput
-from elspeth.contracts.hashing import CANONICAL_SAFE_INTEGER_MAX
 from elspeth.contracts.schema_contract import declared_type_name_admits
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
 from elspeth.core.templates import (
@@ -35,6 +34,7 @@ from elspeth.plugins.infrastructure.templates import (
     create_sandboxed_environment,
     find_runtime_unbound_variables,
 )
+from elspeth.plugins.llm.config_validation import MaxTokens
 from elspeth.plugins.transforms.llm import LLM_GUARANTEED_SUFFIXES, _llm_created_output_fields
 from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig
 from elspeth.plugins.transforms.llm.multi_query import (
@@ -296,10 +296,8 @@ class LLMConfig(TransformDataConfig):
         ),
         json_schema_extra={"composer_tier": "advanced"},
     )
-    max_tokens: int | None = Field(
+    max_tokens: MaxTokens | None = Field(
         None,
-        gt=0,
-        le=CANONICAL_SAFE_INTEGER_MAX,
         description="Maximum tokens in response",
         json_schema_extra={"composer_tier": "advanced"},
     )
@@ -511,14 +509,6 @@ class LLMConfig(TransformDataConfig):
             pooled=self.pool_size > 1,
         )
         return self
-
-    @field_validator("max_tokens", mode="before")
-    @classmethod
-    def reject_boolean_max_tokens(cls, value: object) -> object:
-        """Reject booleans before Pydantic converts them into integer budgets."""
-        if isinstance(value, bool):
-            raise ValueError("max_tokens must be an integer, not a boolean")
-        return value
 
     @field_validator("response_field")
     @classmethod

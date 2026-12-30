@@ -29,6 +29,7 @@ export function ApprovalsView(): JSX.Element {
   const id = useSessionStore((s) => s.activeSessionId);
   const history = useInterpretationEventsStore(s => id ? s.resolvedBySession[id] : undefined);
   const result = useInterpretationEventsStore(s => id ? s.refreshOrderBySession[id]?.history?.result : undefined);
+  const lastOmitted = useInterpretationEventsStore(s => id ? s.refreshOrderBySession[id]?.lastOmitted : undefined);
   const retry = useInterpretationEventsStore(s => s.refreshInBackground);
   const status = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
@@ -37,7 +38,7 @@ export function ApprovalsView(): JSX.Element {
         !useInterpretationEventsStore.getState().refreshOrderBySession[id]?.history) retry(id);
   }, [id, history, result, retry]);
   const { approved, automatic, damaged } = useMemo(() => interpretationHistory(history ?? []), [history]);
-  const omitted = damaged + (typeof result === "number" ? result : 0);
+  const omitted = damaged + (typeof result === "number" ? result : lastOmitted ?? 0);
   const loading = id !== null && history === undefined;
 
   return (

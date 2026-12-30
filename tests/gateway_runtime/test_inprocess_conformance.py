@@ -31,7 +31,7 @@ def _run_gateway_pytest(target: Path) -> subprocess.CompletedProcess:
     # is already running the outer `pytest tests/`. Disabling it in the
     # subprocess avoids that nesting; it has no bearing on the outer run.
     return subprocess.run(
-        [sys.executable, "-m", "pytest", str(target), "-q", "-p", "no:xdist"],
+        [sys.executable, "-m", "pytest", str(target), "-q", "-p", "no:xdist", "-p", "no:dotenv"],
         cwd=str(_GATEWAY_ROOT),
         env=child_environment(),
         capture_output=True,
@@ -44,6 +44,12 @@ def _assert_clean_run(result: subprocess.CompletedProcess) -> None:
         print(result.stdout)
         print(result.stderr)
     assert result.returncode == 0
+
+
+def test_gateway_child_disables_dotenv(tmp_path: Path) -> None:
+    probe = tmp_path / "test_plugins.py"
+    probe.write_text("def test_plugins(pytestconfig):\n    assert not pytestconfig.pluginmanager.hasplugin('dotenv')\n", encoding="utf-8")
+    _assert_clean_run(_run_gateway_pytest(probe))
 
 
 def test_gateway_conformance_suite_passes_as_a_subprocess():
