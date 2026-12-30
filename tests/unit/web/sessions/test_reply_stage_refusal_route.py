@@ -194,13 +194,15 @@ def test_a_turn_whose_reply_stage_is_refused_completes_persists_and_reads_back(t
     assert "Interpretation review cards are ready" in visible
     assert _REPLY_PROSE not in visible
 
-    # The staged work is intact: the pipeline is the session's state and its review card is pending.
+    # The staged work is intact: the pipeline is the session's state and its review cards are pending.
     state = client.get(f"/api/sessions/{session_id}/state")
     assert state.status_code == 200, state.text
     assert "rate_node" in state.text
     pending = client.get(f"/api/sessions/{session_id}/interpretations", params={"status": "pending"})
     assert pending.status_code == 200, pending.text
-    assert len(pending.json()) == 1
+    cards = pending.json()["events"]
+    assert {card["affected_node_id"] for card in cards} == {"rate_node"}
+    assert sorted(card["kind"] for card in cards) == ["llm_model_choice", "llm_prompt_template", "pipeline_decision", "vague_term"]
 
     # Reading the session back: the message view omits the audit row and keeps the notice.
     listed = client.get(f"/api/sessions/{session_id}/messages")
