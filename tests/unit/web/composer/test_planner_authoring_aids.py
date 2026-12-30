@@ -76,15 +76,20 @@ def test_reviewed_slots_teaching_requires_all_queries_to_render_node_template() 
     assert "{{ lookup.<key> }}" in rendered
 
 
-def test_required_control_text_distinguishes_input_and_output_adjacency() -> None:
+def test_required_control_text_distinguishes_input_and_output_adjacency(tmp_path: Path) -> None:
+    from elspeth.contracts.plugin_capabilities import PluginCapability
+
     root = Path(__file__).resolve().parents[4]
     skill = " ".join((root / "src/elspeth/web/composer/skills/pipeline_composer.md").read_text(encoding="utf-8").split())
     reference = " ".join((root / "docs/reference/configuration.md").read_text(encoding="utf-8").split())
-    input_rule = "coalesces, `passthrough`, `keyword_filter` and pass-through checks may intervene"
+    view, _snapshot = _direct_control_view(tmp_path, control_mode="required")
+    live = planner_authoring_aids.required_control_authoring_instruction(view, PluginCapability.PROMPT_SHIELD)
+    input_rule = "coalesces with `merge: union`, `passthrough`, `keyword_filter` and pass-through checks may intervene"
     output_rule = "after it, only gates, queues, row unions and pass-through checks may intervene"
 
     assert input_rule in skill and output_rule in skill
     assert input_rule in reference
+    assert "coalesces with merge: union, passthrough, keyword_filter and pass-through check steps" in live
     assert "After a model, only gates, queues, row unions and pass-through checks may intervene" in reference
 
 

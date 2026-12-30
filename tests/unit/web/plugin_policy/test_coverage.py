@@ -11,6 +11,7 @@ from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.plugins.infrastructure.templates import DeclaredFields, TemplateRow
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
+from elspeth.web.interpretation_state import prompt_shield_recommendation_warning_groups
 from elspeth.web.plugin_policy.coverage import (
     build_output_stream_graph,
     control_coverage_findings,
@@ -718,6 +719,32 @@ def test_refusal_names_model_fields_and_intervening_neighbor() -> None:
     )
     assert control_coverage_findings(output_repaired, PluginCapability.CONTENT_SAFETY) == ()
     assert control_coverage_findings(input_repaired, PluginCapability.PROMPT_SHIELD) == ()
+
+
+def test_input_repair_moves_passthrough_and_changing_step_before_shield() -> None:
+    refused = _state(
+        _shield("shield", "raw", "plain_in"),
+        _plain("plain", "plain_in", "rewrite_in"),
+        _node("rewrite", "value_transform", "rewrite_in", "model_in"),
+        _model(),
+        source_target="raw",
+    )
+
+    finding = control_coverage_findings(refused, PluginCapability.PROMPT_SHIELD)[0]
+    assert "move 'rewrite' before it" in control_coverage_repair(finding)
+    ((component, warning),) = prompt_shield_recommendation_warning_groups(refused)
+    assert component == "node:judge"
+    assert "after 'rewrite'" in warning
+
+    repaired = _state(
+        _node("rewrite", "value_transform", "raw", "shield_in"),
+        _shield("shield", "shield_in", "plain_in"),
+        _plain("plain", "plain_in", "model_in"),
+        _model(),
+        source_target="raw",
+    )
+    assert control_coverage_findings(repaired, PluginCapability.PROMPT_SHIELD) == ()
+    assert prompt_shield_recommendation_warning_groups(repaired) == ()
 
 
 @pytest.mark.parametrize("plugin", ["azure_prompt_shield", "aws_bedrock_prompt_shield"])

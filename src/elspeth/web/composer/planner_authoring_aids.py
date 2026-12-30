@@ -1033,8 +1033,8 @@ def required_control_authoring_instruction(catalog: PolicyCatalogView, capabilit
                     "If one shield cannot name every field at once, use consecutive prompt shield steps directly before the model. "
                 )
             placement = (
-                "input control directly before every LLM transform input. Only gates, queues, row unions and pass-through "
-                f"check steps may stand between them, and every route must be covered. {field_guidance}"
+                "input control directly before every LLM transform input. Only gates, queues, row unions, coalesces with "
+                f"merge: union, passthrough, keyword_filter and pass-through check steps may stand between them, and every route must be covered. {field_guidance}"
                 "For image_inputs, read the text out of the document first, check it with the prompt shield, then give the text "
                 "to the model; a shield beside image_inputs is not coverage. "
             )
