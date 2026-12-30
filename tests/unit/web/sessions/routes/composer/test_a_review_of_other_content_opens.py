@@ -28,7 +28,7 @@ from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review
     _upload_prompt_file,
 )
 from tests.unit.web.sessions.routes.composer.test_prompt_review_covers_query_fields import _approve, _edit, _run_is_open
-from tests.unit.web.sessions.routes.composer.test_term_cards_and_proposal_lines import _decide
+from tests.unit.web.sessions.routes.composer.test_term_cards_and_proposal_lines import _accept_shield_review, _decide
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
@@ -162,6 +162,8 @@ async def test_a_term_accepted_after_an_approved_prompt_puts_the_prompt_before_t
     await _approve(harness, card)
     assert await _run_is_open(harness)
     await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": {"temperature": 0.5}}, "edit-1")
+    assert not await _run_is_open(harness)
+    await _accept_shield_review(harness)
     assert await _run_is_open(harness)
 
 
@@ -192,6 +194,7 @@ async def test_an_edit_of_another_step_goes_through_and_the_card_stays(tmp_path:
 
     await _edit(harness, *SOURCE_EDIT, "edit-1")
 
+    await _accept_shield_review(harness, PROMPT_SITE)
     [card] = await _pending_cards(harness)
     assert _card_sites([card]) == [PROMPT_SITE]
     assert OTHER_SYSTEM in card.llm_draft
@@ -226,6 +229,7 @@ async def test_a_file_prompt_keeps_its_card_when_the_session_asks_for_no_reviews
     harness = await _harness(tmp_path, monkeypatch, "auto_commit")
     blob_id = await _upload_prompt_file(harness, b"Is this short? {{ row.text }}")
     await _edit(harness, "wire_blob_inline_ref", {"field_path": f"node:{NODE}.options.prompt_template", "blob_id": str(blob_id)}, "edit-1")
+    await _accept_shield_review(harness, PROMPT_SITE)
     [card] = await _pending_cards(harness)
     await _approve(harness, card)
     async with acquire_compose_context(harness.service, harness.session_id) as context:
@@ -285,6 +289,8 @@ async def test_a_decision_left_on_a_step_of_another_kind_goes_when_the_step_is_w
 
     await _edit(harness, "upsert_node", write, "edit-1")
 
+    assert not await _run_is_open(harness)
+    await _accept_shield_review(harness)
     assert await _run_is_open(harness)
     assert await _load_page(harness) == []
 
@@ -316,7 +322,11 @@ async def test_a_step_with_a_damaged_approval_is_replaced_in_one_reply_and_can_r
     head = state_from_record(await harness.service.get_current_state(harness.session_id))
     assert [node.id for node in head.nodes] == ["themes_again"]
     cards = await _load_page(harness)
-    assert {card.kind.value for card in cards} == {"llm_prompt_template", "llm_model_choice"}
+    assert sorted(_card_sites(cards)) == [
+        ("themes_again", "llm_model_choice:themes_again", InterpretationKind.LLM_MODEL_CHOICE),
+        ("themes_again", "llm_prompt_template:themes_again", InterpretationKind.LLM_PROMPT_TEMPLATE),
+        ("themes_again", SHIELD_SITE[1], InterpretationKind.PIPELINE_DECISION),
+    ]
     assert not await _run_is_open(harness)
     for card in cards:
         if card.kind is InterpretationKind.LLM_PROMPT_TEMPLATE:

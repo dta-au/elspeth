@@ -48,7 +48,8 @@ _ADJUDICATION_CANDIDATES = {
     # Only OutputConfigError carries the configured output name in the
     # PluginConfigError family. Only InvalidDatabaseURL supplies a reason
     # enum in the constructor error union. Both checks use owned classes.
-    "_validation_runtime.py": ["R5:validate_runtime_plugins", "R5:validate_runtime_plugins"],
+    # Graph validation distinguishes BlockingControlSharedOutputError by its owned class.
+    "_validation_runtime.py": ["R5:validate_runtime_plugins", "R5:validate_runtime_plugins", "R5:validate_graph_structure"],
     # Same closed-union discrimination as review_interpretations, at the
     # compiled-id identity seam (elspeth-ba01834a57): the strict materializer
     # returns CompositionState | InterpretationReviewPending, both owned types.

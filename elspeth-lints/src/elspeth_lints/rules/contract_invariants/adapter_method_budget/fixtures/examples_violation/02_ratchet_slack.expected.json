@@ -7,6 +7,6 @@
         "message": "Ratchet has slack: PluginAuditWriterAdapter has 13 public methods but the ratchet allows 14.",
         "rule_id": "contract_invariants.adapter_method_budget",
         "severity": "error",
-        "suggestion": "Lower RATCHET in elspeth-lints/src/elspeth_lints/rules/contract_invariants/adapter_method_budget/rule.py to the current method count so the reduction is locked in.",
+        "suggestion": "Lower RATCHET in elspeth-lints/src/elspeth_lints/rules/contract_invariants/adapter_method_budget/rule.py to the current method count so the reduction is locked in."
     }
 ]

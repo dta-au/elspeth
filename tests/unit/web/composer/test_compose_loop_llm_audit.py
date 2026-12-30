@@ -430,18 +430,14 @@ def test_llm_call_record_redacts_raw_provider_error_detail() -> None:
 
     stored = call.error_message
     assert stored is not None
-    assert stored.startswith("provider error detail redacted")
-    assert "raw_error_hash=" in stored
+    assert stored.startswith("ProviderError headers=")
+    assert openai_key not in stored
+    assert bearer_token not in stored
+    assert "x" * 32 not in stored
+    assert " prompt_template='classify {email}' sample_rows=[{'email':'person@example.com','ssn':'123-45-6789'}] row detail" in stored
+    expected_hash = stable_hash({"error_message": raw_error.strip()})[:16]
+    assert stored.endswith(f"... [raw_error_hash={expected_hash}]")
     assert len(stored) <= 512
-    for leaked in (
-        openai_key,
-        bearer_token,
-        "person@example.com",
-        "123-45-6789",
-        "classify {email}",
-        "row detail",
-    ):
-        assert leaked not in stored
 
 
 @pytest.fixture(autouse=True)

@@ -39,7 +39,7 @@ def test_finished_accesses_are_recorded_in_one_transaction(tmp_path: Path) -> No
     second = accesses.begin(SecretDeclaration("SECOND", "keyvault", "https://example.vault.azure.net", "second"))
     second.failure("not_found", source="keyvault")
 
-    accesses.write(db)
+    accesses.store_accesses(db)
 
     assert commits == 1
     rows = SecretUseRepository(db).get_for_occurrence(accesses.occurrence_id)
@@ -71,7 +71,7 @@ def test_declared_material_is_absent_from_rows_and_fallback_logs(
     with LandscapeDB.from_url(f"sqlite:///{path}") as db:
         stored = CommandSecretAccesses("validate")
         assert stored.environment("DECLARED_SETTING") == material
-        stored.write(db)
+        stored.store_accesses(db)
         rows = SecretUseRepository(db).get_for_occurrence(stored.occurrence_id)
 
     logged = CommandSecretAccesses("validate")
@@ -185,7 +185,7 @@ def test_refused_midcommand_write_stays_waiting_until_finish(
 
     monkeypatch.setattr(SecretUseRepository, "record_command", refuse)
     with _open_existing(path) as db, capture_logs() as early_logs:
-        accesses.write(db, no_wait=True)
+        accesses.store_accesses(db, no_wait=True)
 
     assert early_logs == [{"event": "secret_access_not_stored", "error_type": "RuntimeError", "log_level": "info"}]
     assert [item.declaration.env_var_name for item in accesses.waiting_accesses] == ["FIRST", "SECOND"]
@@ -270,7 +270,7 @@ def test_interrupt_in_a_second_write_is_told_apart_from_the_first(
     accesses = _two_finished_accesses()
     accesses.set_store_opener(lambda: _open_existing(path))
     with _open_existing(path) as db:
-        accesses.write(db)
+        accesses.store_accesses(db)
     for name in ("THIRD", "FOURTH"):
         accesses.begin(SecretDeclaration(name, "env")).success(source="env")
     real_record = SecretUseRepository.record_command
@@ -321,7 +321,7 @@ def test_audit_write_failure_falls_back_to_logs(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr(SecretUseRepository, "record_command", refuse)
     with LandscapeDB.from_url("sqlite:///:memory:") as db, capture_logs() as early_logs:
-        accesses.write(db)
+        accesses.store_accesses(db)
 
     assert early_logs == [{"event": "secret_access_not_stored", "error_type": "RuntimeError", "log_level": "info"}]
     assert len(accesses.waiting_accesses) == 1
@@ -356,7 +356,7 @@ def test_keyvault_call_logs_its_begin_before_an_interruption(monkeypatch: pytest
     assert access.settled_at is None
 
     with LandscapeDB.from_url("sqlite:///:memory:") as db:
-        accesses.write(db)
+        accesses.store_accesses(db)
         rows = SecretUseRepository(db).get_for_occurrence(accesses.activity.occurrence_id)
     assert [(row.env_var_name, row.outcome) for row in rows] == [
         ("ELSPETH_FINGERPRINT_KEY", "success"),

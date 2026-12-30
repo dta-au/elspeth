@@ -64,7 +64,7 @@ def _enroll(settings: Path, target: ActivationTarget, accesses: CommandSecretAcc
         if database is not None:
             database.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with LandscapeDB.from_url(url, passphrase=passphrase) as db:
-            accesses.write(db)
+            accesses.store_accesses(db)
             parent = provision_payload_root(db, root)
         if database is not None:
             _sync_ancestors(database)

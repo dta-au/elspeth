@@ -136,7 +136,9 @@ async def test_import_stages_one_missing_shield_card_in_the_first_state(tmp_path
     import yaml
     from tests.unit.web.shareable_reviews.test_import_custody import _copy, _receipt
 
+    from elspeth.contracts.composer_interpretation import InterpretationKind
     from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
+    from elspeth.web.composer.tools._common import _pending_interpretation_requirement
     from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
     from elspeth.web.sessions.models import interpretation_events_table
     from elspeth.web.sessions.shared_imports import PreparedImport, SessionImportRepository
@@ -186,7 +188,9 @@ transforms:
     reason = "Writers could steer the model to favour their own text."
     if case == "authored":
         model["options"]["interpretation_requirements"] = [
-            {"kind": "pipeline_decision", "id": "decision", "status": "pending", "user_term": PROMPT_SHIELD_USER_TERM, "draft": reason}
+            _pending_interpretation_requirement(
+                requirement_id="decision", kind=InterpretationKind.PIPELINE_DECISION, user_term=PROMPT_SHIELD_USER_TERM, draft=reason
+            )
         ]
     document = yaml.safe_dump(raw)
     digest = hashlib.sha256(document.encode()).hexdigest()

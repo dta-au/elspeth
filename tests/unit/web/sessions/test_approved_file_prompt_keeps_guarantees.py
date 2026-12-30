@@ -59,7 +59,7 @@ from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.execution.validation import validate_pipeline_for_trained_operator
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, prompt_review_draft_from_options
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_SHIELD_USER_TERM, prompt_review_draft_from_options
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -351,7 +351,25 @@ async def _approved_then_re_pointed(
         "resolved_prompt_template_hash": stable_hash("openai/gpt-4o"),
     }
     state = replace(state, nodes=(replace(node, options={**node.options, INTERPRETATION_REQUIREMENTS_KEY: [model_choice]}),))
-    approved = await _save_and_approve_prompt_card(service, env, _wire_file(env, state))
+    await _save_and_approve_prompt_card(service, env, _wire_file(env, state))
+    session_id = UUID(env["session_id"])
+    await prompt_editor._surface_missing_cards(service, env["session_id"], env["operation"])
+    [shield] = await service.list_interpretation_events(session_id, status="pending")
+    assert (shield.affected_node_id, shield.user_term, shield.kind) == (
+        "classify",
+        PROMPT_SHIELD_USER_TERM,
+        InterpretationKind.PIPELINE_DECISION,
+    )
+    resolved, returned = await service.resolve_interpretation_event(
+        session_id=session_id,
+        event_id=shield.id,
+        choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+        amended_value=None,
+        actor="user:test-user",
+        session_operation_context=env["operation"],
+    )
+    assert resolved.choice is InterpretationChoice.ACCEPTED_AS_DRAFTED
+    approved = state_from_record(returned)
     other = blob_tools._create_blob(env, filename="unreviewed.txt", content=OTHER_FILE_TEXT)
     assert other.success, other.to_dict()
     other_record, _bytes = _read_blob(env, UUID(other.data["blob_id"]))
@@ -572,6 +590,7 @@ def test_a_hand_written_marker_over_an_approved_file_prompt_reopens_review_and_i
             )
         ).event
     prompt_editor._approve_card(service, blob_service, session_id, reopened.id)
+    prompt_editor._approve_shield_card(service, blob_service, session_id)
 
     assert [snapshot.node_id for snapshot in prompt_editor._admit(service, blob_service, session_id)] == ["first"]
     reapproved = _current_state(service, session_id)

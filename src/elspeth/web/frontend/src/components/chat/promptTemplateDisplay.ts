@@ -566,19 +566,17 @@ function termDefinition(event: InterpretationEvent): TermDefinition | null {
 }
 
 /**
- * A slot's status, read from the interpretation events (never from
- * compositionState): pending while its review event is outstanding, accepted
- * once that event was accepted or amended, or opted out when the term was
- * used without review. The card shows it for a slot with
- * a null `event_id`; a slot naming an event shows that event's definition
- * instead (`promptSlotViews`).
+ * Read status from interpretation events, never from compositionState.
+ * Use the frozen `event_id` when present. For an unlinked slot, match
+ * vague_term reviews by node and term. Exactly one open review means
+ * "pending" even when older reviews have resolved. With no open review,
+ * a single match shows "accepted" for an acceptance or amendment, or
+ * "opted_out" for a term used without review. Multiple open reviews,
+ * ambiguous history and missing, superseded or abandoned reviews leave
+ * the status unknown.
  *
- * The slot's review is the requirement's frozen `event_id` when set. The
- * server writes it only once the vague term resolves, so at surfacing it is
- * usually null; the review is then the ONE vague_term event on the card's
- * node with the slot's user_term. No such event, more than one, or an event
- * that ended any other way (superseded, abandoned) is "unknown",
- * never accepted. This is display only: the anchor is the binding control.
+ * `promptSlotViews` shows status for unlinked slots and the reviewed
+ * definition for linked slots. The anchor binds the approval.
  */
 export function promptSlotStatus(
   slot: { eventId: string | null; userTerm: string | null },

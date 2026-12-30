@@ -105,7 +105,7 @@ def test_postgres_command_accesses_commit_finished_outcomes_together() -> None:
         )
         failure.failure("not_found", source="keyvault")
 
-        accesses.write(db)
+        accesses.store_accesses(db)
 
         rows = SecretUseRepository(db).get_for_occurrence(accesses.activity.occurrence_id)
         assert [(row.env_var_name, row.outcome, row.failure_class) for row in rows] == [

@@ -1222,6 +1222,7 @@ def test_send_message_response_includes_pending_proposals_created_during_compose
 async def test_proposal_display_boundaries(tmp_path: Path, road: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from elspeth.web.sessions.models import composition_proposals_table as cards
     from elspeth.web.sessions.models import proposal_events_table as events
+    from elspeth.web.sessions.routes.composer import proposals
 
     app, service = _make_app(tmp_path)
     app.state.composer_service = _make_composer_mock()
@@ -1289,8 +1290,8 @@ async def test_proposal_display_boundaries(tmp_path: Path, road: str, monkeypatc
             assert reply.json()["arguments_redacted_json"] == display
             assert "wrong-display" not in reply.text
         elif road in ("accept", "transaction"):
-            execute = MagicMock(side_effect=AssertionError("Unverified proposal reached tool execution"))
-            monkeypatch.setattr("elspeth.web.sessions.routes.composer.proposals.execute_tool", execute)
+            execute = create_autospec(proposals.execute_tool, side_effect=AssertionError("Unverified proposal reached tool execution"))
+            monkeypatch.setattr(proposals, "execute_tool", execute)
             with pytest.raises(AuditIntegrityError, match="Stored proposal display"):
                 if road == "accept":
                     await client.post(f"{endpoint}/accept", json={})
@@ -2459,6 +2460,7 @@ async def test_cancel_after_pipeline_commit_still_surfaces_durable_review_eviden
 ) -> None:
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
     from elspeth.web.composer.protocol import ComposerResult, PipelineCommitIntent
+    from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
     from elspeth.web.plugin_policy.availability import build_plugin_snapshot
     from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
     from elspeth.web.plugin_policy.profiles import RuntimeWebPluginConfig
@@ -2672,10 +2674,14 @@ async def test_cancel_after_pipeline_commit_still_surfaces_durable_review_eviden
         assert events == []
         assert await service.get_current_state(session_id) is None
         events = await service.list_interpretation_events(session_id, status="all")
-        assert [event.choice for event in events] == [InterpretationChoice.SUPERSEDED]
-    assert len(events) == 1
-    assert events[0].kind is InterpretationKind.LLM_PROMPT_TEMPLATE
-    assert events[0].composition_state_id == persisted.row.committed_state_id
+    expected_choice = InterpretationChoice.SUPERSEDED if durable_stop else InterpretationChoice.PENDING
+    assert sorted((event.affected_node_id, event.user_term, event.kind) for event in events) == [
+        ("rate_node", "llm_prompt_template:rate_node", InterpretationKind.LLM_PROMPT_TEMPLATE),
+        ("rate_node", PROMPT_SHIELD_USER_TERM, InterpretationKind.PIPELINE_DECISION),
+    ]
+    for event in events:
+        assert event.choice is expected_choice
+        assert event.composition_state_id == persisted.row.committed_state_id
 
 
 def test_manual_canonical_pipeline_accept_records_origin_chat_ingress(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2736,7 +2742,8 @@ async def test_auto_commit_checks_the_review_before_settlement(tmp_path: Path, m
     app.state.composer_service = _make_composer_mock()
     authority = await service.get_authoritative_pipeline_proposal(session_id=sid, proposal_id=row.id)
     changed = replace(authority.row, arguments_redacted_json={"changed": True})
-    monkeypatch.setattr(service, "get_authoritative_pipeline_proposal", AsyncMock(return_value=replace(authority, row=changed)))
+    get_proposal = create_autospec(service.get_authoritative_pipeline_proposal, return_value=replace(authority, row=changed))
+    monkeypatch.setattr(service, "get_authoritative_pipeline_proposal", get_proposal)
     before = await service.get_state_versions(sid)
     async with _compose_session_operation_context(service, sid) as context:
         with pytest.raises(AuditIntegrityError, match="audit payload binding"):

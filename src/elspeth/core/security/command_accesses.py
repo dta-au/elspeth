@@ -140,7 +140,7 @@ class CommandSecretAccesses:
         self._written += len(self._waiting)
         self._waiting.clear()
 
-    def write(self, db: LandscapeDB, *, no_wait: bool = False) -> None:
+    def store_accesses(self, db: LandscapeDB, *, no_wait: bool = False) -> None:
         """Write retained outcomes once; a refused mid-command write remains pending."""
         if not self._waiting:
             return
@@ -171,7 +171,7 @@ class CommandSecretAccesses:
                 self._log_waiting()
                 return
             with db:
-                self.write(db, no_wait=True)
+                self.store_accesses(db, no_wait=True)
             if self._waiting:
                 self._log_waiting()
         except Exception:

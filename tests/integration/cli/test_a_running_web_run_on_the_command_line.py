@@ -16,6 +16,7 @@ import pytest
 from typer.testing import CliRunner
 
 from elspeth.cli import _emit_leaderless_run_guidance, app
+from elspeth.contracts.checkpoint import RESUME_NOTICE
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.run_result import RunResult
 from elspeth.contracts.run_start import RunStartPermitBinding
@@ -91,9 +92,14 @@ def test_the_dry_run_of_resume_refuses_what_execute_refuses(pipeline: Pipeline) 
         assert f"Cannot resume run {run_id}: {_OWNED}" in output
         assert "can be resumed." not in output
         assert f"elspeth abandon {run_id} --execute" in output
-    exit_code, output = _said(pipeline, "resume", run_id, "--format", "json")
-    assert exit_code == 1
-    refused = json.loads(output)
+    result = CliRunner().invoke(app, ["--no-dotenv", "resume", run_id, "--format", "json", "--settings", str(pipeline.settings)])
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    notice, refusal = result.stderr.splitlines()
+    assert json.loads(notice) == {"event": "resume_notice", "resume_notice": RESUME_NOTICE}
+    refused = json.loads(refusal)
+    assert refused["run_id"] == run_id
+    assert refused["resume_notice"] == RESUME_NOTICE
     assert (refused["event"], refused["reason"]) == ("not_resumable", "run_owned_by_admitting_service")
 
 

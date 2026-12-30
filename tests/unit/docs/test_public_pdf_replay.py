@@ -8,13 +8,28 @@ import sys
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import create_autospec
+from unittest.mock import call, create_autospec
 
 import pytest
 
 SCRIPT = Path(__file__).resolve().parents[3] / "docs/reference/remote-desktop-api/0.8.20/pdf-workflow/replay.py"
 SESSION = "/sessions/session-1"
 EXECUTE = SESSION + "/execute?state_id=approved"
+REVIEWS = SESSION + "/interpretations"
+PROMPT = {"id": "card", "kind": "llm_prompt_template", "affected_node_id": "read_page"}
+RISK = {
+    "id": "risk",
+    "kind": "pipeline_decision",
+    "affected_node_id": "read_page",
+    "user_term": "prompt_injection_shield_recommendation",
+    "llm_draft": "Review the page source.",
+    "decision": {
+        "shown_by_value": True,
+        "facts": [{"name": "shield_risk", "value": "Page text can steer the model.", "label": None, "feeds": []}],
+        "llm_gave_text": True,
+        "refusal": None,
+    },
+}
 
 
 @pytest.fixture
@@ -58,7 +73,7 @@ def test_replay_keeps_curl_header_in_private_temp_storage(tmp_path, monkeypatch)
 def test_approval_supplies_the_only_executable_revision(replay, monkeypatch):
     api = create_autospec(replay.Client, instance=True, spec_set=True)
     api.request.side_effect = [
-        {"events": [{"id": "card", "kind": "llm_prompt_template"}]},
+        {"events": [PROMPT]},
         {"authored_surface": {}, "is_live_review": True, "node_id": "read_page", "anchor": "anchor"},
         {"new_state": {"id": "approved"}},
         {"state_id": "edited"},
@@ -69,6 +84,62 @@ def test_approval_supplies_the_only_executable_revision(replay, monkeypatch):
     with pytest.raises(RuntimeError, match="review"):
         replay.execute(api, SESSION, approved)
     assert api.request.call_args.args == ("GET", SESSION + "/state/head")
+
+
+def test_risk_then_live_prompt_require_separate_approval(replay, monkeypatch, capsys):
+    api = create_autospec(replay.Client, instance=True, spec_set=True)
+    api.request.side_effect = [
+        {"events": [PROMPT, RISK]},
+        {"new_state": {"id": "intermediate"}},
+        {"events": [{**PROMPT, "id": "live"}]},
+        {"authored_surface": "Summarize this page.", "is_live_review": True, "node_id": "read_page", "anchor": "live-anchor"},
+        {"new_state": {"id": "approved"}},
+    ]
+    displays = []
+
+    def approve(_question):
+        displays.append(capsys.readouterr().out)
+        return "y"
+
+    monkeypatch.setattr("builtins.input", approve)
+    assert replay.review_prompt(api, SESSION) == "approved"
+    risk, prompt = displays
+    assert "Review the page source." in risk and "Page text can steer the model." in risk
+    assert "Summarize this page." in prompt
+    assert api.request.call_args_list == [
+        call("GET", REVIEWS + "?status=pending"),
+        call("POST", REVIEWS + "/risk/resolve", body={"choice": "accepted_as_drafted"}),
+        call("GET", REVIEWS + "?status=pending"),
+        call("GET", REVIEWS + "/live/prompt"),
+        call("POST", REVIEWS + "/live/resolve", body={"choice": "accepted_as_drafted", "reviewed_anchor": "live-anchor"}),
+    ]
+
+
+def test_declining_risk_leaves_both_cards_open(replay, monkeypatch):
+    api = create_autospec(replay.Client, instance=True, spec_set=True)
+    api.request.return_value = {"events": [RISK, PROMPT]}
+    monkeypatch.setattr("builtins.input", lambda _: "")
+    with pytest.raises(RuntimeError, match="Review declined"):
+        replay.review_prompt(api, SESSION)
+    api.request.assert_called_once_with("GET", REVIEWS + "?status=pending")
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [PROMPT, {**RISK, "affected_node_id": "other"}],
+        [PROMPT, {**RISK, "user_term": "other"}],
+        [PROMPT, {**RISK, "decision": None}],
+        [PROMPT, {**RISK, "decision": {**RISK["decision"], "facts": []}}],
+        [RISK, PROMPT, {"kind": "vague_term"}],
+    ],
+)
+def test_unexpected_decisions_stop_before_approval(replay, events):
+    api = create_autospec(replay.Client, instance=True, spec_set=True)
+    api.request.return_value = {"events": events}
+    with pytest.raises(RuntimeError, match="inspect"):
+        replay.review_prompt(api, SESSION)
+    api.request.assert_called_once_with("GET", REVIEWS + "?status=pending")
 
 
 def test_head_change_during_fanout_confirmation_stops_the_acknowledged_launch(replay, monkeypatch):

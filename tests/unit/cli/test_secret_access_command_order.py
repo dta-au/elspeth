@@ -7,7 +7,7 @@ import inspect
 import textwrap
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import pytest
 from sqlalchemy import select
@@ -28,8 +28,9 @@ from elspeth.contracts.audit import SecretResolutionOccurrenceKind
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import secret_resolutions_table
 from elspeth.core.landscape.secret_use_repository import SecretUseRepository
-from elspeth.core.security.command_accesses import command_accesses
+from elspeth.core.security.command_accesses import CommandSecretAccesses, command_accesses
 from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
+from elspeth.plugins.infrastructure import runtime_factory
 
 
 @pytest.mark.parametrize(
@@ -52,6 +53,9 @@ def test_every_command_entrypoint_installs_its_access_collection(
     function = ast.parse(textwrap.dedent(inspect.getsource(entrypoint))).body[0]
     assert isinstance(function, ast.FunctionDef)
     body = function.body[1:] if ast.get_docstring(function, clean=False) is not None else function.body
+    if kind in {"run", "resume", "join"}:
+        assert ast.unparse(body[0]) == "refuse_deferred_secret_validation_in_run()"
+        body = body[1:]
     statement = body[0]
     assert isinstance(statement, ast.Expr)
     call = statement.value
@@ -59,6 +63,14 @@ def test_every_command_entrypoint_installs_its_access_collection(
     assert ast.unparse(call.func) == "_record_secret_accesses"
     assert ast.literal_eval(call.args[0]) == kind
     assert ast.unparse(call.args[1]) == settings_expression
+    assert len(call.args) == 2
+    if kind in {"run", "validate"}:
+        assert not call.keywords
+    else:
+        assert [(kw.arg, ast.unparse(kw.value)) for kw in call.keywords] == [
+            ("database", "database"),
+            ("run_id", "None if run_id == 'latest' else run_id" if kind == "explain" else "run_id"),
+        ]
 
 
 def _settings(path: Path, *, sqlcipher: bool = False) -> Path:
@@ -97,8 +109,8 @@ def test_final_audit_open_uses_the_immediate_sqlite_lock_budget(tmp_path: Path, 
     url = f"sqlite:///{selected}"
     with LandscapeDB.from_url(url):
         pass
-    opened = Mock()
-    from_url = Mock(return_value=opened)
+    opened = Mock(spec=LandscapeDB)
+    from_url = create_autospec(LandscapeDB.from_url, return_value=opened)
     monkeypatch.setattr(LandscapeDB, "from_url", from_url)
 
     assert _open_command_access_store(url, None, no_wait=True) is opened
@@ -118,8 +130,8 @@ def test_final_postgres_audit_open_bounds_both_connections_and_lock_wait(
     query: str,
     options: str,
 ) -> None:
-    opened = Mock()
-    from_url = Mock(return_value=opened)
+    opened = Mock(spec=LandscapeDB)
+    from_url = create_autospec(LandscapeDB.from_url, return_value=opened)
     monkeypatch.setattr(LandscapeDB, "from_url", from_url)
     url = f"postgresql+psycopg://operator@database.invalid/audit{query}"
 
@@ -132,7 +144,7 @@ def test_final_postgres_audit_open_bounds_both_connections_and_lock_wait(
 
 def test_flush_with_no_accesses_does_not_open_the_store(monkeypatch: pytest.MonkeyPatch) -> None:
     config = SimpleNamespace(landscape=SimpleNamespace(url="sqlite:///unused.db"))
-    open_store = Mock(side_effect=AssertionError("empty collector opened the store"))
+    open_store = create_autospec(_open_command_access_store, side_effect=AssertionError("empty collector opened the store"))
     monkeypatch.setattr("elspeth.cli._open_command_access_store", open_store)
 
     with command_accesses("run"):
@@ -145,7 +157,7 @@ def test_flush_with_one_access_opens_the_store_once(tmp_path: Path, monkeypatch:
     url = f"sqlite:///{tmp_path / 'existing.db'}"
     config = SimpleNamespace(landscape=SimpleNamespace(url=url))
     db = LandscapeDB.from_url(url)
-    open_store = Mock(return_value=db)
+    open_store = create_autospec(_open_command_access_store, return_value=db)
     monkeypatch.setattr("elspeth.cli._open_command_access_store", open_store)
 
     with command_accesses("run") as accesses:
@@ -159,10 +171,10 @@ def test_normal_writer_open_uses_the_immediate_audit_write_budget(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    db = Mock()
-    accesses = Mock()
-    monkeypatch.setattr("elspeth.core.landscape.LandscapeDB.from_url", Mock(return_value=db))
-    monkeypatch.setattr("elspeth.cli.active_accesses", Mock(return_value=accesses))
+    db = Mock(spec=LandscapeDB)
+    accesses = create_autospec(CommandSecretAccesses, instance=True)
+    monkeypatch.setattr(LandscapeDB, "from_url", create_autospec(LandscapeDB.from_url, return_value=db))
+    monkeypatch.setattr(cli_module, "active_accesses", create_autospec(cli_module.active_accesses, return_value=accesses))
     config = SimpleNamespace(
         landscape=SimpleNamespace(
             dump_to_jsonl=False,
@@ -175,7 +187,7 @@ def test_normal_writer_open_uses_the_immediate_audit_write_budget(
     )
 
     assert _open_writable_landscape(config, db_url="sqlite:///:memory:", passphrase=None, create_tables=False) is db
-    accesses.write.assert_called_once_with(db, no_wait=True)
+    accesses.store_accesses.assert_called_once_with(db, no_wait=True)
 
 
 @pytest.mark.parametrize("occurrence_kind", ("run", "explain", "validate", "resume", "export_resume", "abandon", "join"))
@@ -187,7 +199,7 @@ def test_loading_never_creates_or_opens_the_selected_store(
     selected = tmp_path / "runs" / "audit.db"
     settings = _settings(tmp_path)
     monkeypatch.setenv("LANDSCAPE_ADDRESS", f"sqlite:///{selected}")
-    open_store = Mock(side_effect=AssertionError("settings load opened the Landscape"))
+    open_store = create_autospec(_open_command_access_store, side_effect=AssertionError("settings load opened the Landscape"))
     monkeypatch.setattr("elspeth.cli._open_command_access_store", open_store)
 
     with command_accesses(occurrence_kind) as accesses:
@@ -257,15 +269,8 @@ sinks:
         encoding="utf-8",
     )
     monkeypatch.setenv("ELSPETH_SINKS__OUTPUT__OPTIONS__URL", "${DATABASE_SINK_URL}")
-    validate = Mock(return_value=None)
-    monkeypatch.setattr(
-        "elspeth.plugins.infrastructure.runtime_factory.validate_sink_effect_eligibility_from_raw_config",
-        validate,
-    )
-    monkeypatch.setattr(
-        "elspeth.plugins.infrastructure.runtime_factory.validate_landscape_export_settings_from_raw_config",
-        Mock(return_value=Mock(enabled=False)),
-    )
+    validate = create_autospec(runtime_factory.validate_sink_effect_eligibility_from_raw_config, return_value={})
+    monkeypatch.setattr(runtime_factory, "validate_sink_effect_eligibility_from_raw_config", validate)
 
     _preflight_raw_settings_sink_effects(settings, purpose=SinkEffectExecutionPurpose.FRESH)
 

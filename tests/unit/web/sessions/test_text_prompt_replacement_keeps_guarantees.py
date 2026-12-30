@@ -35,7 +35,7 @@ from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.state import CompositionState, ValidationSummary
 from elspeth.web.composer.tools._common import _authored_interpretation_requirement_id, _serialize_set_pipeline_arguments
 from elspeth.web.execution.validation import validate_pipeline_for_trained_operator
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_SHIELD_USER_TERM
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -203,7 +203,7 @@ def _run_admission(env: dict[str, Any], state: CompositionState) -> dict[str, bo
 
 
 async def _approved_structured_prompt(service: SessionServiceImpl, env: dict[str, Any], tmp_path: Path) -> CompositionState:
-    """Author a structured prompt with the real tool and approve its term, model and prompt cards."""
+    """Author a structured prompt and approve its term, model, prompt and shield decision."""
     authored = _tool(
         env,
         blob_tools._field_declaring_sink_state(tmp_path),
@@ -219,7 +219,13 @@ async def _approved_structured_prompt(service: SessionServiceImpl, env: dict[str
     )
     assert authored.success, authored.to_dict()
     state = authored.updated_state
-    for kind in (InterpretationKind.VAGUE_TERM, InterpretationKind.LLM_MODEL_CHOICE, InterpretationKind.LLM_PROMPT_TEMPLATE):
+    assert _row(state, "pipeline_decision")["user_term"] == PROMPT_SHIELD_USER_TERM
+    for kind in (
+        InterpretationKind.VAGUE_TERM,
+        InterpretationKind.LLM_MODEL_CHOICE,
+        InterpretationKind.LLM_PROMPT_TEMPLATE,
+        InterpretationKind.PIPELINE_DECISION,
+    ):
         state = await _approve(service, env, state, kind)
     assert set(_reviews(state).values()) == {"resolved"}, _reviews(state)
     assert "prompt_template_parts" in state.nodes[0].options
@@ -255,7 +261,12 @@ async def test_text_replaces_an_approved_structured_prompt_and_each_edit_is_revi
             assert result.data is None or "superseded_review_ids" not in result.data, stage
         else:
             assert list(result.data["superseded_review_ids"]) == superseded, stage
-        assert sorted(row["kind"] for row in options[INTERPRETATION_REQUIREMENTS_KEY]) == ["llm_model_choice", "llm_prompt_template"], stage
+        assert sorted(row["kind"] for row in options[INTERPRETATION_REQUIREMENTS_KEY]) == [
+            "llm_model_choice",
+            "llm_prompt_template",
+            "pipeline_decision",
+        ], stage
+        assert _row(replaced, "pipeline_decision") == _row(approved_a, "pipeline_decision"), stage
         assert _row(replaced, "llm_prompt_template")["status"] == "pending", stage
         assert _row(replaced, "llm_model_choice")["status"] == "resolved", stage
         _assert_authoring_valid_with_true_guarantees(replaced, stage=f"{stage}, card pending")

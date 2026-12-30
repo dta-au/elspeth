@@ -18,6 +18,7 @@ def test_mcp_passphrase_access_logs_success_and_failure(monkeypatch: pytest.Monk
             "log_level": "info",
             "occurrence_kind": "mcp",
             "outcome": "success",
+            "principal_id": None,
             "secret_name": "MCP_PASSPHRASE",
         }
     ]
@@ -31,6 +32,7 @@ def test_mcp_passphrase_access_logs_success_and_failure(monkeypatch: pytest.Monk
             "log_level": "info",
             "occurrence_kind": "mcp",
             "outcome": "failure",
+            "principal_id": None,
             "secret_name": "MCP_PASSPHRASE",
         }
     ]

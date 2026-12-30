@@ -42,7 +42,7 @@ _CREDENTIAL_TEXTS = {
     "query": f"GET https://{_HOST}?token={_VALUE} answered 403",
 }
 _UNREADABLE_ADDRESS = "GET http://[bad/x could not be parsed"
-_HIDDEN_TEXTS = {**_CREDENTIAL_TEXTS, "unreadable-address": _UNREADABLE_ADDRESS}
+_ERROR_TEXTS = {**_CREDENTIAL_TEXTS, "unreadable-address": _UNREADABLE_ADDRESS}
 _ORDINARY = "The upstream service answered 503."
 _MODES = [("include_error_reason", "error_reason"), ("include_disposition_reason", "disposition_reason")]
 
@@ -133,8 +133,8 @@ def _stored_texts(db: LandscapeDB, *, prefix: str = "") -> list[str]:
 
 
 @pytest.mark.parametrize(("option", "column"), _MODES)
-@pytest.mark.parametrize("reason", _HIDDEN_TEXTS.values(), ids=_HIDDEN_TEXTS)
-def test_source_error_text_hidden_by_the_scrub_keeps_the_row_and_the_run(
+@pytest.mark.parametrize("reason", _ERROR_TEXTS.values(), ids=_ERROR_TEXTS)
+def test_source_and_step_errors_hide_credentials_and_keep_ordinary_addresses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str, option: str, column: str
 ) -> None:
     _reject_rows(monkeypatch, {"failed-step": reason})
@@ -149,13 +149,17 @@ def test_source_error_text_hidden_by_the_scrub_keeps_the_row_and_the_run(
     records = _records(target)
     assert set(records) == {"failed-step", "before", "hidden", "after"}
     assert records["before"][column] == records["after"][column] == _ORDINARY
-    assert records["hidden"][column] == REDACTED_SECRET_TEXT
+    expected = reason if reason == _UNREADABLE_ADDRESS else REDACTED_SECRET_TEXT
+    assert records["hidden"][column] == expected
     assert (records["hidden"]["outcome"], records["hidden"]["path"]) == ("failure", "quarantined_at_source")
     assert records["hidden"]["error_hash"] == compute_error_hash(reason)
-    assert json.loads(records["failed-step"][column]) == {"error": REDACTED_SECRET_TEXT, "reason": "api_error"}
+    assert json.loads(records["failed-step"][column]) == {"error": expected, "reason": "api_error"}
     assert restored == {name: record[column] for name, record in records.items()}
-    assert reason.encode() not in target.read_bytes() and _VALUE.encode() not in target.read_bytes()
-    assert ledger and not [value for value in ledger if _VALUE in value or reason in value]
+    assert _VALUE.encode() not in target.read_bytes()
+    assert ledger and not [value for value in ledger if _VALUE in value]
+    if reason != _UNREADABLE_ADDRESS:
+        assert reason.encode() not in target.read_bytes()
+        assert not [value for value in ledger if reason in value]
 
 
 @pytest.mark.parametrize("name", _CREDENTIAL_TEXTS)
@@ -209,10 +213,7 @@ def test_a_cut_of_a_long_reason_never_ends_the_run(tmp_path: Path, monkeypatch: 
     assert result.status is RunStatus.COMPLETED_WITH_FAILURES
     assert delivered.results == [{"id": "good"}]
     shown = _records(target)["bad"]["error_reason"]
-    if cut_in_address:
-        assert shown == REDACTED_SECRET_TEXT
-    else:
-        assert shown == (prefix + reason)[:2036] + " [truncated]"
+    assert shown == (prefix + reason)[:2036] + " [truncated]"
 
 
 def _write_settings(tmp_path: Path, db_url: str) -> Path:

@@ -34,6 +34,7 @@ from elspeth.contracts.auth import (
 from elspeth.core.landscape.auth_audit_repository import AUTH_AUDIT_EVENT_TYPES, AuthAuditEventType
 from elspeth.core.landscape.run_lifecycle_repository import _AUTH_PROVIDER_TYPES
 from elspeth.core.landscape.schema import auth_events_table, run_attributions_table
+from elspeth.core.security.secret_audit import SecretAccessRecorder
 from elspeth.web.auth.providers import PROFILE_REGISTRY, registered_provider_names
 from elspeth.web.config import WebSettings, configured_auth_settings
 from elspeth.web.secrets.service import ScopedSecretResolver, WebSecretService
@@ -77,7 +78,8 @@ def _local_settings(**overrides: object) -> WebSettings:
 
 def _annotation(member: Callable[..., object], parameter: str) -> object:
     signature = inspect.signature(member)
-    return get_type_hints(member)[signature.parameters[parameter].name]
+    hints = get_type_hints(member, localns={"SecretAccessRecorder": SecretAccessRecorder})
+    return hints[signature.parameters[parameter].name]
 
 
 def _sql_in_list(values: tuple[str, ...]) -> str:

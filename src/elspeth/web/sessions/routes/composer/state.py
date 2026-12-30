@@ -1842,6 +1842,7 @@ async def list_files_missing_from_import(
     except RuntimeYamlImportError as exc:
         raise _runtime_yaml_import_error(exc) from exc
     _reject_imported_plugin_policy(state, catalog, plugin_snapshot)
+    _reject_malformed_interpretation_requirements(state)
     _reject_imported_protection_route(state, catalog)
     state = await run_sync_in_worker(require_draft_that_can_be_opened, state, dialect=request.app.state.session_engine.dialect)
     return await run_sync_in_worker(
@@ -1946,6 +1947,7 @@ async def seed_state_from_runtime_yaml(
                 env_ref_names=env_ref_names,
             )
             _reject_imported_plugin_policy(imported_state, catalog, plugin_snapshot)
+            _reject_malformed_interpretation_requirements(imported_state)
             _reject_imported_protection_route(imported_state, catalog)
             marked, damaged = await run_sync_in_worker(_checked_marker_options, imported_state, body.yaml)
             await _check_pasted_inline_prompt_files(
@@ -2015,7 +2017,6 @@ async def seed_state_from_runtime_yaml(
                 user_id=str(user.user_id),
             )
             _reject_file_inject_content_not_uploaded(imported_state)
-            _reject_malformed_interpretation_requirements(imported_state)
             _reject_unusable_interpretation_requirements(imported_state)
             _reject_resolved_interpretation_requirements(imported_state)
             imported_state = await run_sync_in_worker(with_prompt_shield_reviews, imported_state, plugin_snapshot)
@@ -2457,6 +2458,7 @@ async def seed_state_for_e2e(
             except CompositionRestoreError as exc:
                 raise HTTPException(status_code=400, detail="Invalid composition state JSON") from exc
             _reject_imported_plugin_policy(seeded_state, catalog, plugin_snapshot)
+            _reject_malformed_interpretation_requirements(seeded_state)
             _reject_imported_protection_route(seeded_state, catalog)
 
             _reject_unbound_blob_storage_sources(
@@ -2474,7 +2476,6 @@ async def seed_state_for_e2e(
                 user_id=str(user.user_id),
             )
             _reject_file_inject_content_not_uploaded(seeded_state)
-            _reject_malformed_interpretation_requirements(seeded_state)
             _reject_unusable_interpretation_requirements(seeded_state)
             seeded_state = await run_sync_in_worker(with_prompt_shield_reviews, seeded_state, plugin_snapshot)
             from elspeth.web.composer.interpretation_surfacing import prepare_pending_interpretation_event_drafts_for_state

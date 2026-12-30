@@ -652,6 +652,7 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/sessions/service.py:SessionServiceImpl.prepare_graph_recovery._sync.state_from_committed_record": "committed_checkpoint_comparison",
     "src/elspeth/web/composer/held_draft.py:HeldDraft.after.state_from_committed_record": "provider_guard_downstream",
     "src/elspeth/web/sessions/graph_recovery.py:read_editable_checkpoint.composition_payload_from_record": "recovery_checkpoint_guard",
+    "src/elspeth/web/sessions/graph_recovery.py:read_editable_checkpoint.state_from_committed_record": "recovery_checkpoint_guard",
     "src/elspeth/web/sessions/graph_recovery.py:require_editable_stored_graph.state_from_committed_record": "recovery_checkpoint_guard",
     "src/elspeth/web/audit_readiness/routes.py:create_audit_readiness_router.explain.state_from_committed_record": "provider_guard_downstream",
     "src/elspeth/web/audit_readiness/service.py:ReadinessService.compute_snapshot._state_from_record": "read_only_diagnostics",
@@ -667,12 +668,15 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # restores through state_from_record carries its own disposition here.
     "src/elspeth/web/sessions/converters.py:state_from_record.composition_payload_from_record": "restore_adapter",
     "src/elspeth/web/sessions/converters.py:preview_stored_graph.state_from_record": "copy_structure_check",
-    # The restore adapter translates failures for committed records; the caller
-    # still owns checkpoint comparison or execution admission.
-    "src/elspeth/web/sessions/converters.py:state_from_committed_record.state_from_record": "committed_restore_adapter",
-    # The copy guard checks an already-saved record's structure and discards the
-    # hydrated graph. It does not admit outside input or publish the graph.
-    "src/elspeth/web/sessions/converters.py:require_copyable_state.state_from_record": "copy_structure_check",
+    # Committed reads and copies share the restore adapter. It retains the
+    # restored graph and decision references on the owned record.
+    "src/elspeth/web/sessions/converters.py:_admit_stored_composition.state_from_record": "committed_restore_adapter",
+    "src/elspeth/web/sessions/converters.py:state_from_committed_record._admit_stored_composition": "committed_restore_adapter",
+    "src/elspeth/web/sessions/converters.py:require_copyable_state._admit_stored_composition": "copy_structure_check",
+    "src/elspeth/web/sessions/protocol.py:CompositionStateRecord.admitted.state_from_committed_record": "stored_state_admission_check",
+    # Revert and fork compare the chosen state with the head to carry matching shield decisions.
+    "src/elspeth/web/sessions/service.py:SessionServiceImpl.revert_state_for_operation_receipt._sync.state_from_committed_record": "interpretation_internal",
+    "src/elspeth/web/sessions/service.py:SessionServiceImpl.fork_session._sync.state_from_committed_record": "interpretation_internal",
     # Admission of an owned checkpoint (a revert target, a fork point, an attested
     # checkpoint) before the caller's durable operation: the record is already
     # saved in the caller's session, the hydrated graph only has its review rows
@@ -717,6 +721,7 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
 }
 _STATE_MATERIALIZATION_NAMES = frozenset(
     {
+        "_admit_stored_composition",
         "_state_from_record",
         "composition_payload_from_record",
         "composition_state_from_runtime_yaml",
@@ -778,14 +783,26 @@ def test_state_materialization_inventory_detects_new_consumer_and_removed_copy_c
     names = _STATE_MATERIALIZATION_NAMES
     assert _call_sites(source, path=path, names=names) == expected
 
-    for materialization in ("state_from_record", "state_from_committed_record", "composition_payload_from_record"):
+    for materialization in (
+        "state_from_record",
+        "state_from_committed_record",
+        "composition_payload_from_record",
+        "_admit_stored_composition",
+    ):
         with_new_consumer = source + f"\n\ndef new_consumer(record):\n    return {materialization}(record)\n"
         assert _call_sites(with_new_consumer, path=path, names=names) == expected | {f"{path}:new_consumer.{materialization}"}
 
-    copy_check = "        state = state_from_record(record)\n"
+    copy_check = '    _admit_stored_composition(record, "Saved composition state cannot be copied")\n'
     assert source.count(copy_check) == 1
-    without_copy_check = source.replace(copy_check, "        pass\n")
-    assert _call_sites(without_copy_check, path=path, names=names) == expected - {f"{path}:require_copyable_state.state_from_record"}
+    without_copy_check = source.replace(copy_check, "")
+    assert _call_sites(without_copy_check, path=path, names=names) == expected - {
+        f"{path}:require_copyable_state._admit_stored_composition"
+    }
+
+    restore = "        state = state_from_record(record)\n"
+    assert source.count(restore) == 1
+    without_restore = source.replace(restore, "        pass\n")
+    assert _call_sites(without_restore, path=path, names=names) == expected - {f"{path}:_admit_stored_composition.state_from_record"}
 
 
 def test_state_guard_inventory_and_removal_mutation_control() -> None:

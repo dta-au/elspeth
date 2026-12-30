@@ -233,6 +233,7 @@ def test_deferred_credential_checks_hmac_without_exception_context(monkeypatch):
             "log_level": "info",
             "occurrence_kind": "power_automate_verify",
             "outcome": "success",
+            "principal_id": None,
             "secret_name": "VERIFY_FLOW",
         }
     ]
@@ -247,6 +248,7 @@ def test_deferred_credential_checks_hmac_without_exception_context(monkeypatch):
             "log_level": "info",
             "occurrence_kind": "power_automate_verify",
             "outcome": "failure",
+            "principal_id": None,
             "secret_name": "VERIFY_FLOW",
         }
     ]

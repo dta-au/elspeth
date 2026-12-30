@@ -9,10 +9,8 @@ ended as a 500. These tests drive real saturation through ``create_app``:
 blocking callable, and the route's own next worker call is refused by the
 real admission wait.
 
-The pool is filled from inside the request, at the route's first call to
-``get_current_state``, so authentication, ownership and (for the two writer
-routes) the COMPOSE lease have already succeeded: the 503 is the route's
-answer, not a dependency's refusal.
+The pool fills at the route's first graph or state read, after authentication,
+ownership and any COMPOSE lease have succeeded.
 """
 
 from __future__ import annotations
@@ -39,7 +37,6 @@ from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.config import WebSettings
-from elspeth.web.sessions.protocol import CompositionStateRecord
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 
@@ -98,19 +95,19 @@ async def _wait_until(predicate: Callable[[], bool]) -> None:
             await asyncio.sleep(0.01)
 
 
-class _SaturateThenRead:
-    """Fill the shared pool, then hand the call to the real ``get_current_state``.
+class _SaturateThenRead[T]:
+    """Fill the shared pool, then hand the call to the route's real read method.
 
     The real method's own ``run_sync_in_worker`` admission is what refuses.
     """
 
-    def __init__(self, original: Callable[..., Awaitable[CompositionStateRecord | None]]) -> None:
+    def __init__(self, original: Callable[..., Awaitable[T]]) -> None:
         self._original = original
         self._release = threading.Event()
         self._held: list[asyncio.Task[bool]] = []
         self.calls = 0
 
-    async def __call__(self, session_id: UUID, **kwargs: Any) -> CompositionStateRecord | None:
+    async def __call__(self, session_id: UUID, **kwargs: Any) -> T:
         self.calls += 1
         if not self._held:
             self._held.extend(
@@ -141,8 +138,12 @@ async def test_a_saturated_worker_pool_answers_503_database_unavailable(
 ) -> None:
     async with _served_session(tmp_path) as (app, client, session_id):
         service = app.state.session_service
-        saturate = _SaturateThenRead(service.get_current_state)
-        monkeypatch.setattr(service, "get_current_state", saturate)
+        if path.endswith("/state/yaml"):
+            saturate = _SaturateThenRead(service.read_current_composition_graph)
+            monkeypatch.setattr(service, "read_current_composition_graph", saturate)
+        else:
+            saturate = _SaturateThenRead(service.get_current_state)
+            monkeypatch.setattr(service, "get_current_state", saturate)
         try:
             with capture_logs() as logs:
                 response = await client.request(method, path.format(session_id=session_id), headers={"X-Request-ID": _REQUEST_ID})

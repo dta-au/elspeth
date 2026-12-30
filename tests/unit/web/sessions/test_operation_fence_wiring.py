@@ -1479,7 +1479,8 @@ def _assert_background_lease_transfer(execute_source: str, submit_source: str, o
     # path refuses a deferred secret scope before transfer and preserves the
     # original errors when recording a failed submission also fails.
     reviewed_shapes = {
-        "execute": (execute_method, "0a01115e6214291015773c940aa33931b198400c64651fc2ec02c208cba580c7"),
+        # The launch also hands its secret-access occurrence to the worker.
+        "execute": (execute_method, "cd9834493e8fa992b7610e8b118aeee52c422acbe617abb66a10463fbfa79aea"),
         "_submit_owned_pipeline": (submit_method, "a358f1a5c6af74f99a0d46dc62bd51dc9bf93fb0757b0e658576da6347bdd493"),
         "_observe_pipeline_done": (observer_method, "754a630635377e47b41c2ef660ee899473b0ee8df7f9acd52a50068ba25b72c9"),
     }

@@ -4,7 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 from unittest.mock import patch
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import pytest
 import structlog
@@ -13,8 +13,10 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationKind,
+    InterpretationSurfaceOrigin,
 )
 from elspeth.web.composer import yaml_generator as real_yaml_generator
+from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import (
     CompositionState,
@@ -31,7 +33,7 @@ from elspeth.web.execution.errors import UnresolvedInterpretationPlaceholderErro
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.secret_guard import ExecutionSecretApprovalRequired
 from elspeth.web.execution.service import ExecutionServiceImpl
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY
+from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_SHIELD_USER_TERM, with_prompt_shield_reviews
 from elspeth.web.secrets.server_store import ServerSecretStore
 from elspeth.web.secrets.service import ScopedSecretResolver, WebSecretService
 from elspeth.web.secrets.user_store import UserSecretStore
@@ -46,6 +48,7 @@ from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
 from tests.helpers.secret_audit import recorded_scoped_secret_accesses
+from tests.helpers.session_fences import acquire_compose_context
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -187,17 +190,7 @@ MODEL = "anthropic/claude-sonnet-4.6"
 
 
 def _llm_node() -> NodeSpec:
-    # A COMPLETE LLM node: provider + model + api_key + a non-empty
-    # prompt_template + required_input_fields + observed schema, carrying TWO
-    # pending requirements — an llm_prompt_template AND an llm_model_choice.
-    # interpretation_sites then yields TWO pending sites, so execute()'s gate
-    # raises (BLOCK). Resolving BOTH reviews marks both requirements
-    # status="resolved", clearing every site, so the state has zero sites and the
-    # REAL validate_pipeline accepts the complete pipeline -> execute() reaches
-    # create_run (PERMIT). The completeness is what matters: an incomplete llm
-    # node (e.g. no provider/model) fails the real validate_pipeline graph build,
-    # which is why the earlier minimal fixture had to patch validate_pipeline; a
-    # complete node does not.
+    # The model and prompt are authored here. The server adds the shield decision.
     return NodeSpec(
         id="rate_node",
         node_type="transform",
@@ -250,12 +243,8 @@ async def _persist_state_with_unresolved_node(
     sessions_service: SessionServiceImpl,
     composer: ComposerServiceImpl,
     tmp_path: Path,
-) -> tuple[UUID, UUID, UUID, UUID, CompositionState]:
-    """Seed a session + a COMPLETE LLM pipeline (text source + llm node + json
-    sink + edge) AND the two matching pending, resolvable events
-    (llm_prompt_template + llm_model_choice). The complete shape is what lets the
-    REAL validate_pipeline pass once both reviews resolve. Returns
-    (session_id, state_id, pt_event_id, mc_event_id, state)."""
+) -> UUID:
+    """Store a runnable graph and surface all three reviews through the live writer."""
     session = await sessions_service.create_session(
         user_id="alice",
         title="run-backstop test",
@@ -298,6 +287,8 @@ async def _persist_state_with_unresolved_node(
         )
     )
     state = state.with_edge(EdgeSpec(id="e1", from_node="source", to_node="rate_node", edge_type="on_success", label=None))
+    snapshot, _ = composer._policy_context.build(None)
+    state = with_prompt_shield_reviews(state, snapshot)
     state_dict = state.to_dict()
     record = await _save_composition_state_with_compose_authority(
         sessions_service,
@@ -312,46 +303,20 @@ async def _persist_state_with_unresolved_node(
         ),
         provenance="tool_call",
     )
-    # Create BOTH resolvable pending events through the writer boundary. The PT
-    # event goes through the requirement-checked branch (it requires
-    # options.prompt_template == llm_draft AND exactly one pending PT requirement
-    # matching user_term — both staged on the node); the model_choice event falls
-    # through the writer's else-branch (sessions/service.py:2936), which only
-    # confirms an llm transform node with a non-empty prompt_template and does no
-    # staged-requirement-shape check. Resolving BOTH marks both requirements
-    # resolved, clearing every site (PERMIT).
-    pt_event = (
-        await sessions_service.create_pending_interpretation_event(
-            session_id=session_id,
-            composition_state_id=record.id,
-            affected_node_id="rate_node",
-            tool_call_id=f"backend_auto_surface:{uuid4()}",
-            user_term="llm_prompt_template:rate_node",
-            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-            llm_draft=PROMPT,
+    async with acquire_compose_context(sessions_service, session_id) as context:
+        await surface_pending_interpretation_reviews_for_state(
+            state,
+            sessions_service=sessions_service,
+            session_id=str(session_id),
+            current_state_id=str(record.id),
+            surface_origin=InterpretationSurfaceOrigin.COMPOSER_LLM,
             model_identifier=composer._model,
             model_version=composer._model,
             provider="anthropic",
             composer_skill_hash=composer._composer_skill_hash,
+            session_operation_context=context,
         )
-    ).event
-    mc_event = (
-        await sessions_service.create_pending_interpretation_event(
-            session_id=session_id,
-            composition_state_id=record.id,
-            affected_node_id="rate_node",
-            tool_call_id=f"backend_auto_surface:{uuid4()}",
-            user_term="llm_model_choice:rate_node",
-            kind=InterpretationKind.LLM_MODEL_CHOICE,
-            llm_draft=MODEL,
-            model_identifier=composer._model,
-            model_version=composer._model,
-            provider="anthropic",
-            composer_skill_hash=composer._composer_skill_hash,
-        )
-    ).event
-    # InterpretationEventRecord.id is a UUID (contracts/composer_interpretation.py:210).
-    return session_id, record.id, pt_event.id, mc_event.id, state
+    return session_id
 
 
 @pytest.mark.asyncio
@@ -360,9 +325,14 @@ async def test_unresolved_card_blocks_run_resolving_permits(
 ) -> None:
     composer = _composer(tmp_path, sessions_service)
     execution_service = _build_execution_service(tmp_path, sessions_service, secret_resolver, execution_fixture=execution_fixture)
-    session_id, _state_id, pt_event_id, mc_event_id, _state = await _persist_state_with_unresolved_node(
-        sessions_service, composer, tmp_path
-    )
+    session_id = await _persist_state_with_unresolved_node(sessions_service, composer, tmp_path)
+    cards = await sessions_service.list_interpretation_events(session_id, status="pending")
+    expected = {
+        ("rate_node", "llm_prompt_template:rate_node", InterpretationKind.LLM_PROMPT_TEMPLATE),
+        ("rate_node", "llm_model_choice:rate_node", InterpretationKind.LLM_MODEL_CHOICE),
+        ("rate_node", PROMPT_SHIELD_USER_TERM, InterpretationKind.PIPELINE_DECISION),
+    }
+    assert sorted((card.affected_node_id, card.user_term, card.kind) for card in cards) == sorted(expected)
 
     try:
         # 2. run-time gate BLOCKS: execute() raises on the unresolved placeholder.
@@ -380,7 +350,7 @@ async def test_unresolved_card_blocks_run_resolving_permits(
             ),
         )
         async with blocked_lease:
-            with pytest.raises(UnresolvedInterpretationPlaceholderError):
+            with pytest.raises(UnresolvedInterpretationPlaceholderError) as blocked:
                 await execution_service.execute(
                     session_id=session_id,
                     session_operation_lease=blocked_lease,
@@ -388,13 +358,9 @@ async def test_unresolved_card_blocks_run_resolving_permits(
                     auth_provider_type="local",
                 )
 
-        # 3. resolve BOTH pending cards as accepted-as-drafted (the prompt_template
-        # and the model_choice). Resolving only one leaves a pending site and the
-        # gate keeps raising; both must clear for the state to reach PERMIT.
-        for event_id, kind in (
-            (pt_event_id, InterpretationKind.LLM_PROMPT_TEMPLATE),
-            (mc_event_id, InterpretationKind.LLM_MODEL_CHOICE),
-        ):
+        assert sorted((site.component_id, site.user_term, site.kind) for site in blocked.value.sites) == sorted(expected)
+        for card in cards:
+            event_id, kind = card.id, card.kind
             await sessions_service.resolve_interpretation_event(
                 session_id=session_id,
                 event_id=event_id,
@@ -404,7 +370,7 @@ async def test_unresolved_card_blocks_run_resolving_permits(
                 **await reviewed_anchor_kwargs(sessions_service, session_id, event_id, kind),
             )
 
-        # 4. with BOTH reviews resolved, the interpretation gate PERMITS. The gate
+        # With all three reviews resolved, the interpretation gate permits the run. The gate
         # (execution/service.py:515-529) runs FIRST and is fully REAL here — it now
         # sees zero sites. The REAL validate_pipeline then runs (NO patch) against the
         # complete LLM pipeline (text source + llm node + json sink + edge) and

@@ -14,6 +14,7 @@ import pytest
 from sqlalchemy import Engine, delete, event, func, insert, select, update
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.proposal_admission import staged_admission
+from tests.unit.web.execution.test_progress import _accounting, _progress_data
 
 from elspeth.contracts.blobs import blob_record_snapshot_hash
 from elspeth.contracts.blobs_inline import ResolvedBlobContent
@@ -26,6 +27,7 @@ from elspeth.web.coordination.repository import (
     PostgresSessionOperationRepository,
     SessionDerivedCustodyError,
 )
+from elspeth.web.execution.schemas import CompletedData
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
     audit_access_log_table,
@@ -304,7 +306,7 @@ def test_postgres_rejects_foreign_parents_and_rolls_back_mixed_inline_batch(post
                 run_id=foreign_run,
                 timestamp=datetime.now(UTC),
                 event_type="progress",
-                data={},
+                data=_progress_data(0).model_dump(mode="json"),
             ),
         )
     with pytest.raises(SessionDerivedCustodyError):
@@ -379,7 +381,7 @@ def test_postgres_stale_event_writer_consumes_no_sequence(postgres_engine: Engin
             run_id=run_id,
             timestamp=datetime.now(UTC),
             event_type="progress",
-            data={"writer": "first"},
+            data=_progress_data(1).model_dump(mode="json"),
         ),
     )
     repository.release(stale)
@@ -392,7 +394,7 @@ def test_postgres_stale_event_writer_consumes_no_sequence(postgres_engine: Engin
                 run_id=run_id,
                 timestamp=datetime.now(UTC),
                 event_type="progress",
-                data={"writer": "stale"},
+                data=_progress_data(2).model_dump(mode="json"),
             ),
         )
     second = repository.mutate(
@@ -401,7 +403,7 @@ def test_postgres_stale_event_writer_consumes_no_sequence(postgres_engine: Engin
             run_id=run_id,
             timestamp=datetime.now(UTC),
             event_type="completed",
-            data={"writer": "current"},
+            data=CompletedData(status="completed", accounting=_accounting(), landscape_run_id=str(run_id)).model_dump(mode="json"),
         ),
     )
 
@@ -561,7 +563,7 @@ def test_postgres_concurrent_event_writers_allocate_monotonic_sequences(postgres
                 run_id=run_id,
                 timestamp=datetime.now(UTC),
                 event_type="progress",
-                data={"writer": writer},
+                data=_progress_data(writer).model_dump(mode="json"),
             ),
         )
 
@@ -571,6 +573,7 @@ def test_postgres_concurrent_event_writers_allocate_monotonic_sequences(postgres
     assert sorted(record.sequence for record in records) == [1, 2]
     replay = repository.mutate(fence, lambda transaction: transaction.runs.list_run_events_after(run_id=run_id, after_sequence=0))
     assert tuple(event.sequence for event in replay) == (1, 2)
+    assert sorted(event.data["source_rows_processed"] for event in replay) == [1, 2]
 
 
 def test_postgres_replacement_and_deletion_race_admits_exactly_one_recoverable_ledger(
