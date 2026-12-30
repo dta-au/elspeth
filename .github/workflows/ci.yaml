@@ -1,6 +1,8 @@
 # CI Pipeline - Lint and Test
 #
 # Nyx execution uses trusted-workgroup access and all-external fork approval.
+# Build-push, Pages, mutation testing and live-provider workflows publish or use
+# secrets and stay self-hosted regardless of ELSPETH_CI_RUNNERS.
 # Push and PR feedback loop:
 #   - Linting (ruff, mypy) - ~30 seconds
 #   - Testing (eight duration-balanced pytest shards per Python version)
@@ -76,8 +78,8 @@ jobs:
       startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && github.event.pull_request.draft &&
       github.event.action != 'ready_for_review' &&
       !(github.event.action == 'labeled' && github.event.label.name == 'ci:run-release')) }}
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    timeout-minutes: 5
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 10 || 5 }}
     permissions: {}
     outputs:
       run_full: ${{ steps.select.outputs.run_full }}
@@ -116,10 +118,10 @@ jobs:
   # ===========================================================================
   static-analysis:
     name: Static analysis
-    timeout-minutes: 30
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 60 || 30 }}
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
     env:
@@ -459,9 +461,9 @@ jobs:
 
   supply-chain-audit:
     name: Dependency and License Audit
-    timeout-minutes: 20
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 40 || 20 }}
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
     needs: [release-gate]
@@ -614,10 +616,10 @@ jobs:
   # ===========================================================================
   test:
     name: Test (Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
-    timeout-minutes: 120
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 350 || 120 }}
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     container:
       image: ${{ matrix.ci-container-image }}
       # Docker 29 on the self-hosted runners starts containers with a soft
@@ -630,16 +632,14 @@ jobs:
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-test-${{ matrix.python-version }}-${{ matrix.shard }}
       UV_PYTHON: ${{ matrix.python-version }}
-      # Four workers per shard since the trusted pool halved (2026-11-14), so
-      # the shards keep their overall throughput on the remaining runners.
-      PYTEST_WORKERS: "4"
+      # Keep headroom on GitHub's 16 GB machines.
+      PYTEST_WORKERS: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && '2' || '4' }}
       COVERAGE_FILE: coverage-data
     # Run tests even if static analysis fails, so both results are visible.
     strategy:
       fail-fast: false
-      # At most four ordinary jobs (sixteen pytest workers) run at once.
-      # Proof jobs share the same trusted runners.
-      max-parallel: 4
+      # On Nyx the ordinary and proof jobs share the same host.
+      max-parallel: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 8 || 4 }}
       matrix:
         python-version: ["3.14"]
         shard: [0, 1, 2, 3, 4, 5, 6, 7]
@@ -842,8 +842,8 @@ jobs:
     # but with always() it also started after a cancelled run and then ignored
     # every cancel request for up to its 120-minute timeout.
     if: ${{ !cancelled() && (needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    timeout-minutes: 120
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 350 || 120 }}
     container:
       image: ${{ matrix.ci-container-image }}
       options: --ulimit nofile=65536:524288
@@ -975,8 +975,8 @@ jobs:
 
   coverage:
     name: Combined coverage
-    timeout-minutes: 20
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 40 || 20 }}
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
     needs: [release-gate, test, landscape-proof, timing-sensitive]
@@ -1075,12 +1075,14 @@ jobs:
   # Stage 5: Integration Tests for protected-branch qualification
   # ===========================================================================
   integration:
-    name: Integration Tests
+    # The branch rule asks for exactly "Integration Tests". GitHub appends the matrix value
+    # to a plain name, but not to a name that holds an expression.
+    name: Integration Tests${{ vars.ELSPETH_CI_RUNNERS == 'github' && format(' ({0})', matrix.part) || '' }}
     # The limit covers the whole job. The selection (8,071 tests, 459 files)
     # needs about 8 hours of test time on a busy machine (measured
     # 2026-12-29), which is about 2 hours with four workers.
-    timeout-minutes: 240
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 350 || 240 }}
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
       # Same open-file limit as the Test job (see the note there).
@@ -1092,7 +1094,11 @@ jobs:
       ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/RC'))) ||
        (github.event_name == 'pull_request' && needs.release-gate.outputs.integration_skip_allowed != 'true'))
     env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-integration
+      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-integration${{ vars.ELSPETH_CI_RUNNERS == 'github' && format('-{0}', matrix.part) || '' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '[0,1,2]' || '[0]') }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -1167,7 +1173,9 @@ jobs:
           # Run without provider credentials.
           # Every nonzero pytest exit fails the job, including exit 5 (empty selection).
           # --basetemp: see the Test job.
-          uv run python -m pytest tests/integration/ -n 4 -v -p scripts.ci_test_shards --ci-exclude-engine-long-run \
+          uv run python -m pytest tests/integration/ -n "${{ vars.ELSPETH_CI_RUNNERS == 'github' && 2 || 4 }}" -v \
+            -p scripts.ci_test_shards --ci-exclude-engine-long-run \
+            --ci-shard-count=${{ strategy.job-total }} --ci-shard-index=${{ matrix.part }} \
             --basetemp="$RUNNER_TEMP/test-files/run"
 
       - name: Remove the test files
@@ -1183,12 +1191,12 @@ jobs:
     # daemon directly; container jobs do not expose that daemon.
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     # Run PostgreSQL proofs even if static analysis fails. CI Success requires both.
-    timeout-minutes: 120
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 350 || 120 }}
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 4 || 1 }}
       matrix:
         shard: [0, 1, 2, 3]
     env:
@@ -1225,6 +1233,12 @@ jobs:
 
       - name: Use checkout-local uv cache
         run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
+
+      - name: Install GitHub runner dependencies
+        if: ${{ vars.ELSPETH_CI_RUNNERS == 'github' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3
 
       - name: Install system dependencies
         run: |
@@ -1282,8 +1296,8 @@ jobs:
     name: Testcontainer (PostgreSQL contention proofs)
     needs: [release-gate, testcontainer-shard]
     if: ${{ !cancelled() && (needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    timeout-minutes: 20
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 40 || 20 }}
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-testcontainer
     steps:
@@ -1304,6 +1318,12 @@ jobs:
           prune-cache: true
       - name: Use checkout-local uv cache
         run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
+      - name: Install GitHub runner dependencies
+        if: ${{ vars.ELSPETH_CI_RUNNERS == 'github' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3
+
       - name: Install system dependencies
         run: dpkg-query -W libsqlcipher-dev
       - name: Install dependencies
@@ -1331,8 +1351,8 @@ jobs:
     # push rather than silently absent (elspeth-bc97e06221 B1, B3).
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    timeout-minutes: 15
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 30 || 15 }}
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-host-runner-unit
       UV_PYTHON: "3.14"
@@ -1368,6 +1388,12 @@ jobs:
       - name: Use checkout-local uv cache
         run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
+      - name: Install GitHub runner dependencies
+        if: ${{ vars.ELSPETH_CI_RUNNERS == 'github' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3
+
       - name: Install system dependencies
         run: |
           dpkg-query -W libsqlcipher-dev
@@ -1393,9 +1419,9 @@ jobs:
   state-engine-validation:
     name: State-engine catalog and selector validation
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     needs: [release-gate, static-analysis]
-    timeout-minutes: 15
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 30 || 15 }}
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-state-engine-validation
       UV_PYTHON: "3.14"
@@ -1425,6 +1451,12 @@ jobs:
 
       - name: Use checkout-local uv cache
         run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
+
+      - name: Install GitHub runner dependencies
+        if: ${{ vars.ELSPETH_CI_RUNNERS == 'github' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3
 
       - name: Install system dependencies
         run: |
@@ -1459,9 +1491,9 @@ jobs:
   azure-container-apps-bicep:
     name: Azure Container Apps Bicep bundle
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     needs: [release-gate, static-analysis]
-    timeout-minutes: 15
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 30 || 15 }}
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-azure-container-apps-bicep
       UV_PYTHON: "3.14"
@@ -1517,6 +1549,12 @@ jobs:
       - name: Use checkout-local uv cache
         run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
+      - name: Install GitHub runner dependencies
+        if: ${{ vars.ELSPETH_CI_RUNNERS == 'github' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3
+
       - name: Install system dependencies
         run: |
           dpkg-query -W libsqlcipher-dev
@@ -1533,9 +1571,9 @@ jobs:
   # ===========================================================================
   gateway:
     name: Gateway (locked tests and image)
-    timeout-minutes: 30
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 60 || 30 }}
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     needs: [release-gate, static-analysis]
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-gateway
@@ -1707,10 +1745,10 @@ jobs:
   # browser journey blocks merge instead of being waved through.
   e2e-frontend:
     name: Frontend E2E (Playwright)
-    timeout-minutes: 45
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 90 || 45 }}
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-e2e-frontend
     steps:
@@ -1736,6 +1774,12 @@ jobs:
       - name: Use checkout-local uv cache
         run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
+      - name: Install GitHub runner dependencies
+        if: ${{ vars.ELSPETH_CI_RUNNERS == 'github' }}
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3
+
       - name: Install system dependencies
         working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
@@ -1756,19 +1800,29 @@ jobs:
         working-directory: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend
         run: npm ci
 
+      - name: Install GitHub runner browser dependencies
+        if: ${{ vars.ELSPETH_CI_RUNNERS == 'github' }}
+        working-directory: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend
+        run: npx playwright install-deps chromium
+
       - name: Install Playwright browser
         working-directory: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend
         run: npx playwright install chromium
 
       - name: Assign isolated Playwright ports
+        env:
+          USE_GITHUB_RUNNER: ${{ vars.ELSPETH_CI_RUNNERS == 'github' }}
         run: |
           # One job runs per runner service. Disjoint pairs for each service
           # prevent simultaneous push and PR runs from sharing a port.
-          if [[ ! "$RUNNER_NAME" =~ ^nyx-elspeth-([1-9][0-9]{0,4})$ ]]; then
+          if [[ "$USE_GITHUB_RUNNER" == true ]]; then
+            runner_index=1
+          elif [[ "$RUNNER_NAME" =~ ^nyx-elspeth-([1-9][0-9]{0,4})$ ]]; then
+            runner_index="${BASH_REMATCH[1]}"
+          else
             echo "Unsupported local runner name: $RUNNER_NAME" >&2
             exit 1
           fi
-          runner_index="${BASH_REMATCH[1]}"
           port_base=$((20000 + 2 * runner_index))
           if (( port_base + 1 > 65535 )); then
             echo "Runner index exceeds the Playwright port range: $runner_index" >&2
@@ -1820,10 +1874,10 @@ jobs:
   # blocks merge.
   frontend-unit:
     name: Frontend unit (vitest + typecheck)
-    timeout-minutes: 20
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 40 || 20 }}
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-frontend-unit
     steps:
@@ -1870,8 +1924,8 @@ jobs:
       needs.release-gate.outputs.run_full == 'true' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       needs.release-gate.outputs.run_lean_install == 'true'
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    timeout-minutes: 20
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 40 || 20 }}
     env:
       CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-lean-install
     defaults:
@@ -1910,8 +1964,8 @@ jobs:
   # ===========================================================================
   ci-success:
     name: CI Success
-    timeout-minutes: 5
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 10 || 5 }}
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     permissions:
       statuses: write
     needs:

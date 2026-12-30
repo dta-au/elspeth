@@ -2,7 +2,11 @@
 
 [CI](../../.github/workflows/ci.yaml) runs eight ordinary shards and calls the
 [Landscape proof workflow](../../.github/workflows/landscape-long-run.yml).
-Both use the existing trusted Nyx pool and same-repository PR admission.
+CI, Landscape proofs, CodeQL and judge gates use the trusted Nyx pool by default.
+Set the repository variable `ELSPETH_CI_RUNNERS` to `github` to run them on
+GitHub's `ubuntu-24.04` runners with the same pull request rules.
+GitHub runs three Integration jobs and uses two pytest workers per Integration
+job and per ordinary shard.
 Runner labels and contributor-edited YAML are not an external trust boundary;
 the repository's contributor permissions and fork-approval policy remain
 separate from these source checks. See the
@@ -18,7 +22,7 @@ Start full CI on a release PR using the
 
 ## Selection and evidence
 
-Each ordinary job uses four pytest workers (`PYTEST_WORKERS`); the matrix runs
+On Nyx, each ordinary job uses four pytest workers (`PYTEST_WORKERS`). The matrix runs
 at most four ordinary jobs concurrently (`max-parallel: 4`), bounded in
 practice by the runner pool. Each proof job runs one of these existing cases serially:
 
@@ -85,9 +89,9 @@ requires successful completion with the process group gone. Timeout returns
 returns `128 + signal`. Cancellation during publication invalidates terminal
 evidence.
 
-Proof concurrency is capped at two within its matrix, not across the host.
-The provisional process cap is 14,400 seconds on the covered 3.14 lane; the job
-cap is 270 minutes. These are limits, not timing claims.
+On Nyx, proof concurrency is capped at two within its matrix.
+The provisional process cap is 14,400 seconds on the covered 3.14 lane.
+The job cap is 270 minutes on Nyx and 350 minutes on GitHub.
 Coordinate broad qualification with other host workloads and avoid launching a
 duplicate local suite alongside candidate CI.
 

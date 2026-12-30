@@ -16,7 +16,7 @@ from typing import Any
 
 import pytest
 import yaml
-from tests.unit.cicd.test_workflow_runner_isolation import _context, _events, _expression, _interpolate
+from tests.unit.cicd.test_workflow_runner_isolation import _context, _events, _expression, _interpolate, runner_context, runner_values
 from tests.unit.cicd.workflow_sources import EXECUTABLE_WORKFLOWS, ROOT
 
 ADVISORY_PRODUCERS = {"codeql.yaml": "analyze", "enforce-allowlist-judge-gates.yaml": "check-override-rate"}
@@ -144,7 +144,7 @@ def test_ci_success_depends_on_every_required_and_heavy_producer() -> None:
     assert gate_hold.startswith("!(") and _expression_body(aggregate["if"]) == f"always() && {gate_hold}"
     assert set(aggregate["needs"]) == set(jobs) - {"ci-success"}
     for check_name, name in REQUIRED_PRODUCERS.items():
-        assert name in aggregate["needs"] and jobs[name]["name"] == check_name
+        assert name in aggregate["needs"] and _interpolate(jobs[name]["name"], runner_context("")) == check_name
 
 
 def _scalars(value: Any, location: str) -> Iterator[tuple[str, str]]:
@@ -252,10 +252,11 @@ def test_pr_census_compares_against_merge_base(tmp_path: Path) -> None:
     assert result.stdout.strip() == ancestor, "The census must receive the common ancestor of the PR head and base tip"
 
 
-def test_head_checkout_jobs_keep_the_fork_guard() -> None:
+@pytest.mark.parametrize("setting", ["", "github"])
+def test_head_checkout_jobs_keep_the_fork_guard(setting: str) -> None:
     outputs = {"run_full": "true", "integration_skip_allowed": "false", "run_lean_install": "true"}
-    same_repo = _gate_context(_pr("ready_for_review"), **outputs)
-    fork = _gate_context(_pr("ready_for_review", fork=True), **outputs)
+    same_repo = {**_gate_context(_pr("ready_for_review"), **outputs), **runner_context(setting)}
+    fork = {**_gate_context(_pr("ready_for_review", fork=True), **outputs), **runner_context(setting)}
     for name, job in _checkout_jobs():
         condition = job.get("if", "success()")
         assert FORK_GUARD in condition, f"{name} must keep the fork guard"
@@ -531,7 +532,7 @@ def test_only_a_draft_release_update_is_held(event: dict[str, Any], tmp_path: Pa
 def test_lean_install_runs_the_shared_script_without_a_matrix_or_uv_cache() -> None:
     job = _workflow()["jobs"]["lean-install"]
     assert "strategy" not in job
-    assert job["timeout-minutes"] > 0
+    assert runner_values(job["timeout-minutes"]) == (20, 40)
     setup_uv = _step(job, "Install uv")["with"]
     assert setup_uv == {"version": "${{ env.UV_VERSION }}", "checksum": "${{ env.UV_SHA256 }}", "enable-cache": False}
     check = _step(job, "Check isolated lean profile install")

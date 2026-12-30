@@ -17,7 +17,15 @@ import yaml
 
 from elspeth.testing.pytest_xdist_auto import pytest_cmdline_main
 from tests.unit.cicd.test_ci_required_success import CHECKOUT_REF
-from tests.unit.cicd.test_workflow_runner_isolation import _interpolate
+from tests.unit.cicd.test_workflow_runner_isolation import (
+    HOSTED,
+    SWITCHED,
+    _expression,
+    _interpolate,
+    _runner,
+    runner_context,
+    runner_values,
+)
 from tests.unit.cicd.workflow_sources import EXECUTABLE_WORKFLOWS, all_workflow_paths
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -176,7 +184,7 @@ def _assert_timing_workflow_contract(workflow: dict[str, Any]) -> None:
     # The ${{ }} wrapper is required: a bare leading "!" is a YAML tag.
     assert job["if"] == "${{ !cancelled() && (" + ordinary["if"] + ") }}"
     assert job["name"] == "Timing-sensitive tests (Python ${{ matrix.python-version }})"
-    assert job["timeout-minutes"] == 120
+    assert runner_values(job["timeout-minutes"]) == (120, 350)
     assert "concurrency" not in job
     assert job.get("continue-on-error", False) is False
     assert job["runs-on"] == ordinary["runs-on"]
@@ -276,19 +284,45 @@ def test_timing_job_contract_rejects_isolation_or_evidence_regressions(mutation:
         _assert_timing_workflow_contract(workflow)
 
 
-def test_integration_lane_caps_xdist_workers_explicitly() -> None:
+def _integration_run(setting: str, part: int) -> str:
+    job = _ci_workflow()["jobs"]["integration"]
+    context = runner_context(setting)
+    strategy = job["strategy"]
+    parts = _expression(strategy["matrix"]["part"], context)
+    assert strategy["fail-fast"] is False
+    assert set(strategy["matrix"]) == {"part"}
+    assert parts == ([0, 1, 2] if setting == "github" else [0])
+    assert part in parts
+    context.update(matrix={"part": part}, strategy={"job-total": len(parts)}, github={"run_id": 42, "run_attempt": 1})
+    suffix = f"-{part}" if setting == "github" else ""
+    assert _interpolate(job["env"]["CI_CHECKOUT_PATH"], context) == f"ci-42-1-integration{suffix}"
+    return _interpolate(_step_run(job, "Run integration tests"), context)
+
+
+@pytest.mark.parametrize("setting,parts,workers", [("", 1, "4"), ("github", 3, "2")])
+def test_integration_lane_caps_xdist_workers_explicitly(setting: str, parts: int, workers: str) -> None:
     """An explicit cap prevents integration from inheriting the project worker default."""
-    workflow = _ci_workflow()
-    integration_job = workflow["jobs"]["integration"]
+    for part in range(parts):
+        run = _integration_run(setting, part)
+        assert _pytest_numprocesses_values(run) == [workers]
+        assert _pytest_args(run) == [
+            "tests/integration/",
+            "-n",
+            workers,
+            "-v",
+            "-p",
+            "scripts.ci_test_shards",
+            "--ci-exclude-engine-long-run",
+            f"--ci-shard-count={parts}",
+            f"--ci-shard-index={part}",
+            "--basetemp=$RUNNER_TEMP/test-files/run",
+        ]
 
-    run = _step_run(integration_job, "Run integration tests")
 
-    assert _pytest_numprocesses_values(run) == ["4"]
-
-
-def test_integration_step_uses_engine_sweep_exclusion() -> None:
+@pytest.mark.parametrize("setting", ["", "github"])
+def test_integration_step_uses_engine_sweep_exclusion(setting: str) -> None:
     jobs = _ci_workflow()["jobs"]
-    integration_args = _pytest_args(_step_run(jobs["integration"], "Run integration tests"))
+    integration_args = _pytest_args(_integration_run(setting, 0))
     ordinary_args = _pytest_args(_step_run(jobs["test"], "Run tests with coverage"))
     assert integration_args[integration_args.index("-p") + 1] == "scripts.ci_test_shards"
     assert "--ci-exclude-engine-long-run" in integration_args
@@ -322,7 +356,7 @@ def test_judge_gates_workflow_has_bounded_job_timeouts() -> None:
 
     for job_name in ("check-override-rate",):
         job = judge_workflow["jobs"][job_name]
-        assert job["timeout-minutes"] == 15
+        assert runner_values(job["timeout-minutes"]) == (15, 30)
 
 
 def test_codeql_security_suites_do_not_filter_by_problem_severity() -> None:
@@ -376,11 +410,10 @@ def test_override_rate_workflow_surfaces_pass_notice_in_step_summary() -> None:
     assert "Override-rate drift gate" in run
 
 
-def test_integration_lane_fails_closed_on_real_test_failures() -> None:
+@pytest.mark.parametrize("setting", ["", "github"])
+def test_integration_lane_fails_closed_on_real_test_failures(setting: str) -> None:
     """Integration propagates every pytest status, including exit 5 for an empty selection."""
-    workflow = _ci_workflow()
-    integration_job = workflow["jobs"]["integration"]
-    run = _step_run(integration_job, "Run integration tests")
+    run = _integration_run(setting, 0)
 
     stub = 'uv() { [[ "$1 $2 $3 $4" == "run python -m pytest" ]] || return 99; return "$PYTEST_STATUS"; }'
     for status in range(6):
@@ -470,8 +503,9 @@ def test_pull_request_workflows_include_release_branches(workflow_path: Path) ->
     assert '"release/**"' in pull_request.group("branches")
 
 
-def test_every_workflow_job_uses_the_declared_self_hosted_pool() -> None:
-    """Hosted runners are forbidden; live topology proofs retain their cloud pool."""
+@pytest.mark.parametrize("setting", ["", "github"])
+def test_every_workflow_job_uses_the_declared_pool(setting: str) -> None:
+    """Publishing and live topology proofs retain their self-hosted pools."""
     workflow_paths = all_workflow_paths()
     assert CI_WORKFLOW in workflow_paths
     for workflow_path in workflow_paths:
@@ -482,7 +516,9 @@ def test_every_workflow_job_uses_the_declared_self_hosted_pool() -> None:
             expected = ["self-hosted", "Linux", "X64", "nyx-ci", "trusted"]
             if workflow_path.name == "state-engine-live-provider.yml":
                 expected = ["self-hosted", "Linux", "X64", "ephemeral", "aws-ecs", "postgresql-16-rds", "state-engine-live-provider"]
-            assert job["runs-on"] == expected, f"{workflow_path.name}:{job_name} must route to its declared self-hosted pool"
+            if setting == "github" and workflow_path.name in SWITCHED:
+                expected = HOSTED
+            assert _runner(job, runner_context(setting)) == expected, f"{workflow_path.name}:{job_name} must route to its declared pool"
 
 
 def test_fork_pull_requests_cannot_reach_checkout_jobs() -> None:
@@ -764,7 +800,7 @@ def _assert_long_run_workflow_contract(workflow: dict[str, Any]) -> None:
     assert job["name"] == "Landscape ${{ matrix.proof-case }} (${{ matrix.python-version }})"
     assert job["timeout-minutes"] == "${{ matrix.job-timeout-minutes }}"
     assert job["strategy"]["fail-fast"] is False
-    assert job["strategy"]["max-parallel"] == 2
+    assert runner_values(job["strategy"]["max-parallel"]) == (2, 3)
     assert set(job["strategy"]["matrix"]) == {"include"}
     rows = job["strategy"]["matrix"]["include"]
     # One row per proof case on the single supported interpreter, which is
@@ -785,7 +821,8 @@ def _assert_long_run_workflow_contract(workflow: dict[str, Any]) -> None:
         assert row["proof-nodeid"] == "tests/unit/architecture/test_web_landscape_mutation_fencing.py::" + LONG_RUN_CASES[row["proof-case"]]
         assert row["coverage"] is True
         assert row["execution-timeout-seconds"] == 14400
-        assert row["job-timeout-minutes"] == 270
+        assert isinstance(row["job-timeout-minutes"], str)
+        assert runner_values(row["job-timeout-minutes"]) == (270, 350)
         assert row["ci-container-image"] == image
     assert job["container"] == {"image": "${{ matrix.ci-container-image }}", "options": "--ulimit nofile=65536:524288"}
     assert job["env"] == {

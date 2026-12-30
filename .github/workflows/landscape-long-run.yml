@@ -18,7 +18,7 @@ jobs:
   proof:
     name: Landscape ${{ matrix.proof-case }} (${{ matrix.python-version }})
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
     timeout-minutes: ${{ matrix.job-timeout-minutes }}
     container:
       image: ${{ matrix.ci-container-image }}
@@ -32,7 +32,7 @@ jobs:
       PROOF_TIMEOUT_SECONDS: ${{ matrix.execution-timeout-seconds }}
     strategy:
       fail-fast: false
-      max-parallel: 2
+      max-parallel: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 3 || 2 }}
       matrix:
         # Provisional per-case historical budgets, not isolated optimized timings.
         # Final budgets and runtime qualification remain coordinator-owned.
@@ -42,21 +42,21 @@ jobs:
             python-version: "3.14"
             coverage: true
             execution-timeout-seconds: 14400
-            job-timeout-minutes: 270
+            job-timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 350 || 270 }}
             ci-container-image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
           - proof-case: reserve-actual-sources
             proof-nodeid: tests/unit/architecture/test_web_landscape_mutation_fencing.py::test_required_work_reserve_admission_on_actual_sources
             python-version: "3.14"
             coverage: true
             execution-timeout-seconds: 14400
-            job-timeout-minutes: 270
+            job-timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 350 || 270 }}
             ci-container-image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
           - proof-case: protected-formal-recovery
             proof-nodeid: tests/unit/architecture/test_web_landscape_mutation_fencing.py::test_required_work_reserve_rejects_protected_instance_formal_recovery
             python-version: "3.14"
             coverage: true
             execution-timeout-seconds: 14400
-            job-timeout-minutes: 270
+            job-timeout-minutes: ${{ vars.ELSPETH_CI_RUNNERS == 'github' && 350 || 270 }}
             ci-container-image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
 
     steps:

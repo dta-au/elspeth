@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 import yaml
+from tests.unit.cicd.test_workflow_runner_isolation import HOSTED, LOCAL, runner_values
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CI_WORKFLOW = REPO_ROOT / ".github/workflows/ci.yaml"
@@ -117,16 +118,26 @@ def test_state_engine_validation_job_pins_actions_and_frozen_install() -> None:
 
 def test_suites_report_independently_and_ci_success_requires_static_analysis() -> None:
     """Python suites report independently, and the aggregate requires every job."""
-    assert _job("static-analysis")["needs"] == ["release-gate"]
-    assert _job("supply-chain-audit")["needs"] == ["release-gate"]
-    assert _job("test")["needs"] == ["release-gate"]
-    assert _job("testcontainer-shard")["needs"] == ["release-gate"]
-    assert _job("testcontainer")["needs"] == ["release-gate", "testcontainer-shard"]
-    assert _job("integration")["needs"] == ["release-gate", "test"]
-    assert _job("timing-sensitive")["needs"] == ["release-gate", "test"]
-    for dependant in ("state-engine-validation", "azure-container-apps-bicep"):
-        assert _job(dependant)["needs"] == ["release-gate", "static-analysis"], dependant
-    ci_success = _job("ci-success")
+    jobs = _workflow()["jobs"]
+    for name in (
+        "static-analysis",
+        "supply-chain-audit",
+        "test",
+        "landscape-proof",
+        "testcontainer-shard",
+        "host-runner-unit",
+        "e2e-frontend",
+        "frontend-unit",
+        "lean-install",
+    ):
+        assert jobs[name]["needs"] == ["release-gate"], name
+    assert jobs["testcontainer"]["needs"] == ["release-gate", "testcontainer-shard"]
+    assert jobs["coverage"]["needs"] == ["release-gate", "test", "landscape-proof", "timing-sensitive"]
+    for name in ("integration", "timing-sensitive"):
+        assert jobs[name]["needs"] == ["release-gate", "test"], name
+    for name in ("state-engine-validation", "azure-container-apps-bicep", "gateway"):
+        assert jobs[name]["needs"] == ["release-gate", "static-analysis"], name
+    ci_success = jobs["ci-success"]
     assert "static-analysis" in ci_success["needs"]
     assert "supply-chain-audit" in ci_success["needs"]
     assert 'if [[ "${{ needs.supply-chain-audit.result }}" != "success" ]]' in _run_lines(ci_success)
@@ -244,8 +255,9 @@ def test_testcontainer_job_selects_the_postgresql_matrix() -> None:
       P0 pin test as evidence.
     """
     job = _job("testcontainer-shard")
-    assert job["strategy"] == {"matrix": {"shard": [0, 1, 2, 3]}, "fail-fast": False, "max-parallel": 1}
-    assert "container" not in job and job["timeout-minutes"] == 120
+    strategy = {**job["strategy"], "max-parallel": runner_values(job["strategy"]["max-parallel"])}
+    assert strategy == {"matrix": {"shard": [0, 1, 2, 3]}, "fail-fast": False, "max-parallel": (1, 4)}
+    assert "container" not in job and runner_values(job["timeout-minutes"]) == (120, 350)
     assert job["if"] == _job("test")["if"]
     assert "continue-on-error" not in job
     commands = _run_lines(job)
@@ -272,7 +284,10 @@ def test_testcontainer_job_selects_the_postgresql_matrix() -> None:
     assert closing["name"] == "Testcontainer (PostgreSQL contention proofs)"
     assert closing["if"] == _job("coverage")["if"]
     assert "continue-on-error" not in closing
-    assert all("if" not in step and "continue-on-error" not in step for step in closing["steps"])
+    assert all("continue-on-error" not in step for step in closing["steps"])
+    conditional = [step for step in closing["steps"] if "if" in step]
+    assert len(conditional) == 1 and conditional[0]["name"] == "Install GitHub runner dependencies"
+    assert runner_values(conditional[0]["if"]) == (False, True)
     download, validate = closing["steps"][-2:]
     assert download["uses"].startswith("actions/download-artifact@")
     assert download["with"] == {"pattern": "testcontainer-shard-*", "path": "${{ env.CI_CHECKOUT_PATH }}/postgres-evidence"}
@@ -313,7 +328,7 @@ def test_host_runner_unit_job_proves_the_docker_and_non_root_ids_on_every_push()
     """
     job = _job("host-runner-unit")
     assert "container" not in job
-    assert job["runs-on"] == ["self-hosted", "Linux", "X64", "nyx-ci", "trusted"]
+    assert runner_values(job["runs-on"]) == (LOCAL, HOSTED)
     run = next(step for step in job["steps"] if "pytest" in str(step.get("run", "")))
     assert run["env"] == {"ELSPETH_CI_DOCKER_REQUIRED": "1", "ELSPETH_CI_NON_ROOT_REQUIRED": "1"}
     tokens = run["run"].replace("\\\n", " ").split()

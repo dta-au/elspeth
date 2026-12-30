@@ -19,6 +19,17 @@ ROOT = Path(__file__).resolve().parents[3]
 LOCAL = ["self-hosted", "Linux", "X64", "nyx-ci", "trusted"]
 LIVE = ["self-hosted", "Linux", "X64", "ephemeral", "aws-ecs", "postgresql-16-rds", "state-engine-live-provider"]
 HOSTED = ["ubuntu-24.04"]
+SWITCHED = {"ci.yaml", "landscape-long-run.yml", "codeql.yaml", "enforce-allowlist-judge-gates.yaml"}
+
+
+def runner_context(value: str) -> dict[str, Any]:
+    # Actions reads an unset variable as ''. Leave unknown keys out so a typo fails.
+    return {"vars": {"ELSPETH_CI_RUNNERS": value}}
+
+
+def runner_values(expression: str) -> tuple[Any, Any]:
+    assert isinstance(expression, str) and expression.startswith("${{")
+    return _expression(expression, runner_context("")), _expression(expression, runner_context("github"))
 
 
 def _workflows() -> dict[str, dict[str, Any]]:
@@ -85,7 +96,7 @@ def _expression(expression: str, context: dict[str, Any]) -> Any:
         lambda match: {"&&": " and ", "||": " or ", "!": " not "}.get(match.group(), match.group()),
         expression,
     )
-    expression = re.sub(r"\bneeds\.([a-z0-9]+(?:-[a-z0-9]+)+)\b", r"needs['\1']", expression)
+    expression = re.sub(r"\b(needs|strategy)\.([a-z0-9]+(?:-[a-z0-9]+)+)\b", r"\1['\2']", expression)
 
     def visit(node: ast.AST) -> Any:
         if isinstance(node, ast.Constant):
@@ -209,6 +220,12 @@ def _admitted(jobs: dict[str, Any], name: str, context: dict[str, Any]) -> bool:
 
 def _assert_routing(workflows: dict[str, dict[str, Any]]) -> None:
     assert workflows, "runner inventory is empty"
+    selector = workflows["ci.yaml"]["jobs"]["test"]["runs-on"]
+    for value, pool in (("", LOCAL), ("github", HOSTED), ("other", LOCAL), ("github ", LOCAL), ("ubuntu-24.04", LOCAL)):
+        _assert_pool(workflows, value, pool, selector)
+
+
+def _assert_pool(workflows: dict[str, dict[str, Any]], value: str, pool: list[str], selector: str) -> None:
     for filename, workflow in workflows.items():
         events = _events(workflow)
         assert set(events) <= {"push", "pull_request", "schedule", "workflow_dispatch", "workflow_run", "workflow_call"}, (
@@ -217,7 +234,7 @@ def _assert_routing(workflows: dict[str, dict[str, Any]]) -> None:
         if "workflow_call" in events:
             assert filename == "landscape-long-run.yml" and set(events) == {"workflow_call"}, "unreviewed reusable workflow"
         for event in events:
-            context = _context(event)
+            context = {**_context(event), **runner_context(value)}
             for name, job in workflow["jobs"].items():
                 if "uses" in job:
                     assert filename == "ci.yaml" and name == "landscape-proof", "unreviewed reusable workflow"
@@ -225,9 +242,12 @@ def _assert_routing(workflows: dict[str, dict[str, Any]]) -> None:
                     assert set(job) == {"name", "if", "needs", "uses"}, "unreviewed reusable workflow overrides"
                     target = workflows["landscape-long-run.yml"]
                     assert set(target["jobs"]) == {"proof"} and "uses" not in target["jobs"]["proof"]
-                    assert _runner(target["jobs"]["proof"], context) == LOCAL, "reusable workflow runner isolation failed"
+                    assert _runner(target["jobs"]["proof"], context) == pool, "reusable workflow runner isolation failed"
                     continue
                 expected = LIVE if filename == "state-engine-live-provider.yml" else LOCAL
+                if filename in SWITCHED:
+                    assert job["runs-on"] == selector, f"{filename}:{name}: runner isolation requires the common switch"
+                    expected = pool
                 assert _runner(job, context) == expected, f"{filename}:{name}:{event}: runner isolation failed"
 
 
@@ -277,6 +297,45 @@ def _assert_manual_admission(workflows: dict[str, dict[str, Any]]) -> None:
 
 def test_all_declared_event_paths_resolve_to_their_isolated_runner_pool() -> None:
     _assert_routing(_workflows())
+
+
+def test_ci_job_order_names_and_time_limits_in_both_pools() -> None:
+    jobs = _workflows()["ci.yaml"]["jobs"]
+    assert [
+        (key, job["name"], runner_values(job["timeout-minutes"]) if "timeout-minutes" in job else None) for key, job in jobs.items()
+    ] == [
+        ("release-gate", "Release CI gate", (5, 10)),
+        ("static-analysis", "Static analysis", (30, 60)),
+        ("supply-chain-audit", "Dependency and License Audit", (20, 40)),
+        ("test", "Test (Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})", (120, 350)),
+        ("timing-sensitive", "Timing-sensitive tests (Python ${{ matrix.python-version }})", (120, 350)),
+        ("landscape-proof", "Landscape long-run proofs", None),
+        ("coverage", "Combined coverage", (20, 40)),
+        (
+            "integration",
+            "Integration Tests${{ vars.ELSPETH_CI_RUNNERS == 'github' && format(' ({0})', matrix.part) || '' }}",
+            (240, 350),
+        ),
+        ("testcontainer-shard", "PostgreSQL (shard ${{ matrix.shard }})", (120, 350)),
+        ("testcontainer", "Testcontainer (PostgreSQL contention proofs)", (20, 40)),
+        ("host-runner-unit", "Host-runner unit (docker CLI, non-root filesystem)", (15, 30)),
+        ("state-engine-validation", "State-engine catalog and selector validation", (15, 30)),
+        ("azure-container-apps-bicep", "Azure Container Apps Bicep bundle", (15, 30)),
+        ("gateway", "Gateway (locked tests and image)", (30, 60)),
+        ("e2e-frontend", "Frontend E2E (Playwright)", (45, 90)),
+        ("frontend-unit", "Frontend unit (vitest + typecheck)", (20, 40)),
+        ("lean-install", "Isolated lean profile install", (20, 40)),
+        ("ci-success", "CI Success", (5, 10)),
+    ]
+
+
+def test_every_matrix_job_names_itself_with_an_expression() -> None:
+    # GitHub appends the matrix values to a plain job name, so a required check
+    # would report under another name and the branch rule would wait for ever.
+    for filename, workflow in _workflows().items():
+        for name, job in workflow["jobs"].items():
+            if "matrix" in job.get("strategy", {}):
+                assert "${{" in job.get("name", name), f"{filename}:{name}: GitHub would append the matrix values"
 
 
 def test_all_manual_paths_reject_nondefault_or_unprotected_refs_before_runner_allocation() -> None:
@@ -371,7 +430,9 @@ def test_active_source_paths_refuse_duplicates_or_incomplete_inventories(tmp_pat
         all_workflow_paths(active)
 
 
-@pytest.mark.parametrize("mutation", ["checkout", "aggregate", "reversed", "new-trigger", "reusable"])
+@pytest.mark.parametrize(
+    "mutation", ["checkout", "aggregate", "reversed", "new-trigger", "reusable", "unswitched", "typo", "unknown-label"]
+)
 def test_runner_policy_detects_privileged_pr_routes_and_unresolved_reusable_paths(mutation: str) -> None:
     workflows = copy.deepcopy(_workflows())
     _assert_routing(workflows)
@@ -379,6 +440,16 @@ def test_runner_policy_detects_privileged_pr_routes_and_unresolved_reusable_path
         workflows["pages.yaml"][True]["pull_request_target"] = {}
     elif mutation == "reusable":
         workflows["ci.yaml"]["jobs"]["delegated"] = {"uses": "./.github/workflows/pages.yaml"}
+    elif mutation == "unswitched":
+        workflows["ci.yaml"]["jobs"]["extra"] = {"runs-on": LOCAL}
+    elif mutation == "typo":
+        job = workflows["codeql.yaml"]["jobs"]["analyze"]
+        job["runs-on"] = job["runs-on"].replace("ELSPETH_CI_RUNNERS", "ELSPETH_CI_RUNNER")
+    elif mutation == "unknown-label":
+        for filename in SWITCHED:
+            for job in workflows[filename]["jobs"].values():
+                if "runs-on" in job:
+                    job["runs-on"] = job["runs-on"].replace("nyx-ci", "unknown")
     else:
         name = "ci-success" if mutation == "aggregate" else "test"
         job = workflows["ci.yaml"]["jobs"][name]
@@ -451,13 +522,22 @@ def test_ci_uv_jobs_use_their_own_interpreter_never_a_managed_download() -> None
     assert {"host-runner-unit", "state-engine-validation", "azure-container-apps-bicep", "e2e-frontend"} <= set(checked)
 
 
-def test_nyx_prerequisites_are_explicit_without_a_hosted_fallback() -> None:
+def test_only_hosted_jobs_install_the_host_prerequisites() -> None:
     jobs = _workflows()["ci.yaml"]["jobs"]
     hosts = ("host-runner-unit", "state-engine-validation", "azure-container-apps-bicep", "e2e-frontend")
     for name in ("testcontainer-shard", "testcontainer", *hosts):
-        step = next(step for step in jobs[name]["steps"] if step.get("name") == "Install system dependencies")
-        assert "github-hosted" not in step["run"]
-        assert "dpkg-query -W libsqlcipher-dev" in step["run"]
+        steps = jobs[name]["steps"]
+        installs = [step for step in steps if "apt-get" in step.get("run", "")]
+        assert len(installs) == 1
+        install = installs[0]
+        assert runner_values(install["if"]) == (False, True)
+        assert install["run"].splitlines() == ["sudo apt-get update -q", "sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3"]
+        step = next(step for step in steps if step.get("name") == "Install system dependencies")
+        assert steps.index(install) < steps.index(step)
+        assert "if" not in step and step["run"].strip() == "dpkg-query -W libsqlcipher-dev"
+    deps = next(step for step in jobs["e2e-frontend"]["steps"] if step.get("name") == "Install GitHub runner browser dependencies")
+    assert runner_values(deps["if"]) == (False, True)
+    assert deps["run"] == "npx playwright install-deps chromium"
     browser = next(step for step in jobs["e2e-frontend"]["steps"] if step.get("name") == "Install Playwright browser")
     assert browser["run"] == "npx playwright install chromium"
     package = json.loads((ROOT / "src/elspeth/web/frontend/package.json").read_text())
@@ -465,21 +545,25 @@ def test_nyx_prerequisites_are_explicit_without_a_hosted_fallback() -> None:
 
 
 @pytest.mark.parametrize(
-    "environment,name,probe_status,expected_status,port",
+    "setting,environment,name,probe_status,expected_status,port",
     [
-        ("github-hosted", "Hosted Agent", 0, 1, None),
-        ("self-hosted", "nyx-elspeth-1", 0, 0, 20002),
-        ("self-hosted", "nyx-elspeth-4", 0, 0, 20008),
-        ("self-hosted", "unexpected", 0, 1, None),
-        ("self-hosted", "nyx-elspeth-22768", 0, 1, None),
-        ("github-hosted", "Hosted Agent", 1, 1, None),
+        ("", "github-hosted", "Hosted Agent", 0, 1, None),
+        ("", "self-hosted", "nyx-elspeth-1", 0, 0, 20002),
+        ("", "self-hosted", "nyx-elspeth-4", 0, 0, 20008),
+        ("", "self-hosted", "unexpected", 0, 1, None),
+        ("", "self-hosted", "nyx-elspeth-22768", 0, 1, None),
+        ("", "github-hosted", "Hosted Agent", 1, 1, None),
+        ("other", "self-hosted", "unexpected", 0, 1, None),
+        ("github", "github-hosted", "Hosted Agent", 0, 0, 20002),
+        ("github", "github-hosted", "Hosted Agent", 1, 1, None),
     ],
 )
 def test_playwright_port_allocation_uses_nyx_service_identity_and_refuses_probe_failure(
-    tmp_path: Path, environment: str, name: str, probe_status: int, expected_status: int, port: int | None
+    tmp_path: Path, setting: str, environment: str, name: str, probe_status: int, expected_status: int, port: int | None
 ) -> None:
     job = _workflows()["ci.yaml"]["jobs"]["e2e-frontend"]
-    run = next(step for step in job["steps"] if step.get("name") == "Assign isolated Playwright ports")["run"]
+    step = next(step for step in job["steps"] if step.get("name") == "Assign isolated Playwright ports")
+    run = step["run"]
     # Execute the actual shell branch, substituting only the socket-probe
     # subprocess so the test never reserves a shared host's fixed CI ports.
     probe = tmp_path / "python"
@@ -491,6 +575,7 @@ def test_playwright_port_allocation_uses_nyx_service_identity_and_refuses_probe_
         **os.environ,
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "RUNNER_ENVIRONMENT": environment,
+        "USE_GITHUB_RUNNER": str(_expression(step["env"]["USE_GITHUB_RUNNER"], runner_context(setting))).lower(),
         "RUNNER_NAME": name,
         "GITHUB_ENV": str(output),
         "PROBE_STATUS": str(probe_status),

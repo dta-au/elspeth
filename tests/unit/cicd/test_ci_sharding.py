@@ -38,7 +38,7 @@ from scripts.ci_test_shards import (
     validate_long_run_shards,
 )
 from tests.helpers.child_environment import child_environment
-from tests.unit.cicd.test_workflow_runner_isolation import _interpolate
+from tests.unit.cicd.test_workflow_runner_isolation import _interpolate, runner_values
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # The single CI interpreter lane. It is also the coverage lane, so every
@@ -1996,8 +1996,8 @@ def test_workflow_requires_all_shards_and_combined_unchanged_floors() -> None:
     jobs = _activation_workflow_jobs()
     matrix = jobs["test"]["strategy"]["matrix"]
     assert matrix["shard"] == list(range(8))
-    assert jobs["test"]["strategy"]["max-parallel"] == 4
-    assert jobs["test"]["env"]["PYTEST_WORKERS"] == "4"
+    assert runner_values(jobs["test"]["strategy"]["max-parallel"]) == (4, 8)
+    assert runner_values(jobs["test"]["env"]["PYTEST_WORKERS"]) == ("4", "2")
     assert "matrix.shard" in jobs["test"]["env"]["CI_CHECKOUT_PATH"]
     aggregate = jobs["coverage"]
     assert aggregate["needs"] == ["release-gate", "test", "landscape-proof", "timing-sensitive"]
@@ -2037,6 +2037,7 @@ def _assert_activation_contract(jobs: dict[str, Any]) -> None:
         args = tokens[tokens.index("pytest") + 1 :]
         assert args[:3] == ["tests/", "-p", "scripts.ci_test_shards"]
         assert args.count("--ci-partition=ordinary") == 1
+        assert args[args.index("-n") + 1] == "$PYTEST_WORKERS"
         assert "--ci-shard-count=8" in args and "--ci-shard-index=${{ matrix.shard }}" in run
         assert "--ci-shard-report=shard-manifest.json" in args
         assert not any(arg == "-m" or arg.startswith("--markexpr") or arg in {"-o", "--override-ini"} for arg in args)

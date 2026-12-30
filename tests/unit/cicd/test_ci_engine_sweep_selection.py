@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -113,6 +114,43 @@ def test_integration_excludes_exactly_the_resolved_anchors() -> None:
 def test_integration_keeps_new_functions_in_both_sweep_files(tmp_path: Path) -> None:
     controls = _write_fixture(tmp_path)
     assert _collected(_collect(tmp_path, *EXCLUSION)) == controls
+
+
+def test_integration_shards_cover_each_file_once_after_sweep_exclusion(tmp_path: Path) -> None:
+    controls = _write_fixture(tmp_path)
+    files = list(ANCHORS)
+    for i in range(12):
+        path = f"tests/integration/test_part_{i}.py"
+        (tmp_path / path).write_text("def test_first(): pass\ndef test_second(): pass\n", encoding="utf-8")
+        files.append(path)
+        controls.update((f"{path}::test_first", f"{path}::test_second"))
+
+    def collect(count: int, index: int) -> list[str]:
+        result = _collect(tmp_path, *EXCLUSION, f"--ci-shard-count={count}", f"--ci-shard-index={index}", *files[len(ANCHORS) :])
+        assert result.returncode == 0, result.stdout + result.stderr
+        return [line for line in result.stdout.splitlines() if line.startswith("tests/integration/") and "::" in line]
+
+    assert Counter(collect(1, 0)) == Counter(controls)
+    shards = [collect(3, index) for index in range(3)]
+    assert all(shards)
+    assert Counter(node for shard in shards for node in shard) == Counter(controls)
+    assert Counter(path for shard in shards for path in {node.partition("::")[0] for node in shard}) == Counter(files)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        ("--ci-shard-count=3",),
+        ("--ci-shard-index=0",),
+        ("--ci-shard-count=3", "--ci-shard-index=3"),
+        ("--ci-shard-count=3", "--ci-shard-index=0", "--ci-shard-report=report.json"),
+        ("--ci-partition=ordinary",),
+    ],
+)
+def test_integration_refuses_incomplete_shards_or_evidence_options(tmp_path: Path, options: tuple[str, ...]) -> None:
+    _write_fixture(tmp_path)
+    result = _collect(tmp_path, *EXCLUSION, *options)
+    assert result.returncode == pytest.ExitCode.USAGE_ERROR, result.stdout + result.stderr
 
 
 def test_integration_refuses_an_anchor_deselected_by_default_markers(tmp_path: Path) -> None:
