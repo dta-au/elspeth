@@ -208,9 +208,9 @@ If a transform receives `"42"` when its `input_schema` says `int`, the row is re
 | **Our Code** | Internal state causes error | Let it crash | Record in audit, halt pipeline |
 | **Lifecycle** | `on_start`/`on_complete`/`close` fails | Let it crash | Halt pipeline (config/code bug) |
 
-**Not yet met in 0.8.22.** After `blob_csv_expand` returns, the run stops if
-a CSV column from one row shares a name with a field carried through from
-another row and their types differ.
+**Not yet met in 0.8.22.** If rows reach one step with different types
+for the same field, the run can stop. The field can come from two
+sources or from a CSV document in `blob_csv_expand`.
 
 **Rules:**
 - Plugins MUST wrap operations on row values and return error results on failure
@@ -1250,11 +1250,12 @@ target was reached but answered with an error that says nothing about the write
 (no such table, no right to read), it adds `answer`. The
 coordinator records the attempt as `response-lost`, the run ends resumable, and
 the next resume asks again. `UNKNOWN` records a contradiction for this plan.
-A later missing file, ledger entry or Dataverse record alone cannot settle it.
-Exact proof can. Power Automate can also prove safe absence or durable rejection
-for the same delivery ID. A first replacing file write proven unpublished can
-be planned again against changed contents. Audit export recovery retains a
-recorded `UNKNOWN` and does not repeat publication.
+After a commit attempt, a missing file, ledger entry or Dataverse record
+alone cannot settle it. Exact proof can. Power Automate can also prove safe
+absence or durable rejection for the same delivery ID. A first replacing
+file write proven unpublished can be planned again against changed contents.
+Audit export recovery retains a recorded `UNKNOWN` and does not repeat
+publication.
 
 #### Effect identity and target authority
 

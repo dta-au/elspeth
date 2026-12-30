@@ -357,8 +357,7 @@ class SinkEffectLifecycle:
                 expires_at=expires_at,
                 window_seconds=_aligned_lease_ttl(conn, ttl).total_seconds(),
             )
-            inspect_afresh = row.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value and not _delivery_begun(conn, effect_id, None)
-            return SinkEffectLease(effect_id, owner, generation, expires_at, inspect_afresh=inspect_afresh)
+            return SinkEffectLease(effect_id, owner, generation, expires_at)
 
     def complete_plan(
         self,

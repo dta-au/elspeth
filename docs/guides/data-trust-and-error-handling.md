@@ -59,10 +59,10 @@ if node_id is None:
 - **No coercion** at transform/sink level - if a transform receives `"42"` when it expected `int`, the row is rejected and the value is not converted. If a plugin upstream promised an `int`, fix that plugin
 - Types are only as trustworthy as the schema that checked them. A field a fixed schema declares was type-checked at the source; a field an `observed` schema, or a schema that leaves the field untyped, carries was not, so its type is row data. Either way the row is **rejected, not coerced and not raised on**: a transform returns `TransformResult.error(...)` and the row leaves through its `on_error`; at a batch node (aggregation or collector) one such row fails the WHOLE batch; at a sink the row goes the sink's `on_write_failure` way. The reason names the field, the expected and found type and the row index, never the value. A raised `TypeError` does not reject a row: nothing in the engine converts it, so it aborts the run
 
-**Not yet met in 0.8.22.** In `blob_csv_expand`, a CSV column from one row can
-share a name with a field carried through from another row. If their types
-differ, the run stops. For example, one row supplies a CSV column named
-`count` as text and another carries an integer field named `count`.
+**Not yet met in 0.8.22.** If rows reach one step with different types
+for the same field, the run can stop. Two sources can disagree on a
+field's type. In `blob_csv_expand`, one row can supply a CSV column named
+`count` as text while another carries an integer field named `count`.
 
 **Why plugins don't coerce:**
 

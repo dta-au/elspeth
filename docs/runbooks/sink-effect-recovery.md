@@ -64,7 +64,8 @@ whole write together. Later writes in the same output chain wait for the
 open write. Independent outputs go ahead. The run ends as failed and
 resumable with one report of the uncertain writes. Web recovery leaves a
 failed run alone. A resume checks the open writes again and can finish them
-when the target proves exact application.
+when the target proves exact application. If a planned pipeline write never
+began, a fresh check that proves `NOT_APPLIED` also lets it finish.
 
 A target that could not be asked gives no verdict. Restore
 access and resume. This covers a refused connection, a timeout, refused access,
@@ -154,6 +155,8 @@ lease to expire. Let it wait.
    append safely so the repair preserves completed rows. Account separately
    for waiting rows in their original order. If you cannot tell whether a
    row arrived, leave it out until its owner can resolve it.
+   After a separate repair run, do not resume the original run. It can
+   still send these rows.
 
 Row numbers count from one across sources in ingestion order. For more than
 64 separate ranges, give the reference to the operator. It is the effect ID

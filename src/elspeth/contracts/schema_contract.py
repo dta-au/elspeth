@@ -589,10 +589,8 @@ class SchemaContract:
         (an observed pass-through field set legitimately varies) but never
         change a field's type. A source infers and locks its types on the
         first valid row; a transform declares the type of every field it
-        creates before row 1 and stamps it on every emission (ADR-050). So a
-        type conflict here is not a data fault and not a batch to describe —
-        it is a bug in owned code (an emission that bypassed the stamp, or a
-        source re-recording a different lock), and this method raises.
+        creates before row 1 and stamps it on every emission (ADR-050).
+        This method raises whether the conflict comes from the data or a plugin error.
 
         Field-set semantics are ``merge_union_contracts`` with
         ``require_all=False``: a field absent from one emission becomes

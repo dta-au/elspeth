@@ -8,7 +8,9 @@ from collections.abc import Callable, Iterator
 from contextlib import closing
 from datetime import timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import MetaData, create_engine, event
@@ -19,19 +21,26 @@ from elspeth.contracts.sink_effect_http import SinkEffectHTTPEnvironment, SinkEf
 from elspeth.contracts.sink_effects import SinkEffectAttemptAction, SinkEffectAttemptRequest, SinkEffectAttemptState, SinkEffectState
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.sink_effect_diagnostics import recover_uncertain_writes
+from elspeth.engine.executors.sink import DiversionCounts
 from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
     SinkEffectExecutionSeam,
     SinkEffectInjectedFault,
     SinkEffectUnknownError,
 )
+from elspeth.engine.orchestrator.sink_flush import SinkFlushCoordinator
+from elspeth.engine.orchestrator.types import ExecutionCounters
+from elspeth.engine.spans import SpanFactory
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.plugins.sinks.database_sink import database_effect_ledger_table
 from elspeth.plugins.sinks.power_automate import PowerAutomateSink
+from elspeth.testing import make_token_info
 from tests.fixtures.base_classes import inject_write_failure
 from tests.fixtures.landscape import RecorderSetup, expire_sink_effect_lease, make_recorder_with_run, register_test_node
 from tests.unit.engine import test_sink_effect_fresh_member as members
 from tests.unit.engine import test_sink_effect_second_look as look
+from tests.unit.engine.orchestrator import test_pending_sink_grouping as grouping
 from tests.unit.plugins.sinks import test_power_automate_sink as power
 from tests.unit.plugins.sinks import test_remote_object_sink_effects as remote
 
@@ -53,6 +62,26 @@ def _commits(setup: RecorderSetup) -> list[tuple[int | None, SinkEffectAttemptSt
 
 def _cut_before_member_intent(*args: object, **kwargs: object) -> None:
     raise SinkEffectInjectedFault(SinkEffectExecutionSeam.BEFORE_EFFECT)
+
+
+def test_reopened_replacement_binds_only_the_latest_claims_inspection(setup: RecorderSetup, tmp_path: Path) -> None:
+    output = look._csv(tmp_path, "write")
+    request = members._request(setup, output.sink.name, output.row, replacing_target=True)
+    with pytest.raises(SinkEffectInjectedFault):
+        look._execute(setup, output, request, cut=SinkEffectExecutionSeam.BEFORE_EFFECT)
+    output.contradict()
+    with pytest.raises(SinkEffectInjectedFault):
+        look._execute(setup, output, request, cut=SinkEffectExecutionSeam.AFTER_INSPECTION)
+    repo = setup.execution.sink_effects
+    (reopened,) = repo.get_open_pipeline_effects(setup.run_id)
+    assert (reopened.state, reopened.plan_hash, reopened.inspection_attempt_id) == (SinkEffectState.RESERVED, None, None)
+    assert _commits(setup) == [(None, SinkEffectAttemptState.RESPONSE_LOST)]
+    output.restore()
+    result = look._execute(setup, output, request)
+    inspections = [a for a in repo.get_attempts(reopened.effect_id) if a.action is SinkEffectAttemptAction.INSPECT]
+    assert [a.generation for a in inspections] == [1, reopened.generation, reopened.generation + 1]
+    assert result.effect.inspection_attempt_id == inspections[-1].attempt_id
+    assert output.writes() == 1
 
 
 @pytest.mark.parametrize("again", [False, True])
@@ -124,7 +153,10 @@ def test_cut_after_intent_then_contradiction_stays_held(
         "dataverse": lambda: look._dataverse(monkeypatch),
     }[kind]()
     ordinal = 0 if kind == "dataverse" else None
-    request = members._request(setup, output.sink.name, output.row)
+    node = register_test_node(
+        setup.data_flow, setup.run_id, "sink_output_0123456789ab", node_type=NodeType.SINK, plugin_name=output.sink.name
+    )
+    request = members._batch_request(setup, node, [output.row], first_index=6)
     with pytest.raises(SinkEffectInjectedFault):
         look._execute(setup, output, request, cut=SinkEffectExecutionSeam.BEFORE_EFFECT)
     assert _commits(setup) == [(ordinal, SinkEffectAttemptState.INTENT)]
@@ -136,6 +168,63 @@ def test_cut_after_intent_then_contradiction_stays_held(
         look._execute(setup, output, request)
     assert _commits(setup) == [(ordinal, SinkEffectAttemptState.RESPONSE_LOST)]
     assert output.writes() == 0
+    if kind == "dataverse":
+        repo = setup.execution.sink_effects
+        (held,) = repo.get_open_pipeline_effects(setup.run_id)
+        (member,) = repo.get_members(held.effect_id)
+        assert member.member_state is SinkEffectState.IN_FLIGHT
+        message = recover_uncertain_writes(setup.db, [held])
+        assert message is not None and "Output 'output'" in message and "row 7 " in message
+
+
+def test_lost_body_and_unusable_spool_leave_independent_output_free_to_finish(setup: RecorderSetup, tmp_path: Path) -> None:
+    output = look._s3()
+    request = members._request(setup, output.sink.name, output.row)
+    with pytest.raises(SinkEffectInjectedFault):
+        look._execute(setup, output, request, cut=SinkEffectExecutionSeam.BEFORE_EFFECT)
+    output.contradict()
+    with pytest.raises(SinkEffectUnknownError):
+        look._execute(setup, output, request)
+    output.restore()
+    spool = tmp_path / "spool"
+    spool.rename(tmp_path / "lost")
+    spool.write_text("not a directory")
+
+    independent = look._csv(tmp_path, "append")
+    node = register_test_node(setup.data_flow, setup.run_id, "independent", node_type=NodeType.SINK, plugin_name=independent.sink.name)
+    other_request = members._batch_request(setup, node, [independent.row], first_index=1)
+
+    def write(*, sink_name: str, **kwargs: object) -> tuple[None, DiversionCounts]:
+        if sink_name == "output":
+            look._execute(setup, output, request)
+        else:
+            look._execute(setup, independent, other_request)
+        return None, DiversionCounts()
+
+    pending = {name: [(make_token_info(token_id=name), grouping._completed_pending())] for name in ("output", "independent")}
+    config = grouping._PipelineConfigFake(
+        sinks={name: grouping._SinkFake() for name in pending}, sink_effect_modes=dict.fromkeys(pending, "write")
+    )
+    coordinator = SinkFlushCoordinator(span_factory=SpanFactory(), checkpoints=object())
+    with patch("elspeth.engine.executors.sink.SinkExecutor", autospec=True) as executor:
+        executor.return_value.write.side_effect = write
+        with pytest.raises(SinkEffectUnknownError) as caught:
+            coordinator.write_pending_to_sinks(
+                factory=grouping._recorder_factory_fake((("output",),), owners=("node-output",)),
+                run_id=setup.run_id,
+                config=config,
+                ctx=SimpleNamespace(shutdown_event=None),
+                counters=ExecutionCounters(),
+                pending_tokens=pending,
+                sink_id_map={name: f"node-{name}" for name in pending},
+                edge_map={},
+                sink_step=5,
+                declared_input_proof={},
+            )
+    assert [write.output for write in caught.value.writes] == ["output"]
+    assert [token.token_id for pairs in pending.values() for token, _ in pairs] == ["output"]
+    assert output.writes() == 0
+    assert independent.writes() == 1
 
 
 def test_recreated_empty_ledger_cannot_clear_a_lost_write(setup: RecorderSetup, tmp_path: Path) -> None:
@@ -193,6 +282,12 @@ def test_cut_after_flow_intent_waits_for_delivery_status(setup: RecorderSetup) -
             _flow_coordinator(setup, sink, flow).execute(request, sink)
     assert [body["operation"] for body in flow.requests] == ["status"] * 3
     assert _commits(setup) == [(0, SinkEffectAttemptState.RESPONSE_LOST)]
+    flow.state = "not_applied"
+    result = _flow_coordinator(setup, sink, flow).execute(request, sink)
+    assert result.effect.state is SinkEffectState.FINALIZED
+    assert [body["operation"] for body in flow.requests] == ["status"] * 4 + ["write"]
+    assert len({body["delivery_id"] for body in flow.requests}) == 1
+    assert _commits(setup) == [(0, SinkEffectAttemptState.RESPONSE_LOST), (0, SinkEffectAttemptState.RETURNED)]
 
 
 @pytest.mark.parametrize("timing", ["earlier_generation", "during_lookup", "stale_worker"])

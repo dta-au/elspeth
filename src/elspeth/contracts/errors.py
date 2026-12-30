@@ -2970,9 +2970,8 @@ class ContractMergeError(ValueError):
     - a runtime coalesce fails that row (``contract_type_conflict``, routed
       through the coalesce's error edge): the two branches carry one row's
       data with different types, which is a fact about that row;
-    - the node-evolution writer re-raises it as ``FrameworkBugError``: a node's
-      emissions all carry one declared type per field (ADR-050), so a
-      conflict there is a bug in owned code;
+    - the node-evolution writer raises ``FrameworkBugError`` for a type
+      conflict in the data or a plugin error (ADR-050);
     - the build-time coalesce check translates the underlying
       ``UnionTypeConflictError`` into ``GraphValidationError`` before this
       class is ever built.
@@ -2980,8 +2979,7 @@ class ContractMergeError(ValueError):
     The description join used where several producers meet
     (``SchemaContract.merge_for_batch``) never raises this.
 
-    Inherits from ValueError because it represents an invalid combination
-    of schema contracts, not an external data issue.
+    Inherits from ValueError because the schema contracts conflict.
 
     Attributes:
         field: The field name with conflicting types

@@ -237,8 +237,9 @@ already read. It still reports any source that stopped early.
 
 If the file ends inside a quoted cell, the CSV output leaves it unchanged.
 Close the quoted cell in the file and resume the same run with unchanged settings.
-Use `elspeth resume <run_id> --settings <settings.yaml> --execute`. The output
-inspects the repaired file again. Completed writes stay complete. If a write
+Use `elspeth resume <run_id> --settings <settings.yaml> --execute`.
+If you resume at once, the command can wait up to about five minutes. Let it wait.
+The output inspects the repaired file again. Completed writes stay complete. If a write
 still reports `UNKNOWN`, [preserve the evidence and check the target](sink-effect-recovery.md#finish-the-work-after-unknown).
 
 ### A row raised an unexpected error

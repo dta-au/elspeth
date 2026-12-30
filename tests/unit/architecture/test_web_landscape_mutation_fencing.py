@@ -11250,8 +11250,9 @@ _reserve_SINK_OWNER_DIGESTS = {
     # An error that ends a member pass carries the uncertain writes as a note. Reservation and write authority are unchanged.
     # Reviewed: a returned answer is recorded by _record_returned, which renews the lease first and keeps a late answer beside the new owner's intent.
     # A refused answer is still recorded by _build_returned_record. Reservation is unchanged.
-    # The preparation claim controls reinspection. The same fenced begin_attempt checks first publication for both scopes.
-    "SinkEffectCoordinator": "daf6fedfbedddd3bb2ae4cfd29334d29591ea3d581f0303012144821f1057597",
+    # Pipeline claims inspect afresh. A recorded commit can keep a write on hold before restaging.
+    # The same fenced begin_attempt checks first publication for both scopes.
+    "SinkEffectCoordinator": "b22757dcce89f439072f9ac150b8726ee3f982cb5fc7ff6430a2e20b8cf55078",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (

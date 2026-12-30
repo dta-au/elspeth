@@ -422,9 +422,9 @@ class GraphAuditRepository:
             a PostgreSQL row lock at the read. Identical versions are no-ops;
             an emission that adds fields folds into the record
             (``SchemaContract.merge_for_node_evolution``); an emission whose
-            type for a recorded field differs fails before mutation. A
-            name taken from a document can coincide with a field carried
-            by another row, so the conflict alone cannot identify the cause.
+            type for a recorded field differs fails before mutation. Rows can
+            reach one step with different types for the same field, for
+            example from two sources or a CSV document in ``blob_csv_expand``.
             The final UPDATE also compares the version read under the lock
             so a violated locking assumption fails closed.
 

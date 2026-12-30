@@ -1026,7 +1026,6 @@ class SinkEffectLease:
     owner: str
     generation: int
     expires_at: datetime
-    inspect_afresh: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _require_lower_hex_64(self.effect_id, "effect_id")
@@ -1038,8 +1037,6 @@ class SinkEffectLease:
             raise ValueError("lease generation must be a positive exact int")
         if not isinstance(self.expires_at, datetime) or self.expires_at.tzinfo is None:
             raise ValueError("lease expires_at must be timezone-aware")
-        if type(self.inspect_afresh) is not bool:
-            raise TypeError("inspect_afresh must be an exact bool")
 
 
 @dataclass(frozen=True, slots=True)
