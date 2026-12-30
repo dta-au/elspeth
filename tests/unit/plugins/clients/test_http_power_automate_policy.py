@@ -66,11 +66,12 @@ def request():
     )
 
 
+@pytest.mark.parametrize("name", ["sig", "Sig", "SIG"])
 @pytest.mark.parametrize("form", ["ab%2Fcd%2Bef0123456789", "ab/cd+ef0123456789"], ids=["as-sent", "as-read"])
 @respx.mock
-def test_an_answer_that_repeats_the_signature_of_the_address_holds_the_marker(form: str) -> None:
+def test_an_answer_that_repeats_the_signature_of_the_address_holds_the_marker(form: str, name: str) -> None:
     instance, execution, _ = client()
-    target = "/flow?api-version=1&sig=ab%2Fcd%2Bef0123456789"
+    target = f"/flow?api-version=1&{name}=ab%2Fcd%2Bef0123456789"
     signed = replace(request(), original_url=f"https://example.com{target}", path=target)
     respx.get(signed.connection_url).respond(400, json={"error": f"refused for {form}"}, headers={"x-echo": f"/flow?sig={form}"})
     response, _, _ = instance.request_ssrf_safe("GET", signed, response_classifier=accept_http_response)
