@@ -23,7 +23,7 @@ the same layer.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from elspeth.web.composer.state import NodeSpec, SourceSpec
@@ -127,6 +127,7 @@ class ProducerEntry:
     producer_id: str
     plugin_name: str | None
     options: Mapping[str, Any]
+    is_divert: bool = False  # Per sink edge, even when success goes to the same sink.
 
 
 class ProducerResolver:
@@ -204,7 +205,7 @@ class ProducerResolver:
         # registration below, same carve-out shape as sinks/discard/None.
         closer_names = {node.id for node in nodes if node.node_type in ("coalesce", "row_union", "collector")}
 
-        def register(connection_name: str | None, entry: ProducerEntry) -> None:
+        def register(connection_name: str | None, entry: ProducerEntry, *, divert: bool = False) -> None:
             if connection_name is None or connection_name == "discard":
                 return
             if connection_name in sink_names:
@@ -212,7 +213,7 @@ class ProducerResolver:
                 # it, so the edge never enters producer_map. It is still a
                 # real producer->consumer edge, so record it here — this is
                 # the map every sink-side validator reads.
-                sink_producers.setdefault(connection_name, []).append(entry)
+                sink_producers.setdefault(connection_name, []).append(replace(entry, is_divert=True) if divert else entry)
                 return
             if connection_name in queue_nodes and entry.producer_id != connection_name:
                 # A producer publishing to a declared queue is a queue
@@ -258,7 +259,7 @@ class ProducerResolver:
             )
             register(published_success_connection(node), entry)
             if node.on_error not in closer_names:
-                register(node.on_error, entry)
+                register(node.on_error, entry, divert=True)
             if node.routes is not None:
                 for target in node.routes.values():
                     if target == "fork":
