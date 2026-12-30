@@ -397,7 +397,7 @@ def test_append_refuses_open_cell_before_staging(tmp_path: Path, monkeypatch: py
     message = f"Existing CSV output {_CTX.sink_node_id} is incompatible: the file ends inside a quoted cell and no row can follow it."
     if widen:
         message += " It cannot get further columns."
-    assert str(exc.value) == message + " Close the quoted cell or move the file away, then start a new run."
+    assert str(exc.value) == message + " Close the quoted cell in the file and resume the same run with unchanged settings."
     assert path.read_bytes() == before
     assert list(tmp_path.iterdir()) == [path]
 

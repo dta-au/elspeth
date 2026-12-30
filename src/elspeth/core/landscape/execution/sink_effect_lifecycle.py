@@ -9,7 +9,7 @@ from itertools import count
 from typing import Any, Final, cast
 from weakref import WeakValueDictionary
 
-from sqlalchemy import ColumnElement, Row, bindparam, func, select
+from sqlalchemy import ColumnElement, Row, bindparam, exists, func, select
 from sqlalchemy.engine import Connection
 
 from elspeth.contracts import CallStatus, CallType
@@ -258,6 +258,24 @@ def error_answers(attempt: SinkEffectAttempt) -> tuple[int, ...] | None:
     return statuses
 
 
+class SinkDeliveryAlreadyBegun(LandscapeRecordError):
+    """A fresh observation only permits a first publication, and one was already attempted."""
+
+
+def _commit_attempt_exists(effect_id: str | ColumnElement[str], member_ordinal: int | ColumnElement[int] | None) -> ColumnElement[bool]:
+    """A whole write covers every member. A whole-effect inquiry includes every write."""
+    attempts = sink_effect_attempts_table.c
+    condition = exists().where(attempts.effect_id == effect_id, attempts.action == SinkEffectAttemptAction.COMMIT.value)
+    if member_ordinal is not None:
+        condition = condition.where(attempts.member_ordinal.is_(None) | (attempts.member_ordinal == member_ordinal))
+    return condition
+
+
+def _delivery_begun(conn: Connection, effect_id: str, member_ordinal: int | None) -> bool:
+    """Ask under the leader fence and effect lock of the transition this authorizes."""
+    return conn.execute(select(_commit_attempt_exists(effect_id, member_ordinal))).scalar_one()
+
+
 class SinkEffectLifecycle:
     """Own lifecycle mutations without holding locks across external I/O.
 
@@ -339,7 +357,8 @@ class SinkEffectLifecycle:
                 expires_at=expires_at,
                 window_seconds=_aligned_lease_ttl(conn, ttl).total_seconds(),
             )
-            return SinkEffectLease(effect_id, owner, generation, expires_at)
+            inspect_afresh = row.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value and not _delivery_begun(conn, effect_id, None)
+            return SinkEffectLease(effect_id, owner, generation, expires_at, inspect_afresh=inspect_afresh)
 
     def complete_plan(
         self,
@@ -833,6 +852,8 @@ class SinkEffectLifecycle:
                     if member is None:
                         raise LandscapeRecordError("sink effect attempt references a missing member")
                 operation = self._lock_operation(conn, request.effect_id)
+                if request.require_first_commit and _delivery_begun(conn, request.effect_id, request.member_ordinal):
+                    raise SinkDeliveryAlreadyBegun("sink delivery already has a commit attempt")
                 attempt_id, existing_intent = _open_or_next_attempt_on(conn, request)
                 if existing_intent is not None:
                     if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:

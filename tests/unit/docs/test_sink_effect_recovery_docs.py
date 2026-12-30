@@ -85,8 +85,8 @@ def test_runbook_gives_the_steps_exercised_by_the_uncertain_output_commands() ->
     assert "A resume checks again without repeating confirmed writes." in text
     assert "Without proof, resuming cannot finish this write." in text
     assert "For a separate repair run, include only the rows you verified are missing." in text
-    assert "verify the changes with the record owner and leave exactly one record with the planned key and values." in text
-    assert "Removing both matches or leaving one different record cannot finish this write." in text
+    assert "After a write attempt, leave exactly one record with the planned key and values." in text
+    assert "Two matches or one different record still block it." in text
     assert "Resume the same run. An exact match finishes the row without another update." in text
 
 

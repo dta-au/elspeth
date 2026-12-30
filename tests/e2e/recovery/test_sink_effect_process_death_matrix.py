@@ -131,6 +131,7 @@ _FINAL_ATTEMPTS: dict[str, tuple[tuple[str, str, int], ...]] = {
     ),
     SinkEffectExecutionSeam.AFTER_INSPECTION.value: (
         ("inspect", "returned", 1),
+        ("inspect", "returned", 2),
         ("reconcile", "returned", 3),
         ("commit", "returned", 3),
     ),

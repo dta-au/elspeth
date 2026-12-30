@@ -887,6 +887,7 @@ class SinkEffectAttemptRequest:
     call_kind: CallType
     request_hash: str
     local_inspection: bool = field(default=False, kw_only=True)
+    require_first_commit: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _require_lower_hex_64(self.effect_id, "effect_id")
@@ -901,6 +902,10 @@ class SinkEffectAttemptRequest:
             raise TypeError("call_kind must be exact CallType")
         if type(self.local_inspection) is not bool:
             raise TypeError("local_inspection must be an exact bool")
+        if type(self.require_first_commit) is not bool:
+            raise TypeError("require_first_commit must be an exact bool")
+        if self.require_first_commit and self.action is not SinkEffectAttemptAction.COMMIT:
+            raise ValueError("require_first_commit requires a commit attempt")
         if self.local_inspection and (
             self.action is not SinkEffectAttemptAction.INSPECT or self.member_ordinal is not None or self.call_kind is not CallType.HTTP
         ):
@@ -1021,6 +1026,7 @@ class SinkEffectLease:
     owner: str
     generation: int
     expires_at: datetime
+    inspect_afresh: bool = field(default=False, kw_only=True)
 
     def __post_init__(self) -> None:
         _require_lower_hex_64(self.effect_id, "effect_id")
@@ -1032,6 +1038,8 @@ class SinkEffectLease:
             raise ValueError("lease generation must be a positive exact int")
         if not isinstance(self.expires_at, datetime) or self.expires_at.tzinfo is None:
             raise ValueError("lease expires_at must be timezone-aware")
+        if type(self.inspect_afresh) is not bool:
+            raise TypeError("inspect_afresh must be an exact bool")
 
 
 @dataclass(frozen=True, slots=True)
