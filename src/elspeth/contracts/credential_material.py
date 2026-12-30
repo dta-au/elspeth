@@ -352,6 +352,8 @@ _CREDENTIAL_URL_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r'(?:postgres(?:ql)?|mysql|mariadb|mongodb|mssql|amqps?)(?:\+[a-z0-9_]+)?://[^:/\s"]+:[^@/\s"]+@', re.IGNORECASE),
     re.compile(r'rediss?(?:\+[a-z0-9_]+)?://[^:/\s"]*:[^@/\s"]+@', re.IGNORECASE),
 )
+_CREDENTIAL_URL_REDACTION_MARKER = "<redacted-sensitive:credential_url>"
+_CREDENTIAL_URL_ADDRESS_REST_RE = re.compile(re.escape(_CREDENTIAL_URL_REDACTION_MARKER) + r"([^\s'\"<>]*)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -784,16 +786,21 @@ def _base_param_name(key: str) -> str:
 def redact_credential_urls(value: str) -> str:
     """Substitute each address in which the detector finds a credential, and keep the text around it."""
 
+    def remove_database_address_rest(match: re.Match[str]) -> str:
+        address_rest = match.group(1)
+        return _CREDENTIAL_URL_REDACTION_MARKER + address_rest[len(address_rest.rstrip(".,;:!?)]}\\")) :]
+
     def substitute(match: re.Match[str]) -> str:
         address = match.group(0)
         if _classify_http_url(address) is None and not (_parse_url(address) == _URL_PARSE_ERROR and _UNPARSED_URL_LOGIN_RE.match(address)):
             return address
-        marker = "<redacted-sensitive:credential_url>"
         # Preserve every escape layer surrounding an address in nested JSON.
-        return marker + address[len(address.rstrip("\\")) :]
+        return _CREDENTIAL_URL_REDACTION_MARKER + address[len(address.rstrip("\\")) :]
 
     for pattern in _CREDENTIAL_URL_PATTERNS:
-        value = pattern.sub("<redacted-sensitive:credential_url>", value)
+        value = pattern.sub(_CREDENTIAL_URL_REDACTION_MARKER, value)
+    if _CREDENTIAL_URL_REDACTION_MARKER in value:
+        value = _CREDENTIAL_URL_ADDRESS_REST_RE.sub(remove_database_address_rest, value)
     return _HTTP_URL_CANDIDATE_RE.sub(substitute, value)
 
 
