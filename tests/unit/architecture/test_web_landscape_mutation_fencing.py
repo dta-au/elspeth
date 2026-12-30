@@ -16270,7 +16270,8 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # The insert of a secret access record has its own trigger entry. Admission and stamping are unchanged.
     # The schema names the secret access and call columns, and opening an existing store says whether one was found.
     # A missing SQLite store is refused when creation is off. Stamping, guards and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "dc5e8fcc5acdf91db10e9c19396a325baccccac73c92b0e75ff0ce05d3c272bd",
+    # The trigger list has a public name, and the audit query profile reads it. The SQL, stamping, guards and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "d7663122c2914aa98b131b72c772df402fae31a978e51b6e296f07c616ee4099",
     # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
     "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
 }
@@ -18469,7 +18470,8 @@ _REVIEWED_REGISTRY_MODULES = {
     # The insert of a secret access record has its own trigger entry. Guards, journal and clock issuance are unchanged.
     # The schema names the secret access and call columns, and opening an existing store says whether one was found.
     # A missing SQLite store is refused when creation is off. Stamping, guards and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "5982825c3239b9738b5e4638ae1599eb5c0cfe7ce8216a24f1722fd0a39d8934",
+    # The trigger list has a public name, and the audit query profile reads it. The SQL, stamping, guards and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "ab75bbf13a86408bfc1257e0d4d911d990c889071cd870de43925699903e736f",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the
@@ -24201,19 +24203,21 @@ def _transaction_order_violations(
             ("CallAuditRepository._settle_call", "CallAuditRepository._settle_on"),
         }:
             dispatch = index.get((_CALL_AUDIT, "CallAuditRepository._dispatch_transaction"))
-            if dispatch is None or not _reviewed_writer(dispatch, "317d69394c317fd93ca78eab"):
+            # The operation id selects the leader fence and its parent check. The item fence is unchanged.
+            if dispatch is None or not _reviewed_writer(dispatch, "c28630eacb3559af68a41345"):
                 return "call dispatch transaction changed"
             fences = [context.fence for context in _fenced_contexts(dispatch)]
             if len(fences) != 2 or fences[0] not in _ITEM_FENCE_QUALIFIED or fences[1] not in _LEADER_FENCE_QUALIFIED:
                 return "dispatch requires the item and leader fences"
             if caller.name == "begin_call":
-                return None if _reviewed_writer(caller, "e45a2192902cb597fe8c95aa") else "call opening changed"
+                # Opening and settling hand the dispatch the operation id of the same call.
+                return None if _reviewed_writer(caller, "e3a4a92c2d6c3e5087145b47") else "call opening changed"
             # Only leadership, membership or lease loss may settle the matching SENT call without journal or publication.
             resolver = _resolver_for_node(caller)
             losses = [n for n in ast.walk(caller) if isinstance(n, ast.Name) and n.id.endswith("LostError")]
             if any(resolver.qualified_name(n, use=n) != f"elspeth.contracts.errors.{n.id}" for n in losses):
                 return "unresolved loss handler"
-            if not _reviewed_writer(caller, "b43b030923dbb1898ba5024b") or not _reviewed_writer(
+            if not _reviewed_writer(caller, "37ca819f5cde4894e667cd8e") or not _reviewed_writer(
                 index[helper_key], "76b580f1e87ddc0045ba8282"
             ):
                 return "call settlement or loss handler changed"
