@@ -424,8 +424,8 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
           || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
         const validLimit = (value: unknown): value is string | number | null => value === null || validQuantity(value);
         if (dimension === "storage" && validLimit(cap) && validLimit(ceiling) && validQuantity(usage)
-          && (scope === "identity" || scope === "container") && validQuantity(limit)) {
-          const bindingLimit = scope === "identity" ? cap : ceiling;
+          && (scope === "identity" || scope === "container" || scope === "session") && validQuantity(limit)) {
+          const bindingLimit = scope === "identity" ? cap : scope === "container" ? ceiling : limit;
           if (bindingLimit !== null && BigInt(bindingLimit) === BigInt(limit)) {
             storageQuota = { cap, ceiling, usage, scope, limit };
           }

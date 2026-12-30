@@ -79,6 +79,18 @@ def _blob_response(record: BlobRecord) -> BlobMetadataResponse:
     )
 
 
+def _session_storage_quota_detail(exc: BlobQuotaExceededError) -> dict[str, str | None]:
+    return {
+        "error_type": "storage_quota_exceeded",
+        "dimension": "storage",
+        "scope": "session",
+        "limit": str(exc.limit_bytes),
+        "cap": None,
+        "ceiling": None,
+        "usage": str(exc.current_bytes),
+    }
+
+
 async def _verify_session_and_get_blob_service(
     session_id: UUID,
     user: UserIdentity,
@@ -276,7 +288,7 @@ def create_blobs_router() -> APIRouter:
             except StorageAccountingUnavailableError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from None
             except BlobQuotaExceededError as exc:
-                raise HTTPException(status_code=413, detail=str(exc)) from None
+                raise HTTPException(status_code=413, detail=_session_storage_quota_detail(exc)) from None
             return _blob_response(record)
         finally:
             close_error: BaseExceptionGroup[BaseException] | None = None
@@ -364,7 +376,7 @@ def create_blobs_router() -> APIRouter:
             except StorageAccountingUnavailableError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from None
             except BlobQuotaExceededError as exc:
-                raise HTTPException(status_code=413, detail=str(exc)) from None
+                raise HTTPException(status_code=413, detail=_session_storage_quota_detail(exc)) from None
             return _blob_response(record)
         finally:
             close_error: BaseExceptionGroup[BaseException] | None = None

@@ -41,6 +41,16 @@ describe("storage quota refusal parsing", () => {
     } });
   });
 
+  it("retains the session file-storage limit as its own scope", async () => {
+    const response = new Response(JSON.stringify({ detail: {
+      error_type: "storage_quota_exceeded", dimension: "storage", scope: "session",
+      cap: null, ceiling: null, usage: "90", limit: "100",
+    } }), { status: 413 });
+    await expect(parseResponse(response)).rejects.toMatchObject({ storage_quota: {
+      scope: "session", cap: null, ceiling: null, usage: "90", limit: "100",
+    } });
+  });
+
   it("does not invent a scope for legacy or contradictory refusals", async () => {
     for (const fields of [{}, { scope: "container", limit: "100" }]) {
       const response = new Response(JSON.stringify({ detail: {
