@@ -103,18 +103,14 @@ corresponding governance and repository-setting risks are handled through the
 
 ### 1.4 CI execution boundary
 
-- **Local runner admission.** Automated CI, release, website and mutation
-  jobs use the project's self-hosted `nyx-ci, trusted` pool. Manual
-  live-provider acceptance retains specialized self-hosted cloud runners
-  to prove cloud execution topology. Pull requests from repository branches
-  run locally; fork pull requests skip checkout jobs and fail the required aggregate
-  checks. GitHub must require approval for all outside contributors because
-  a fork can remove its workflow's YAML admission condition. Maintainers
-  review fork code and workflow changes before admitting them onto a
-  repository branch. GitHub does not pass repository secrets to workflows
-  triggered from forks. Project policy requires approval for all outside
-  contributors; the authenticated repository setting measured on 2026-10-01
-  is `all_external_contributors` [EV-604] [EV-714].
+- **Runner admission.** GitHub hosts CI, release, website and mutation
+  jobs on `ubuntu-24.04`. Manual live-provider acceptance uses temporary AWS
+  runners to prove cloud execution topology. Fork pull requests skip checkout
+  jobs and fail the aggregate checks. Maintainers review fork code and workflow
+  changes before admitting them onto a repository branch. GitHub does not pass
+  repository secrets to workflows triggered from forks. Project policy requires
+  approval for all outside contributors. The authenticated repository setting
+  measured on 2026-10-01 is `all_external_contributors` [EV-604] [EV-714].
 - **Least privilege.** Workflows declare `permissions:`; most jobs hold
   `contents: read` only. Write scopes are limited to the jobs that need them
   (`security-events: write` for CodeQL, `packages: write` and `id-token: write`
@@ -138,14 +134,8 @@ corresponding governance and repository-setting risks are handled through the
   job containers use tag-plus-digest references; the audit executables are
   exact locked dependency-group members; and mutation jobs use the frozen root
   lock rather than an unlocked editable install [EV-604] [EV-707] [EV-724].
-- **Persistent-runner boundary.** Unique per-run/job checkout paths prevent
-  ordinary workspace collision. The project has recorded runner ownership,
-  service identity, file custody, systemd hardening, patch state and privileged
-  account membership [EV-723]. It has not yet established process cleanup,
-  Docker daemon/cache/volume/network isolation, host-mount and socket controls,
-  credential scrubbing, concurrent-job segregation or forensic retention.
-  Those remain project operating-evidence gaps in
-  [10 § 6.5](10-vulnerability-and-supply-chain.md#65-runners); a fork or local
+- **Runner environments.** Each hosted job gets a fresh workspace. See
+  [10 § 6.5](10-vulnerability-and-supply-chain.md#65-runners). A fork or local
   build records its own runner controls in § 6.7.
 - **Secrets.** Which workflow references which secret is set out in
   [07 § 5.2](07-secrets-and-key-management.md#52-ci-secrets). No workflow
@@ -211,7 +201,7 @@ the following jobs [EV-604].
 | `Static analysis` | actionlint, ruff, mypy, contract checks, elspeth-lints rules (§ 2.3) |
 | `Test (Python 3.14, shard 0–7)` | Eight deterministic shards over the default pytest selection on the single supported interpreter; every shard emits coverage data |
 | `Combined coverage` | Requires ordinary, proof and timing-sensitive jobs; validates disjoint manifests, combines 3.14 coverage and enforces every coverage floor |
-| `PostgreSQL (shard 0–3)` | Four whole-file shards of `pytest tests/ -m testcontainer -n 0` against real PostgreSQL, run one at a time |
+| `PostgreSQL (shard 0–3)` | Four whole-file shards of `pytest tests/ -m testcontainer -n 0` against real PostgreSQL, up to three shards at once |
 | `Testcontainer (PostgreSQL contention proofs)` | Requires all four shards to pass and verifies that their newest manifests cover the same collection exactly once |
 | `Timing-sensitive tests (Python 3.14)` | Required serial timing-sensitive selection; default tests exclude it |
 | `Landscape long-run proofs` | Three mandatory Landscape mutation-fencing proofs on Python 3.14, each with coverage, through the reusable `landscape-long-run.yml` workflow |
@@ -222,7 +212,8 @@ the following jobs [EV-604].
 | `Gateway (locked tests and image)` | Frozen gateway tests and conformance; real-image build; zero High/Critical Trivy admission; exact revision and UID/GID; read-only external conformance |
 | `Frontend E2E (Playwright)` | Browser journeys against a real backend and Chromium |
 | `Frontend unit (vitest + typecheck)` | TypeScript type check and vitest |
-| `Integration Tests` | Default integration selection without provider credentials, with engine sweeps covered by the ordinary shards |
+| `Integration (shard 0–2)` | Default integration selection without provider credentials, with engine sweeps covered by the ordinary shards |
+| `Integration Tests` | Requires all three Integration shards to pass when selected |
 | `Isolated lean profile install` | Installs the lean dependency profile in a separate environment when the release gate selects it |
 
 The ruleset requires the aggregate alongside the checks listed in § 1.3.

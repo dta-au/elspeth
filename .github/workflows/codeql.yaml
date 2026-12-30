@@ -49,14 +49,12 @@ jobs:
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main' ||
        github.event.action == 'ready_for_review' || (github.event.action == 'labeled' && github.event.label.name == 'ci:run-release'))
-    runs-on: ${{ fromJSON(vars.ELSPETH_CI_RUNNERS == 'github' && '["ubuntu-24.04"]' || '["self-hosted","Linux","X64","nyx-ci","trusted"]') }}
-    env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-codeql
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Initialize CodeQL
@@ -64,14 +62,9 @@ jobs:
         with:
           languages: python
           queries: security-extended
-          source-root: ${{ env.CI_CHECKOUT_PATH }}
-          config-file: ./${{ env.CI_CHECKOUT_PATH }}/.github/codeql/codeql-config.yml
-          # Bound shared-host use: four runner services share this machine.
-          threads: 2
-          ram: 4096
+          config-file: ./.github/codeql/codeql-config.yml
 
       - name: Perform CodeQL analysis
         uses: github/codeql-action/analyze@78ed0c7291d93e40c51b085850dc669a4c3ab73b
         with:
           category: "/language:python"
-          checkout_path: ${{ github.workspace }}/${{ env.CI_CHECKOUT_PATH }}

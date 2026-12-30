@@ -559,21 +559,13 @@ operator removed the judge-metadata HMAC key from repository Actions secrets,
 the repository-scoped inventory contained `AWS_DEPLOY_ROLE_ARN`, `AWS_REGION`
 and `OPENROUTER_API_KEY`. The effective organisation-secret query returned
 zero inherited secrets, and the `copilot` and `github-pages` environments each
-returned zero secrets. No checked-in workflow references the judge key. The
-review did not establish runner-local custody [EV-221] [EV-228].
+returned zero secrets. No checked-in workflow references the judge key
+[EV-221] [EV-228].
 
-That runner gap was reviewed on 2026-10-01. The four ordinary CI runners use
-the dedicated `actions-runner` account. Their runner directories are restricted
-to that account at mode `0700`; `.credentials`, `.credentials_rsaparams`,
-`.env` and `.path` are mode `0600`. The persistent runner environment names
-contained only `LANG`, the service units define no additional environment, and
-no checked-in workflow references the judge key. Systemd drop-ins set a
-restrictive umask, remove service capabilities and prevent privilege gain.
-This establishes the configured persistent environment and file custody; it
-does not claim that a running job cannot read material deliberately supplied
-to that job under the runner account. DTA Cloud Engineering owns host access,
-with the named human roster retained in the controlled project-administration
-record [EV-723].
+Ordinary CI jobs run on GitHub-hosted Ubuntu runners. Manual live-provider
+acceptance uses temporary AWS runners. Neither runner environment may
+receive the judge key. Keep credentials and named access records out of
+public review evidence. Review affected job credentials under § 6.2.
 
 Project release authority and HMAC custody sit with DTA Cloud Engineering,
 acting as the project signing operator. The key's exact storage location and
@@ -582,11 +574,9 @@ signing workflow passes the key only to the project operator's trusted
 `sign-bundle` or `rekey` process; CI and agent tools remain key-free (§ 5.1).
 
 For a project custody review, DTA Cloud Engineering re-enumerates repository,
-organisation and environment secret grants; confirms that no workflow, CI job
-or key-free agent tool receives the judge key; checks the project operator's
-custody and revocation path; and applies the
-[self-hosted runner custody runbook](../runbooks/self-hosted-runner-hardening.md).
-This is dated
+organisation and environment secret grants, confirms that no workflow, CI job
+or key-free agent tool receives the judge key, and checks the project operator's
+custody and revocation path. This is dated
 project-operations evidence. It is refreshed before a release that relies on
 the custody claim. An installer does not fill in or attest to ELSPETH's
 upstream GitHub administration.

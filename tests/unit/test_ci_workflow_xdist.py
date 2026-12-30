@@ -17,15 +17,7 @@ import yaml
 
 from elspeth.testing.pytest_xdist_auto import pytest_cmdline_main
 from tests.unit.cicd.test_ci_required_success import CHECKOUT_REF
-from tests.unit.cicd.test_workflow_runner_isolation import (
-    HOSTED,
-    SWITCHED,
-    _expression,
-    _interpolate,
-    _runner,
-    runner_context,
-    runner_values,
-)
+from tests.unit.cicd.test_workflow_runner_isolation import _interpolate
 from tests.unit.cicd.workflow_sources import EXECUTABLE_WORKFLOWS, all_workflow_paths
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -184,14 +176,12 @@ def _assert_timing_workflow_contract(workflow: dict[str, Any]) -> None:
     # The ${{ }} wrapper is required: a bare leading "!" is a YAML tag.
     assert job["if"] == "${{ !cancelled() && (" + ordinary["if"] + ") }}"
     assert job["name"] == "Timing-sensitive tests (Python ${{ matrix.python-version }})"
-    assert runner_values(job["timeout-minutes"]) == (120, 350)
+    assert job["timeout-minutes"] == 350
     assert "concurrency" not in job
     assert job.get("continue-on-error", False) is False
     assert job["runs-on"] == ordinary["runs-on"]
     assert job["container"] == ordinary["container"]
     assert job["strategy"]["fail-fast"] is False
-    # The runners share one host: two lanes of load-sensitive tests at once
-    # contend with each other, which defeats the point of the job.
     assert job["strategy"]["max-parallel"] == 1
     assert job["strategy"]["matrix"] == {
         "python-version": ordinary["strategy"]["matrix"]["python-version"],
@@ -200,26 +190,22 @@ def _assert_timing_workflow_contract(workflow: dict[str, Any]) -> None:
     for name in (
         "Checkout code",
         "Install uv",
-        "Use checkout-local uv cache",
         "Install system dependencies",
         "Set up Node.js for Python TLS browser acceptance",
-        "Use checkout-local browser cache",
         "Install locked TLS browser prerequisites",
         "Install dependencies",
     ):
         assert _step(job, name) == _step(ordinary, name), name
     assert _step(job, "Install pinned Caddy for TLS acceptance")["run"] == _step(ordinary, "Install pinned Caddy for TLS acceptance")["run"]
     assert job["env"] == {
-        "CI_CHECKOUT_PATH": "ci-${{ github.run_id }}-${{ github.run_attempt }}-timing-${{ matrix.python-version }}",
         "UV_PYTHON": "${{ matrix.python-version }}",
         "COVERAGE_FILE": "coverage-data",
     }
     assert "Run timing-sensitive tests without coverage" not in {step["name"] for step in job["steps"] if "name" in step}
     for covered, name in ((True, "Run timing-sensitive tests with coverage"),):
         step = _step(job, name)
-        assert set(step) == {"name", "if", "working-directory", "run"}
+        assert set(step) == {"name", "if", "run"}
         assert step["if"] == "matrix.coverage"
-        assert step["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}"
         expected = [
             "uv",
             "run",
@@ -243,13 +229,13 @@ def _assert_timing_workflow_contract(workflow: dict[str, Any]) -> None:
     junit = _step(job, "Upload JUnit report")
     assert junit["if"] == "always()"
     assert junit["with"]["name"] == "timing-junit-${{ matrix.python-version }}-attempt-${{ github.run_attempt }}"
-    assert junit["with"]["path"] == "${{ env.CI_CHECKOUT_PATH }}/pytest-junit.xml"
+    assert junit["with"]["path"] == "pytest-junit.xml"
     evidence = _step(job, "Upload timing coverage and selection evidence")
     assert evidence["if"] == "always()"
     assert evidence.get("continue-on-error", False) is False
     assert evidence["with"] == {
         "name": "timing-shard-${{ matrix.python-version }}-attempt-${{ github.run_attempt }}",
-        "path": "${{ env.CI_CHECKOUT_PATH }}/shard-manifest.json\n${{ env.CI_CHECKOUT_PATH }}/coverage-data\n",
+        "path": "shard-manifest.json\ncoverage-data\n",
         "if-no-files-found": "error",
         "retention-days": 7,
     }
@@ -284,45 +270,34 @@ def test_timing_job_contract_rejects_isolation_or_evidence_regressions(mutation:
         _assert_timing_workflow_contract(workflow)
 
 
-def _integration_run(setting: str, part: int) -> str:
-    job = _ci_workflow()["jobs"]["integration"]
-    context = runner_context(setting)
-    strategy = _expression(job["strategy"], context)
-    assert strategy == ({"fail-fast": False, "matrix": {"part": [0, 1, 2]}} if setting == "github" else {"fail-fast": False})
-    total = 3 if setting == "github" else 1
-    assert part < total
-    if setting == "github":
-        context["matrix"] = {"part": part}
-    context.update(strategy={"job-total": total, "job-index": part}, github={"run_id": 42, "run_attempt": 1})
-    suffix = f"-{part}" if setting == "github" else ""
-    assert _interpolate(job["env"]["CI_CHECKOUT_PATH"], context) == f"ci-42-1-integration{suffix}"
-    return _interpolate(_step_run(job, "Run integration tests"), context)
+def _integration_run(part: int) -> str:
+    job = _ci_workflow()["jobs"]["integration-shard"]
+    assert job["strategy"] == {"fail-fast": False, "max-parallel": 3, "matrix": {"part": [0, 1, 2]}}
+    return _interpolate(_step_run(job, "Run integration tests"), {"matrix": {"part": part}})
 
 
-@pytest.mark.parametrize("setting,parts,workers", [("", 1, "4"), ("github", 3, "2")])
-def test_integration_lane_caps_xdist_workers_explicitly(setting: str, parts: int, workers: str) -> None:
+def test_integration_lane_caps_xdist_workers_explicitly() -> None:
     """An explicit cap prevents integration from inheriting the project worker default."""
-    for part in range(parts):
-        run = _integration_run(setting, part)
-        assert _pytest_numprocesses_values(run) == [workers]
+    for part in range(3):
+        run = _integration_run(part)
+        assert _pytest_numprocesses_values(run) == ["2"]
         assert _pytest_args(run) == [
             "tests/integration/",
             "-n",
-            workers,
+            "2",
             "-v",
             "-p",
             "scripts.ci_test_shards",
             "--ci-exclude-engine-long-run",
-            f"--ci-shard-count={parts}",
+            "--ci-shard-count=3",
             f"--ci-shard-index={part}",
             "--basetemp=$RUNNER_TEMP/test-files/run",
         ]
 
 
-@pytest.mark.parametrize("setting", ["", "github"])
-def test_integration_step_uses_engine_sweep_exclusion(setting: str) -> None:
+def test_integration_step_uses_engine_sweep_exclusion() -> None:
     jobs = _ci_workflow()["jobs"]
-    integration_args = _pytest_args(_integration_run(setting, 0))
+    integration_args = _pytest_args(_integration_run(0))
     ordinary_args = _pytest_args(_step_run(jobs["test"], "Run tests with coverage"))
     assert integration_args[integration_args.index("-p") + 1] == "scripts.ci_test_shards"
     assert "--ci-exclude-engine-long-run" in integration_args
@@ -356,7 +331,7 @@ def test_judge_gates_workflow_has_bounded_job_timeouts() -> None:
 
     for job_name in ("check-override-rate",):
         job = judge_workflow["jobs"][job_name]
-        assert runner_values(job["timeout-minutes"]) == (15, 30)
+        assert job["timeout-minutes"] == 30
 
 
 def test_codeql_security_suites_do_not_filter_by_problem_severity() -> None:
@@ -378,15 +353,13 @@ def test_codeql_security_suites_do_not_filter_by_problem_severity() -> None:
         assert "problem.severity" not in exclude
 
 
-def test_codeql_analysis_relativizes_results_to_the_isolated_checkout() -> None:
-    """Uploaded findings must use repository paths rather than the run directory."""
+def test_codeql_analysis_uses_the_repository_root() -> None:
     job = _workflow(CODEQL_WORKFLOW)["jobs"]["analyze"]
-    checkout = _step(job, "Checkout code")["with"]["path"]
+    assert "path" not in _step(job, "Checkout code")["with"]
     init = _step(job, "Initialize CodeQL")["with"]
-    analyze = _step(job, "Perform CodeQL analysis")["with"]
-
-    assert init["source-root"] == checkout
-    assert analyze["checkout_path"] == f"${{{{ github.workspace }}}}/{checkout}"
+    assert init["config-file"] == "./.github/codeql/codeql-config.yml"
+    assert "source-root" not in init
+    assert "checkout_path" not in _step(job, "Perform CodeQL analysis")["with"]
 
 
 def test_override_rate_workflow_pins_threshold_policy() -> None:
@@ -410,10 +383,9 @@ def test_override_rate_workflow_surfaces_pass_notice_in_step_summary() -> None:
     assert "Override-rate drift gate" in run
 
 
-@pytest.mark.parametrize("setting", ["", "github"])
-def test_integration_lane_fails_closed_on_real_test_failures(setting: str) -> None:
+def test_integration_lane_fails_closed_on_real_test_failures() -> None:
     """Integration propagates every pytest status, including exit 5 for an empty selection."""
-    run = _integration_run(setting, 0)
+    run = _integration_run(0)
 
     stub = 'uv() { [[ "$1 $2 $3 $4" == "run python -m pytest" ]] || return 99; return "$PYTEST_STATUS"; }'
     for status in range(6):
@@ -503,24 +475,6 @@ def test_pull_request_workflows_include_release_branches(workflow_path: Path) ->
     assert '"release/**"' in pull_request.group("branches")
 
 
-@pytest.mark.parametrize("setting", ["", "github"])
-def test_every_workflow_job_uses_the_declared_pool(setting: str) -> None:
-    """Publishing and live topology proofs retain their self-hosted pools."""
-    workflow_paths = all_workflow_paths()
-    assert CI_WORKFLOW in workflow_paths
-    for workflow_path in workflow_paths:
-        if workflow_path.suffix not in {".yml", ".yaml"}:
-            continue
-        workflow = _workflow(workflow_path)
-        for job_name, job in _executable_jobs(workflow):
-            expected = ["self-hosted", "Linux", "X64", "nyx-ci", "trusted"]
-            if workflow_path.name == "state-engine-live-provider.yml":
-                expected = ["self-hosted", "Linux", "X64", "ephemeral", "aws-ecs", "postgresql-16-rds", "state-engine-live-provider"]
-            if setting == "github" and workflow_path.name in SWITCHED:
-                expected = HOSTED
-            assert _runner(job, runner_context(setting)) == expected, f"{workflow_path.name}:{job_name} must route to its declared pool"
-
-
 def test_fork_pull_requests_cannot_reach_checkout_jobs() -> None:
     """Active PR sources retain fork guards, independent of external admission."""
     for workflow_path in (*PR_WORKFLOWS, PROOF_WORKFLOW):
@@ -557,27 +511,17 @@ def test_fork_pull_requests_fail_aggregate_statuses_without_checkout(
     assert result.returncode == expected_status, result.stdout + result.stderr
 
 
-def test_local_checkouts_are_isolated_between_jobs_and_attempts() -> None:
-    """Host jobs cannot inherit root-owned container environments from another run."""
-    paths: set[str] = set()
-    for workflow_path in all_workflow_paths():
-        if workflow_path.suffix not in {".yml", ".yaml"}:
+def test_hosted_jobs_use_the_default_workspace() -> None:
+    for path in all_workflow_paths():
+        if path.name == "state-engine-live-provider.yml":
             continue
-        if workflow_path.name == "state-engine-live-provider.yml":
-            continue  # This workflow retains disposable cloud runners for topology proofs.
-        workflow = _workflow(workflow_path)
-        for job_name, job in _executable_jobs(workflow):
+        workflow = _workflow(path)
+        assert "working-directory" not in workflow.get("defaults", {}).get("run", {})
+        for name, job in _executable_jobs(workflow):
+            assert "working-directory" not in job.get("defaults", {}).get("run", {}), name
             for step in job["steps"]:
-                if not str(step.get("uses", "")).startswith("actions/checkout@"):
-                    continue
-                checkout_path = step["with"]["path"]
-                assert checkout_path == "${{ env.CI_CHECKOUT_PATH }}", f"{workflow_path.name}:{job_name} has a shared checkout"
-                path = job["env"]["CI_CHECKOUT_PATH"]
-                assert "github.run_id" in path and "github.run_attempt" in path
-                assert path not in paths, f"{workflow_path.name}:{job_name} shares a checkout with another job"
-                paths.add(path)
-                if "matrix" in job.get("strategy", {}):
-                    assert "matrix." in path or "strategy.job-index" in path, f"{workflow_path.name}:{job_name} shares matrix checkouts"
+                if step.get("uses", "").startswith("actions/checkout@"):
+                    assert "path" not in step.get("with", {}), name
 
 
 def test_no_workflow_references_the_operator_hmac_key() -> None:
@@ -655,7 +599,7 @@ def test_judge_aggregate_still_requires_successful_override_rate(result: str) ->
     assert completed.returncode == (0 if result == "success" else 1), completed.stdout + completed.stderr
 
 
-@pytest.mark.parametrize("job_name", ["test", "integration", "timing-sensitive"])
+@pytest.mark.parametrize("job_name", ["test", "integration-shard", "timing-sensitive"])
 def test_pytest_container_jobs_raise_the_open_file_limit(job_name: str) -> None:
     """Docker 29 starts the runners' containers with a soft nofile of 1024, which
     one xdist worker exhausted mid-suite (run 36526535297: `Too many open
@@ -666,7 +610,6 @@ def test_pytest_container_jobs_raise_the_open_file_limit(job_name: str) -> None:
 
 
 _HOST_FOLDER = "$RUNNER_TEMP/test-files"
-_CHECKOUT_FOLDER = "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/test-files"
 
 
 def _assert_test_files_folder(job: dict[str, Any], folder: str) -> None:
@@ -685,8 +628,6 @@ def _assert_container_test_files(job: dict[str, Any]) -> None:
     """A managed payload store refuses overlay storage, and pytest's default folder is on the container's own layer."""
     # RUNNER_TEMP names the mounted folder inside the container. The runner.temp expression is the path on the host.
     _assert_test_files_folder(job, _HOST_FOLDER)
-    # Root writes the folder, so only the container can delete it, also after a failure.
-    assert [step["if"] for step in job["steps"] if step.get("run") == f'rm -rf "{_HOST_FOLDER}"'] == ["always()"]
 
 
 # Container jobs whose tests open no managed payload store.
@@ -700,17 +641,17 @@ def test_every_job_prepares_the_folder_of_its_test_files() -> None:
     jobs = {**_ci_workflow()["jobs"], **_workflow(PROOF_WORKFLOW)["jobs"]}
     containers = {name: job for name, job in jobs.items() if "container" in job}
     running = {name for name, job in containers.items() if any("-m pytest" in step.get("run", "") for step in job["steps"])}
-    assert running == {"test", "timing-sensitive", "integration", *_NO_MANAGED_STORE}
+    assert running == {"test", "timing-sensitive", "integration-shard", *_NO_MANAGED_STORE}
     for name in running:
         if name in _NO_MANAGED_STORE:
             assert any(_NO_MANAGED_STORE[name] in step.get("run", "") for step in containers[name]["steps"]), name
         else:
             _assert_container_test_files(containers[name])
     # The PostgreSQL job runs on the host and gives files to Docker by their path.
-    _assert_test_files_folder(jobs["testcontainer-shard"], _CHECKOUT_FOLDER)
+    _assert_test_files_folder(jobs["testcontainer-shard"], _HOST_FOLDER)
     assert _pytest_numprocesses_values(_step_run(jobs["testcontainer-shard"], "Run testcontainer suite")) == ["0"]
     named = {name for name, job in jobs.items() if any("--basetemp" in step.get("run", "") for step in job.get("steps", []))}
-    assert named == {"test", "timing-sensitive", "integration", "testcontainer-shard"}
+    assert named == {"test", "timing-sensitive", "integration-shard", "testcontainer-shard"}
 
 
 @pytest.mark.parametrize(
@@ -721,12 +662,11 @@ def test_every_job_prepares_the_folder_of_its_test_files() -> None:
         ("$RUNNER_TEMP/test-files", "${{ runner.temp }}/test-files"),
         ("/test-files/run", "/test-files"),
         ("ci_prepare_test_files.py", "other.py"),
-        ("rm -rf", "echo"),
     ],
-    ids=["default folder", "container layer", "host path", "prepared folder itself", "not prepared", "not deleted"],
+    ids=["default folder", "container layer", "host path", "prepared folder itself", "not prepared"],
 )
-@pytest.mark.parametrize("job_name", ["test", "timing-sensitive", "integration"])
-def test_test_files_in_an_unfit_folder_or_left_behind_are_caught(job_name: str, before: str, after: str) -> None:
+@pytest.mark.parametrize("job_name", ["test", "timing-sensitive", "integration-shard"])
+def test_test_files_in_an_unfit_folder_are_caught(job_name: str, before: str, after: str) -> None:
     job = copy.deepcopy(_ci_workflow()["jobs"][job_name])
     _assert_container_test_files(job)
     changed = 0
@@ -752,7 +692,7 @@ def test_test_job_reports_through_junit_not_verbose_log() -> None:
 
     upload = _step(test_job, "Upload JUnit report")
     assert upload["if"] == "always()"
-    assert upload["with"]["path"] == "${{ env.CI_CHECKOUT_PATH }}/pytest-junit.xml"
+    assert upload["with"]["path"] == "pytest-junit.xml"
 
 
 def test_reviewed_local_proof_call_preserves_executable_policy_inventory() -> None:
@@ -798,9 +738,9 @@ def _assert_long_run_workflow_contract(workflow: dict[str, Any]) -> None:
     assert job.get("continue-on-error", False) is False
     assert job["if"] == "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
     assert job["name"] == "Landscape ${{ matrix.proof-case }} (${{ matrix.python-version }})"
-    assert job["timeout-minutes"] == "${{ matrix.job-timeout-minutes }}"
+    assert job["timeout-minutes"] == 350
     assert job["strategy"]["fail-fast"] is False
-    assert runner_values(job["strategy"]["max-parallel"]) == (2, 3)
+    assert job["strategy"]["max-parallel"] == 3
     assert set(job["strategy"]["matrix"]) == {"include"}
     rows = job["strategy"]["matrix"]["include"]
     # One row per proof case on the single supported interpreter, which is
@@ -815,33 +755,28 @@ def _assert_long_run_workflow_contract(workflow: dict[str, Any]) -> None:
             "python-version",
             "coverage",
             "execution-timeout-seconds",
-            "job-timeout-minutes",
             "ci-container-image",
         }
         assert row["proof-nodeid"] == "tests/unit/architecture/test_web_landscape_mutation_fencing.py::" + LONG_RUN_CASES[row["proof-case"]]
         assert row["coverage"] is True
         assert row["execution-timeout-seconds"] == 14400
-        assert isinstance(row["job-timeout-minutes"], str)
-        assert runner_values(row["job-timeout-minutes"]) == (270, 350)
         assert row["ci-container-image"] == image
     assert job["container"] == {"image": "${{ matrix.ci-container-image }}", "options": "--ulimit nofile=65536:524288"}
     assert job["env"] == {
-        "CI_CHECKOUT_PATH": "ci-${{ github.run_id }}-${{ github.run_attempt }}-landscape-proof-${{ matrix.proof-case }}-${{ matrix.python-version }}",
         "UV_PYTHON": "${{ matrix.python-version }}",
         "COVERAGE_FILE": "coverage-data",
         "PROOF_CASE": "${{ matrix.proof-case }}",
         "PROOF_NODEID": "${{ matrix.proof-nodeid }}",
         "PROOF_TIMEOUT_SECONDS": "${{ matrix.execution-timeout-seconds }}",
     }
-    assert _step(job, "Checkout code")["with"] == {"path": "${{ env.CI_CHECKOUT_PATH }}", "ref": CHECKOUT_REF, "fetch-depth": 0}
+    assert _step(job, "Checkout code")["with"] == {"ref": CHECKOUT_REF, "fetch-depth": 0}
     assert "Tested SHA: $CI_CHECKOUT_SHA" in _step_run(job, "Explain long-run proof and provisional budgets")
     assert _step(job, "Install dependencies")["run"] == "uv sync --frozen --all-extras"
     assert "Run long-run proof without coverage" not in {step["name"] for step in job["steps"] if "name" in step}
     for covered, name in ((True, "Run long-run proof with coverage"),):
         step = _step(job, name)
-        assert set(step) == {"name", "if", "working-directory", "run"}
+        assert set(step) == {"name", "if", "run"}
         assert step["if"] == "matrix.coverage"
-        assert step["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}"
         expected = [
             "uv",
             "run",
@@ -885,7 +820,7 @@ def _assert_long_run_workflow_contract(workflow: dict[str, Any]) -> None:
     assert upload["with"] == {
         "name": "landscape-proof-${{ matrix.proof-case }}-${{ matrix.python-version }}-attempt-${{ github.run_attempt }}",
         "path": "".join(
-            "${{ env.CI_CHECKOUT_PATH }}/" + name + "\n"
+            name + "\n"
             for name in (
                 "shard-manifest.json",
                 "coverage-data",
@@ -917,7 +852,6 @@ def test_three_case_workflow_is_called_complete_and_serial() -> None:
         ("python-version", "3.13"),
         ("coverage", "true"),
         ("execution-timeout-seconds", 1),
-        ("job-timeout-minutes", 1),
         ("ci-container-image", "python:latest"),
     ],
 )
@@ -940,6 +874,7 @@ def test_three_case_contract_rejects_every_misbound_row(row_index: int, field: s
         "continue",
         "fail-fast",
         "capacity",
+        "timeout",
         "checkout",
         "artifact",
         "node-env",
@@ -970,7 +905,9 @@ def test_three_case_contract_rejects_identity_and_admission_bypasses(mutation: s
     elif mutation == "capacity":
         job["strategy"]["max-parallel"] = 6
     elif mutation == "checkout":
-        job["env"]["CI_CHECKOUT_PATH"] = "ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.python-version }}"
+        _step(job, "Checkout code")["with"]["path"] = "other"
+    elif mutation == "timeout":
+        job["timeout-minutes"] = 1
     elif mutation == "artifact":
         _step(job, "Upload proof selection, coverage and execution evidence")["with"]["name"] = "latest-success"
     elif mutation == "node-env":

@@ -29,7 +29,7 @@ _SETUP_UV_PREFIX = "astral-sh/setup-uv@"
 _TRIVY_ACTION_RE = re.compile(r"aquasecurity/trivy-action@[0-9a-f]{40}")
 TRIVY_IGNOREFILE = REPO_ROOT / ".trivyignore.yaml"
 CI_WORKFLOW = WORKFLOW_DIR / "ci.yaml"
-_MAIN_SCAN_IGNOREFILE = "${{ env.CI_CHECKOUT_PATH }}/.trivyignore.yaml"
+_MAIN_SCAN_IGNOREFILE = ".trivyignore.yaml"
 # The only accepted main-image exceptions: unfixed High OpenSSL QUIC findings in
 # the distroless base image's Debian 13 libssl3t64, scoped to that exact package
 # version on every architecture (no arch/distro qualifiers).
@@ -444,7 +444,7 @@ def _checks_root_lock_first(run: str) -> bool:
 
 def test_required_ci_checks_the_root_lock_matches_pyproject() -> None:
     step = _one_step(_workflow(CI_WORKFLOW)["jobs"]["supply-chain-audit"], "Audit Python dependencies")
-    assert step["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}", "the check must run in the root checkout"
+    assert "working-directory" not in step, "the check must run in the root checkout"
     assert _checks_root_lock_first(step["run"]), "the root uv.lock is installed --frozen, so CI must check it first"
 
 
@@ -473,7 +473,7 @@ def test_dependency_licence_gate_scans_both_audit_environments() -> None:
     step = _one_step(job, gate_name)
     assert "if" not in step, "the licence gate must be unconditional within the dependency job"
     assert step.get("continue-on-error", False) is False, "the licence gate must block the job on failure"
-    assert step["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}"
+    assert "working-directory" not in step
     assert step["run"] == (
         "uv run --frozen --all-extras --group audit elspeth-lints check --rules supply_chain.dependency-licence-allowlist --root ."
     ), "the dependency job must invoke the licence rule at the repository root"
@@ -491,7 +491,7 @@ def test_dependency_licence_gate_scans_both_audit_environments() -> None:
     producer = _one_step(job, producer_name)
     assert producer["id"] == "licence-paths"
     assert "if" not in producer
-    assert producer["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}"
+    assert "working-directory" not in producer
     assert _step_index(job, producer_name) < _step_index(job, gate_name)
     purelib = """python -c 'import sysconfig; print(sysconfig.get_path("purelib"))'"""
     assert producer["run"].splitlines() == [
@@ -566,7 +566,7 @@ def test_active_long_run_target_remains_in_executable_supply_chain_inventory() -
         "actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a",
     ]
     install = _one_step(job, "Install dependencies")
-    assert install["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}"
+    assert "working-directory" not in install
     assert install["run"] == "uv sync --frozen --all-extras"
     assert workflow["permissions"] == {"contents": "read"}
     assert "secrets" not in workflow and "secrets" not in job
