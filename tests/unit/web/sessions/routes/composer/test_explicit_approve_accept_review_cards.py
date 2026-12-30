@@ -55,6 +55,7 @@ from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.catalog.schemas import PluginSummary
 from elspeth.web.composer.interpretation_surfacing import (
     BACKEND_AUTO_SURFACE_TOOL_CALL_PREFIX,
     unsurfaceable_pending_interpretation_review_sites,
@@ -124,13 +125,20 @@ class _ScriptedProvider:
 
 
 @dataclass(frozen=True)
-class _Harness:
+class _TurnHarness:
     app: Any
     service: Any
     composer: ComposerServiceImpl
     blob_service: BlobServiceImpl
     provider: _ScriptedProvider
     session_id: UUID
+
+    def with_start(self, state_id: UUID, state: CompositionState) -> _Harness:
+        return _Harness(self.app, self.service, self.composer, self.blob_service, self.provider, self.session_id, state_id, state)
+
+
+@dataclass(frozen=True)
+class _Harness(_TurnHarness):
     seed_state_id: UUID
     seed_state: CompositionState
 
@@ -370,7 +378,7 @@ TOOL_ROWS = [
 ]
 
 
-async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: str, seed: Seed = _seed_resolved) -> _Harness:
+async def _empty_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: str, *, shield: bool = False) -> _TurnHarness:
     app, service = _make_app(tmp_path)
     hold_session_leases(service)
     # Bind a fresh provider owner to each turn's existing COMPOSE context.
@@ -381,6 +389,10 @@ async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: 
     blob_service = BlobServiceImpl(service._engine, tmp_path)
     monkeypatch.setattr(service, "_inline_blob_read", lambda context, blob_id: blob_service.read_blob_content_sync(blob_id, context))
     catalog = _mock_catalog()
+    if shield:
+        catalog.list_transforms.return_value.append(
+            PluginSummary(name="azure_prompt_shield", description="Prompt shield", plugin_type="transform", config_fields=[])
+        )
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     PolicyCatalogView.for_trained_operator(catalog, snapshot)
     with patch(
@@ -404,14 +416,19 @@ async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: 
     app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
     session = await service.create_session("alice", "Prompt edit", "local")
     await service.update_composer_preferences(session.id, trust_mode=trust_mode, density_default="high", actor="user:alice")
+    return _TurnHarness(app, service, composer, blob_service, provider, session.id)
+
+
+async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: str, seed: Seed = _seed_resolved) -> _Harness:
+    turn = await _empty_harness(tmp_path, monkeypatch, trust_mode)
 
     # Session-owned paths, so runtime preflight judges the pipeline rather
     # than the fixture's placeholder paths.
     state = seed(_approved_state())
-    blob_dir = tmp_path / "blobs" / str(session.id)
+    blob_dir = tmp_path / "blobs" / str(turn.session_id)
     blob_dir.mkdir(parents=True, exist_ok=True)
     (blob_dir / "input.csv").write_text("text\nhello\n", encoding="utf-8")
-    output_dir = tmp_path / "outputs" / str(session.id)
+    output_dir = tmp_path / "outputs" / str(turn.session_id)
     output_dir.mkdir(parents=True, exist_ok=True)
     source = state.sources["source"]
     state = state.with_source(replace(source, options={**deep_thaw(source.options), "path": str(blob_dir / "input.csv")}))
@@ -419,8 +436,8 @@ async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: 
     state = state.with_output(replace(output, options={**deep_thaw(output.options), "path": str(output_dir / "output.csv")}))
     before = state.to_dict()
     saved = await _save_composition_state(
-        service,
-        session.id,
+        turn.service,
+        turn.session_id,
         CompositionStateData(
             sources=before["sources"],
             nodes=before["nodes"],
@@ -431,7 +448,7 @@ async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: 
         ),
         provenance="session_seed",
     )
-    return _Harness(app, service, composer, blob_service, provider, session.id, saved.id, state)
+    return turn.with_start(saved.id, state)
 
 
 async def _compose_turn(harness: _Harness, script: Script, text: str = "Edit the prompt") -> Any:

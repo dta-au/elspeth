@@ -1180,7 +1180,7 @@ def _flush_command_accesses_to_existing_store(config: ElspethSettings, passphras
     if db is None:
         return
     with db:
-        accesses.write(db, no_wait=True)
+        accesses.store_accesses(db, no_wait=True)
 
 
 def _execution_sinks_for_graph(
@@ -2182,7 +2182,7 @@ def _open_writable_landscape(config: ElspethSettings, *, db_url: str, passphrase
     )
     accesses = active_accesses()
     if accesses is not None:
-        accesses.write(db, no_wait=True)
+        accesses.store_accesses(db, no_wait=True)
     return db
 
 
@@ -4980,7 +4980,7 @@ def join(
     # Open the database (create_tables=False — existing run must already have schema).
     try:
         db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
-        current_accesses().write(db)
+        current_accesses().store_accesses(db)
     except Exception as e:
         typer.echo(f"Error connecting to database: {e}", err=True)
         raise typer.Exit(1) from None

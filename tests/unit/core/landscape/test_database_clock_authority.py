@@ -56,6 +56,7 @@ from tests.helpers.database_clock_authority import (
     _leader_registration_contract_violations,
     _missing_required_boundaries,
     _reviewed_call_created_at_transfers,
+    _reviewed_dispatch_transfers,
     _scan_production,
     _scan_source,
     _scan_sources,
@@ -3525,6 +3526,37 @@ def test_call_created_at_admission_withdraws_when_reviewed_audit_seam_changes(mu
         "forensic-clock-authority",
         "missing-database-time",
     }
+
+
+@pytest.mark.parametrize(
+    ("file", "before", "after"),
+    [
+        ("execution/calls", 'verb="record_call"', "verb=str(call.created_at)"),
+        ("execution/calls", "self._dispatch_transaction(outcome, state, leader)", "self._dispatch_transaction(outcome, state, settled_at)"),
+        ("execution_repository", "self.calls.begin_call(**admission)", "self.calls.begin_call(**unknown)"),
+        ("plugin_audit_writer", "self._execution.begin_call(**admission)", "self._execution.begin_call(**unknown)"),
+        ("execution/sink_effect_lifecycle", "settled_at=timestamp,", "heartbeat_expires_at=timestamp,"),
+    ],
+)
+def test_dispatch_clock_review_withdraws_on_changed_transfer(file: str, before: str, after: str) -> None:
+    names = (
+        "execution/calls",
+        "execution_repository",
+        "plugin_audit_writer",
+        "execution/sink_effect_lifecycle",
+        "run_coordination_repository",
+        "database_clock",
+    )
+    paths = {name: f"src/elspeth/core/landscape/{name}.py" for name in names}
+    sources = {path: (_ROOT / path).read_text(encoding="utf-8") for path in paths.values()}
+    reviewed = _reviewed_dispatch_transfers(sources)
+    assert len(reviewed) == 8
+    assert reviewed.isdisjoint(_scan_sources(sources))
+    path = paths[file]
+    assert before in sources[path]
+    sources[path] = sources[path].replace(before, after)
+    assert _reviewed_dispatch_transfers(sources) == set()
+    assert reviewed.intersection(_scan_sources(sources))
 
 
 def test_every_clock_sensitive_decision_uses_landscape_database_time() -> None:

@@ -49,6 +49,7 @@ from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review
     _Harness,
     _harness,
     _only_pending_proposal,
+    _TurnHarness,
 )
 from tests.unit.web.sessions.routes.composer.test_term_cards_and_proposal_lines import _accept_shield_review
 from tests.unit.web.sessions.test_routes import _settled_composer_response_async
@@ -139,6 +140,15 @@ async def _session(
     seed: Callable[[CompositionState], CompositionState] | None = None,
 ) -> _Harness:
     harness = await (_harness(tmp_path, monkeypatch, mode) if seed is None else _harness(tmp_path, monkeypatch, mode, seed=seed))
+    _install_advisor(harness, monkeypatch, during_review)
+    return harness
+
+
+def _install_advisor(
+    harness: _Harness,
+    monkeypatch: pytest.MonkeyPatch,
+    during_review: Callable[[_Harness, SessionOperationContext], Awaitable[Any]] | None = None,
+) -> None:
 
     async def _advisor_with_its_record(**kwargs: Any) -> AdvisorCheckpointVerdict:
         """Says CLEAN and stores the pass, which the end of a turn looks up."""
@@ -172,10 +182,9 @@ async def _session(
 
     monkeypatch.setattr(harness.composer._advisor_checkpoint, "_run_advisor_checkpoint", _advisor_with_its_record)
     harness.app.state.composer_service = harness.composer
-    return harness
 
 
-def _client(harness: _Harness) -> AsyncClient:
+def _client(harness: _TurnHarness) -> AsyncClient:
     return AsyncClient(transport=ASGITransport(app=harness.app, raise_app_exceptions=False), base_url="http://test")
 
 

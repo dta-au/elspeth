@@ -58,7 +58,7 @@ def _build_turn(turn: int):
             f"turn_{turn}_tc_{i}",
             '{"ok": true}',
             StatePayload(
-                data=CompositionStateData(),
+                data=CompositionStateData(sources={}, nodes=[], edges=[], outputs=[], metadata_={"name": "Latency", "description": ""}),
                 derived_from_state_id=None,
             ),
         )

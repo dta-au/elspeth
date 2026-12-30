@@ -207,7 +207,7 @@ def _check_landscape_writer(writer: ast.FunctionDef) -> None:
     )
     assert [ast.unparse(stmt) for stmt in body[3:]] == [
         "accesses = active_accesses()",
-        "if accesses is not None:\n    accesses.write(db, no_wait=True)",
+        "if accesses is not None:\n    accesses.store_accesses(db, no_wait=True)",
         "return db",
     ]
 
@@ -226,7 +226,7 @@ def test_cli_refuses_maintenance_before_opening_the_landscape() -> None:
         ("dump_to_jsonl=config.landscape.dump_to_jsonl", "dump_to_jsonl=False"),
         ("config.landscape.dump_to_jsonl_path", "None"),
         ("config.landscape.dump_to_jsonl_fail_on_error", "False"),
-        ("accesses.write(db,", "accesses.write(other,"),
+        ("accesses.store_accesses(db,", "accesses.store_accesses(other,"),
         ("return db", "return other"),
     ],
 )

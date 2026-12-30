@@ -3116,6 +3116,7 @@ class TestDelegationSignatureAlignment:
             ExecutionRepository.allocate_call_index,
             id="allocate_call_index",
         ),
+        pytest.param("begin_call", lambda execution: execution.begin_call, ExecutionRepository.begin_call, id="begin_call"),
         pytest.param("record_call", lambda execution: execution.record_call, ExecutionRepository.record_call, id="record_call"),
         pytest.param(
             "record_verification_decision",

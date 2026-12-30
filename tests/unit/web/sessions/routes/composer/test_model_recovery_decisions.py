@@ -7,6 +7,7 @@ from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
+import yaml
 from sqlalchemy import select, update
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
@@ -17,6 +18,7 @@ from tests.unit.web.sessions.routes.composer.test_automatic_decisions_in_a_turn 
     RENAME,
     VAGUE,
     _client,
+    _install_advisor,
     _message,
     _session,
     _stop_asking,
@@ -40,12 +42,24 @@ from tests.unit.web.sessions.routes.composer.test_decisions_stay_known_to_the_se
     _waits_for,
     _write,
 )
-from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import NODE, PROMPT_SITE, _Harness
+from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import (
+    MODEL_SITE,
+    NODE,
+    PROMPT_SITE,
+    SHIELD_SITE,
+    _card_sites,
+    _empty_harness,
+    _Harness,
+    _pending_cards,
+    _TurnHarness,
+)
 from tests.unit.web.sessions.routes.composer.test_proposal_accept_secret_wiring import _rule
 from tests.unit.web.sessions.routes.composer.test_secret_reference_scope_compose_turn import _secret_service
 from tests.unit.web.sessions.routes.composer.test_term_cards_and_proposal_lines import _accept_shield_review
+from tests.unit.web.sessions.routes.composer.test_yaml_ingress import _YAML
 from tests.unit.web.sessions.test_blob_proposal_accept import _save_composition_state
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigin
 from elspeth.contracts.composer_messages import SystemMessage
 from elspeth.contracts.freeze import deep_thaw
@@ -61,7 +75,7 @@ from elspeth.web.interpretation_state import (
     current_source_data_contract_demand,
     pending_execution_interpretation_sites,
 )
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import composition_record_from_row, state_from_record
 from elspeth.web.sessions.graph_recovery import GraphRecoverySettlement, checkpoint_data
 from elspeth.web.sessions.models import composition_graph_parks_table, composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateRecord
@@ -78,7 +92,7 @@ RESTORE_NOTICE = (
 )
 
 
-async def _head(harness: _Harness) -> CompositionStateRecord:
+async def _head(harness: _TurnHarness) -> CompositionStateRecord:
     record = await harness.service.get_current_state(harness.session_id)
     assert record is not None
     return record
@@ -381,6 +395,236 @@ async def _approved_draft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, pr
     return harness
 
 
+def _model_step(*, checked: bool = False) -> dict[str, Any]:
+    return {
+        "id": NODE,
+        "node_type": "transform",
+        "plugin": "llm",
+        "input": "checked" if checked else "source_out",
+        "on_success": "main",
+        "on_error": "discard",
+        "options": {
+            "provider": "openrouter",
+            "model": "openai/gpt-4o",
+            "api_key": {"secret_ref": "OPENROUTER_API_KEY"},
+            "system_prompt": "Classify rows.",
+            "prompt_template": "Classify {{ row.text }}",
+            "required_input_fields": ["text"],
+            "schema": {"mode": "observed"},
+        },
+    }
+
+
+async def _new_draft(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, shield: bool = False, imported: bool = False, check_advice: bool = False
+) -> tuple[_Harness, str]:
+    harness = await _empty_harness(tmp_path, monkeypatch, "auto_commit", shield=shield)
+    harness.app.state.blob_service = harness.blob_service
+    async with acquire_compose_context(harness.service, harness.session_id) as context:
+        blob = await harness.blob_service.create_blob(
+            session_id=harness.session_id,
+            filename="rows.csv",
+            content=b"text\nhello\n",
+            mime_type="text/csv",
+            created_by="user",
+            session_operation_context=context,
+            origin=UserRequest(),
+        )
+    assert await harness.service.get_current_state(harness.session_id) is None
+    await _import_draft(harness, str(blob.id), _model_step() if imported else None, check_advice=check_advice)
+    record = await _head(harness)
+    ready = harness.with_start(record.id, state_from_record(record))
+    _install_advisor(ready, monkeypatch)
+    return ready, str(blob.id)
+
+
+SHORT_ROW = {
+    "kind": "pipeline_decision",
+    "user_term": "prompt_injection_shield_recommendation",
+    "draft": "Writers could steer the model to favour their own text.",
+    "display_title": "Prompt injection protection",
+}
+
+
+async def _import_draft(harness: _TurnHarness, blob: str, step: dict[str, Any] | None, *, check_advice: bool) -> None:
+    document = yaml.safe_load(_YAML)
+    document["sinks"]["main"]["options"] = {**FILE_POLICY, "schema": {"mode": "observed"}}
+    if step:
+        document["sources"]["source"]["on_success"] = "source_out"
+        document["sources"]["source"]["options"]["schema"] = {"mode": "fixed", "fields": ["text: str"]}
+        document["transforms"] = [{"name": NODE, **{k: v for k, v in step.items() if k not in ("id", "node_type")}}]
+    async with _client(harness) as client:
+        url = f"/api/sessions/{harness.session_id}/state/yaml"
+        bindings = {
+            "source_blob_ids": {"source": blob},
+            "sink_path_bindings": {"main": {"path": {"folder": "outputs", "relative_path": "out.csv"}}},
+        }
+        if check_advice:
+            options = document["transforms"][0]["options"]
+            options["interpretation_requirements"] = [SHORT_ROW]
+            refused = await client.post(url, json={"yaml": yaml.safe_dump(document), **bindings})
+            assert refused.status_code == 400, refused.text
+            assert refused.json()["detail"] == (
+                f"Node '{NODE}' carries a malformed interpretation_requirements entry. "
+                "Remove the hand-written interpretation_requirements block and re-import; "
+                "the importer stages review requirements itself."
+            )
+            assert await harness.service.get_current_state(harness.session_id) is None
+            del options["interpretation_requirements"]
+        response = await client.post(url, json={"yaml": yaml.safe_dump(document), **bindings})
+    assert response.status_code == 200, response.text
+
+
+def _pipeline(blob: str, *nodes: dict[str, Any]) -> Write:
+    return "set_pipeline", {
+        "source": {
+            "plugin": "csv",
+            "blob_id": blob,
+            "on_success": "source_out" if nodes else "main",
+            "options": {"schema": {"mode": "fixed", "fields": ["text: str"]}},
+            "on_validation_failure": "discard",
+        },
+        "nodes": list(nodes),
+        "edges": [],
+        "outputs": [
+            {
+                "sink_name": "main",
+                "plugin": "csv",
+                "options": {"path": "outputs/result.csv", "schema": {"mode": "observed"}, **FILE_POLICY},
+                "on_write_failure": "discard",
+            }
+        ],
+        "metadata": {"name": "Classify", "description": ""},
+    }
+
+
+async def _author(harness: _Harness, *calls: Write) -> None:
+    before = await _head(harness)
+    response = await _message(harness, *calls)
+    assert response.status_code == 200, response.text
+    assert (await _head(harness)).version > before.version
+
+
+async def _model_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> tuple[_Harness, Write]:
+    harness, blob = await _new_draft(tmp_path, monkeypatch, shield=case == "remove", imported=case == "import")
+    step = _model_step()
+    if case == "import":
+        return harness, CHANGE_PROMPT
+    if case == "add":
+        await _author(harness, _pipeline(blob))
+        return harness, _pipeline(blob, step)
+    if case == "remove":
+        guard = {
+            "id": "guard",
+            "node_type": "transform",
+            "plugin": "azure_prompt_shield",
+            "input": "source_out",
+            "on_success": "checked",
+            "on_error": "discard",
+            "options": {
+                "fields": "all",
+                "schema": {"mode": "observed"},
+                "endpoint": "https://safety.cognitiveservices.azure.com",
+                "api_key": {"secret_ref": "SHIELD_KEY"},
+            },
+        }
+        await _author(harness, _pipeline(blob, guard, _model_step(checked=True)))
+        return harness, _pipeline(blob, step)
+    await _author(harness, _pipeline(blob, step))
+    if case == "accepted":
+        await _accept_shield_review(harness, PROMPT_SITE, MODEL_SITE)
+    if case == "fork":
+        parent = await _head(harness)
+        assert (await _message(harness)).status_code == 200
+        messages = await harness.service.get_messages(harness.session_id, limit=None)
+        [point] = [m for m in messages if m.role == "user" and m.composition_state_id == parent.id]
+        result = await _post(
+            harness, "/fork", {"operation_id": str(uuid4()), "from_message_id": str(point.id), "new_message_content": "Go on here"}
+        )
+        harness = replace(harness, session_id=UUID(result["session_id"]))
+    return harness, CHANGE_PROMPT
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", ["reset_to_turn_start", "reset_to_safe_checkpoint"])
+@pytest.mark.parametrize("case", ["open", "accepted", "add", "remove", "import", "fork"])
+async def test_reset_restores_shield_decision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, action: str) -> None:
+    harness, edit = await _model_start(tmp_path, monkeypatch, case)
+    start = await _head(harness)
+    expected = [] if case == "add" else [PROMPT_SITE, MODEL_SITE]
+    if case in ("open", "import", "fork"):
+        expected.append(SHIELD_SITE)
+    sites = pending_execution_interpretation_sites(state_from_record(start))
+    assert sorted((s.component_id, s.user_term, s.kind) for s in sites) == sorted(expected)
+    events = await _pending_cards(harness)
+    assert sorted(_card_sites(events)) == ([] if case == "fork" else sorted(expected))
+    if action == "reset_to_safe_checkpoint":
+        _leave_only_checkpoint_editable(harness, monkeypatch, start)
+    response = await _message(harness, edit, _handoff(action))
+    assert response.status_code == 200, response.text
+    restored = await _head(harness)
+    assert restored.derived_from_state_id == start.id, response.text
+    assert restored.version >= start.version + 2
+    table = composition_states_table
+    with harness.service._engine.connect() as conn:
+        changed = composition_record_from_row(
+            conn.execute(select(table).where(table.c.session_id == str(harness.session_id), table.c.version == start.version + 1)).one()
+        )
+    assert changed.nodes != start.nodes
+    [model] = changed.nodes
+    assert model["id"] == NODE
+    if edit == CHANGE_PROMPT:
+        assert model["options"]["prompt_template"] == CHANGE_PROMPT[1]["patch"]["prompt_template"]
+    if case == "remove":
+        assert [n["plugin"] for n in start.nodes] == ["azure_prompt_shield", "llm"]
+    if case == "accepted":
+        [accepted] = [r for r in start.nodes[0]["options"]["interpretation_requirements"] if r["user_term"] == SHIELD_SITE[1]]
+        assert accepted["status"] == "resolved" and accepted["event_id"]
+    elif case in ("remove", "add"):
+        [opened] = [r for r in model["options"]["interpretation_requirements"] if r["user_term"] == SHIELD_SITE[1]]
+        assert opened["status"] == "pending"
+    assert (restored.sources, restored.nodes, restored.edges, restored.outputs) == (start.sources, start.nodes, start.edges, start.outputs)
+    assert pending_execution_interpretation_sites(state_from_record(restored)) == sites
+    if case == "fork":
+        assert await _pending_cards(harness) == []
+        assert (await _message(harness)).status_code == 200
+    assert sorted(_card_sites(await _pending_cards(harness))) == sorted(expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["set_pipeline", "patch_node_options", "yaml"])
+async def test_short_shield_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str) -> None:
+    harness, blob = await _new_draft(tmp_path, monkeypatch, imported=route == "yaml", check_advice=route == "yaml")
+    step = _model_step()
+    if route == "set_pipeline":
+        step["options"]["interpretation_requirements"] = [SHORT_ROW]
+        await _author(harness, _pipeline(blob, step))
+    elif route == "patch_node_options":
+        await _author(
+            harness,
+            _pipeline(blob, step),
+            (
+                "patch_node_options",
+                {
+                    "node_id": NODE,
+                    "patch": {
+                        "interpretation_requirements": [SHORT_ROW],
+                        "prompt_template": "Rate {{ row.text }}",
+                    },
+                },
+            ),
+        )
+    [node] = (await _head(harness)).nodes
+    if route == "patch_node_options":
+        assert node["options"]["prompt_template"] == "Rate {{ row.text }}"
+    [row] = [r for r in node["options"]["interpretation_requirements"] if r["kind"] == "pipeline_decision"]
+    assert (row["id"], row["status"], row["event_id"]) == (f"{SHIELD_SITE[1]}:{NODE}", "pending", None)
+    cards = await _pending_cards(harness)
+    assert sorted(_card_sites(cards)) == sorted([PROMPT_SITE, MODEL_SITE, SHIELD_SITE])
+    [shield] = [card for card in cards if card.user_term == SHIELD_SITE[1]]
+    assert shield.llm_draft == row["draft"]
+
+
 def _leave_only_checkpoint_editable(harness: _Harness, monkeypatch: pytest.MonkeyPatch, checkpoint: CompositionStateRecord) -> None:
     """Introduce dangling edges after turn admission, before the real checkpoint selection."""
     prepare = harness.service.prepare_graph_recovery
@@ -393,9 +637,14 @@ def _leave_only_checkpoint_editable(harness: _Harness, monkeypatch: pytest.Monke
                 update(table)
                 .where(table.c.session_id == str(harness.session_id), table.c.version > checkpoint.version)
                 .values(edges=envelope_state_column([edge]))
-            )
-            assert changed.rowcount > 0
-        assert qualify_editable_checkpoint(state_from_record(await _head(harness))).reason_codes == ("edge_unknown_node",)
+                .returning(table)
+            ).all()
+            # Until the turn settles, its writes are invisible to the public head reader.
+            assert changed
+            for row in changed:
+                assert qualify_editable_checkpoint(state_from_record(composition_record_from_row(row))).reason_codes == (
+                    "edge_unknown_node",
+                )
         settlement: GraphRecoverySettlement = await prepare(*args, **kwargs)
         return settlement
 

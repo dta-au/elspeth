@@ -11,9 +11,11 @@ from uuid import UUID
 
 import pytest
 
+from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer import yaml_generator as real_yaml_generator
+from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -21,7 +23,12 @@ from elspeth.web.execution.fanout_guard import LLM_FANOUT_HIGH_CALL_THRESHOLD, E
 from elspeth.web.execution.progress import ProgressBroadcaster
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
 from elspeth.web.execution.service import ExecutionServiceImpl
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, prompt_review_anchor_hash_from_options
+from elspeth.web.interpretation_state import (
+    INTERPRETATION_REQUIREMENTS_KEY,
+    PROMPT_SHIELD_USER_TERM,
+    prompt_review_anchor_hash_from_options,
+)
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.helpers import execution_custody
@@ -150,6 +157,30 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
             provenance="session_seed",
             session_operation_context=compose_lease.context,
         )
+        await surface_pending_interpretation_reviews_for_state(
+            state_from_record(record),
+            sessions_service=session_service,
+            session_id=str(session_id),
+            current_state_id=str(record.id),
+            surface_origin=InterpretationSurfaceOrigin.COMPOSER_LLM,
+            model_identifier=parity_env.composer._model,
+            model_version=parity_env.composer._model,
+            provider="anthropic",
+            composer_skill_hash=parity_env.composer._composer_skill_hash,
+            session_operation_context=compose_lease.context,
+        )
+
+    [card] = await session_service.list_interpretation_events(session_id, status="pending")
+    assert (card.affected_node_id, card.user_term, card.kind) == (
+        "assess_blue",
+        PROMPT_SHIELD_USER_TERM,
+        InterpretationKind.PIPELINE_DECISION,
+    )
+    await session_service.resolve_interpretation_event(
+        session_id=session_id, event_id=card.id, choice=InterpretationChoice.ACCEPTED_AS_DRAFTED, amended_value=None, actor="user:alice"
+    )
+    record = await session_service.get_current_state(session_id)
+    assert record is not None
 
     loop = asyncio.get_running_loop()
     service = execution_fixture.bind(

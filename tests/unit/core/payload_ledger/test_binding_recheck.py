@@ -155,9 +155,13 @@ def _journal_binding_has_one_known_key(tree: ast.Module) -> bool:
 
 
 def _only_statement_journal_options(tree: ast.Module, setters: list[ast.Call]) -> bool:
-    """The two prepared journal bindings are statement options on Connection.execute."""
-    owners = {"_insert_allocated_call", "_update_call_refs_on"}
-    expected = ast.parse("journal_call.bind(call_id) if journal_call is not None else {}", mode="eval").body
+    """Insert, reference update and settlement each bind only that statement's call."""
+    binding = ast.parse("journal_call.bind(call_id) if journal_call is not None else {}", mode="eval").body
+    owners = {
+        "_insert_allocated_call": binding,
+        "_update_call_refs_on": binding,
+        "_settle_on": ast.parse("journal.bind(call.call_id) if journal is not None else {}", mode="eval").body,
+    }
     seen: set[str] = set()
     for repo in tree.body:
         if not isinstance(repo, ast.ClassDef) or repo.name != "CallAuditRepository":
@@ -172,11 +176,11 @@ def _only_statement_journal_options(tree: ast.Module, setters: list[ast.Call]) -
                     not ast.compare(call.func, ast.parse("conn.execute", mode="eval").body)
                     or len(call.keywords) != 1
                     or call.keywords[0].arg != "execution_options"
-                    or not ast.compare(call.keywords[0].value, expected)
+                    or not ast.compare(call.keywords[0].value, owners[method.name])
                 ):
                     return False
                 seen.add(method.name)
-    return seen == owners and len(setters) == len(owners)
+    return seen == owners.keys() and len(setters) == len(owners)
 
 
 def _valid_write_intent(tree: ast.Module, *, database: bool, durability: bool = False, journal_calls: bool = False) -> bool:
@@ -252,11 +256,15 @@ class CallAuditRepository:
         conn.execute(stmt, execution_options=journal_call.bind(call_id) if journal_call is not None else {})
     def _update_call_refs_on(self):
         conn.execute(stmt, execution_options=journal_call.bind(call_id) if journal_call is not None else {})
+    def _settle_on(self):
+        conn.execute(stmt, execution_options=journal.bind(call.call_id) if journal is not None else {})
 """
     assert _valid_write_intent(ast.parse(source), database=False, journal_calls=True)
     assert not _valid_write_intent(ast.parse(source), database=False)
     for changed in (
         source.replace("journal_call.bind(call_id)", "opaque", 1),
+        source.replace("journal.bind(call.call_id)", "journal.bind(other.call_id)"),
+        source.replace("journal.bind(call.call_id)", "{WRITE_INTENT_OPTION: True}"),
         source.replace("{}", "{WRITE_INTENT_OPTION: True}", 1),
         source.replace("conn.execute", "conn.execution_options", 1),
         source.replace("_insert_allocated_call", "_other"),

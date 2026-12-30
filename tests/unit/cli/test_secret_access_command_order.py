@@ -52,6 +52,9 @@ def test_every_command_entrypoint_installs_its_access_collection(
     function = ast.parse(textwrap.dedent(inspect.getsource(entrypoint))).body[0]
     assert isinstance(function, ast.FunctionDef)
     body = function.body[1:] if ast.get_docstring(function, clean=False) is not None else function.body
+    if kind in {"run", "resume", "join"}:
+        assert ast.unparse(body[0]) == "refuse_deferred_secret_validation_in_run()"
+        body = body[1:]
     statement = body[0]
     assert isinstance(statement, ast.Expr)
     call = statement.value
@@ -59,6 +62,14 @@ def test_every_command_entrypoint_installs_its_access_collection(
     assert ast.unparse(call.func) == "_record_secret_accesses"
     assert ast.literal_eval(call.args[0]) == kind
     assert ast.unparse(call.args[1]) == settings_expression
+    assert len(call.args) == 2
+    if kind in {"run", "validate"}:
+        assert not call.keywords
+    else:
+        assert [(kw.arg, ast.unparse(kw.value)) for kw in call.keywords] == [
+            ("database", "database"),
+            ("run_id", "None if run_id == 'latest' else run_id" if kind == "explain" else "run_id"),
+        ]
 
 
 def _settings(path: Path, *, sqlcipher: bool = False) -> Path:

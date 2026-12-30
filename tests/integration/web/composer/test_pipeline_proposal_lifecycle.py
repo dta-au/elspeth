@@ -457,7 +457,14 @@ async def test_atomic_pipeline_settlement_inserts_state_terminal_event_and_row_t
     assert settled.state.composer_meta == final_meta
     events = await service.list_proposal_events(session_id)
     assert [event.event_type for event in events] == ["proposal.created", "proposal.accepted"]
-    terminal = events[-1].payload
+    from elspeth.web.sessions.pipeline_settlement_payloads import PipelineAcceptedEvidence
+
+    assert isinstance(events[-1].payload, PipelineAcceptedEvidence)
+    with service._engine.connect() as conn:
+        terminal = conn.execute(
+            select(proposal_events_table.c.payload).where(proposal_events_table.c.id == str(events[-1].id))
+        ).scalar_one()
+    assert terminal == events[-1].payload.model_dump(mode="json", by_alias=True)
     assert set(terminal) == {
         "schema",
         "tool_call_id",
@@ -480,7 +487,7 @@ async def test_atomic_pipeline_settlement_inserts_state_terminal_event_and_row_t
     assert terminal["dispatch"] == binding.to_dict()
     assert terminal["creation_composer_operation"] is None
     assert terminal["settlement_composer_operation"] is None
-    assert terminal["review_cohort"] == ()
+    assert terminal["review_cohort"] == []
     assert terminal["final_state_id"] == str(settled.state.id)
     assert terminal["final_state_content_hash"] == terminal["committed_state_content_hash"]
     assert terminal["transition_assistant"] is None
