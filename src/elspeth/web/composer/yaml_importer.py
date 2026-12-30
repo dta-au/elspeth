@@ -287,6 +287,11 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
             mapping[key] = self.construct_object(value_node, deep=deep)  # type: ignore[no-untyped-call]
         return mapping
 
+    def construct_yaml_str(self, node: yaml.nodes.ScalarNode) -> str:
+        # YAML reads a character written as two escapes, as JSON writes an emoji, as two halves. Join them as JSON does.
+        text = self.construct_scalar(node)
+        return text.encode("utf-16", "surrogatepass").decode("utf-16", "surrogatepass")
+
     def construct_yaml_timestamp(self, node: yaml.nodes.ScalarNode) -> date:
         # PyYAML also takes a mapping with the key ``=`` for the value of a scalar, and only this constructor then fails on it.
         if type(node) is not yaml.nodes.ScalarNode:
@@ -294,6 +299,7 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
         return super().construct_yaml_timestamp(node)
 
 
+_UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:str", _UniqueKeySafeLoader.construct_yaml_str)
 _UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:timestamp", _UniqueKeySafeLoader.construct_yaml_timestamp)
 
 
