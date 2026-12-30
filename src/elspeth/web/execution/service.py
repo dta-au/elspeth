@@ -27,7 +27,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
-from functools import partial
+from functools import partial, wraps
 from itertools import batched
 from pathlib import Path, PurePath
 from types import CoroutineType, MappingProxyType
@@ -1723,6 +1723,30 @@ def _log_run_not_continued_for_its_owner(run_id: UUID, decided: WorkerRecoveryRe
             "Once the account is active again, its user can stop the run and start it anew"
         ),
     )
+
+
+type _SettleRefusal = Callable[
+    [ExecutionServiceImpl, UUID, SessionOperationLease, ResumeRefusalCause | None], Coroutine[Any, Any, WorkerRecoveryRefusalResult]
+]
+
+
+def _defers_a_refused_write(settle: _SettleRefusal) -> _SettleRefusal:
+    """A store that refuses the settlement decides nothing: the run waits for the next pass."""
+
+    @wraps(settle)
+    async def settle_or_defer(
+        service: ExecutionServiceImpl, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause | None
+    ) -> WorkerRecoveryRefusalResult:
+        try:
+            return await settle(service, run_id, lease, cause)
+        except (DBAPIError, AuditIntegrityError) as error:
+            if service._audit_engine is None or not store_refuses_writes(error, service._audit_engine):
+                raise
+            if service._takeover_got_no_answer is not None:
+                service._takeover_got_no_answer(str(run_id), True)
+            return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
+
+    return settle_or_defer
 
 
 class ExecutionServiceImpl:
@@ -3687,19 +3711,10 @@ class ExecutionServiceImpl:
             launch_secret_occurrence_id=launch_secret_occurrence_id,
         )
 
+    @_defers_a_refused_write
     async def _settle_worker_recovery_refusal(
         self, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause | None
     ) -> WorkerRecoveryRefusalResult:
-        try:
-            return await self._settle(run_id, lease, cause)
-        except (DBAPIError, AuditIntegrityError) as error:
-            if self._audit_engine is None or not store_refuses_writes(error, self._audit_engine):
-                raise
-            if self._takeover_got_no_answer is not None:
-                self._takeover_got_no_answer(str(run_id), True)
-            return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
-
-    async def _settle(self, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause | None) -> WorkerRecoveryRefusalResult:
         """Decide a refusal met while resuming an admitted run: Sessions, user intent, then Landscape.
 
         The one decision for every refusal a resume meets before it would mark
