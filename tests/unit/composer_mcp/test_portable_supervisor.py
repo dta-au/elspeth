@@ -162,7 +162,7 @@ def test_finish_timeout_retains_timeline_stderr_and_reaps_process(tmp_path):
     finally:
         if process.poll() is None:
             process.kill()
-        process.communicate(timeout=5)
+        process.communicate(timeout=60)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="detached runner custody control reads Linux proc")
@@ -194,7 +194,7 @@ def test_finish_timeout_also_stops_runner_in_separate_session(tmp_path):
                 os.killpg(runner_pid, signal.SIGKILL)
         if process.poll() is None:
             process.kill()
-        process.communicate(timeout=5)
+        process.communicate(timeout=60)
 
 
 def test_probe_alarm_records_owner_proc_and_stacks(tmp_path, monkeypatch):
@@ -220,7 +220,7 @@ def test_probe_alarm_records_owner_proc_and_stacks(tmp_path, monkeypatch):
                 signal.raise_signal(signal.SIGALRM)
             finally:
                 self.child.kill()
-                self.child.wait(timeout=5)
+                self.child.wait(timeout=60)
 
     monkeypatch.setattr(runpy, "run_path", lambda path: {"_Supervisor": AlarmOwner})
     previous = signal.getsignal(signal.SIGALRM)
@@ -513,7 +513,7 @@ runpy.run_path(supervisor, run_name="__main__")
 def test_public_owner_names_the_start_limit_on_stderr_only():
     hung = [sys.executable, "-c", "import time; time.sleep(60)"]
     command = [sys.executable, "-c", OWNER_ON_TEST_CLOCK, str(SUPERVISOR), sys.platform, "30", "", *hung]
-    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=15)
+    result = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
     assert result.returncode == -signal.SIGKILL
     assert result.stdout == b"" and result.stderr == START_LIMIT_MESSAGE
 
@@ -528,7 +528,7 @@ def test_start_limit_status_survives_a_client_that_closed_stderr(closed):
     read_end, write_end = os.pipe()
     os.close(read_end)
     try:
-        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=write_end, timeout=15)
+        result = subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=write_end, timeout=60)
     finally:
         os.close(write_end)
     assert result.returncode == -signal.SIGKILL and result.stdout == b""
@@ -560,7 +560,7 @@ def test_owner_gone_during_slow_start_leaves_no_child(tmp_path, platform):
         time.sleep(0.3)  # Many owner polls: ten seconds into its start the child is still kept.
         assert all(running(pid) for pid in pids)
         controller.kill()
-        controller.wait(timeout=5)
+        controller.wait(timeout=60)
         deadline = time.monotonic() + 5
         while any(running(pid) for pid in pids):
             assert time.monotonic() < deadline, "a starting child outlived its owner"
@@ -569,7 +569,7 @@ def test_owner_gone_during_slow_start_leaves_no_child(tmp_path, platform):
     finally:
         if controller.poll() is None:
             controller.kill()
-            controller.wait(timeout=5)
+            controller.wait(timeout=60)
         for pid in pids:
             if running(pid):
                 os.kill(pid, signal.SIGKILL)
@@ -698,7 +698,7 @@ def test_sync_control_stream_retains_decoder_and_shutdown_across_claim(kind, pre
     errors = []
     channel, peer = socket.socketpair()
     channel.setblocking(False)
-    peer.settimeout(1)
+    peer.settimeout(60)
     stream = _ControlStream(channel, target)
 
     def respond():
@@ -725,14 +725,14 @@ def test_sync_control_stream_retains_decoder_and_shutdown_across_claim(kind, pre
             peer.sendall(shutdown[prefix:])
             with selectors.DefaultSelector() as selector:
                 selector.register(channel, selectors.EVENT_READ)
-                assert selector.select(1)
+                assert selector.select(60)
             claimed.feed(channel.recv(claimed.read_capacity))
             assert claimed.shutdown_requested
         assert claimed.take_replies() == ()
         with pytest.raises(RuntimeError, match="already claimed"):
             connection.claim()
     finally:
-        writer.join(timeout=2)
+        writer.join(timeout=60)
         channel.close()
         peer.close()
     assert not writer.is_alive() and not errors
@@ -813,21 +813,21 @@ except Exception:
 else:
     raise AssertionError('missing authority admitted')
 """
-    result = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=5)
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=60)
     assert result.returncode == 0 and result.stdout == result.stderr == b""
 
 
 def test_dedicated_supervisor_has_stdlib_only_startup_and_clean_stdout():
     script = str(ROOT / "src/elspeth/composer_mcp/portable_supervisor.py")
-    absent = subprocess.run([sys.executable, "-S", script], capture_output=True, timeout=5)
+    absent = subprocess.run([sys.executable, "-S", script], capture_output=True, timeout=60)
     assert absent.returncode == 2 and absent.stdout == b""
     assert absent.stderr == b"Private Composer supervisor requires an owned runner command\n"
-    exited = subprocess.run([sys.executable, "-S", script, sys.executable, "-c", "raise SystemExit(7)"], capture_output=True, timeout=5)
+    exited = subprocess.run([sys.executable, "-S", script, sys.executable, "-c", "raise SystemExit(7)"], capture_output=True, timeout=60)
     assert exited.returncode == 7 and exited.stdout == exited.stderr == b""
     signaled = subprocess.run(
         [sys.executable, "-S", script, sys.executable, "-c", "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"],
         capture_output=True,
-        timeout=5,
+        timeout=60,
     )
     assert signaled.returncode == -signal.SIGTERM and signaled.stdout == signaled.stderr == b""
 

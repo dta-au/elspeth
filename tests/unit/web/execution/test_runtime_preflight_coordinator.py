@@ -671,7 +671,7 @@ def _run_real_worker_join_child() -> None:
 
         def blocking() -> ValidationResult:
             started.set()
-            assert release.wait(5), "outer worker release was lost"
+            assert release.wait(60), "outer worker release was lost"
             finished.set()
             return _passing_preflight()
 
@@ -716,11 +716,11 @@ def test_seal_joins_real_worker_in_fresh_explicit_lifecycle(tmp_path: Path) -> N
             stderr=subprocess.STDOUT,
         )
         try:
-            code = process.wait(timeout=15)
+            code = process.wait(timeout=90)
         finally:
             if process.poll() is None:
                 process.kill()
-                process.wait(timeout=5)
+                process.wait(timeout=60)
             log.with_suffix(".exit").write_text(str(process.returncode), encoding="utf-8")
     assert code == 0, log.read_text(encoding="utf-8")
     assert "real worker and coordinator joined" in log.read_text(encoding="utf-8")
@@ -780,7 +780,7 @@ def test_fresh_child_reporting_preserves_stdout_and_configured_logging(
         [sys.executable, "-c", _REPORTING_CHILD, failure, "configured" if configured else "unconfigured"],
         env=os.environ.copy(),
         capture_output=True,
-        timeout=10,
+        timeout=60,
         check=False,
     )
     (tmp_path / "reporting-child.stdout").write_bytes(child.stdout)

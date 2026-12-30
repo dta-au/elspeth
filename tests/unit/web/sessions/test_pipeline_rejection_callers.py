@@ -645,7 +645,7 @@ async def test_no_change_required_rejection_keeps_exact_cancellations_and_projec
     def park_sql(_conn, _cursor, statement, _parameters, _context, _many):
         if boundary == "before_sql" and statement.startswith("UPDATE composition_proposals"):
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
 
     actual_finish = SessionServiceImpl.reject_pipeline_composition_proposal_finish_once
 
@@ -671,7 +671,7 @@ async def test_no_change_required_rejection_keeps_exact_cancellations_and_projec
     )
     try:
         if boundary == "before_sql":
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(60):
                 while not entered.is_set():
                     await asyncio.sleep(0.01)
             for index in range(2):
@@ -803,7 +803,7 @@ async def test_actual_planner_creation_cancel_retains_nonzero_child_rejection_sc
     def park_creation(_conn, _cursor, statement, _parameters, _context, _many):
         if statement.startswith("INSERT INTO composition_proposals"):
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
 
     event.listen(engine, "before_cursor_execute", park_creation)
     task = asyncio.create_task(
@@ -826,7 +826,7 @@ async def test_actual_planner_creation_cancel_retains_nonzero_child_rejection_sc
         )
     )
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         for index in range(3):

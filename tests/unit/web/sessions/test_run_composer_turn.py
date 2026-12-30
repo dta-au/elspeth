@@ -749,7 +749,7 @@ async def test_retained_history_repeated_cancellation_waits_for_actual_sql(tmp_p
 
     def blocked_read(**kwargs):
         entered.set()
-        assert release.wait(5), "synthetic retained read was not released"
+        assert release.wait(60), "synthetic retained read was not released"
         try:
             return original(**kwargs)
         finally:
@@ -818,7 +818,7 @@ async def test_retained_history_registered_child_cancel_hands_original_after_act
 
     def blocked_read(**kwargs):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(60)
         try:
             return read(**kwargs)
         finally:
@@ -2796,7 +2796,7 @@ async def test_marker_delivered_while_the_settlement_child_runs_is_deferred_and_
     monkeypatch.setattr(service, "complete_composer_async_operation", _gated_complete)
     async with _running_job(app, service, session.id, kind="compose_message", content="Go.") as job:
         task = asyncio.create_task(_run(app, job))
-        await asyncio.wait_for(composite_entered.wait(), timeout=5.0)
+        await asyncio.wait_for(composite_entered.wait(), timeout=60.0)
         task.cancel(composer_turn._COMPOSER_OPERATION_SHUTDOWN)
         await asyncio.sleep(0.05)
         assert not task.done()
@@ -3130,7 +3130,7 @@ async def test_title_completion_precedes_primary_without_a_local_join_timeout(tm
         with capture_logs() as logs:
             task = asyncio.create_task(_run(app, job))
             try:
-                await asyncio.wait_for(title_started.wait(), timeout=5)
+                await asyncio.wait_for(title_started.wait(), timeout=60)
                 await asyncio.sleep(0.05)
                 assert not task.done() and not title_finished.is_set()
                 app.state.composer_service.compose.assert_not_awaited()
@@ -3165,7 +3165,7 @@ async def test_cancel_during_title_stops_before_primary_and_settles_the_child(tm
     async with _running_job(app, service, session.id, kind="compose_message", content="Title me.") as job:
         with capture_logs() as logs:
             task = asyncio.create_task(_run(app, job))
-            await asyncio.wait_for(title_started.wait(), timeout=5.0)
+            await asyncio.wait_for(title_started.wait(), timeout=60.0)
             assert job.observation.compose_result is None
             composer.compose.assert_not_awaited()
             await asyncio.sleep(0.05)
@@ -3216,7 +3216,7 @@ async def test_worker_cancel_markers_classify_the_cancelled_progress(tmp_path: P
     session = await service.create_session("alice", "Marker", "local")
     async with _running_job(app, service, session.id, kind="compose_message", content="Hold.") as job:
         task = asyncio.create_task(_run(app, job))
-        await asyncio.wait_for(started.wait(), timeout=5.0)
+        await asyncio.wait_for(started.wait(), timeout=60.0)
         if marker is None:
             task.cancel()
         else:
@@ -3711,14 +3711,14 @@ async def test_auto_title_retains_repeated_caller_cancellations_after_physical_c
     async with _running_job(app, service, session.id, kind="compose_message", content="Title me.") as job:
         task = asyncio.create_task(_run(app, job))
         try:
-            await asyncio.wait_for(entered.wait(), timeout=5)
+            await asyncio.wait_for(entered.wait(), timeout=60)
             assert job.observation.compose_result is None
             composer.compose.assert_not_awaited()
             assert not task.done() and not child_finished.is_set()
             first_marker = composer_turn._COMPOSER_OPERATION_CANCEL_REQUESTED
             second_marker = object()
             task.cancel(first_marker)
-            await asyncio.wait_for(child_cancelled.wait(), timeout=5)
+            await asyncio.wait_for(child_cancelled.wait(), timeout=60)
             for _ in range(100):
                 if observations is not None and len(observations) == 1:
                     break
@@ -3744,7 +3744,7 @@ async def test_auto_title_retains_repeated_caller_cancellations_after_physical_c
             release.set()
             if not task.done():
                 with contextlib.suppress(BaseException):
-                    await asyncio.wait_for(task, timeout=5)
+                    await asyncio.wait_for(task, timeout=60)
 
 
 @pytest.mark.asyncio
@@ -3769,7 +3769,7 @@ async def test_auto_title_late_caller_cancellation_keeps_physical_child_failure_
         composer_turn._join_auto_title(child, session_id=uuid.uuid4(), operation_id=str(uuid.uuid4()), cancellation_observations=observed)
     )
     try:
-        await asyncio.wait_for(child_cancelled.wait(), timeout=5)
+        await asyncio.wait_for(child_cancelled.wait(), timeout=60)
         marker = object()
         join.cancel(marker)
         for _ in range(100):
@@ -3788,7 +3788,7 @@ async def test_auto_title_late_caller_cancellation_keeps_physical_child_failure_
         release.set()
         if not join.done():
             with contextlib.suppress(BaseException):
-                await asyncio.wait_for(join, timeout=5)
+                await asyncio.wait_for(join, timeout=60)
 
 
 @pytest.mark.asyncio

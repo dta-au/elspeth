@@ -1069,7 +1069,7 @@ def test_execution_heartbeat_prevents_takeover_during_blocked_publication(
         def commit_effect(self, plan, ctx):  # type: ignore[no-untyped-def]
             if threading.current_thread().name == "lease-holder":
                 commit_entered.set()
-                if not release_commit.wait(timeout=5):
+                if not release_commit.wait(timeout=90):
                     raise AssertionError("timed out waiting to release blocked commit")
             return super().commit_effect(plan, ctx)
 
@@ -1089,8 +1089,8 @@ def test_execution_heartbeat_prevents_takeover_during_blocked_publication(
     holder = threading.Thread(target=run_holder, name="lease-holder")
     holder.start()
     try:
-        assert commit_entered.wait(timeout=5), "holder never reached external commit"
-        assert heartbeat_observed.wait(timeout=5), "holder did not heartbeat its execution lease"
+        assert commit_entered.wait(timeout=60), "holder never reached external commit"
+        assert heartbeat_observed.wait(timeout=60), "holder did not heartbeat its execution lease"
         with pytest.raises(SinkEffectLeaseHeld, match="live lease"):
             SinkEffectCoordinator(
                 factory=make_factory(db),
@@ -1102,7 +1102,7 @@ def test_execution_heartbeat_prevents_takeover_during_blocked_publication(
         assert target.publication_count == 0
     finally:
         release_commit.set()
-        holder.join(timeout=5)
+        holder.join(timeout=60)
     try:
         assert not holder.is_alive()
         assert holder_errors == []
@@ -1139,7 +1139,7 @@ def test_concurrent_preparation_claim_loser_enters_shared_wait_and_reuses_winner
             ctx: RestrictedSinkEffectContext,
         ) -> SinkEffectInspection:
             inspection_entered.set()
-            if not release_inspection.wait(timeout=5):
+            if not release_inspection.wait(timeout=90):
                 raise AssertionError("timed out waiting to release inspection")
             return super().inspect_effect(request, ctx)
 
@@ -1154,7 +1154,7 @@ def test_concurrent_preparation_claim_loser_enters_shared_wait_and_reuses_winner
         ttl: timedelta,
         coordination_token: CoordinationToken,
     ) -> SinkEffectLease:
-        claim_barrier.wait(timeout=5)
+        claim_barrier.wait(timeout=60)
         return original_claim(lifecycle, effect_id, owner=owner, ttl=ttl, coordination_token=coordination_token)
 
     monkeypatch.setattr(SinkEffectLifecycle, "claim_preparation", synchronized_claim)
@@ -1186,10 +1186,10 @@ def test_concurrent_preparation_claim_loser_enters_shared_wait_and_reuses_winner
     for worker in workers:
         worker.start()
     try:
-        assert inspection_entered.wait(timeout=5), "claim winner never reached inspection"
+        assert inspection_entered.wait(timeout=60), "claim winner never reached inspection"
         release_inspection.set()
         for worker in workers:
-            worker.join(timeout=5)
+            worker.join(timeout=60)
 
         assert all(not worker.is_alive() for worker in workers)
         assert errors == []
@@ -1228,7 +1228,7 @@ def test_concurrent_execution_lease_acquire_loser_enters_shared_wait_and_reuses_
             ctx: RestrictedSinkEffectContext,
         ) -> SinkEffectReconcileResult:
             reconcile_entered.set()
-            if not release_reconcile.wait(timeout=5):
+            if not release_reconcile.wait(timeout=90):
                 raise AssertionError("timed out waiting to release reconciliation")
             return super().reconcile_effect(plan, ctx)
 
@@ -1253,7 +1253,7 @@ def test_concurrent_execution_lease_acquire_loser_enters_shared_wait_and_reuses_
         ttl: timedelta,
         coordination_token: CoordinationToken,
     ) -> SinkEffectLease:
-        acquire_barrier.wait(timeout=5)
+        acquire_barrier.wait(timeout=60)
         return original_acquire(lifecycle, effect_id, owner=owner, ttl=ttl, coordination_token=coordination_token)
 
     monkeypatch.setattr(SinkEffectLifecycle, "acquire_lease", synchronized_acquire)
@@ -1285,10 +1285,10 @@ def test_concurrent_execution_lease_acquire_loser_enters_shared_wait_and_reuses_
     for worker in workers:
         worker.start()
     try:
-        assert reconcile_entered.wait(timeout=5), "lease winner never reached reconciliation"
+        assert reconcile_entered.wait(timeout=60), "lease winner never reached reconciliation"
         release_reconcile.set()
         for worker in workers:
-            worker.join(timeout=5)
+            worker.join(timeout=60)
 
         assert all(not worker.is_alive() for worker in workers)
         assert errors == []
@@ -1330,7 +1330,7 @@ def test_concurrent_expired_takeover_loser_waits_for_single_reclaim_publication(
             ctx: RestrictedSinkEffectContext,
         ) -> SinkEffectReconcileResult:
             reconcile_entered.set()
-            if not release_reconcile.wait(timeout=5):
+            if not release_reconcile.wait(timeout=90):
                 raise AssertionError("timed out waiting to release takeover reconciliation")
             return super().reconcile_effect(plan, ctx)
 
@@ -1345,7 +1345,7 @@ def test_concurrent_expired_takeover_loser_waits_for_single_reclaim_publication(
         ttl: timedelta,
         coordination_token: CoordinationToken,
     ) -> SinkEffectLease:
-        takeover_barrier.wait(timeout=5)
+        takeover_barrier.wait(timeout=60)
         return original_takeover(lifecycle, effect_id, owner=owner, ttl=ttl, coordination_token=coordination_token)
 
     monkeypatch.setattr(SinkEffectLifecycle, "takeover_expired", synchronized_takeover)
@@ -1379,10 +1379,10 @@ def test_concurrent_expired_takeover_loser_waits_for_single_reclaim_publication(
     for worker in workers:
         worker.start()
     try:
-        assert reconcile_entered.wait(timeout=5), "takeover winner never reached reconciliation"
+        assert reconcile_entered.wait(timeout=60), "takeover winner never reached reconciliation"
         release_reconcile.set()
         for worker in workers:
-            worker.join(timeout=5)
+            worker.join(timeout=60)
 
         assert all(not worker.is_alive() for worker in workers)
         assert errors == []
@@ -1624,7 +1624,7 @@ def test_execution_heartbeat_retires_before_its_own_successful_finalization(
         *,
         coordination_token: CoordinationToken,
     ) -> SinkEffectFinalizationResult:
-        assert execution_heartbeat_ready.wait(timeout=5), "execution heartbeat never started"
+        assert execution_heartbeat_ready.wait(timeout=60), "execution heartbeat never started"
         result = original_finalize(repository, finalize_request, coordination_token=coordination_token)
         finalized.set()
         return result

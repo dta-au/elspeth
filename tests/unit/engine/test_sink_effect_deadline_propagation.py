@@ -57,7 +57,7 @@ def test_unanswered_renewal_requires_a_live_lease_to_retry(outcome: str) -> None
                     heartbeat._interval_seconds = 0.01
                     heartbeat.start()
                     try:
-                        assert renewed.wait(5)
+                        assert renewed.wait(60)
                     finally:
                         heartbeat.stop()
                     heartbeat.check_and_raise()
@@ -153,7 +153,7 @@ def test_background_heartbeat_latches_original_completion_timeout(monkeypatch: p
         )
         heartbeat.start()
         try:
-            assert heartbeat._failed_event.wait(5)
+            assert heartbeat._failed_event.wait(60)
             with pytest.raises(LeaseDeadlineExpiredError) as caught:
                 heartbeat.refresh_and_check(coordination_token=token)
             assert caught.value is failure

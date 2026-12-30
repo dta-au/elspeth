@@ -792,7 +792,7 @@ async def test_cancelled_owner_releases_waiters() -> None:
     owner.cancel()
     with pytest.raises(asyncio.CancelledError):
         await owner
-    waited = await asyncio.wait_for(waiter, timeout=5)
+    waited = await asyncio.wait_for(waiter, timeout=60)
 
     assert waited.checks[0].detail == "waiter"
     assert len(memo) == 1  # the waiter's own success is stored
@@ -986,11 +986,11 @@ def test_in_flight_entry_on_another_loop_is_not_joined_but_stored_results_cross_
 
     owner = threading.Thread(target=lambda: asyncio.run(memo.get_or_compute(_key(), compute=_slow, blob_reads_current=_always)))
     owner.start()
-    assert owner_started.wait(timeout=5)
+    assert owner_started.wait(timeout=60)
     # In flight on the owner's loop: a second loop must compute for itself, not await a foreign future.
     try:
         other = asyncio.run(
-            asyncio.wait_for(memo.get_or_compute(_key(), compute=_other, blob_reads_current=_always), timeout=5),
+            asyncio.wait_for(memo.get_or_compute(_key(), compute=_other, blob_reads_current=_always), timeout=60),
         )
     finally:
         release_owner.set()

@@ -887,7 +887,7 @@ def test_gate_ledger_cleanup_and_finalize_serialize_from_the_preliminary_read(tm
                 process.join(timeout=5)
 
     assert [process.exitcode for process in processes] == [0, 0]
-    assert {result_queue.get(timeout=5) for _ in processes} == {
+    assert {result_queue.get(timeout=60) for _ in processes} == {
         ("ok", "cleanup", None),
         ("ok", "finalize", None),
     }

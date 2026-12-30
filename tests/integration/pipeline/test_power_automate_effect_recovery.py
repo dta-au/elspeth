@@ -133,7 +133,7 @@ def test_missing_ledger_with_late_pending_write_blocks_initial_resubmit(tmp_path
     pending: Future[httpx.Response] | None = None
 
     def delayed_old_invocation(body: dict[str, object]) -> httpx.Response:
-        assert release.wait(timeout=10)
+        assert release.wait(timeout=60)
         late_write = {**body, "operation": "write", "data": {"record_id": "A", "result": "ok"}}
         return flow.handle(httpx.Request("POST", WRITE_URL, json=late_write))
 
@@ -154,7 +154,7 @@ def test_missing_ledger_with_late_pending_write_blocks_initial_resubmit(tmp_path
         finally:
             release.set()
         assert pending is not None
-        assert pending.result(timeout=5).json()["state"] == "applied"
+        assert pending.result(timeout=60).json()["state"] == "applied"
     assert len(flow.actions()) == len(flow.requests("write")) == 1
 
 

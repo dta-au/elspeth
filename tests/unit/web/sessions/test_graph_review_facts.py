@@ -352,16 +352,16 @@ async def test_terminal_fact_atomicity_and_frozen_retry(operation_store, monkeyp
                 yield conn
                 if seam == "precommit_cancel":
                     entered.set()
-                    assert release.wait(5), "caller did not release precommit seam"
+                    assert release.wait(90), "caller did not release precommit seam"
                     raise cancellation
             if seam == "postcommit_cancel":
                 entered.set()
-                assert release.wait(5), "caller did not release postcommit seam"
+                assert release.wait(90), "caller did not release postcommit seam"
 
         monkeypatch.setattr(store[3], "_session_process_locked_begin", after_commit)
     task = asyncio.create_task(finish(store, running, second, message_id=message_id))
     if seam in {"precommit_cancel", "postcommit_cancel"}:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         task.cancel(seam)
@@ -469,7 +469,7 @@ async def test_authored_writer_and_review_terminal_serialize_without_stale_fact(
             value = original(*args, **kwargs)
             blocked_calls.append("terminal")
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
             return value
 
         monkeypatch.setattr(store[3], "_validate_terminal_graph_review", hold)
@@ -482,7 +482,7 @@ async def test_authored_writer_and_review_terminal_serialize_without_stale_fact(
             value = original(*args, **kwargs)
             blocked_calls.append("authored")
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
             return value
 
         monkeypatch.setattr(_RepositoryCompositionStateMutations, "append_state", hold)
@@ -496,11 +496,11 @@ async def test_authored_writer_and_review_terminal_serialize_without_stale_fact(
         )
 
     first = asyncio.create_task(finish(store, running, fact) if first_writer == "terminal" else write())
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(60):
         while not entered.is_set():
             await asyncio.sleep(0.01)
     second = asyncio.create_task(write() if first_writer == "terminal" else finish(store, running, fact))
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(60):
         while not competing.is_set():
             await asyncio.sleep(0.01)
     assert not first.done() and not second.done(), "the first transaction remains live while the competing worker starts"

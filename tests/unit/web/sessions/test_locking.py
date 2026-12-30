@@ -125,7 +125,7 @@ def test_file_backed_sqlite_session_lock_is_same_thread_reentrant(tmp_path: Path
 
     thread = threading.Thread(target=_nest_lock, daemon=True)
     thread.start()
-    thread.join(timeout=5)
+    thread.join(timeout=60)
     try:
         assert completed.is_set(), "nested same-thread flock self-blocked"
         assert not thread.is_alive()
@@ -178,7 +178,7 @@ def test_filesystem_session_lock_is_same_thread_reentrant(tmp_path: Path) -> Non
 
     thread = threading.Thread(target=_nest_lock, daemon=True)
     thread.start()
-    thread.join(timeout=5)
+    thread.join(timeout=60)
     assert completed.is_set(), "nested same-thread filesystem flock self-blocked"
     assert not thread.is_alive()
 

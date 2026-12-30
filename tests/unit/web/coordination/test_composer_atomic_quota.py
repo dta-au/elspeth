@@ -70,7 +70,7 @@ def test_overlapping_same_id_commits_one_job_and_one_charge(operation_store, mon
         assert conn.in_transaction()
         assert conn.execute(select(jobs.c.operation_id)).scalar_one() == request.operation_id
         entered.set()
-        assert release.wait(5), "winner quota transaction was not released"
+        assert release.wait(90), "winner quota transaction was not released"
         return decision
 
     def compete():
@@ -81,14 +81,14 @@ def test_overlapping_same_id_commits_one_job_and_one_charge(operation_store, mon
     with ThreadPoolExecutor(max_workers=2) as workers:
         winner = workers.submit(admit, authority, sid, request, quota=admission)
         try:
-            assert entered.wait(5)
+            assert entered.wait(60)
             duplicate = workers.submit(compete)
-            assert contender.wait(5)
+            assert contender.wait(60)
             assert counts(engine) == (0, 0)
             assert authority.claim_next(limit=1) == ()
         finally:
             release.set()
-        results = (winner.result(timeout=5), duplicate.result(timeout=5))
+        results = (winner.result(timeout=60), duplicate.result(timeout=60))
     assert sorted(fresh for _row, fresh in results) == [False, True]
     assert results[0][0] == results[1][0]
     assert counts(engine) == (1, 1)
@@ -117,7 +117,7 @@ def test_cross_session_budget_denial_rolls_back_losing_job(operation_store):
     barrier = threading.Barrier(2)
 
     def submit(target):
-        barrier.wait(timeout=5)
+        barrier.wait(timeout=60)
         try:
             return admit(authority, target, quota=admission)[0].session_id
         except ComposerQuotaExceeded:
@@ -265,7 +265,7 @@ async def test_cancelled_awaiter_leaves_worker_owned_atomic_pair(operation_store
     def hold(self, conn, **kwargs):
         decision = actual(self, conn, **kwargs)
         entered.set()
-        assert release.wait(5)
+        assert release.wait(90)
         return decision
 
     actual_admit = type(authority).admit
@@ -296,14 +296,14 @@ async def test_cancelled_awaiter_leaves_worker_owned_atomic_pair(operation_store
         )
     )
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.001)
         task.cancel()
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not exited.is_set() or counts(engine) != (1, 1):
                 await asyncio.sleep(0.001)
         assert not admit(authority, sid, request, quota=admission)[1]

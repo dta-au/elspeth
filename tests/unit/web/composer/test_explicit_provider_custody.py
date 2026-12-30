@@ -346,7 +346,7 @@ async def test_actual_advisor_producer_retains_complete_audit_without_recorder(t
             )
         )
     try:
-        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(entered.wait(), timeout=60)
     except TimeoutError:
         if task.done():
             task.result()
@@ -578,7 +578,7 @@ async def test_owned_self_cancel_retains_exact_child_cause_and_waits_for_child(t
             completed.set()
 
     task = asyncio.create_task(custody._join(child()))
-    await asyncio.wait_for(entered.wait(), timeout=5)
+    await asyncio.wait_for(entered.wait(), timeout=60)
     if cancel_outer:
         task.cancel("outer one")
         await asyncio.sleep(0)

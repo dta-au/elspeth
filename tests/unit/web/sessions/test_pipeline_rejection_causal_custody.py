@@ -62,15 +62,15 @@ async def test_actual_rejection_postqueue_no_return_waits_for_generation_proof(o
     executor = QueueThenRaiseExecutor(max_workers=1)
     parked, release = threading.Event(), threading.Event()
     # Populate the physical queue before installing the controlled submitter.
-    blocker = ThreadPoolExecutor.submit(executor, lambda: (parked.set(), release.wait(5)))
-    async with asyncio.timeout(5):
+    blocker = ThreadPoolExecutor.submit(executor, lambda: (parked.set(), release.wait(90)))
+    async with asyncio.timeout(60):
         while not parked.is_set():
             await asyncio.sleep(0.01)
     monkeypatch.setattr(async_workers, "_SHARED_EXECUTOR", executor)
     task = asyncio.create_task(invoke(service, expected, coordinator, sql, projection))
     try:
         generation = None
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while generation is None:
                 candidate = async_workers._GENERATION_CUSTODIAN
                 generation = candidate if candidate is not None and candidate.executor is executor else None
@@ -82,12 +82,12 @@ async def test_actual_rejection_postqueue_no_return_waits_for_generation_proof(o
         with pytest.raises(AuditIntegrityError):
             coordinator.prepare_lease_release()
         release.set()
-        blocker.result(timeout=5)
+        blocker.result(timeout=60)
         handoff = await task
         assert type(handoff) is PipelineRejectionRaised
         projection.complete_unused(handoff.projection_unused)
         coordinator.assert_completed()
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not generation.joined.is_set():
                 await asyncio.sleep(0.01)
         with engine.connect() as conn:

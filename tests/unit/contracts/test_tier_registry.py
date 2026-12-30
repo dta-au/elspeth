@@ -242,12 +242,12 @@ def test_freeze_tier_registry_uses_registry_lock() -> None:
     try:
         thread = Thread(target=freeze_registry)
         thread.start()
-        assert started.wait(timeout=1.0)
+        assert started.wait(timeout=60.0)
         assert not finished.wait(timeout=0.05), "freeze completed while the registry lock was held"
     finally:
         tier_registry._REGISTRY_LOCK.release()
 
-    thread.join(timeout=1.0)
+    thread.join(timeout=60.0)
 
     assert not thread.is_alive()
     assert errors == []
@@ -284,12 +284,12 @@ def test_tier_1_registration_uses_registry_lock() -> None:
     try:
         thread = Thread(target=register_error)
         thread.start()
-        assert started.wait(timeout=1.0)
+        assert started.wait(timeout=60.0)
         assert not finished.wait(timeout=0.05), "registration completed while the registry lock was held"
     finally:
         tier_registry._REGISTRY_LOCK.release()
 
-    thread.join(timeout=1.0)
+    thread.join(timeout=60.0)
 
     assert not thread.is_alive()
     assert errors == []

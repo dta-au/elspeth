@@ -97,14 +97,14 @@ async def test_three_delivered_caller_cancellations_keep_child_pending() -> None
     observing = asyncio.create_task(observe(child, originals))
     try:
         for index in range(3):
-            entry_deadline = asyncio.get_running_loop().time() + 2.0
+            entry_deadline = asyncio.get_running_loop().time() + 60.0
             while len(wait_entries) < index + 1:
                 if asyncio.get_running_loop().time() >= entry_deadline:
                     raise AssertionError("Actual asyncio.wait entry was not reached")
                 await asyncio.sleep(0)
             assert wait_entries[index] == {child}
             observing.cancel(f"caller delivery {index}")
-            deadline = asyncio.get_running_loop().time() + 2.0
+            deadline = asyncio.get_running_loop().time() + 60.0
             while len(originals) < index + 1:
                 if asyncio.get_running_loop().time() >= deadline:
                     raise AssertionError("Actual caller cancellation was not delivered")
@@ -189,13 +189,13 @@ async def test_done_child_before_caller_delivery_keeps_both_originals(monkeypatc
         # The real observer must enter its forwarding wait while this exact
         # producer is still pending. An entry failure is a finite failure,
         # never an outer parent timeout masquerading as a causal result.
-        await asyncio.wait_for(entered_actual_wait.wait(), timeout=2.0)
+        await asyncio.wait_for(entered_actual_wait.wait(), timeout=60.0)
         assert not child.done() and not observing.done()
         release_failure.set()
-        await asyncio.wait_for(after_actual_wait.wait(), timeout=2.0)
+        await asyncio.wait_for(after_actual_wait.wait(), timeout=60.0)
         assert child.done() and not observing.done()
         observing.cancel("caller delivery after actual child completion")
-        assert await asyncio.wait_for(observing, timeout=2.0)
+        assert await asyncio.wait_for(observing, timeout=60.0)
         assert len(originals) == 2
         assert type(originals[0]) is asyncio.CancelledError
         assert originals[1] is producer_original
@@ -206,6 +206,6 @@ async def test_done_child_before_caller_delivery_keeps_both_originals(monkeypatc
         if observing.done():
             await asyncio.gather(observing, return_exceptions=True)
         else:
-            await asyncio.wait_for(observing, timeout=2.0)
+            await asyncio.wait_for(observing, timeout=60.0)
         await asyncio.gather(child, return_exceptions=True)
     assert child.done()

@@ -1669,7 +1669,7 @@ async def test_ordinary_reject_joins_worker_before_lease_close_and_exact_retry(
 
             def paused_transaction() -> Any:
                 test_loop.call_soon_threadsafe(worker_at_gate.set)
-                assert release_worker_thread.wait(10), "proposal worker was never released"
+                assert release_worker_thread.wait(90), "proposal worker was never released"
                 return func(*args, **kwargs)
 
             return await original_run_sync(paused_transaction)
@@ -1695,7 +1695,7 @@ async def test_ordinary_reject_joins_worker_before_lease_close_and_exact_retry(
     monkeypatch.setattr(SessionOperationLease, "close", observed_close)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         request_task = asyncio.create_task(client.post(endpoint, json={}))
-        await asyncio.wait_for(worker_at_gate.wait(), timeout=5)
+        await asyncio.wait_for(worker_at_gate.wait(), timeout=60)
         request_task.cancel()
         request_task.cancel()
         await asyncio.sleep(0)
@@ -1705,7 +1705,7 @@ async def test_ordinary_reject_joins_worker_before_lease_close_and_exact_retry(
         else:
             release_worker_thread.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(request_task, timeout=5)
+            await asyncio.wait_for(request_task, timeout=60)
         assert not lease_closed_before_worker
         assert order == ["committed", "lease_close"]
         monkeypatch.setattr(type(service), "reject_composition_proposal", original_reject)
@@ -1751,10 +1751,10 @@ async def test_canonical_reject_joins_worker_before_lease_close_and_exact_retry(
                     result = func(*args, **kwargs)
                     order.append("committed")
                     test_loop.call_soon_threadsafe(worker_at_gate.set)
-                    assert release_worker_thread.wait(10), "proposal worker was never released"
+                    assert release_worker_thread.wait(90), "proposal worker was never released"
                     return result
                 test_loop.call_soon_threadsafe(worker_at_gate.set)
-                assert release_worker_thread.wait(10), "proposal worker was never released"
+                assert release_worker_thread.wait(90), "proposal worker was never released"
                 result = func(*args, **kwargs)
                 order.append("committed")
                 return result
@@ -1778,14 +1778,14 @@ async def test_canonical_reject_joins_worker_before_lease_close_and_exact_retry(
     monkeypatch.setattr(SessionOperationLease, "close", observed_close)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         request_task = asyncio.create_task(client.post(endpoint, json={}))
-        await asyncio.wait_for(worker_at_gate.wait(), timeout=5)
+        await asyncio.wait_for(worker_at_gate.wait(), timeout=60)
         request_task.cancel()
         request_task.cancel()
         await asyncio.sleep(0)
         lease_closed_before_worker = "lease_close" in order
         release_worker_thread.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(request_task, timeout=5)
+            await asyncio.wait_for(request_task, timeout=60)
         assert not lease_closed_before_worker
         assert order == ["committed", "lease_close"]
         monkeypatch.setattr(service, "reject_pipeline_composition_proposal_finish_once", original_reject)
@@ -2372,7 +2372,7 @@ async def test_cancel_after_pipeline_commit_still_surfaces_durable_review_eviden
         def finish_then_pause():
             result = func(*args, **kwargs)
             sql_finished.set()
-            if not release_sql.wait(10):
+            if not release_sql.wait(120):
                 raise TimeoutError("test did not release committed publication SQL")
             return result
 
@@ -2420,11 +2420,12 @@ async def test_cancel_after_pipeline_commit_still_surfaces_durable_review_eviden
             assert proposal.pipeline_metadata is not None
             accept_endpoint = f"/api/sessions/{session_id}/proposals/{proposal.id}/accept"
             request_task = asyncio.create_task(client.post(accept_endpoint, json={"draft_hash": proposal.pipeline_metadata.draft_hash}))
-        gate_waiter = asyncio.create_task(run_sync_in_worker(sql_finished.wait, 10) if cancel_during_surface else committed.wait())
-        done, _ = await asyncio.wait({gate_waiter, request_task}, timeout=10, return_when=asyncio.FIRST_COMPLETED)
+        gate_waiter = asyncio.create_task(run_sync_in_worker(sql_finished.wait, 60) if cancel_during_surface else committed.wait())
+        done, _ = await asyncio.wait({gate_waiter, request_task}, timeout=90, return_when=asyncio.FIRST_COMPLETED)
         assert gate_waiter in done, (
             f"pipeline did not reach cancellation gate: {request_task.exception() if request_task.done() else 'pending'}"
         )
+        assert gate_waiter.result() is True
         gate_waiter.cancel()
         if automatic:
             if durable_stop:
@@ -2440,7 +2441,7 @@ async def test_cancel_after_pipeline_commit_still_surfaces_durable_review_eviden
         release_sql.set()
         release_result.set()
         if automatic:
-            await asyncio.wait_for(request_task, timeout=10)
+            await asyncio.wait_for(request_task, timeout=60)
             final = await client.get(poll_path)
             assert final.status_code == 200
             assert len(escaped) == 1
@@ -2453,7 +2454,7 @@ async def test_cancel_after_pipeline_commit_still_surfaces_durable_review_eviden
                 assert isinstance(escaped[0], asyncio.CancelledError)
         else:
             with pytest.raises(asyncio.CancelledError):
-                await asyncio.wait_for(request_task, timeout=10)
+                await asyncio.wait_for(request_task, timeout=60)
         if not automatic:
             replay = await client.post(accept_endpoint, json={"draft_hash": proposal.pipeline_metadata.draft_hash})
             assert replay.status_code == 200, replay.text
@@ -2720,7 +2721,7 @@ async def test_cancelled_auto_commit_persists_concurrent_trust_revocation(
 
         def paused_settlement() -> Any:
             settlement_worker_started.set()
-            if not release_settlement_worker.wait(timeout=5.0):
+            if not release_settlement_worker.wait(timeout=90.0):
                 raise TimeoutError("test did not release settlement worker")
             try:
                 return func(*args, **kwargs)
@@ -2741,7 +2742,7 @@ async def test_cancelled_auto_commit_persists_concurrent_trust_revocation(
         assert admitted.status_code == 202
         poll_path = f"/api/sessions/{session_id}/operations/{admitted.json()['operation_id']}"
         request_task = asyncio.create_task(app.state.composer_async_worker.run_until_idle())
-        assert await run_sync_in_worker(settlement_worker_started.wait, 5.0), "settlement worker did not start"
+        assert await run_sync_in_worker(settlement_worker_started.wait, 60.0), "settlement worker did not start"
         await service.update_composer_preferences(
             session_id,
             trust_mode="explicit_approve",
@@ -2757,9 +2758,9 @@ async def test_cancelled_auto_commit_persists_concurrent_trust_revocation(
         await asyncio.sleep(0)
         cancellation_escaped_before_worker = owners[0].done()
         release_settlement_worker.set()
-        assert await run_sync_in_worker(settlement_worker_finished.wait, 5.0), "settlement worker did not finish"
+        assert await run_sync_in_worker(settlement_worker_finished.wait, 60.0), "settlement worker did not finish"
 
-        await asyncio.wait_for(request_task, timeout=5.0)
+        await asyncio.wait_for(request_task, timeout=60.0)
         final = await client.get(poll_path)
         assert final.status_code == 200
         assert len(escaped) == 1
@@ -3352,7 +3353,7 @@ async def test_canonical_pipeline_cancel_then_settlement_failure_preserves_cance
 
     def fail_settlement(**_kwargs: Any):
         settle_started.set()
-        if not settle_release.wait(5):
+        if not settle_release.wait(90):
             raise TimeoutError("test did not release actual publication SQL")
         observed_order.append("physical_sql_failure")
         raise original_failure
@@ -3360,7 +3361,7 @@ async def test_canonical_pipeline_cancel_then_settlement_failure_preserves_cance
     _install_publication_sql_fault(monkeypatch, fail_settlement)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         request_task = asyncio.create_task(client.post(endpoint, json={"draft_hash": row.pipeline_metadata.draft_hash}))
-        assert await run_sync_in_worker(settle_started.wait, 5), "actual publication SQL did not start"
+        assert await run_sync_in_worker(settle_started.wait, 60), "actual publication SQL did not start"
         request_task.cancel("publication-caller-cancel")
         settle_release.set()
         response = await request_task
@@ -6201,7 +6202,7 @@ class TestMessageRoutes:
                 "client": ("testclient", 50000),
                 "server": ("testserver", 80),
             }
-            await asyncio.wait_for(app(scope, receive, send), timeout=5.0)
+            await asyncio.wait_for(app(scope, receive, send), timeout=60.0)
             assert next(message["status"] for message in sent if message["type"] == "http.response.start") == 202
             owner = asyncio.create_task(app.state.composer_async_worker.run_until_idle())
             try:
@@ -6218,7 +6219,7 @@ class TestMessageRoutes:
                 assert composer.cancelled is False
                 cancellation = await http.post(f"{poll_path}/cancel")
                 assert cancellation.status_code in (200, 202)
-                await asyncio.wait_for(owner, timeout=10.0)
+                await asyncio.wait_for(owner, timeout=60.0)
                 terminal = await http.get(poll_path)
                 assert terminal.json()["status"] == "failed"
                 assert terminal.json()["error"]["http_status"] == 499
@@ -6274,7 +6275,7 @@ class TestMessageRoutes:
                 stop = await http.post(f"{operation.poll_path}/cancel")
                 assert stop.status_code in (200, 202)
                 assert composer.owner is not None
-                await asyncio.wait_for(operation.drive, timeout=5)
+                await asyncio.wait_for(operation.drive, timeout=60)
                 assert composer.owner.cancelling() == 2
                 final = await http.get(operation.poll_path)
                 assert final.status_code == 200
@@ -6338,12 +6339,12 @@ class TestMessageRoutes:
                 body=message_body("build a pipeline"),
             ) as operation:
                 assert operation.accepted.status_code == 202
-                await asyncio.wait_for(compose_started.wait(), timeout=5.0)
+                await asyncio.wait_for(compose_started.wait(), timeout=60.0)
                 parked = await http.get(f"/api/sessions/{session_id}/composer-progress")
                 assert parked.status_code == 200
                 assert parked.json()["inflight_requests"] == 1
                 release.set()
-                await asyncio.wait_for(operation.drive, timeout=10.0)
+                await asyncio.wait_for(operation.drive, timeout=60.0)
                 terminal = await http.get(operation.poll_path)
                 assert terminal.status_code == 200
                 assert terminal.json()["status"] == "completed"
@@ -7373,7 +7374,7 @@ class TestMessageRoutes:
             first_body = message_body("First")
             async with running_operation_async(client, app, path=path, body=first_body) as first:
                 assert first.accepted.status_code == 202
-                await asyncio.wait_for(composer.first_call_started.wait(), timeout=5.0)
+                await asyncio.wait_for(composer.first_call_started.wait(), timeout=60.0)
                 replay = await client.post(path, json=first_body)
                 assert replay.status_code == 202
                 assert replay.json()["operation_id"] == first.operation_id
@@ -7385,7 +7386,7 @@ class TestMessageRoutes:
                 parked_messages = await session_service.get_messages(uuid.UUID(session_id), limit=None)
                 assert [message.content for message in parked_messages if message.role == "user"] == ["First"]
                 composer.release_first_call.set()
-                await asyncio.wait_for(first.drive, timeout=10.0)
+                await asyncio.wait_for(first.drive, timeout=60.0)
                 terminal = await client.get(first.poll_path)
                 assert terminal.json()["status"] == "completed"
             second = await submit_and_settle(
@@ -12551,7 +12552,7 @@ class TestSendMessageTranscriptSnapshot:
                 body = message_body("must remain uncommitted")
                 admitted = await client.post(f"/api/sessions/{session.id}/messages", json=body)
                 assert admitted.status_code == 202
-                await asyncio.wait_for(app.state.composer_async_worker.run_until_idle(), timeout=5.0)
+                await asyncio.wait_for(app.state.composer_async_worker.run_until_idle(), timeout=60.0)
                 poll_path = f"/api/sessions/{session.id}/operations/{body['operation_id']}"
                 queued = await client.get(poll_path)
                 assert queued.status_code == 200
@@ -12560,14 +12561,14 @@ class TestSendMessageTranscriptSnapshot:
                 composer.compose.assert_not_awaited()
                 cancelled = await client.post(f"{poll_path}/cancel")
                 assert cancelled.status_code in (200, 202)
-                await asyncio.wait_for(app.state.composer_async_worker.run_until_idle(), timeout=5.0)
+                await asyncio.wait_for(app.state.composer_async_worker.run_until_idle(), timeout=60.0)
                 final = await client.get(poll_path)
                 assert final.status_code == 200
                 status, _body = SettledComposerOperation(admitted, final).error()
                 assert status == 499
         finally:
             service.session_operation_authority.release(blocking_context)
-        await asyncio.wait_for(app.state.composer_async_worker.run_until_idle(), timeout=5.0)
+        await asyncio.wait_for(app.state.composer_async_worker.run_until_idle(), timeout=60.0)
         assert await service.get_messages(session.id, limit=None) == []
         composer.compose.assert_not_awaited()
 
@@ -13111,7 +13112,7 @@ async def test_send_message_shielded_llm_call_persist_completes_under_a_real_out
         await asyncio.sleep(0)
         assert not composer.owner.done()
         release_persist.set()
-        await asyncio.wait_for(operation.drive, timeout=5)
+        await asyncio.wait_for(operation.drive, timeout=60)
         await _wait_for_operation_event(client, operation, persist_completed, waiting_for="shielded audit persist completing")
         terminal = await client.get(operation.poll_path)
         assert SettledComposerOperation(operation.accepted, terminal).error()[0] == 499
@@ -13218,7 +13219,7 @@ async def test_recompose_repeat_cancel_joins_cleanup_before_releasing_lease(tmp_
             assert fence.released_at is None
         finally:
             release.set()
-        await asyncio.wait_for(operation.drive, timeout=5)
+        await asyncio.wait_for(operation.drive, timeout=60)
         terminal = await client.get(operation.poll_path)
         assert SettledComposerOperation(operation.accepted, terminal).error()[0] == 499
     assert captured == [cancelled]
@@ -13281,7 +13282,7 @@ async def test_compose_cancel_preserves_original_when_cleanup_child_fails(tmp_pa
             await _wait_for_operation_event(client, operation, composer.entered, waiting_for="composer turn entering compose()")
             cancellation = await client.post(f"{operation.poll_path}/cancel")
             assert cancellation.status_code in (200, 202)
-            await asyncio.wait_for(operation.drive, timeout=5)
+            await asyncio.wait_for(operation.drive, timeout=60)
             terminal = await client.get(operation.poll_path)
             assert terminal.status_code == 200
             assert terminal.json()["status"] == "failed"

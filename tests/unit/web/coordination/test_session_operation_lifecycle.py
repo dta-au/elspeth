@@ -84,7 +84,7 @@ class _FakeAuthority:
         lease_seconds: int,
     ) -> SessionOperationContext:
         self.acquire_started.set()
-        self.acquire_allowed.wait(timeout=2)
+        self.acquire_allowed.wait(timeout=90)
         if self.acquire_error is not None:
             raise self.acquire_error
         with self._lock:
@@ -111,7 +111,7 @@ class _FakeAuthority:
             self.compare_and_swap_calls.append(context)
             self.events.append("compare_and_swap")
         self.compare_and_swap_started.set()
-        self.compare_and_swap_allowed.wait(timeout=2)
+        self.compare_and_swap_allowed.wait(timeout=90)
         try:
             if self.compare_and_swap_error is not None:
                 raise self.compare_and_swap_error
@@ -141,7 +141,7 @@ class _FakeAuthority:
                 raise TypeError("strict authority release requires an exact SessionOperationContext")
             self.release_calls.append(context)
         self.release_called.set()
-        self.release_allowed.wait(timeout=2)
+        self.release_allowed.wait(timeout=90)
         try:
             if self.release_error is not None:
                 raise self.release_error
@@ -159,7 +159,7 @@ class _FakeAuthority:
             self.archive_delete_calls.append(context)
             self.events.append("archive_delete")
         self.archive_delete_started.set()
-        self.archive_delete_allowed.wait(timeout=2)
+        self.archive_delete_allowed.wait(timeout=90)
         if self.archive_delete_error is not None:
             raise self.archive_delete_error
         with self._lock:

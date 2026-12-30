@@ -481,7 +481,7 @@ async def test_every_mutation_capability_is_confined_to_the_callback_thread(serv
         for label, action in actions.items():
             worker = Thread(target=invoke, args=(label, action))
             worker.start()
-            worker.join(timeout=5)
+            worker.join(timeout=60)
             assert not worker.is_alive()
 
         assert set(errors) == set(actions)

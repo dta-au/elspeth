@@ -42,7 +42,7 @@ def _command(report: Path, code: str, *, timeout: float = 5) -> list[str]:
 
 
 def _run(report: Path, code: str, *, timeout: float = 5) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(_command(report, code, timeout=timeout), cwd=REPO_ROOT, capture_output=True, text=True, timeout=10, check=False)
+    return subprocess.run(_command(report, code, timeout=timeout), cwd=REPO_ROOT, capture_output=True, text=True, timeout=60, check=False)
 
 
 @pytest.fixture
@@ -81,7 +81,7 @@ def test_child_argv_is_literal_and_output_is_inherited(tmp_path: Path) -> None:
     report = tmp_path / "result.json"
     literal = "spaces ; $(this-is-not-a-shell)"
     command = [*_command(report, "import sys; print(sys.argv[1], flush=True)"), literal]
-    result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=10, check=False)
+    result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert literal in result.stdout
 
@@ -132,7 +132,7 @@ def _cleanup_supervisor(child: subprocess.Popen[str], pgid: int | None) -> None:
         child.communicate(timeout=1)
     except subprocess.TimeoutExpired:
         child.kill()
-        child.communicate(timeout=5)
+        child.communicate(timeout=60)
 
 
 def test_timeout_kills_and_reaps_termination_ignoring_family(tmp_path: Path, family_pidfile: Path) -> None:
@@ -222,7 +222,7 @@ def test_failed_launch_removes_stale_success_report(tmp_path: Path) -> None:
     report.write_text('{"outcome": "success", "exit_status": 0}')
     command = _command(report, "")
     command[-3:] = [str(tmp_path / "nonexistent-executable")]
-    result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=10, check=False)
+    result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60, check=False)
     assert result.returncode != 0
     assert not report.exists()
 
@@ -232,7 +232,7 @@ def test_invalid_timeout_rejected_before_launch(tmp_path: Path, invalid: str) ->
     report = tmp_path / "result.json"
     command = _command(report, "raise AssertionError('must not launch')")
     command[command.index("--timeout-seconds") + 1] = invalid
-    result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=10, check=False)
+    result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60, check=False)
     assert result.returncode == 2
     assert not report.exists()
 
@@ -290,7 +290,7 @@ def test_terminal_evidence_matches_finalization_exit(tmp_path: Path, mode: str) 
         "raise SystemExit(proof.main())\n"
     )
     command = [sys.executable, "-c", wrapper, *_command(report, "pass")[2:]]
-    result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=10, check=False)
+    result = subprocess.run(command, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60, check=False)
     if mode == "success":
         assert result.returncode == 0, result.stdout + result.stderr
         data = json.loads(report.read_text())

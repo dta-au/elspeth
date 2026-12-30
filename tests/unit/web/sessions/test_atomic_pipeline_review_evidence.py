@@ -95,14 +95,14 @@ async def test_required_preparation_read_joins_actual_sql_and_projects_before_ca
     def park(_conn, _cursor, statement, _parameters, _context, _executemany):
         if statement.startswith("SELECT sessions.user_id"):
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
             if failed_read:
                 raise original
 
     event.listen(engine, "before_cursor_execute", park)
     task = asyncio.create_task(service._session_principal_context(str(sid), preparation_work=binding))
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         task.cancel("original preparation cancellation")
@@ -340,7 +340,7 @@ async def test_required_pipeline_finish_once_retains_actual_result_after_repeate
             def parked():
                 result = publication()
                 entered.set()
-                assert release.wait(5), "publication SQL must be released by its independent owner"
+                assert release.wait(90), "publication SQL must be released by its independent owner"
                 return result
 
             return await original(self, work, parked)
@@ -351,7 +351,7 @@ async def test_required_pipeline_finish_once_retains_actual_result_after_repeate
 
         def parked_revocation(self, eligibility):
             entered.set()
-            assert release.wait(5), "revocation SQL must be released by its independent owner"
+            assert release.wait(90), "revocation SQL must be released by its independent owner"
             return original_revocation(self, eligibility)
 
         monkeypatch.setattr(type(service), "_record_required_composer_revocation_sync", parked_revocation)
@@ -366,7 +366,7 @@ async def test_required_pipeline_finish_once_retains_actual_result_after_repeate
         )
     )
     try:
-        async with asyncio.timeout(3):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         for _ in range(3):

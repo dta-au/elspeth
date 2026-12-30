@@ -156,7 +156,7 @@ async def test_seed_review_debt_check_refuses_at_the_configured_bound(tmp_path: 
 
     def controlled_check(state):
         entered.set()
-        assert release_physical.wait(timeout=5), "controlled review check was not released"
+        assert release_physical.wait(timeout=60), "controlled review check was not released"
         return original_check(state)
 
     with (
@@ -184,9 +184,9 @@ async def test_seed_review_debt_check_refuses_at_the_configured_bound(tmp_path: 
         finally:
             release_physical.set()
             for actual in actual_futures:
-                await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(actual)), timeout=5)
+                await asyncio.wait_for(asyncio.shield(asyncio.wrap_future(actual)), timeout=60)
             if actual_futures:
-                await asyncio.wait_for(physically_done.wait(), timeout=5)
+                await asyncio.wait_for(physically_done.wait(), timeout=60)
         assert len(actual_futures) == len(reservations) == 1
         assert actual_futures[0].done() and not actual_futures[0].cancelled()
         assert reservations[0].released

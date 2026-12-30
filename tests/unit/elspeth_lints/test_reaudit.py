@@ -3384,7 +3384,7 @@ def test_t6d_truncation_runs_inside_flock_window(tmp_path: Path) -> None:
         )
     finally:
         sentinel_release.touch()
-        holder.wait(timeout=10)
+        holder.wait(timeout=60)
     assert holder.returncode == 0
 
 

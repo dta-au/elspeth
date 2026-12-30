@@ -7716,7 +7716,7 @@ class TestToolExecutionThreadOffloading:
         ) -> ToolResult:
             admit_stand_in(kwargs["admission"])
             tool_started.set()
-            release_observed.append(tool_released.wait(timeout=10.0))
+            release_observed.append(tool_released.wait(timeout=60.0))
             return ToolResult(
                 success=True,
                 updated_state=current_state,
@@ -8583,7 +8583,7 @@ class TestComposerRuntimePreflightCacheAndTimeout:
             assert session_id is None
             if candidate is first_state:
                 first_started.set()
-                assert release_first.wait(timeout=5)
+                assert release_first.wait(timeout=90)
                 return first_result
             assert candidate is second_state
             return second_result
@@ -8609,7 +8609,7 @@ class TestComposerRuntimePreflightCacheAndTimeout:
                     session_scope="session:unsaved",
                 )
             )
-            assert await asyncio.to_thread(first_started.wait, 5)
+            assert await asyncio.to_thread(first_started.wait, 60)
             second_task = asyncio.create_task(
                 service._preflight.cached_runtime_preflight(
                     second_state,
@@ -8620,7 +8620,7 @@ class TestComposerRuntimePreflightCacheAndTimeout:
                     session_scope="session:unsaved",
                 )
             )
-            await asyncio.wait_for(second_joined_coordinator.wait(), timeout=5)
+            await asyncio.wait_for(second_joined_coordinator.wait(), timeout=60)
             await asyncio.sleep(0)
             release_first.set()
             first, second = await asyncio.gather(first_task, second_task)

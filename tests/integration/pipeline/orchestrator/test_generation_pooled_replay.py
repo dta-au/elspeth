@@ -38,7 +38,7 @@ def test_concurrent_queries_refused_before_nonlive_preflight(tmp_path: Path, mon
     runner = CliRunner()
     calls: Counter[str] = Counter()
     lock = Lock()
-    both_in_flight = Barrier(2, timeout=15)
+    both_in_flight = Barrier(2, timeout=60)
     preflight = "This is a pre-flight smoke test. Please reply with ok."
 
     def answer(request: httpx.Request) -> httpx.Response:

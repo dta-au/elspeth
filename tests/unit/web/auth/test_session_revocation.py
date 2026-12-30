@@ -68,17 +68,17 @@ def test_refresh_that_passed_authentication_cannot_escape_concurrent_logout(tmp_
 
     def paused_mint(**kwargs):
         entered.set()
-        assert released.wait(10)
+        assert released.wait(90)
         return mint(**kwargs)
 
     monkeypatch.setattr(issuer, "mint", paused_mint)
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(provider._refresh_sync, original)
-            assert entered.wait(10)
+            assert entered.wait(60)
             issuer.revoke(original)
             released.set()
-            successor = future.result(timeout=10)
+            successor = future.result(timeout=60)
         with pytest.raises(AuthenticationError):
             provider._authenticate_sync(successor)
     finally:

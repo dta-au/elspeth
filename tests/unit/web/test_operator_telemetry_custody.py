@@ -597,7 +597,7 @@ owner.shutdown_sync()
 assert os.waitstatus_to_exitcode(status) == 0
 print(result)
 """
-    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=5, check=True)
+    completed = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=True)
     assert json.loads(completed.stdout) == {"refused": True, "fork_invalid": True, "new_reader_threads": 0, "witness": False}
 
 

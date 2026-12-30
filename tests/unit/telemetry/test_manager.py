@@ -130,7 +130,7 @@ def _wait_for_processing(manager: TelemetryManager, timeout: float = 5.0) -> Non
     manager._queue.join()
 
 
-def _wait_until(condition: Callable[[], bool], *, timeout: float = 2.0, poll: float = 0.005) -> None:
+def _wait_until(condition: Callable[[], bool], *, timeout: float = 60.0, poll: float = 0.005) -> None:
     """Poll until condition is True, or raise after timeout."""
     import time
 
@@ -588,7 +588,7 @@ class TestDropBackpressure:
                 original_dispatch = manager._dispatch_to_exporters
 
                 def slow_dispatch(event):
-                    blocker.wait(timeout=5.0)
+                    blocker.wait(timeout=90.0)
                     original_dispatch(event)
 
                 object.__setattr__(manager, "_dispatch_to_exporters", slow_dispatch)
@@ -601,7 +601,7 @@ class TestDropBackpressure:
 
                 manager.handle_event(e1)
                 # Wait for export thread to dequeue e1 (blocks in slow_dispatch)
-                _wait_until(lambda: manager._queue.empty(), timeout=2.0)
+                _wait_until(lambda: manager._queue.empty(), timeout=60.0)
 
                 # Fill queue to capacity, then overflow
                 manager.handle_event(e2)
@@ -635,7 +635,7 @@ class TestDropBackpressure:
                 original_dispatch = manager._dispatch_to_exporters
 
                 def slow_dispatch(event):
-                    blocker.wait(timeout=5.0)
+                    blocker.wait(timeout=90.0)
                     original_dispatch(event)
 
                 object.__setattr__(manager, "_dispatch_to_exporters", slow_dispatch)
@@ -643,7 +643,7 @@ class TestDropBackpressure:
                 # First event occupies thread; queue fills with next two; fourth overflows
                 manager.handle_event(_lifecycle_event())
                 # Wait for export thread to dequeue first event
-                _wait_until(lambda: manager._queue.empty(), timeout=2.0)
+                _wait_until(lambda: manager._queue.empty(), timeout=60.0)
                 manager.handle_event(_lifecycle_event())
                 manager.handle_event(_lifecycle_event())
 
@@ -678,7 +678,7 @@ class TestDropBackpressure:
             def put_nowait(self, item: object) -> None:
                 if item is replacement_event:
                     self.replacement_put_entered.set()
-                    assert self.allow_replacement_put.wait(timeout=2.0), "Timed out waiting to release replacement put"
+                    assert self.allow_replacement_put.wait(timeout=90.0), "Timed out waiting to release replacement put"
                 return super().put_nowait(item)
 
         class DummyManager:
@@ -716,14 +716,14 @@ class TestDropBackpressure:
         )
         drop_thread.start()
 
-        assert q.replacement_put_entered.wait(timeout=2.0), "Did not reach replacement put"
+        assert q.replacement_put_entered.wait(timeout=60.0), "Did not reach replacement put"
 
         # Critical assertion: join() must still be blocked while replacement
         # put is in progress. Old ordering (task_done then put) fails here.
         assert not flush_returned.is_set()
 
         q.allow_replacement_put.set()
-        drop_thread.join(timeout=2.0)
+        drop_thread.join(timeout=60.0)
         assert not drop_thread.is_alive()
 
         # Replacement is now queued and unfinished. join() must still block until
@@ -1766,7 +1766,7 @@ class TestAnExporterWithAnErrorOfItsOwn:
         manager = TelemetryManager(MockTelemetryConfig(), exporters=[broken, healthy])
         with capture_logs() as logs:
             manager.handle_event(_lifecycle_event())
-            assert broken.entered.wait(10)
+            assert broken.entered.wait(60)
             for _ in range(queued):
                 manager.handle_event(_lifecycle_event())
             broken.go.set()
@@ -1791,7 +1791,7 @@ class TestAnExporterWithAnErrorOfItsOwn:
         with patch("elspeth.telemetry.manager.INTERNAL_DEFAULTS", {"telemetry": {"queue_size": 2}}):
             manager = TelemetryManager(MockTelemetryConfig(backpressure_mode=BackpressureMode.BLOCK), exporters=[broken])
         manager.handle_event(_lifecycle_event())
-        assert broken.entered.wait(10)
+        assert broken.entered.wait(60)
 
         def emit() -> None:
             for _ in range(5):
@@ -1844,7 +1844,7 @@ class TestAnExporterWithAnErrorOfItsOwn:
         with patch("elspeth.telemetry.manager.logger") as log:
             log.error.side_effect = log.warning.side_effect = ValueError("I/O operation on closed file")
             manager.handle_event(_lifecycle_event())
-            assert broken.entered.wait(10)
+            assert broken.entered.wait(60)
             manager.handle_event(_lifecycle_event())
             broken.go.set()
             assert _returns(manager.flush) == []

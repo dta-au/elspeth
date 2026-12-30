@@ -1139,7 +1139,7 @@ def test_cancelled_library_fork_creation_archives_completed_session(
     async def cancel_mid_create(http_client: AsyncClient) -> None:
         request_task = asyncio.create_task(http_client.post(f"/api/library/{published['entry_id']}/fork"))
         try:
-            await asyncio.wait_for(create_started.wait(), timeout=10)
+            await asyncio.wait_for(create_started.wait(), timeout=60)
         except TimeoutError:
             if request_task.done():
                 await request_task

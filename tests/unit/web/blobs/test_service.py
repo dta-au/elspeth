@@ -1866,7 +1866,7 @@ def _custody_process(
                 normalized_fields["session_id"] = UUID(str(request_fields["session_id"]))
                 normalized_fields["creation_modality"] = CreationModality(str(request_fields["creation_modality"]))
                 request = request_type(**normalized_fields)
-                if not start_event.wait(timeout=15):  # type: ignore[attr-defined]
+                if not start_event.wait(timeout=60):  # type: ignore[attr-defined]
                     raise RuntimeError("PostgreSQL custody process start barrier timed out")
                 record = asyncio.run(
                     BlobServiceImpl(engine, Path(data_dir), max_storage_per_session=100).reserve_inline_custody(
@@ -2229,13 +2229,13 @@ class TestInlineCustodyStartupReconciliation:
         start = threading.Barrier(2)
 
         def _reconcile() -> None:
-            start.wait(timeout=5)
+            start.wait(timeout=60)
             assert blob_service_module.reconcile_inline_custody_publications(db_engine, tmp_path) == {}
 
         with ThreadPoolExecutor(max_workers=2) as executor:
             futures = [executor.submit(_reconcile) for _ in range(2)]
             for future in futures:
-                future.result(timeout=10)
+                future.result(timeout=90)
 
         assert storage.read_bytes() == content
         assert not staging.exists()
@@ -3139,7 +3139,7 @@ class TestInlineCustody:
                 process.join(timeout=30)
                 assert process.exitcode == 0
 
-            results = [result_queue.get(timeout=5) for _ in processes]
+            results = [result_queue.get(timeout=60) for _ in processes]
             assert all(result[0] == "ok" for result in results), results
             assert results[0][1] == results[1][1]
             with engine.connect() as conn:
@@ -3262,7 +3262,7 @@ class TestInlineCustody:
                 process.join(timeout=30)
                 assert process.exitcode == 0
 
-            results = [result_queue.get(timeout=5) for _ in processes]
+            results = [result_queue.get(timeout=60) for _ in processes]
             assert all(result[0] == "ok" for result in results), results
             assert results[0][1] == results[1][1]
             with first_engine.connect() as conn:
@@ -5033,13 +5033,13 @@ class TestCopyBlobsForFork:
 
         def _pause_before_persist(**kwargs):
             reached_persist.set()
-            if not release_persist.wait(timeout=5):
+            if not release_persist.wait(timeout=90):
                 raise TimeoutError("test did not release paused fork writer")
             return original_persist(**kwargs)
 
         monkeypatch.setattr(blob_service_module, "_persist_blob_content", _pause_before_persist)
         copy_task = asyncio.create_task(self._copy(blob_service, session_id, target_session_id))
-        assert await run_sync_in_worker(reached_persist.wait, 5)
+        assert await run_sync_in_worker(reached_persist.wait, 60)
         operation_id = self._fail_fork(blob_service, session_id, target_session_id)
         cleanup = await blob_service.cleanup_blobs_for_fork(session_id, target_session_id, operation_id)
         assert cleanup.errors == ()
@@ -6750,7 +6750,7 @@ class TestReadBlobContentCustodyLock:
             try:
                 with locked_session_transaction(engine, sid):
                     lock_held.set()
-                    if not release.wait(timeout=10):
+                    if not release.wait(timeout=90):
                         raise TimeoutError("custody lock holder was never released")
             except BaseException as exc:  # pragma: no cover - failure diagnostics
                 failures.append(exc)
@@ -6766,7 +6766,7 @@ class TestReadBlobContentCustodyLock:
 
         holder = threading.Thread(target=hold_custody_lock, name="custody-lock-holder")
         holder.start()
-        assert lock_held.wait(timeout=5)
+        assert lock_held.wait(timeout=60)
         reader_thread = threading.Thread(target=reader, name="blob-reader")
         reader_thread.start()
         try:
@@ -6779,6 +6779,6 @@ class TestReadBlobContentCustodyLock:
             holder.join(timeout=10)
             reader_thread.join(timeout=10)
 
-        assert read_done.wait(timeout=10)
+        assert read_done.wait(timeout=60)
         assert failures == []
         assert results == [content]

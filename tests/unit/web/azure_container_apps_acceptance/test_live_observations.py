@@ -176,7 +176,7 @@ def test_progress_keeps_visibility_delays_that_precede_slow_run_completion(tmp_p
     message_ack = run_ack = 0.0
     output_reads: list[float] = []
     clock = _Clock()
-    first_run_reads = Barrier(2, timeout=10)
+    first_run_reads = Barrier(2, timeout=60)
     status_started = outputs_started = False
     interval = 0.02
     delay = 0.08

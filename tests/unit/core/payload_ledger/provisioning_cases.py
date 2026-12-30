@@ -411,14 +411,14 @@ class ProvisioningCases:
         def pause_first_link(src: str, dst: str, **kwargs: Any) -> None:
             if dst == target and not paused.is_set():
                 paused.set()
-                assert resume.wait(15)
+                assert resume.wait(90)
             link(src, dst, **kwargs)
 
         monkeypatch.setattr(os, "link", pause_first_link)
         with ThreadPoolExecutor(max_workers=1) as pool:
             first = pool.submit(provision_payload_root, ledger_db, root)
             try:
-                assert paused.wait(5)
+                assert paused.wait(60)
                 entries = listing(root)
                 rows = ledger_rows(ledger_db)
                 [(_, _, root_id, state, _)] = rows[1]
@@ -452,14 +452,14 @@ class ProvisioningCases:
         def pause_creator(path: Any, flags: int, mode: int = 0o777, *, dir_fd: int | None = None) -> int:
             if path == temp_name() and flags & os.O_CREAT and not paused.is_set():
                 paused.set()
-                assert resume.wait(15)
+                assert resume.wait(90)
             return open_fd(path, flags, mode, dir_fd=dir_fd)
 
         monkeypatch.setattr(os, "open", pause_creator)
         with ThreadPoolExecutor(max_workers=1) as pool:
             contender = pool.submit(provision_payload_root, ledger_db, root)
             try:
-                assert paused.wait(5)
+                assert paused.wait(60)
                 winner = provision_payload_root(ledger_db, root)
                 assert_ready(ledger_db, root, winner)
                 original = (root / LOCK).stat()

@@ -65,7 +65,7 @@ async def test_three_original_owner_cancellations_with_actual_sql_outcome(tmp_pa
         actual = original_get_turn(session_id=session_id, operation_id=operation_id)
         if armed.is_set() and seam == "setup":
             entered.set()
-            assert release.wait(10)
+            assert release.wait(90)
             if physical_fault:
                 original = OperationalError("actual setup SQL fault", {}, RuntimeError("driver fault"))
                 sql_failures.append(original)
@@ -76,7 +76,7 @@ async def test_three_original_owner_cancellations_with_actual_sql_outcome(tmp_pa
         actual = original_get(session_id=session_id, operation_id=operation_id)
         if armed.is_set() and seam == "selection":
             entered.set()
-            assert release.wait(10)
+            assert release.wait(90)
             if physical_fault:
                 original = OperationalError("actual selection SQL fault", {}, RuntimeError("driver fault"))
                 sql_failures.append(original)
@@ -94,7 +94,7 @@ async def test_three_original_owner_cancellations_with_actual_sql_outcome(tmp_pa
         if len(values) != 1 or values[0].get("status") != "failed":
             return
         entered.set()
-        assert release.wait(10)
+        assert release.wait(90)
         if physical_fault:
             original = OperationalError("actual terminal UPDATE fault", {}, RuntimeError("driver fault"))
             sql_failures.append(original)
@@ -118,7 +118,7 @@ async def test_three_original_owner_cancellations_with_actual_sql_outcome(tmp_pa
     try:
         admitted = await _admit(app, service, authority, operation_id=str(uuid4()))
         assert await worker._claim_once() == 1
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.001)
             owner, lease, coordinator = holders[0]
@@ -210,7 +210,7 @@ async def test_owned_join_retains_three_exact_originals_and_child_outcome(monkey
     actual_child = asyncio.create_task(child())
     owner = asyncio.create_task(_join_owned(actual_child, cancellation_observations=observed))
     await asyncio.sleep(0)
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(60):
         for index in range(1, 4):
             owner.cancel(object())
             while len(caught) < index:

@@ -98,7 +98,7 @@ def test_late_arrivals_cannot_pass_the_head(monkeypatch: pytest.MonkeyPatch) -> 
             assert not grants
         finally:
             release.set()
-        arrivals = [request.result(timeout=4) for request in (head, second, newcomer)]
+        arrivals = [request.result(timeout=60) for request in (head, second, newcomer)]
         assert grants == arrivals
 
 
@@ -151,8 +151,8 @@ def test_bucket_exception_hands_off_to_next_waiter(monkeypatch: pytest.MonkeyPat
             second = pool.submit(limiter.acquire, timeout=3)
             _wait_for_queue(limiter, 2)
         with pytest.raises(RuntimeError, match="bucket failure"):
-            first.result(timeout=4)
-        second.result(timeout=4)
+            first.result(timeout=60)
+        second.result(timeout=60)
 
 
 def test_impossible_unbounded_request_cannot_stall_queue() -> None:

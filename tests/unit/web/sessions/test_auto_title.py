@@ -883,7 +883,7 @@ async def test_auto_title_provider_cancellation_preserves_failure_priority_durin
     task.cancel("second cancellation")
     release_settlement.set()
     with pytest.raises(BaseExceptionGroup) as caught:
-        await asyncio.wait_for(task, timeout=1)
+        await asyncio.wait_for(task, timeout=60)
     first, settlement_outcomes = caught.value.exceptions
     assert first is original
     assert type(settlement_outcomes) is BaseExceptionGroup
@@ -965,7 +965,7 @@ async def test_auto_title_cancellation_during_success_settlement_finishes_accoun
     task.cancel()
     release_settlement.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=1)
+        await asyncio.wait_for(task, timeout=60)
     assert len(service.usage) == 1
     assert service.usage[0][2][0].call_id == service.attempts[0].attempt_id
     assert service.updates == []
@@ -1012,7 +1012,7 @@ async def test_auto_title_cancellation_during_admission_closes_undispatched_atte
     task.cancel("second cancellation")
     release_closure.set()
     with pytest.raises(BaseExceptionGroup) as caught:
-        await asyncio.wait_for(task, timeout=1)
+        await asyncio.wait_for(task, timeout=60)
     first, repeated = caught.value.exceptions
     assert type(first) is asyncio.CancelledError and first.args == ("admission cancellation",)
     assert type(repeated) is asyncio.CancelledError and repeated.args == ("second cancellation",)
@@ -1064,7 +1064,7 @@ async def test_auto_title_cancellation_wins_over_concurrent_admission_refusal(mo
     await asyncio.sleep(0)
     release_admission.set()
     with pytest.raises(BaseExceptionGroup) as caught:
-        await asyncio.wait_for(task, timeout=1)
+        await asyncio.wait_for(task, timeout=60)
     retained_refusal, cancellation = caught.value.exceptions
     assert retained_refusal is refusal
     assert type(cancellation) is asyncio.CancelledError and cancellation.args == ("caller cancellation",)

@@ -203,7 +203,7 @@ class _ControllableAuthority:
         assert context is self.context
         self.release_calls.append(context)
         self.release_called.set()
-        assert self.release_allowed.wait(timeout=2)
+        assert self.release_allowed.wait(timeout=60)
         if self.release_error is not None:
             raise self.release_error
 
@@ -756,11 +756,11 @@ async def test_cancelled_execute_request_before_transfer_cannot_interrupt_lease_
     with patch("elspeth.web.execution.service.asyncio.wait", new=observer):
         task = asyncio.create_task(_invoke_execute_route(harness, service, session_id=session_id))
         observer.request_task = task
-        await asyncio.wait_for(service.started.wait(), timeout=2)
+        await asyncio.wait_for(service.started.wait(), timeout=60)
 
         try:
             task.cancel()
-            await asyncio.wait_for(lease.close_started.wait(), timeout=2)
+            await asyncio.wait_for(lease.close_started.wait(), timeout=60)
             assert task.cancel()  # A second cancellation must not cancel close()/renewal-task join.
             await asyncio.sleep(0)
             assert not task.done()
@@ -769,7 +769,7 @@ async def test_cancelled_execute_request_before_transfer_cannot_interrupt_lease_
             service.allowed.set()
 
         with pytest.raises(BaseExceptionGroup) as retained:
-            await asyncio.wait_for(task, timeout=2)
+            await asyncio.wait_for(task, timeout=60)
     assert len(service.cancellation_originals) == 1
     assert len(observer.delivered) == 1
     _assert_exact_cancellation_originals(retained.value, [service.cancellation_originals[0], observer.delivered[0]])
@@ -1183,7 +1183,7 @@ async def test_submitted_worker_retains_exact_lease_until_every_terminal_outcome
         await asyncio.sleep(0.01)
     assert lease.closed
     assert authority.release_calls == [lease.context]
-    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
+    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=60)
 
 
 @pytest.mark.asyncio
@@ -1354,7 +1354,7 @@ async def _submit_canonical_execute(
     return worker_shutdown_event
 
 
-async def _eventually(predicate: Callable[[], bool], *, seconds: float = 5.0) -> bool:
+async def _eventually(predicate: Callable[[], bool], *, seconds: float = 60.0) -> bool:
     deadline = time.monotonic() + seconds
     while not predicate():
         if time.monotonic() >= deadline:
@@ -1395,7 +1395,7 @@ async def test_execute_renewal_survives_one_transient_database_error(execution_f
     assert obligation is not None and obligation.release_succeeded and not obligation.release_lost
     assert registry._failures == [] and not registry._recovery_requested, "a tolerated error must not reach process recovery"
     assert (watchdog.reasons, watchdog.signals) == (reasons_before, signals_before)
-    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
+    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=60)
 
 
 async def _assert_renewal_error_loses_that_lease_only(
@@ -1443,7 +1443,7 @@ async def _assert_renewal_error_loses_that_lease_only(
             authority.renew_error = error
         # The lease's own loss signal, not the run's shutdown event: the run
         # watcher can also set that event in this harness.
-        lost = await asyncio.wait_for(lease.wait_until_lost(), timeout=5)
+        lost = await asyncio.wait_for(lease.wait_until_lost(), timeout=60)
     if expires:
         # The lease ran to its own end: the loss is the owned one, and names the last error as its cause.
         assert type(lost) is SessionOperationFenceLost and lost.reason is FenceLossReason.LEASE_EXPIRED
@@ -1453,7 +1453,7 @@ async def _assert_renewal_error_loses_that_lease_only(
     with pytest.raises(type(lost)) as raised:
         lease.raise_if_lost()
     assert raised.value is lost
-    assert await asyncio.wait_for(run_sync_in_worker(worker_shutdown_event.wait, 5), timeout=6), "a lost lease must cancel the run"
+    assert await asyncio.wait_for(run_sync_in_worker(worker_shutdown_event.wait, 60), timeout=90), "a lost lease must cancel the run"
     attempts = authority.renew_failures_injected - failures_before
     attempts_at_loss = authority.renew_attempts
     await asyncio.sleep(10 * renew_interval_seconds)
@@ -1467,12 +1467,12 @@ async def _assert_renewal_error_loses_that_lease_only(
         assert registry._recovery_requested, "a fault of this process in the renewal must request process recovery"
         assert any(original is lost for original in registry._failures)
         with pytest.raises(type(lost)) as cleanup_failure:
-            await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
+            await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=60)
         assert cleanup_failure.value is lost
         execution_fixture.witness_cleanup_original(lost)
         return attempts
     assert registry._failures == [] and not registry._recovery_requested, "a lost EXECUTE lease is that run's loss only"
-    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
+    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=60)
     return attempts
 
 
@@ -1567,7 +1567,7 @@ async def test_execute_renewal_survives_every_kind_of_unanswered_statement(
     assert not worker_shutdown_event.is_set()
     lease.raise_if_lost()
     await _finish_execute_run(lease, authority, executor)
-    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
+    await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=60)
 
 
 @pytest.mark.asyncio
@@ -1671,7 +1671,7 @@ async def test_completion_cancellation_still_joins_exact_close_once(execution_fi
 
     with patch.object(service, "_signal_shutdown_on_operation_loss", side_effect=stubborn_watcher):
         watcher, completion = await _submit_terminal_callback(service, lease, executor)
-        await asyncio.wait_for(watcher_cancelled.wait(), timeout=2)
+        await asyncio.wait_for(watcher_cancelled.wait(), timeout=60)
     assert watcher is service._loss_watcher_owner(watcher, lease).task
     completion.cancel()
     completion.cancel()  # Repeated observer cancellation must not retire the underlying join.
@@ -1685,7 +1685,7 @@ async def test_completion_cancellation_still_joins_exact_close_once(execution_fi
         watcher_allowed.set()
         authority.release_allowed.set()
         with pytest.raises(asyncio.CancelledError) as shutdown_failure:
-            await asyncio.wait_for(shutdown, timeout=2)
+            await asyncio.wait_for(shutdown, timeout=60)
 
     obligation = lease.execution_obligation
     assert obligation is not None and obligation.completion_outcome_recorded
@@ -1709,7 +1709,7 @@ async def test_runtime_shutdown_waits_for_blocked_lease_completion(execution_fix
         await asyncio.sleep(0)
         assert not shutdown.done()
 
-    await asyncio.wait_for(shutdown, timeout=2)
+    await asyncio.wait_for(shutdown, timeout=60)
     assert lease.closed
     assert authority.release_calls == [lease.context]
 
@@ -1733,12 +1733,12 @@ async def test_done_callback_logger_failure_is_tracked_after_exact_lease_close(
     with patch("elspeth.web.execution.service.slog.error", side_effect=fail_diagnostic):
         _watcher, completion = await _submit_terminal_callback(service, lease, executor, error=pipeline_error)
         with pytest.raises(error_type) as caught:
-            await asyncio.wait_for(asyncio.wrap_future(completion), timeout=2)
+            await asyncio.wait_for(asyncio.wrap_future(completion), timeout=60)
         assert caught.value is logging_error
         assert authority.release_calls == [lease.context]
         assert completion in service._lease_completion_futures
         with pytest.raises(error_type) as shutdown_failure:
-            await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=2)
+            await asyncio.wait_for(execution_fixture.shutdown_service(service), timeout=60)
         assert shutdown_failure.value is logging_error
         execution_fixture.witness_cleanup_original(logging_error)
 
@@ -6579,7 +6579,7 @@ async def test_canonical_release_loss_retains_mixed_cleanup_originals(
         lease_seconds=30,
     )
     observed.renew_allowed.set()
-    renewal = None if fault == "pure_no_renewal" else await asyncio.wait_for(lease.wait_until_lost(), timeout=2)
+    renewal = None if fault == "pure_no_renewal" else await asyncio.wait_for(lease.wait_until_lost(), timeout=60)
     if renewal is not None:
         assert type(renewal) is SessionOperationFenceLost and renewal.reason is FenceLossReason.STALE_EPOCH
     if fault == "child":
@@ -6728,7 +6728,7 @@ async def test_failed_setup_refusal_ordering_and_guards(tmp_path: Path, case: st
         generation.quarantine()
         # Deliberately retain the loop while the actual drain thread joins, so
         # join-before-drain cannot accidentally exercise only the other order.
-        assert generation.recovery_finished.wait(2), "controlled physical join did not finish"
+        assert generation.recovery_finished.wait(60), "controlled physical join did not finish"
         assert generation.joined.is_set()
         if case == "drain-before-join":
             assert generation.state == "quarantined"

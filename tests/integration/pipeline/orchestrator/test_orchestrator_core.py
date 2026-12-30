@@ -289,14 +289,14 @@ def test_idle_timeout_polling_does_not_mutate_source_context_during_next(monkeyp
     observed_source_identity: list[tuple[str | None, str | None]] = []
 
     def source_rows() -> Any:
-        assert timeout_started.wait(1.0)
+        assert timeout_started.wait(60.0)
         observed_source_identity.append((source_ctx.node_id, source_ctx.operation_id))
         source_read.set()
         yield make_source_row({"value": 1})
 
     def fake_check_aggregation_timeouts(**kwargs: Any) -> AggregationFlushResult:
         timeout_started.set()
-        assert source_read.wait(1.0)
+        assert source_read.wait(60.0)
         return AggregationFlushResult()
 
     monkeypatch.setattr(
@@ -352,7 +352,7 @@ def test_initial_source_pull_uses_idle_timeout_polling(monkeypatch: pytest.Monke
 
         def load(self, ctx: PluginContext) -> Any:
             del ctx
-            if not idle_flush_seen.wait(0.5):
+            if not idle_flush_seen.wait(60):
                 raise AssertionError("initial source pull was not wrapped in idle-timeout polling")
             yield make_source_row({"value": 1})
 

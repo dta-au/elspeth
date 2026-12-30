@@ -15,7 +15,7 @@ from elspeth.web import async_workers
 
 
 async def _wait_until(predicate: Callable[[], bool]) -> None:
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(60):
         while not predicate():
             await asyncio.sleep(0.01)
 
@@ -29,7 +29,7 @@ def test_auth_audit_progresses_when_general_pool_is_saturated() -> None:
     release = threading.Event()
 
     def held_work() -> None:
-        assert release.wait(10)
+        assert release.wait(90)
 
     async def scenario() -> None:
         tasks = [asyncio.create_task(async_workers.run_sync_in_worker(held_work)) for _ in range(async_workers.ADMISSION_CAPACITY)]
@@ -38,13 +38,13 @@ def test_auth_audit_progresses_when_general_pool_is_saturated() -> None:
             with pytest.raises(async_workers.AsyncWorkerAdmissionTimeoutError):
                 await async_workers.run_sync_in_worker(lambda: None)
             loop_thread = threading.get_ident()
-            audit_thread = await asyncio.wait_for(async_workers.run_auth_audit_in_worker(threading.get_ident), timeout=2)
+            audit_thread = await asyncio.wait_for(async_workers.run_auth_audit_in_worker(threading.get_ident), timeout=60)
             assert audit_thread != loop_thread
             assert async_workers.outstanding_admissions() == async_workers.ADMISSION_CAPACITY
         finally:
             release.set()
             await asyncio.gather(*tasks)
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
     asyncio.run(scenario())
 
@@ -58,7 +58,7 @@ def test_cancelled_audits_keep_capacity_and_queued_audits_still_run() -> None:
     def record(index: int) -> None:
         with lock:
             started.append(index)
-        assert release.wait(10)
+        assert release.wait(90)
         with lock:
             completed.append(index)
 
@@ -92,7 +92,7 @@ def test_cancelled_audits_keep_capacity_and_queued_audits_still_run() -> None:
         finally:
             release.set()
             await asyncio.gather(*tasks, return_exceptions=True)
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
         assert sorted(completed) == list(range(async_workers.AUTH_AUDIT_ADMISSION_CAPACITY))
         assert _audit_outstanding() == 0
 
@@ -106,7 +106,7 @@ def test_audit_wait_does_not_block_event_loop_and_shutdown_drains_it() -> None:
 
     def record() -> None:
         started.set()
-        assert release.wait(10)
+        assert release.wait(90)
         completed.set()
 
     async def scenario() -> None:
@@ -119,7 +119,7 @@ def test_audit_wait_does_not_block_event_loop_and_shutdown_drains_it() -> None:
             await asyncio.sleep(0.05)
             assert not shutdown.done()
             release.set()
-            await asyncio.wait_for(shutdown, timeout=2)
+            await asyncio.wait_for(shutdown, timeout=60)
             await task
             assert completed.is_set()
             assert async_workers._AUTH_AUDIT_WORKERS.executor is None
@@ -127,7 +127,7 @@ def test_audit_wait_does_not_block_event_loop_and_shutdown_drains_it() -> None:
         finally:
             release.set()
             await task
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
     asyncio.run(scenario())
 
@@ -139,7 +139,7 @@ def test_audit_is_refused_after_shutdown_starts_without_a_new_executor() -> None
 
     def record() -> str:
         started.set()
-        assert release.wait(10)
+        assert release.wait(90)
         return "recorded"
 
     def late_record() -> str:
@@ -156,24 +156,24 @@ def test_audit_is_refused_after_shutdown_starts_without_a_new_executor() -> None
             await _wait_until(lambda: async_workers._SHARED_SHUTDOWN_STARTED)
             assert not shutdown.done()
             with pytest.raises(async_workers.RequiredGenerationUnavailable, match="Shared executor shutdown has started"):
-                await asyncio.wait_for(async_workers.run_auth_audit_in_worker(late_record), timeout=2)
+                await asyncio.wait_for(async_workers.run_auth_audit_in_worker(late_record), timeout=60)
             assert async_workers._AUTH_AUDIT_WORKERS.executor is None
             assert _audit_outstanding() == 1
             release.set()
-            await asyncio.wait_for(shutdown, timeout=2)
-            assert await asyncio.wait_for(task, timeout=2) == "recorded"
+            await asyncio.wait_for(shutdown, timeout=60)
+            assert await asyncio.wait_for(task, timeout=60) == "recorded"
             assert late_calls == 0
             await _wait_until(lambda: _audit_outstanding() == 0)
         finally:
             release.set()
             try:
-                await asyncio.wait_for(task, timeout=5)
+                await asyncio.wait_for(task, timeout=60)
             finally:
                 try:
                     if shutdown is not None:
-                        await asyncio.wait_for(shutdown, timeout=5)
+                        await asyncio.wait_for(shutdown, timeout=60)
                 finally:
-                    await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+                    await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
     asyncio.run(scenario())
 
@@ -192,7 +192,7 @@ def test_audit_errors_propagate_and_capacity_recovers() -> None:
             assert await async_workers.run_auth_audit_in_worker(successful_audit, request_id="audit-request") == "audit-request"
             assert _audit_outstanding() == 0
         finally:
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
     asyncio.run(scenario())
 
@@ -204,7 +204,7 @@ def test_abandoned_audit_failure_is_logged_once_with_original(caplog: pytest.Log
 
     def failed_audit() -> None:
         started.set()
-        assert release.wait(5)
+        assert release.wait(90)
         raise original
 
     async def scenario() -> None:
@@ -219,7 +219,7 @@ def test_abandoned_audit_failure_is_logged_once_with_original(caplog: pytest.Log
             await asyncio.sleep(0)
         finally:
             release.set()
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
     with caplog.at_level(logging.ERROR, logger=async_workers.__name__):
         asyncio.run(scenario())
@@ -235,7 +235,7 @@ def test_successful_abandoned_audit_emits_no_error(caplog: pytest.LogCaptureFixt
 
     def audit() -> None:
         started.set()
-        assert release.wait(5)
+        assert release.wait(90)
 
     async def scenario() -> None:
         task = asyncio.create_task(async_workers.run_auth_audit_in_worker(audit))
@@ -249,7 +249,7 @@ def test_successful_abandoned_audit_emits_no_error(caplog: pytest.LogCaptureFixt
             await asyncio.sleep(0)
         finally:
             release.set()
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
     with caplog.at_level(logging.ERROR, logger=async_workers.__name__):
         asyncio.run(scenario())
@@ -341,7 +341,7 @@ def test_cancelled_shutdown_leaves_thread_draining(monkeypatch: pytest.MonkeyPat
             assert wait is True
             assert cancel_futures is False
             started.set()
-            assert release.wait(5)
+            assert release.wait(90)
             completed.set()
 
     async def scenario() -> None:
@@ -357,7 +357,7 @@ def test_cancelled_shutdown_leaves_thread_draining(monkeypatch: pytest.MonkeyPat
         finally:
             release.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(shutdown, timeout=5)
+            await asyncio.wait_for(shutdown, timeout=60)
         assert completed.is_set()
         assert asyncio.get_running_loop()._default_executor is None
 

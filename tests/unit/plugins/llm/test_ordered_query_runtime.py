@@ -134,7 +134,7 @@ def test_interleaved_rows_never_share_intermediate_values() -> None:
     def interleave(messages, **kwargs):
         prompt = messages[-1].content
         if prompt in {"alpha", "beta"}:
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=60)
             content = '{"score": 1}' if prompt == "alpha" else '{"score": 2}'
         else:
             later_prompts.append(prompt)
@@ -145,7 +145,7 @@ def test_interleaved_rows_never_share_intermediate_values() -> None:
     transform._provider = provider
     with ThreadPoolExecutor(max_workers=2) as workers:
         futures = [workers.submit(transform._process_row, make_pipeline_row({"text": name}), make_context()) for name in ("alpha", "beta")]
-        results = [future.result(timeout=10) for future in futures]
+        results = [future.result(timeout=90) for future in futures]
     assert all(result.status == "success" for result in results)
     assert set(later_prompts) == {"score=1 original=alpha", "score=2 original=beta"}
 

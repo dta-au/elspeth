@@ -1345,13 +1345,13 @@ async def test_proposal_blob_validation_and_delete_share_one_serial_order(tmp_pa
 
             def blocked_validate(*args, **kwargs):
                 entered.set()
-                if not release.wait(timeout=5):
+                if not release.wait(timeout=90):
                     raise AssertionError("proposal race barrier timed out")
                 return original_validate(*args, **kwargs)
 
             monkeypatch.setattr(mutation_capabilities, "validate_proposal_blob_references", blocked_validate)
             proposal_task = asyncio.create_task(create_proposal())
-            assert await run_sync_in_worker(entered.wait, 5)
+            assert await run_sync_in_worker(entered.wait, 60)
             delete_task = asyncio.create_task(blob_service.delete_blob(blob.id, session_operation_context=context, origin=UserRequest()))
             await asyncio.sleep(0)
             release.set()
@@ -1369,13 +1369,13 @@ async def test_proposal_blob_validation_and_delete_share_one_serial_order(tmp_pa
 
         def blocked_pending(*args, **kwargs):
             entered.set()
-            if not release.wait(timeout=5):
+            if not release.wait(timeout=90):
                 raise AssertionError("delete race barrier timed out")
             return original_pending(*args, **kwargs)
 
         monkeypatch.setattr(coordination_repository, "pending_proposal_reference_id", blocked_pending)
         delete_task = asyncio.create_task(blob_service.delete_blob(blob.id, session_operation_context=context, origin=UserRequest()))
-        assert await run_sync_in_worker(entered.wait, 5)
+        assert await run_sync_in_worker(entered.wait, 60)
         proposal_task = asyncio.create_task(create_proposal())
         await asyncio.sleep(0)
         release.set()

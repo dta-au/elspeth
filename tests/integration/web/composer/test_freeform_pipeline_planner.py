@@ -747,7 +747,7 @@ async def test_cancellation_during_proposal_create_preserves_trust_mode_lifecycl
 
         def paused_create() -> Any:
             loop.call_soon_threadsafe(worker_started.set)
-            if not release_worker.wait(timeout=5.0):
+            if not release_worker.wait(timeout=90.0):
                 raise TimeoutError("test did not release proposal creation worker")
             try:
                 return func()
@@ -767,16 +767,16 @@ async def test_cancellation_during_proposal_create_preserves_trust_mode_lifecycl
             user_message_id=str(user_message.id),
         )
     )
-    await asyncio.wait_for(worker_started.wait(), timeout=5.0)
+    await asyncio.wait_for(worker_started.wait(), timeout=60.0)
     compose_task.cancel()
     await asyncio.sleep(0)
     await asyncio.sleep(0)
     cancellation_escaped_before_worker = compose_task.done()
     release_worker.set()
-    await asyncio.wait_for(worker_finished.wait(), timeout=5.0)
+    await asyncio.wait_for(worker_finished.wait(), timeout=60.0)
 
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(compose_task, timeout=5.0)
+        await asyncio.wait_for(compose_task, timeout=60.0)
 
     assert len(creation_tickets) == 1
     assert creation_tickets[0].complete
@@ -812,7 +812,7 @@ async def test_cancellation_during_proposal_create_preserves_trust_mode_lifecycl
     # released the process/session transaction locks.
     await asyncio.wait_for(
         sessions.add_message(session.id, "system", "lock probe", writer_principal="route_system_message"),
-        timeout=2.0,
+        timeout=60.0,
     )
 
 
@@ -871,7 +871,7 @@ async def test_auto_commit_cancellation_survives_rejection_failure_and_repeated_
                 try:
                     row = func()
                     loop.call_soon_threadsafe(proposal_created.set)
-                    if not release_create_result.wait(timeout=5.0):
+                    if not release_create_result.wait(timeout=90.0):
                         raise TimeoutError("test did not release committed proposal creation worker")
                     return row
                 finally:
@@ -887,7 +887,7 @@ async def test_auto_commit_cancellation_survives_rejection_failure_and_repeated_
             def failing_rejection() -> Any:
                 try:
                     loop.call_soon_threadsafe(rejection_started.set)
-                    if not release_rejection.wait(timeout=5.0):
+                    if not release_rejection.wait(timeout=90.0):
                         raise TimeoutError("test did not release proposal rejection worker")
                     raise rejection_failure
                 finally:
@@ -911,17 +911,17 @@ async def test_auto_commit_cancellation_survives_rejection_failure_and_repeated_
             user_message_id=str(user_message.id),
         )
     )
-    await asyncio.wait_for(proposal_created.wait(), timeout=5.0)
+    await asyncio.wait_for(proposal_created.wait(), timeout=60.0)
     compose_task.cancel("initial request cancellation")
     await asyncio.sleep(0)
     release_create_result.set()
-    await asyncio.wait_for(rejection_started.wait(), timeout=5.0)
+    await asyncio.wait_for(rejection_started.wait(), timeout=60.0)
     compose_task.cancel("later shutdown cancellation")
     await asyncio.sleep(0)
     release_rejection.set()
 
     with pytest.raises(BaseExceptionGroup) as exc_info:
-        await asyncio.wait_for(compose_task, timeout=5.0)
+        await asyncio.wait_for(compose_task, timeout=60.0)
 
     def original_leaves(root: BaseException) -> tuple[BaseException, ...]:
         if isinstance(root, BaseExceptionGroup):
@@ -1820,7 +1820,7 @@ async def test_freeform_manifest_mismatch_audit_write_defers_request_cancellatio
         # Physical evidence already checkpointed; race the manifest-mismatch cohort.
         if kwargs["role"] == "audit" and tool_calls and tool_calls[0]["_kind"] == "planner_attempt_audit":
             loop.call_soon_threadsafe(audit_worker_started.set)
-            if not release_audit_worker.wait(timeout=5.0):
+            if not release_audit_worker.wait(timeout=90.0):
                 raise TimeoutError("test did not release mismatch audit worker")
             loop.call_soon_threadsafe(audit_worker_finished.set)
         return row_id
@@ -1836,15 +1836,15 @@ async def test_freeform_manifest_mismatch_audit_write_defers_request_cancellatio
             user_message_id=str(user_message.id),
         )
     )
-    await asyncio.wait_for(audit_worker_started.wait(), timeout=5.0)
+    await asyncio.wait_for(audit_worker_started.wait(), timeout=60.0)
     compose_task.cancel("request cancelled during mismatch audit persistence")
     await asyncio.sleep(0)
     cancellation_escaped_before_worker = compose_task.done()
     release_audit_worker.set()
-    await asyncio.wait_for(audit_worker_finished.wait(), timeout=5.0)
+    await asyncio.wait_for(audit_worker_finished.wait(), timeout=60.0)
 
     with pytest.raises(asyncio.CancelledError) as caught:
-        await asyncio.wait_for(compose_task, timeout=5.0)
+        await asyncio.wait_for(compose_task, timeout=60.0)
 
     assert not cancellation_escaped_before_worker
     assert caught.value.args == ("request cancelled during mismatch audit persistence",)

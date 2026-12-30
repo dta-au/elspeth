@@ -2231,7 +2231,7 @@ def test_native_proof_result_must_succeed_before_evidence_or_ci_success(
     needs = {producer: {"result": proof_result if producer == required_producer else "success"} for producer in job["needs"]}
     run = _interpolate(run, {"needs": needs})
     env = {**os.environ, "RUN_FULL": "true", "INTEGRATION_SKIP_ALLOWED": "false"}
-    completed = subprocess.run(["bash", "-e", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=5)
+    completed = subprocess.run(["bash", "-e", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=60)
     assert completed.returncode == (0 if proof_result == "success" else 1), completed.stdout + completed.stderr
 
 

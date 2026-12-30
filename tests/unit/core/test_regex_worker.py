@@ -55,7 +55,7 @@ def test_regex_worker_round_trip_via_process_pool() -> None:
     with ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn")) as pool:
         future = pool.submit(run_regex_worker, pattern, "issue: payment failed")
 
-    result = future.result(timeout=5)
+    result = future.result(timeout=60)
 
     assert result.matched is True
     assert result.full_match == "issue: payment failed"

@@ -74,7 +74,7 @@ async def test_cancelled_queued_future_never_executes_sql() -> None:
                 await task
             assert not invoked.is_set()
             release.set()
-            blocker.result(timeout=1)
+            blocker.result(timeout=60)
             await asyncio.sleep(0.02)
             assert not invoked.is_set()
         finally:

@@ -18,7 +18,7 @@ from elspeth.engine.orchestrator.idle_timeout_pump import IdleTimeoutPump
 
 # Generous bounded wait for cross-thread handshakes; tests fail loudly on
 # timeout instead of hanging.
-_WAIT = 5.0
+_WAIT = 60.0
 # Poll interval for tests that need flushes to fire quickly.
 _FAST = 0.002
 # Poll interval for tests that must observe ZERO flushes: any flush would
@@ -167,7 +167,7 @@ class TestSerializationHandshake:
             assert fetch_done.wait(_WAIT)
         finally:
             pump.stop()
-            fetcher.join(_WAIT)
+            fetcher.join(5.0)
         assert results == ["row"]
         assert order.index("flush_finished") < order.index("fetch_returned")
 

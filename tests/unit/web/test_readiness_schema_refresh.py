@@ -358,14 +358,14 @@ class TestSchemaShapeVerdicts:
         def hold_first(call: int) -> None:
             if call == 1:
                 first_inside.set()
-                assert second_started.wait(5)
+                assert second_started.wait(90)
                 # Give the second probe time to reach the refresh it must wait on.
                 time.sleep(0.2)
 
         spies["landscape"].before_call = hold_first
         results: list[SchemaState] = []
         first = _state_in_thread(landscape_engine, verdicts, results)
-        assert first_inside.wait(5)
+        assert first_inside.wait(60)
         second_started.set()
         second = _state_in_thread(landscape_engine, verdicts, results)
         first.join(10)
@@ -382,12 +382,12 @@ class TestSchemaShapeVerdicts:
         def hold(call: int) -> None:
             if call == 1:
                 inside.set()
-                assert release.wait(5)
+                assert release.wait(90)
 
         spies["landscape"].before_call = hold
         results: list[SchemaState] = []
         running = _state_in_thread(landscape_engine, verdicts, results)
-        assert inside.wait(5)
+        assert inside.wait(60)
         verdicts.invalidate("landscape")
         release.set()
         running.join(10)

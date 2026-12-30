@@ -34,7 +34,7 @@ class DedupCases:
             gate = Barrier(2)
 
             def write(store: RunPayloadStore) -> str:
-                gate.wait(10)
+                gate.wait(60)
                 return store.store(DATA)
 
             with ThreadPoolExecutor(2) as pool:

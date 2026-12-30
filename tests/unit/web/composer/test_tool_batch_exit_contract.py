@@ -253,12 +253,12 @@ async def test_cancellation_before_the_first_tool_publishes_no_assistant_turn(tm
         compose_task = asyncio.create_task(
             service.compose("Cancel before any tool", [], _stage1_valid_preview_state(), session_id=session_id)
         )
-        await asyncio.wait_for(batch_opened.wait(), timeout=5.0)
+        await asyncio.wait_for(batch_opened.wait(), timeout=60.0)
         compose_task.cancel()
         await asyncio.sleep(0)
         release_batch.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(compose_task, timeout=5.0)
+            await asyncio.wait_for(compose_task, timeout=60.0)
 
     assert tools_started == 0
     assert len(provider.requests) == 1

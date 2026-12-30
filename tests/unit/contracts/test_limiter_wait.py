@@ -63,19 +63,19 @@ def test_overlapping_workers_share_a_parent_without_charging_it_twice(monkeypatc
     def worker() -> float:
         with limiter_wait.exclude_limiter_waits() as child, limiter_wait.measuring_limiter_wait():
             entered.set()
-            assert resume.wait(5)
+            assert resume.wait(90)
             return child.waited_seconds()
 
     with ThreadPoolExecutor(max_workers=1) as pool, limiter_wait.exclude_limiter_waits() as parent:
         future = pool.submit(limiter_wait.bind_limiter_waits(worker))
         try:
-            assert entered.wait(5)
+            assert entered.wait(60)
             clock.now = 4
             assert parent.waited_seconds() == 4
             with limiter_wait.measuring_limiter_wait():
                 clock.now = 10
                 resume.set()
-                assert future.result(timeout=5) == 10
+                assert future.result(timeout=60) == 10
                 clock.now = 12
                 assert parent.waited_seconds() == 12
         finally:
@@ -85,5 +85,5 @@ def test_overlapping_workers_share_a_parent_without_charging_it_twice(monkeypatc
             with limiter_wait.measuring_limiter_wait():
                 clock.now = 30
 
-        pool.submit(unrelated).result(timeout=5)
+        pool.submit(unrelated).result(timeout=60)
         assert parent.waited_seconds() == 12

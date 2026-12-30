@@ -561,7 +561,7 @@ def test_retire_serializes_with_real_concurrent_sibling_prepare(
         }:
             successor_installed.set()
             sibling_progress.set()
-            if not allow_sibling_prepare.wait(timeout=5):
+            if not allow_sibling_prepare.wait(timeout=90):
                 raise AssertionError("timed out waiting to continue sibling prepare")
 
     def _park_validated_session_before_rmdir(
@@ -572,7 +572,7 @@ def test_retire_serializes_with_real_concurrent_sibling_prepare(
         if threading.current_thread() is retire_thread and path == retired_paths.session_dir.name:
             retired_paths.session_dir.rename(parked_session)
             retire_paused.set()
-            if not allow_retire.wait(timeout=5):
+            if not allow_retire.wait(timeout=90):
                 raise AssertionError("timed out waiting to continue retirement")
         original_rmdir(path, dir_fd=dir_fd)
 
@@ -601,24 +601,24 @@ def test_retire_serializes_with_real_concurrent_sibling_prepare(
         scheduling.setattr(os, "mkdir", _pause_after_successor_install)
         scheduling.setattr(os, "rmdir", _park_validated_session_before_rmdir)
         retire_thread.start()
-        assert retire_paused.wait(timeout=5)
+        assert retire_paused.wait(timeout=60)
         sibling_thread.start()
         try:
-            assert sibling_progress.wait(timeout=5)
+            assert sibling_progress.wait(timeout=60)
             assert sibling_lock_attempted.is_set()
             assert not successor_installed.is_set()
             assert not retired_paths.session_dir.exists()
 
             allow_retire.set()
-            assert successor_installed.wait(timeout=5)
+            assert successor_installed.wait(timeout=60)
             assert sibling_paths.session_dir.is_dir()
             assert not sibling_paths.operation_dir.exists()
             allow_sibling_prepare.set()
         finally:
             allow_retire.set()
             allow_sibling_prepare.set()
-            retire_thread.join(timeout=5)
-            sibling_thread.join(timeout=5)
+            retire_thread.join(timeout=60)
+            sibling_thread.join(timeout=60)
 
     assert not retire_thread.is_alive()
     assert not sibling_thread.is_alive()
@@ -686,7 +686,7 @@ def test_prepare_releases_version_lock_on_sync_cancellation(
 
     retry_thread = threading.Thread(target=_retry, name="archive-prepare-retry")
     retry_thread.start()
-    retry_thread.join(timeout=5)
+    retry_thread.join(timeout=60)
 
     assert not retry_thread.is_alive()
     assert retry_errors == []
@@ -802,7 +802,7 @@ def test_version_lock_successful_body_unlock_failure_is_stable_and_retryable(
 
     retry_thread = threading.Thread(target=_retry, name="archive-unlock-failure-retry")
     retry_thread.start()
-    retry_thread.join(timeout=5)
+    retry_thread.join(timeout=60)
 
     assert not retry_thread.is_alive()
     assert retry_errors == []

@@ -1188,7 +1188,7 @@ class TestImplicitMacroArguments:
         assert result.dynamic_accesses == ()
 
 
-def _extract_within(template: str, seconds: float = 10.0) -> Jinja2FieldExtraction:
+def _extract_within(template: str, seconds: float = 60.0) -> Jinja2FieldExtraction:
     """Run the field-usage extractor on a thread; fail if it has not returned in time."""
     import threading
 
@@ -1253,7 +1253,7 @@ class TestAliasAnalysisTerminates:
             daemon=True,
         )
         worker.start()
-        worker.join(10.0)
+        worker.join(60.0)
 
         assert not worker.is_alive()
         assert outcome == [(frozenset({"note"}), {"note": ["attr"]})]

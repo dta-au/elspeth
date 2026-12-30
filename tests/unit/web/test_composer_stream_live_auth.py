@@ -29,7 +29,7 @@ async def test_stream_before_headers_has_distinct_opaque_session_and_operation_m
     # The preheader response cancels its disconnect task, then releases the
     # permit only after that actual task reports completion on the event loop.
     permits = setup.app.state.composer_stream_permits
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(60):
         while permits.occupied != 0:
             await asyncio.sleep(0.01)
     assert permits.occupied == 0

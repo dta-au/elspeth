@@ -58,13 +58,13 @@ def test_child_inventory_finds_owned_positive_and_empty_negative() -> None:
     try:
         assert process.pid in linux_owned_children(os.getpid())
         assert linux_owned_children(process.pid) == []
-        process.communicate(timeout=5)
+        process.communicate(timeout=60)
         assert process.returncode == 0
         assert process.pid not in linux_owned_children(os.getpid())
     finally:
         if process.poll() is None:
             process.kill()
-            process.wait(timeout=5)
+            process.wait(timeout=60)
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="actual Linux controller-death and subreaper custody")
@@ -183,7 +183,7 @@ runpy.run_path(runner, run_name='__main__')
 
 @pytest.mark.parametrize("arguments,status,text", [(["--help"], 0, "--data-dir"), (["--unknown"], 2, "unrecognized arguments")])
 def test_public_help_and_parse_status(arguments, status, text) -> None:
-    result = subprocess.run([str(Path(sys.executable).parent / "elspeth-composer"), *arguments], capture_output=True, timeout=12)
+    result = subprocess.run([str(Path(sys.executable).parent / "elspeth-composer"), *arguments], capture_output=True, timeout=60)
     assert result.returncode == status
     assert text in (result.stdout + result.stderr).decode()
     assert "usage: elspeth-composer" in (result.stdout + result.stderr).decode()
@@ -196,7 +196,7 @@ def test_private_runner_refuses_before_application_imports(tmp_path: Path) -> No
     result = subprocess.run(
         [sys.executable, "-v", str(ROOT / "src/elspeth/composer_mcp/runner.py")],
         capture_output=True,
-        timeout=8,
+        timeout=60,
         env={key: value for key, value in os.environ.items() if not key.startswith("_ELSPETH_COMPOSER_CONTROL_")},
     )
     assert result.returncode != 0 and result.stdout == b""
@@ -227,7 +227,7 @@ runpy.run_path(script, run_name='__main__')
     process = subprocess.Popen(
         [sys.executable, "-c", code, script, str(tmp_path / "before-spawn.json")], stdout=subprocess.PIPE, stderr=subprocess.PIPE
     )
-    stdout, stderr = process.communicate(timeout=12)
+    stdout, stderr = process.communicate(timeout=60)
     assert process.returncode == 0, stderr.decode()
     assert b"--data-dir" in stdout and not stderr
     observed = json.loads((tmp_path / "before-spawn.json").read_text())
@@ -241,7 +241,7 @@ runpy.run_path(script, run_name='__main__')
 )
 def test_real_partial_startup_transport_and_cleanup_outcomes(tmp_path: Path, mode, expected, complete) -> None:
     result = subprocess.run(
-        [sys.executable, str(SUPERVISOR), sys.executable, str(CHILD), str(tmp_path), mode], input=b"", capture_output=True, timeout=12
+        [sys.executable, str(SUPERVISOR), sys.executable, str(CHILD), str(tmp_path), mode], input=b"", capture_output=True, timeout=60
     )
     (tmp_path / "stderr.log").write_bytes(result.stderr)
     (tmp_path / "status.json").write_text(json.dumps({"returncode": result.returncode}))

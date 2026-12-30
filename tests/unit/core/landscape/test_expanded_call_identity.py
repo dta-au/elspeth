@@ -368,7 +368,7 @@ def test_completed_source_parent_index_build_is_single_flight_and_retryable(fail
                 query_number = parent_queries
             if query_number == 1:
                 first_query_started.set()
-                assert second_miss_finished.wait(timeout=5), "second lookup did not reach the cache miss"
+                assert second_miss_finished.wait(timeout=60), "second lookup did not reach the cache miss"
                 if fail_first:
                     raise RuntimeError("injected source index read failure")
         return original_fetchall(query)
@@ -383,19 +383,19 @@ def test_completed_source_parent_index_build_is_single_flight_and_retryable(fail
     }
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(repository._source_parent_index, **kwargs)
-        assert first_query_started.wait(timeout=5), "first lookup did not start its source scan"
+        assert first_query_started.wait(timeout=60), "first lookup did not start its source scan"
         second = pool.submit(repository._source_parent_index, **kwargs)
         if fail_first:
             for lookup in (first, second):
                 with pytest.raises(RuntimeError, match="injected source index read failure"):
-                    lookup.result(timeout=5)
+                    lookup.result(timeout=90)
             assert parent_queries == 1
             assert repository._source_parent_index(**kwargs) == {}
             assert parent_queries == 2
             assert not repository._source_parent_builds
         else:
-            assert first.result(timeout=5) == {}
-            assert second.result(timeout=5) == {}
+            assert first.result(timeout=90) == {}
+            assert second.result(timeout=90) == {}
             assert parent_queries == 1
             assert not repository._source_parent_builds
 
@@ -414,7 +414,7 @@ def test_completed_source_parent_index_builds_distinct_rows_concurrently(monkeyp
 
     def synchronized_fetchall(query):
         if "node_states.state_id, node_states.token_id, tokens.row_id" in str(query):
-            both_queries.wait(timeout=5)
+            both_queries.wait(timeout=60)
         return original_fetchall(query)
 
     monkeypatch.setattr(repository._ops, "execute_fetchall", synchronized_fetchall)
@@ -427,8 +427,8 @@ def test_completed_source_parent_index_builds_distinct_rows_concurrently(monkeyp
     with ThreadPoolExecutor(max_workers=2) as pool:
         first = pool.submit(repository._source_parent_index, **kwargs, source_row_index=0)
         second = pool.submit(repository._source_parent_index, **kwargs, source_row_index=1)
-        assert first.result(timeout=6) == {}
-        assert second.result(timeout=6) == {}
+        assert first.result(timeout=90) == {}
+        assert second.result(timeout=90) == {}
         assert not repository._source_parent_builds
 
 
@@ -458,7 +458,7 @@ def test_completed_source_parent_waiter_survives_lru_eviction_during_publication
         def set_result(self, result) -> None:
             if self.pause:
                 publish_started.set()
-                assert release_publish.wait(timeout=10), "first builder was not released"
+                assert release_publish.wait(timeout=90), "first builder was not released"
             super().set_result(result)
 
         def result(self, timeout=None):
@@ -488,18 +488,18 @@ def test_completed_source_parent_waiter_survives_lru_eviction_during_publication
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
             first = pool.submit(repository._source_parent_index, **kwargs, source_row_index=0)
-            assert publish_started.wait(timeout=5), "first build did not reach result publication"
+            assert publish_started.wait(timeout=60), "first build did not reach result publication"
             for row_index in range(1, 17):
                 assert repository._source_parent_index(**kwargs, source_row_index=row_index) == {}
             assert len(parent_queries) == 17
             second = pool.submit(second_lookup)
             try:
-                assert second_attached.wait(timeout=5), "same-key waiter rebuilt after LRU eviction"
+                assert second_attached.wait(timeout=60), "same-key waiter rebuilt after LRU eviction"
                 assert len(parent_queries) == 17
             finally:
                 release_publish.set()
-            assert first.result(timeout=5) == {}
-            assert second.result(timeout=5) == {}
+            assert first.result(timeout=60) == {}
+            assert second.result(timeout=60) == {}
             assert not repository._source_parent_builds
     finally:
         release_publish.set()

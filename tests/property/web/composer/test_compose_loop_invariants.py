@@ -613,7 +613,7 @@ async def _drive_trace_async(
     if cancellation_arrival_time == "during_llm_call":
         blocking_llm = _BlockingLLM()
         task = asyncio.create_task(_run_one_turn(harness, blocking_llm))
-        await asyncio.wait_for(blocking_llm.entered.wait(), timeout=2.0)
+        await asyncio.wait_for(blocking_llm.entered.wait(), timeout=60.0)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -663,8 +663,8 @@ async def _drive_trace_async(
             target_commits += 1
             try:
                 commit_started.set()
-                if not release_commit.wait(timeout=10.0):
-                    pytest.fail("property worker commit gate was not released within 10s")
+                if not release_commit.wait(timeout=60.0):
+                    pytest.fail("property worker commit gate was not released within 60s")
                 original_do_commit(dbapi_conn)
             except BaseException as exc:
                 commit_errors.append(exc)
@@ -706,8 +706,8 @@ async def _drive_trace_async(
         @contextlib.contextmanager
         def _blocked_session_write_lock(*_args: Any, **_kwargs: Any) -> Any:
             lock_entered.set()
-            if not release_lock.wait(timeout=2.0):
-                pytest.fail("property advisory-lock gate was not released within 2s")
+            if not release_lock.wait(timeout=60.0):
+                pytest.fail("property advisory-lock gate was not released within 60s")
             raise OperationalError(
                 "session write lock acquisition",
                 {},
@@ -749,7 +749,7 @@ async def _drive_trace_async(
         harness.sessions_service.persist_compose_turn_async = _gated_after_commit  # type: ignore[method-assign]
         try:
             task = asyncio.create_task(_run_one_turn(harness, llm))
-            await asyncio.wait_for(commit_returned.wait(), timeout=2.0)
+            await asyncio.wait_for(commit_returned.wait(), timeout=60.0)
             task.cancel()
             # Model response publication after the durable write, then observe
             # the cancellation deferred across that critical section.

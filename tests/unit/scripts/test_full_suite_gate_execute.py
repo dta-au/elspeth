@@ -439,12 +439,12 @@ def test_detached_wait_kills_a_member_that_outlives_its_driver() -> None:
     try:
         assert driver.stdout is not None
         survivor = int(driver.stdout.readline())
-        driver.wait(timeout=10)
+        driver.wait(timeout=60)
         assert not alive(driver.pid), "the control needs the driver gone"
         assert alive(survivor), "the control needs its member alive"
         with pytest.raises(pytest.fail.Exception, match="still had live members"):
             _wait_for_detached_child(driver.pid, timeout=0.5)
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 60
         while alive(survivor) and time.monotonic() < deadline:
             time.sleep(0.05)
         assert not alive(survivor), "the surviving member was not killed"

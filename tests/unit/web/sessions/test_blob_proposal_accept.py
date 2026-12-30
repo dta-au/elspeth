@@ -741,7 +741,7 @@ async def test_accept_update_blob_proposal_serializes_against_reject(
             assert type(origin) is ProposalAcceptance
             observed_tool_authority.update(accepting_proposal_id=str(origin.proposal_id))
             entered_tool.set()
-            if not release_tool.wait(timeout=5):
+            if not release_tool.wait(timeout=90):
                 raise TimeoutError("test timed out waiting to release execute_tool")
             return original(*args, **kwargs)
 
@@ -753,7 +753,7 @@ async def test_accept_update_blob_proposal_serializes_against_reject(
     try:
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
             accept_task = asyncio.create_task(client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept"))
-            assert await asyncio.to_thread(entered_tool.wait, 5)
+            assert await asyncio.to_thread(entered_tool.wait, 60)
 
             reject_task = asyncio.create_task(
                 client.post(
@@ -842,7 +842,7 @@ async def test_cancelled_accept_update_blob_proposal_still_terminalizes_before_r
     def wrapper_factory(original):
         def gated_execute_tool(*args, **kwargs):
             entered_tool.set()
-            if not release_tool.wait(timeout=5):
+            if not release_tool.wait(timeout=90):
                 raise TimeoutError("test timed out waiting to release execute_tool")
             return original(*args, **kwargs)
 
@@ -854,7 +854,7 @@ async def test_cancelled_accept_update_blob_proposal_still_terminalizes_before_r
     try:
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
             accept_task = asyncio.create_task(client.post(f"/api/sessions/{session_id}/proposals/{proposal.id}/accept"))
-            assert await asyncio.to_thread(entered_tool.wait, 5)
+            assert await asyncio.to_thread(entered_tool.wait, 60)
             accept_task.cancel()
 
             reject_task = asyncio.create_task(

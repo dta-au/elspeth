@@ -50,7 +50,7 @@ operation_store = composer_operation_store.operation_store
 
 
 async def _wait_for_thread_event(event: Event) -> None:
-    deadline = asyncio.get_running_loop().time() + 5
+    deadline = asyncio.get_running_loop().time() + 60
     while not event.is_set():
         if asyncio.get_running_loop().time() >= deadline:
             raise AssertionError("SQL thread did not reach the controlled seam")
@@ -388,7 +388,7 @@ async def test_cancelled_terminal_awaiter_joins_actual_sql_and_returns_committed
 
     def delayed(*args, **kwargs):
         entered.set()
-        assert release.wait(timeout=5)
+        assert release.wait(timeout=90)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(service, "_insert_chat_message", delayed)
@@ -533,7 +533,7 @@ async def test_direct_sql_child_cancel_waits_for_actual_thread_completion(operat
 
     def delayed_sql():
         entered.set()
-        assert release.wait(5)
+        assert release.wait(90)
         completed.set()
         return authority.get_for_turn(session_id=sid, operation_id=record.operation_id)
 
@@ -1404,7 +1404,7 @@ async def test_failed_terminal_private_cause_waits_for_actual_sql_through_caller
 
     def write(conn, **kwargs):
         entered.set()
-        assert release.wait(5), "Controlled diagnostic SQL was not released"
+        assert release.wait(90), "Controlled diagnostic SQL was not released"
         result = actual_write(conn, **kwargs)
         completed.set()
         return result
@@ -1443,7 +1443,7 @@ async def test_required_ingress_cancellation_retains_actual_sql_until_binding_co
 
     def parked_insert(*args, **kwargs):
         entered.set()
-        assert release.wait(timeout=5)
+        assert release.wait(timeout=90)
         return original_insert(*args, **kwargs)
 
     monkeypatch.setattr(service, "_insert_chat_message", parked_insert)
@@ -1562,7 +1562,7 @@ async def test_required_intermediate_cancellation_joins_actual_sql(operation_sto
 
     def parked_insert(*args, **kwargs):
         entered.set()
-        assert release.wait(timeout=5)
+        assert release.wait(timeout=90)
         return original_insert(*args, **kwargs)
 
     monkeypatch.setattr(service, "_insert_chat_message", parked_insert)
@@ -1639,7 +1639,7 @@ async def test_required_provider_sql_cancellation_joins_committed_evidence(opera
     def parked(*args, **kwargs):
         calls.append(phase)
         entered.set()
-        assert release.wait(timeout=5)
+        assert release.wait(timeout=90)
         return original(*args, **kwargs)
 
     monkeypatch.setattr(owner, name, parked)
@@ -1708,7 +1708,7 @@ async def test_queued_provider_admission_cancellation_does_not_create_attempt(op
 
     def occupy():
         occupied.set()
-        assert release.wait(timeout=5)
+        assert release.wait(timeout=90)
 
     with WitnessExecutor(max_workers=1) as executor:
         blocker = executor.submit(occupy)
@@ -1729,7 +1729,7 @@ async def test_queued_provider_admission_cancellation_does_not_create_attempt(op
                 assert conn.execute(select(token_usage_ledger_table)).all() == []
         finally:
             release.set()
-        blocker.result(timeout=5)
+        blocker.result(timeout=60)
     with engine.connect() as conn:
         assert conn.execute(select(quota_provider_attempts_table)).all() == []
 

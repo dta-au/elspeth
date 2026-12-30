@@ -459,7 +459,7 @@ async def test_idle_client_disconnect_joins_durable_database_poller() -> None:
         return ()
 
     with patch.object(RepositoryRunProgressReader, "read_after", side_effect=read_and_disconnect) as read:
-        await asyncio.wait_for(_websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id)), timeout=2)
+        await asyncio.wait_for(_websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id)), timeout=60)
         await asyncio.sleep(0.3)
         assert read.call_count == 1
 

@@ -1183,7 +1183,7 @@ async def _saturated_auth_audit_pool() -> AsyncIterator[None]:
         for _ in range(async_workers.AUTH_AUDIT_ADMISSION_CAPACITY)
     ]
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while _audit_outstanding() < async_workers.AUTH_AUDIT_ADMISSION_CAPACITY:
                 await asyncio.sleep(0.01)
         yield

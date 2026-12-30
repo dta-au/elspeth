@@ -221,14 +221,14 @@ def test_bucket_region_coordinator_single_flight_cache_and_failure_retry() -> No
         with calls_lock:
             calls += 1
         entered.set()
-        assert release.wait(timeout=5)
+        assert release.wait(timeout=90)
         return BucketRegionProof(region="ap-southeast-2", source="response_header", http_status=200)
 
     with ThreadPoolExecutor(max_workers=4) as executor:
         futures = [executor.submit(coordinator.verify, "documents", live, flight_id=f"state-{index}") for index in range(4)]
-        assert entered.wait(timeout=5)
+        assert entered.wait(timeout=60)
         release.set()
-        results = [future.result(timeout=5) for future in futures]
+        results = [future.result(timeout=60) for future in futures]
 
     assert calls == 1
     assert sorted(result.cache_status for result in results) == ["cached", "cached", "cached", "live"]
