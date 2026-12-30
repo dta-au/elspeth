@@ -5990,7 +5990,7 @@ class ExecutionServiceImpl:
             return None
 
         except ExecutionEnvelopeRefused as exc:
-            if durable_admission and not handed_to_engine and settlement.waits_for_a_secret(exc.reason):
+            if durable_admission and settlement.waits_for_a_secret(exc.reason):
                 if self._takeover_got_no_answer is not None:
                     unavailable = settlement.RecoveryDeferralCause.SECRET_UNAVAILABLE
                     self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id, unavailable)
@@ -6121,6 +6121,16 @@ class ExecutionServiceImpl:
                     operator_action="none; a recovery pass continues this run or says why it cannot",
                 )
                 return None
+            if durable_admission and handed_to_engine:
+                from elspeth.core.landscape.errors import LandscapeRecordError
+
+                # The cancel is durable. Keep the run recoverable until the audit agrees.
+                try:
+                    if read_audit_run_status(self._settings, run_id) is not RunStatus.INTERRUPTED:
+                        return None
+                except (SQLAlchemyError, LandscapeRecordError, DamagedRunRecordError) as unread:
+                    slog.warning("run_cancel_audit_record_not_read", run_id=run_id, exc_class=type(unread).__name__)
+                    return None
             bridged_run.ended = True
             # Orchestrator detected shutdown during processing and raised
             # after flushing in-progress work. Finalize → status → broadcast.
@@ -6223,13 +6233,17 @@ class ExecutionServiceImpl:
             # A refusal that is recorded as recovery-required below is a
             # decision about the run, not a failure of it: it keeps its record.
             refused_for_recovery = durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError))
-            setup = durable_admission and not handed_to_engine and not continues_a_recorded_run
-            db = setup_store_origin(exc) if setup else None
-            deferral = None if setup and db is None and isinstance(exc, DBAPIError | AuditIntegrityError) else store_deferral_reason(exc)
-            if setup and (deferral or isinstance(exc, SessionStoreWaitEnded) or (db is not None and audit_store_did_not_answer(exc, db))):
+            db = setup_store_origin(exc)
+            deferral = store_deferral_reason(exc)
+            store_wait = durable_admission and (
+                deferral is not None or isinstance(exc, SessionStoreWaitEnded) or (db is not None and audit_store_did_not_answer(exc, db))
+            )
+            if store_wait and not handed_to_engine and not continues_a_recorded_run:
                 wait = settlement.RecoveryDeferralCause.AUDIT_STORE_UNANSWERED
                 if deferral == "write_refused":
                     wait = settlement.RecoveryDeferralCause.STORE_WRITE_REFUSED
+                elif deferral == "pool_timeout":
+                    wait = settlement.RecoveryDeferralCause.POOL_UNANSWERED
                 elif isinstance(exc, SessionStoreWaitEnded) or (db is not None and db is self._session_engine):
                     wait = settlement.RecoveryDeferralCause.SESSION_STORE_UNANSWERED
                 if self._takeover_got_no_answer is not None:
@@ -6248,24 +6262,29 @@ class ExecutionServiceImpl:
             earlier_chain, failure_logged = self._left_open.get(run_id, ((), False))
             logged = earlier_chain == class_chain
             write_refused = deferral == "write_refused"
-            only_the_worker_ended = write_refused or self._waits_for_its_repair(exc)
+            only_the_worker_ended = store_wait or self._waits_for_its_repair(exc)
             tells_failure = (
                 exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal) and not (logged and failure_logged)
             )
             if tells_failure and only_the_worker_ended:
-                if not logged:
+                # Recovery reports a refused write once across workers.
+                if not logged and not write_refused:
                     _log_worker_ended_early(run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             elif tells_failure:
                 _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             # Only a run that recovery started reads kept inputs, and it does so
             # before the engine has it: there may be no audit record to ask yet.
-            defer_setup = isinstance(exc, RetainedInputStoreAway) or (durable_admission and write_refused)
-            if defer_setup or (may_have_an_audit_record and not self._audit_record_allows_failed(run_id, landscape_db)):
+            action = "fail"
+            if isinstance(exc, RetainedInputStoreAway):
+                action = "wait"
+            elif may_have_an_audit_record:
+                action = self._worker_failure_action(run_id, landscape_db, needs_record=store_wait)
+            if action != "fail":
                 # The audit record does not say this run failed, or could not
                 # be asked. Record nothing and finalize nothing: the recovery
                 # pass carries the audit record's own outcome across, or
                 # continues a run that has none yet.
-                if not logged:
+                if not logged and not write_refused:
                     slog.warning(
                         "run_worker_failure_left_to_recovery",
                         run_id=run_id,
@@ -6274,7 +6293,7 @@ class ExecutionServiceImpl:
                         operator_action="none; the next recovery pass settles or continues this run",
                     )
                 self._left_open[run_id] = (class_chain, not only_the_worker_ended or (logged and failure_logged))
-                if handed_to_engine:
+                if handed_to_engine and action == "recover" and not write_refused:
                     # A failure before the engine waits for the periodic pass:
                     # asking at once would repeat the same setup at once.
                     self._note_left_to_recovery(run_id, session_operation_lease.execution_obligation)
@@ -6624,11 +6643,13 @@ class ExecutionServiceImpl:
             return True
         return self._audit_engine is not None and audit_store_did_not_answer(error, self._audit_engine)
 
-    def _audit_record_allows_failed(self, run_id: str, landscape_db: LandscapeDB | None) -> bool:
-        """Whether a worker that failed may record its run as failed in Sessions.
+    def _worker_failure_action(
+        self, run_id: str, landscape_db: LandscapeDB | None, *, needs_record: bool
+    ) -> Literal["fail", "wait", "recover"]:
+        """Decide once whether to fail, wait for a periodic pass or reconcile promptly.
 
-        Only when the audit record says FAILED, or holds no record of the run,
-        so that both records end the same. Any other status belongs to the
+        Only FAILED or a pipeline error with no record permits failure.
+        A store error before the first record waits. Other statuses belong to the
         recovery pass, and so do an audit store that gives no answer and
         damage to the run's own row there: recovery sets that run aside until
         its record is repaired. Runs on the pipeline's worker thread, on a
@@ -6642,15 +6663,17 @@ class ExecutionServiceImpl:
             status = read_audit_run_status(self._settings, run_id)
         except DamagedRunRecordError as damage:
             slog.warning("run_audit_record_not_read", run_id=run_id, exc_class=damage.error_type, unanswered=False)
-            return False
+            return "recover"
         except Exception as unread:
             engine = self._audit_engine
             if engine is None and landscape_db is not None:
                 engine = landscape_db.engine
             unanswered = engine is not None and audit_store_did_not_answer(unread, engine)
             slog.warning("run_audit_record_not_read", run_id=run_id, exc_class=type(unread).__name__, unanswered=unanswered)
-            return not unanswered and (engine is None or not store_refuses_writes(unread, engine))
-        return status is None or status is RunStatus.FAILED
+            return "wait" if unanswered or (engine is not None and store_refuses_writes(unread, engine)) else "fail"
+        if status is None:
+            return "wait" if needs_record else "fail"
+        return "fail" if status is RunStatus.FAILED else "recover"
 
     def _note_left_to_recovery(self, run_id: str, obligation: ExecutionAcquisitionObligation | None) -> None:
         """Remember, on the worker thread, that this run needs a recovery pass once its lease is released."""

@@ -50,6 +50,7 @@ from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import seed_live_operation_context
 from tests.helpers.session_store_errors import sqlite_engine
+from tests.helpers.sqlite_driver_errors import sqlite_driver_error
 from tests.helpers.start_permits import store_issued_permit
 from tests.unit.web.blobs.test_service import _seed_active_run
 from tests.unit.web.blobs.test_service_fencing import _insert_session
@@ -596,6 +597,38 @@ async def test_a_refused_resume_is_decided_later_when_the_audit_store_gives_no_a
         engine.dispose()
 
 
+@pytest.mark.asyncio
+async def test_refused_settlement_defers_both_the_visit_and_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, execution_fixture: ExecutionTestCustody
+) -> None:
+    from elspeth.web.execution.settlement import RecoveryDeferralCause, RunRecoveryDeferred
+
+    engine, sessions = _sessions(tmp_path)
+    try:
+        before = await _running_run_without_baseline(engine, sessions)
+        execution, _, _ = _execution_service(asyncio.get_running_loop(), execution_fixture)
+        monkeypatch.setattr(execution, "_session_service", sessions)
+        monkeypatch.setattr(execution, "_audit_engine", engine)
+        report = Mock()
+        monkeypatch.setattr(execution, "_takeover_got_no_answer", report)
+        failure = sqlite_driver_error(tmp_path, "read-only")
+        coordinator = RunRecoveryCoordinator(
+            sessions, execution, Mock(spec=BlobServiceImpl), landscape_url=str(engine.url), create_tables=False, audit_engine=engine
+        )
+        with pytest.raises(RunRecoveryDeferred) as deferred:
+            coordinator._defer_if_unanswered(failure)
+        assert deferred.value.cause is RecoveryDeferralCause.STORE_WRITE_REFUSED
+        with monkeypatch.context() as refusal:
+            refusal.setattr(sessions, "get_run", AsyncMock(side_effect=failure))
+            result = await execution._settle_worker_recovery_refusal(before.id, Mock(spec=SessionOperationLease), None)
+        assert result is WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
+        report.assert_called_once_with(str(before.id), RecoveryDeferralCause.STORE_WRITE_REFUSED)
+        assert (await sessions.get_run(before.id)).status == "running"
+        assert _run_events(engine, before.id) == []
+    finally:
+        engine.dispose()
+
+
 def test_refused_connect_is_no_answer_as_raised_and_one_hop_down() -> None:
     raw, engine = _refused_connect()
     assert audit_store_did_not_answer(raw, engine) is True
@@ -612,6 +645,8 @@ def test_a_pool_without_a_free_connection_is_no_answer_as_the_engine_judges_it(t
         with engine.connect(), pytest.raises(PoolTimeoutError) as raised:
             engine.connect()
         assert store_unanswered_reason(raised.value) == "pool_timeout"
+        # A visit must name the same ownerless timeout as the worker or every pass will announce a new fault.
+        assert recovery.recovery_deferral_cause(raised.value) is recovery.RecoveryDeferralCause.POOL_UNANSWERED
         assert audit_store_did_not_answer(raised.value, engine) is True
         wrapped = LandscapeRecordError("a repository read")
         wrapped.__cause__ = raised.value

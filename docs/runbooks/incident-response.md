@@ -77,6 +77,10 @@ Investigate and resolve production pipeline issues.
    end it with `elspeth abandon <RUN_ID> --execute`.
 
 2. **If disk full:**
+   For `run_recovery_deferred` with cause `store_write_refused`, check free
+   space and write rights on both the audit and session databases. The web
+   server checks the run again on each recovery pass.
+
    Stop writers and follow [Disk Full](database-maintenance.md#disk-full).
    Extend storage or move backups. Keep the payload files intact.
 

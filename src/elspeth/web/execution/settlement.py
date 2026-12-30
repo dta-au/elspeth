@@ -59,6 +59,7 @@ class RecoveryDeferralCause(StrEnum):
 
     AUDIT_STORE_UNANSWERED = "audit_store_unanswered"
     SESSION_STORE_UNANSWERED = "session_store_unanswered"
+    POOL_UNANSWERED = "pool_unanswered"
     STORE_WRITE_REFUSED = "store_write_refused"
     # The run's kept input, its output or the payload folder could not be read at this moment.
     FILE_STORE_UNANSWERED = "file_store_unanswered"

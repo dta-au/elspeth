@@ -75,7 +75,7 @@ DEFAULT_ITEM_STALL_BUDGET_SECONDS: Final[float] = 600.0
 
 
 class StoreUnansweredPolicy(Enum):
-    """What a leader does with its run when the audit database gives no answer.
+    """What a leader does when the audit database gives no answer or refuses a write.
 
     ``FAIL`` records the run as failed, as any other error does. A later
     ``elspeth resume`` continues it. This is the default: a command-line or

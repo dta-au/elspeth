@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, literal_column, update
-from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
+from sqlalchemy.exc import DisconnectionError, InterfaceError, InternalError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from structlog.testing import capture_logs
 
@@ -1011,6 +1011,32 @@ async def test_poll_loop_reports_a_store_without_an_answer_again_after_its_inter
     # The first line, and one more for each report interval that passed.
     assert 2 <= len(loud) <= 1 + int(lasted / 0.1) + 1, (lasted, loud)
     assert len(loud) < len(failures)
+
+
+@pytest.mark.asyncio
+async def test_poll_retries_postgres_read_only_but_propagates_other_internal_errors(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.web.sessions.engine import create_session_engine
+
+    postgres = create_session_engine("postgresql+psycopg://")
+    errors = postgres.dialect.loaded_dbapi.errors
+    classify = worker_module.store_refuses_writes
+    # The fixture uses SQLite for its queue. Classify only the injected driver errors with their own dialect.
+    monkeypatch.setattr(worker_module, "store_refuses_writes", lambda exc, engine: classify(exc, postgres))
+
+    def unexpected(exc, engine):
+        raise AssertionError("An InternalError cannot be an unanswered scan")
+
+    monkeypatch.setattr(worker_module, "store_gave_no_answer", unexpected)
+    try:
+        refused = InternalError(None, None, errors.ReadOnlySqlTransaction())
+        damage = InternalError(None, None, errors.DataCorrupted())
+        with capture_logs() as logs:
+            assert await _assert_poll_loop_escalates(tmp_path, monkeypatch, [refused, damage]) == 2
+        assert [e["event"] for e in logs if e["event"] == "composer_operation.worker_poll_write_refused"] == [
+            "composer_operation.worker_poll_write_refused"
+        ]
+    finally:
+        postgres.dispose()
 
 
 @pytest.mark.asyncio

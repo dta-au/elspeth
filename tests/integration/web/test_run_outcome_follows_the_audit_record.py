@@ -28,6 +28,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
+from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.secrets import SecretDecryptionError
 from elspeth.core import rate_limit
@@ -196,7 +197,10 @@ async def test_unanswered_start_waits_for_recovery(
         bind_outputs = BlobServiceImpl.run_output_write_admission
         failures: list[str] = []
         cause = RecoveryDeferralCause.SESSION_STORE_UNANSWERED
-        if fault in ("audit", "wrapped", "plugin_pool"):
+        # A pool timeout identifies neither the audit pool nor the output pool.
+        if fault in ("audit", "plugin_pool"):
+            cause = RecoveryDeferralCause.POOL_UNANSWERED
+        elif fault == "wrapped":
             cause = RecoveryDeferralCause.AUDIT_STORE_UNANSWERED
         elif fault == "full":
             cause = RecoveryDeferralCause.STORE_WRITE_REFUSED
@@ -374,16 +378,18 @@ async def test_secret_at_first_start(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["output", "unattributed", "configuration", "integrity", "engine", "engine_pool"])
+@pytest.mark.parametrize("fault", ["output", "unattributed", "configuration", "integrity", "corrupt"])
 async def test_a_start_failure_without_an_unanswered_web_store_is_final(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
 ) -> None:
     app = recovery_app(tmp_path)
     async with app.router.lifespan_context(app):
         failures: list[str] = []
-        if fault in ("integrity", "engine"):
+        if fault == "integrity":
             session_error = _store_error(app.state.session_engine, tmp_path)
             assert store_deferral_reason(session_error) is None
+        if fault == "corrupt":
+            corrupt = _store_error(app.state.session_engine, tmp_path, "corrupt")
 
         def fail(*args: Any, **kwargs: Any) -> None:
             failures.append(fault)
@@ -391,12 +397,10 @@ async def test_a_start_failure_without_an_unanswered_web_store_is_final(
                 raise ValueError("invalid pipeline configuration")
             if fault == "integrity":
                 raise session_error from AuditIntegrityError("damaged record")
-            if fault == "engine":
-                raise session_error
+            if fault == "corrupt":
+                raise corrupt
             if fault == "unattributed":
                 raise busy_store()
-            if fault == "engine_pool":
-                raise PoolTimeoutError("output pool away")
             # Local SQLite outputs are excluded at admission. Exercise a real sink at preflight.
             output = inject_write_failure(DatabaseSink(_config(f"sqlite:///{tmp_path / 'absent' / 'output.db'}")))
             try:
@@ -404,10 +408,7 @@ async def test_a_start_failure_without_an_unanswered_web_store_is_final(
             finally:
                 output.close()
 
-        if fault in ("engine", "engine_pool"):
-            monkeypatch.setattr(service_module.Orchestrator, "run", fail)
-        else:
-            monkeypatch.setattr(service_module, "preflight_runtime_sink_effects", fail)
+        monkeypatch.setattr(service_module, "preflight_runtime_sink_effects", fail)
         (run,) = await admit_runs(app, tmp_path, 1)
         await _released(app, run.id)
         sessions = app.state.session_service
@@ -429,6 +430,13 @@ async def test_a_peer_retries_an_unanswered_start(
     run = await prepare(monkeypatch, tmp_path)
     peer = recovery_app(tmp_path)
     opened = service_module.open_landscape_db
+    observed: list[str] = []
+
+    def observe(settings: Any, run_id: str) -> RunStatus | None:
+        observed.append(run_id)
+        return read_audit_run_status(settings, run_id)
+
+    monkeypatch.setattr(service_module, "read_audit_run_status", observe)
     failures: list[str] = []
 
     def first_open(*args: Any, **kwargs: Any) -> Any:
@@ -441,6 +449,7 @@ async def test_a_peer_retries_an_unanswered_start(
     async with peer.router.lifespan_context(peer):
         await _released(peer, run.id)
         assert failures == ["audit"]
+        assert observed == [str(run.id)]
         assert (await peer.state.session_service.get_run(run.id)).status == "running"
         await _completed_on_next_pass(peer, run.id, recovery_passes[-1])
 
@@ -537,12 +546,16 @@ def _audit_store_not_openable(run: _HeldRun) -> Iterator[None]:
 
 def _let_the_seat_lapse(run: _HeldRun) -> None:
     """The time an engine seat stays live after its last heartbeat has passed."""
-    with sqlite3.connect(_audit_path(run), timeout=30) as store:
+    with (
+        landscape_database.LandscapeDB.from_url(
+            run.settings.get_landscape_url(), create_tables=False, passphrase=run.settings.landscape_passphrase
+        ) as db,
+        db.engine.begin() as store,
+    ):
         for table, column in (("run_coordination", "leader_heartbeat_expires_at"), ("run_workers", "heartbeat_expires_at")):
-            store.execute(
+            store.exec_driver_sql(
                 f"UPDATE {table} SET {column} = '2020-01-01 00:00:00.000000' WHERE run_id = ? AND {column} IS NOT NULL", (run.run_id,)
             )
-    store.close()
 
 
 def _date_the_first_leadership(run: _HeldRun, *, seconds: int) -> None:
@@ -614,14 +627,21 @@ def _coordinator(run: _HeldRun) -> RunRecoveryCoordinator:
 
 
 @asynccontextmanager
-async def _started_run_whose_input_is_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterator[_HeldRun]:
+async def _started_run_whose_input_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, passphrase: str | None = None
+) -> AsyncIterator[_HeldRun]:
     """A real run held at its first progress event, with its whole input already in the audit store."""
     control = tmp_path / "control"
     control.mkdir(mode=0o700)
     data = tmp_path / "data"
     data.mkdir(mode=0o700)
     async with _run_with_a_held_write(
-        data, monkeypatch, hold="progress event", deployment=ActivationTarget(control / "record", "web", 1), snapshot_for_resume=True
+        data,
+        monkeypatch,
+        hold="progress event",
+        deployment=ActivationTarget(control / "record", "web", 1),
+        snapshot_for_resume=True,
+        passphrase=passphrase,
     ) as run:
         yield run
 

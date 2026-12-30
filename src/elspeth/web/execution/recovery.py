@@ -18,6 +18,7 @@ import structlog
 from opentelemetry import metrics
 from sqlalchemy import Connection, Engine, select
 from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.enums import RunStatus
@@ -744,6 +745,8 @@ def recovery_deferral_cause(failure: BaseException) -> RecoveryDeferralCause | N
     """
     if isinstance(failure, RunRecoveryDeferred):
         return failure.cause
+    if isinstance(failure, PoolTimeoutError):
+        return RecoveryDeferralCause.POOL_UNANSWERED
     if isinstance(failure, SessionOperationFenceLost):
         return RecoveryDeferralCause.SESSION_LEASE_LOST if failure.reason in _LEASE_LOST else None
     if isinstance(failure, BaseExceptionGroup):
@@ -780,7 +783,8 @@ _DEFERRAL_ACTIONS: Mapping[RecoveryDeferralCause, str] = MappingProxyType(
     {
         RecoveryDeferralCause.AUDIT_STORE_UNANSWERED: "none; the next recovery pass looks at this run again",
         RecoveryDeferralCause.SESSION_STORE_UNANSWERED: "none; the next recovery pass looks at this run again",
-        RecoveryDeferralCause.STORE_WRITE_REFUSED: "free space or make the store writable. Each recovery pass checks this run again",
+        RecoveryDeferralCause.POOL_UNANSWERED: "none; the next recovery pass looks at this run again",
+        RecoveryDeferralCause.STORE_WRITE_REFUSED: "check free space and write rights on the audit and session databases. Each pass checks again",
         RecoveryDeferralCause.FILE_STORE_UNANSWERED: (
             "restore the file store if it stays away; each recovery pass looks at this run again"
         ),
@@ -1829,7 +1833,7 @@ class RunRecoveryCoordinator:
                 return
             if goes_on and observation.status == RunStatus.INTERRUPTED:
                 await self._require_resume_record(str(run.id))
-            if early and goes_on and str(run.id) in self._handed_over_since_periodic:
+            if early and (observation.status is None or (goes_on and str(run.id) in self._handed_over_since_periodic)):
                 self._keeps_logged_state.add(str(run.id))
                 slog.info("run_recovery_left_to_the_periodic_pass", run_id=str(run.id), leader_epoch=observation.leader_epoch)
                 return
