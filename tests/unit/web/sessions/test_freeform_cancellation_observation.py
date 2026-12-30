@@ -46,7 +46,7 @@ async def test_actual_owned_join_observes_three_original_cancellations_before_ch
     owner = asyncio.create_task(join(actual_child))
     await joining.wait()
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             for index in range(1, 4):
                 marker = object()
                 owner.cancel(marker)

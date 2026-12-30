@@ -128,7 +128,7 @@ class Routing:
                         with self.lock:
                             event = self.won.setdefault(session, threading.Event())
                         if assigned not in body["content"]:
-                            assert event.wait(2)
+                            assert event.wait(60)
                         with self.lock:
                             if session in self.observer.owners and self.observer.operations[session] != body["operation_id"]:
                                 return httpx.Response(

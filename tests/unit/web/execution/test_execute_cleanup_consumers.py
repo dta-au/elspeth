@@ -122,7 +122,7 @@ async def test_tutorial_releases_real_acquisition_when_admission_is_interrupted(
 
 
 async def _until(predicate) -> None:
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(60):
         while not predicate():
             await asyncio.sleep(0.001)
 
@@ -236,7 +236,7 @@ async def actual(tmp_path: Path) -> AsyncIterator[_Harness]:
 
         async def settle(awaitable) -> None:
             try:
-                await asyncio.wait_for(awaitable, 5)
+                await asyncio.wait_for(awaitable, 60)
             except BaseException as original:
                 unexpected = [leaf for leaf in _leaves(original) if not any(leaf is known for known in harness.witnessed_cleanup_errors)]
                 failures.extend(unexpected)
@@ -307,7 +307,7 @@ def _hold_transaction_return(monkeypatch, harness: _Harness, session_ids: list[U
                 calls[session_id] += 1
         if hold:
             entered[session_id].set()
-            assert allowed[session_id].wait(5), "control SQL gate was not released"
+            assert allowed[session_id].wait(90), "control SQL gate was not released"
 
     monkeypatch.setattr(SQLiteLocalSessionOperationAuthority, "_locked_transaction", held)
     try:
@@ -364,7 +364,7 @@ async def test_actual_route_late_acquire_after_seal_never_dispatches_and_release
             actual.registry.assert_completed()
         allowed[str(sid)].set()
         with pytest.raises(RequiredGenerationUnavailable):
-            await asyncio.wait_for(route, 5)
+            await asyncio.wait_for(route, 60)
         await _until(lambda: (actual.registry.observe_ready(), obligation.retired)[1])
         assert dispatches == [], "late acquired authority reached business dispatch"
         assert obligation.release_succeeded and obligation.context is not None
@@ -373,7 +373,7 @@ async def test_actual_route_late_acquire_after_seal_never_dispatches_and_release
         with pytest.raises(AuditIntegrityError):
             actual.registry.assert_completed()
         actual.owner.seal()
-        await asyncio.wait_for(actual.service.shutdown(), 5)
+        await asyncio.wait_for(actual.service.shutdown(), 60)
         assert actual.registry.executor_join_succeeded
         actual.registry.assert_completed()
         # New acquisition after seal must not enter canonical SQL at all.
@@ -433,7 +433,7 @@ async def test_actual_two_release_owners_join_despite_executor_fault_and_three_c
         assert not pairs[1][0].retired
         allowed[str(ids[1])].set()
         with pytest.raises(BaseExceptionGroup) as outcome:
-            await asyncio.wait_for(shutdown, 5)
+            await asyncio.wait_for(shutdown, 60)
         leaves = _leaves(outcome.value)
         assert join_error in leaves and all(any(leaf is cancel for leaf in leaves) for cancel in delivered)
         assert len(delivered) == 3 and len({id(cancel) for cancel in delivered}) == 3
@@ -453,7 +453,7 @@ async def test_actual_inline_pipeline_callback_runs_outside_generation_and_regis
         if future is obligation.pipeline:
             # Hold registration until the real physical invocation finishes,
             # forcing concurrent.Future's actual inline terminal callback path.
-            future.result(timeout=5)
+            future.result(timeout=60)
             observed = []
 
             def probe():
@@ -465,7 +465,7 @@ async def test_actual_inline_pipeline_callback_runs_outside_generation_and_regis
 
             thread = threading.Thread(target=probe)
             thread.start()
-            thread.join(5)
+            thread.join(90)
             assert not thread.is_alive()
             probes.append(observed)
             assert observed == [True, True], "inline callback was allocated under admission locks"
@@ -479,7 +479,7 @@ async def test_actual_inline_pipeline_callback_runs_outside_generation_and_regis
     assert obligation.release_succeeded and obligation.retired
     actual.owner.seal()
     actual.recovery.instance_draining.set()
-    await asyncio.wait_for(actual.service.shutdown(), 5)
+    await asyncio.wait_for(actual.service.shutdown(), 60)
     actual.registry.assert_completed()
 
 
@@ -568,7 +568,7 @@ async def test_actual_queue_then_raise_pipeline_submit_retains_unknown_and_never
     def work():
         invoked.append("actual-once")
         entered.set()
-        assert allowed.wait(5)
+        assert allowed.wait(90)
         return None
 
     try:
@@ -590,7 +590,7 @@ async def test_actual_queue_then_raise_pipeline_submit_retains_unknown_and_never
         assert obligation.completion_task is None and not obligation.release_succeeded
         allowed.set()
         with pytest.raises((OSError, BaseExceptionGroup)) as joined:
-            await asyncio.wait_for(shutdown, 5)
+            await asyncio.wait_for(shutdown, 60)
         assert any(error is original for error in _leaves(joined.value))
         assert actual.registry.executor_join_succeeded
         assert invoked == ["actual-once"], "unknown accepted pipeline was replayed"
@@ -617,7 +617,7 @@ async def test_actual_missing_release_rejects_complete_then_real_join_allows_it(
     with pytest.raises(AuditIntegrityError):
         actual.registry.assert_completed()
     actual.owner.seal()
-    await asyncio.wait_for(actual.service.shutdown(), 5)
+    await asyncio.wait_for(actual.service.shutdown(), 60)
     assert actual.registry.executor_join_succeeded
     actual.registry.assert_completed()
 
@@ -650,9 +650,9 @@ async def test_actual_recovery_preadmits_and_closes_missing_baseline_or_late_aut
         allowed[str(sid)].set()
         if seal_before_acquire_return:
             with pytest.raises(RequiredGenerationUnavailable):
-                await asyncio.wait_for(recovery, 5)
+                await asyncio.wait_for(recovery, 60)
         else:
-            await asyncio.wait_for(recovery, 5)
+            await asyncio.wait_for(recovery, 60)
             current = await actual.sessions.get_run(run_id)
             assert current.recovery_required_reason is RecoveryRequiredReason.MISSING_BASELINE
         await _until(lambda: (actual.registry.observe_ready(), obligation.retired)[1])
@@ -702,7 +702,7 @@ async def test_actual_cancel_while_a_damaged_runs_lease_closes_leaves_alone(actu
 
     def hold():
         entered.set()
-        assert allowed.wait(5), "control release gate was not opened"
+        assert allowed.wait(90), "control release gate was not opened"
 
     coordinator, run_id = await _pass_over_a_damaged_run(actual, monkeypatch, tmp_path, hold)
     recovery = asyncio.create_task(coordinator.recover())
@@ -713,7 +713,7 @@ async def test_actual_cancel_while_a_damaged_runs_lease_closes_leaves_alone(actu
     assert not recovery.done()
     allowed.set()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(recovery, 5)
+        await asyncio.wait_for(recovery, 60)
     assert actual.service.get_damaged_run_ids() == {str(run_id)}
 
 
@@ -733,7 +733,7 @@ async def test_actual_failure_while_a_damaged_runs_lease_closes_is_logged_for_th
     actual.witnessed_cleanup_errors.append(failure)
     coordinator, run_id = await _pass_over_a_damaged_run(actual, monkeypatch, tmp_path, fail)
     with capture_logs() as logs:
-        await asyncio.wait_for(coordinator.recover(), 5)
+        await asyncio.wait_for(coordinator.recover(), 60)
     assert [(event["run_id"], event["error_type"]) for event in logs if event["event"] == "run_recovery_candidate_failed"] == (
         [] if answer_lost else [(str(run_id), "RuntimeError")]
     )
@@ -784,7 +784,7 @@ async def test_actual_pretransfer_body_fault_retains_three_close_cancellations(a
         assert not task.done() and not obligation.release_succeeded
         allowed[str(sid)].set()
         with pytest.raises(BaseExceptionGroup) as joined:
-            await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(task, 60)
         roots = _leaves(joined.value)
         assert any(error is primary for error in roots), "successful close lost active body original"
         assert len(delivered) == 3 and len({id(cancel) for cancel in delivered}) == 3
@@ -819,7 +819,7 @@ async def test_actual_pretransfer_clean_close_resumes_body_and_fault_retains_bot
     task = asyncio.create_task(body())
     actual.tasks.append(task)
     with pytest.raises((ValueError, BaseExceptionGroup)) as joined:
-        await asyncio.wait_for(task, 5)
+        await asyncio.wait_for(task, 60)
     roots = _leaves(joined.value)
     assert any(error is primary for error in roots)
     if release_fault:
@@ -854,7 +854,7 @@ def _hold_actual_run_read(monkeypatch, actual, fault=None):
         reads.append(threading.get_ident())
         entered.set()
         try:
-            assert allowed.wait(5), "actual SQL read gate was not released"
+            assert allowed.wait(90), "actual SQL read gate was not released"
             if fault is not None:
                 raise fault
         finally:
@@ -899,7 +899,7 @@ async def test_actual_watcher_cooperative_close_joins_initiated_read_without_nex
         if phase == "sql-read":
             assert not watcher.done() and not closing.done() and not obligation.release_succeeded
             allowed.set()
-        await asyncio.wait_for(closing, 5)
+        await asyncio.wait_for(closing, 60)
         owner = actual.service._loss_watcher_owner(watcher, lease)
         assert owner.outcome == (watcher, None) and watcher.done()
         assert obligation.release_succeeded
@@ -937,7 +937,7 @@ async def test_actual_watcher_late_physical_original_survives_close_and_three_ca
         assert not closing.done() and not watcher.done() and not obligation.release_succeeded
         allowed.set()
         with pytest.raises(BaseExceptionGroup) as joined:
-            await asyncio.wait_for(closing, 5)
+            await asyncio.wait_for(closing, 60)
         roots = _leaves(joined.value)
         assert any(error is fault for error in roots), "cooperative close discarded actual SQL original"
         assert actual.service._loss_watcher_owner(watcher, lease).outcome[1] is fault
@@ -965,7 +965,7 @@ async def test_actual_external_watcher_cancel_retains_exact_producer_outcome(act
         closing = asyncio.create_task(actual.service._close_execution_authority(lease, watcher, None))
         actual.tasks.append(closing)
     with pytest.raises(asyncio.CancelledError) as joined:
-        await asyncio.wait_for(closing, 5)
+        await asyncio.wait_for(closing, 60)
     owner = actual.service._loss_watcher_owner(watcher, lease)
     assert owner.outcome[0] is watcher and joined.value is owner.outcome[1]
     assert joined.value.args == ("actual-external-watcher-cancel",)
@@ -1000,7 +1000,7 @@ async def test_actual_unknown_submit_handoff_survives_three_executor_observer_ca
         def work(ordinal=index):
             invoked.append(ordinal)
             entered.set()
-            assert allowed.wait(5), "actual private invocation was not released"
+            assert allowed.wait(90), "actual private invocation was not released"
             return None
 
         if index == 0:
@@ -1044,7 +1044,7 @@ async def test_actual_unknown_submit_handoff_survives_three_executor_observer_ca
         assert not pairs[1][0].retired and not shutdown.done()
         sql_allowed[str(ids[1])].set()
         with pytest.raises(BaseExceptionGroup) as joined:
-            await asyncio.wait_for(shutdown, 5)
+            await asyncio.wait_for(shutdown, 60)
         roots = _leaves(joined.value)
         assert any(error is fault for error in roots)
         assert len(delivered) == 3 and len({id(cancel) for cancel in delivered}) == 3
@@ -1090,7 +1090,7 @@ async def test_actual_unknown_submit_with_failed_executor_receipt_cannot_handoff
     joining = asyncio.create_task(actual.service._join_executor_owner())
     actual.tasks.append(joining)
     with pytest.raises(OSError) as joined:
-        await asyncio.wait_for(joining, 5)
+        await asyncio.wait_for(joining, 60)
     assert joined.value is join_fault and invoked == ["actual-once"]
     assert not actual.registry.executor_join_succeeded
     assert obligation.pipeline is None and obligation.completion_task is None

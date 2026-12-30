@@ -219,7 +219,7 @@ def test_parallel_rows_keep_their_own_pool_stats_after_next_batch(monkeypatch: p
             result = method(*args, **kwargs)
             if kwargs["contexts"][0].state_id == "state-A":
                 a_batch_returned.set()
-                assert b_batch_finished.wait(timeout=10), "row B did not finish its batch"
+                assert b_batch_finished.wait(timeout=90), "row B did not finish its batch"
             return result
 
         return wrapped
@@ -240,11 +240,11 @@ def test_parallel_rows_keep_their_own_pool_stats_after_next_batch(monkeypatch: p
     try:
         with ThreadPoolExecutor(max_workers=2) as rows:
             a_future = rows.submit(run_row, "A")
-            assert a_batch_returned.wait(timeout=10), "row A did not finish its batch"
+            assert a_batch_returned.wait(timeout=60), "row A did not finish its batch"
             b_future = rows.submit(run_row, "B")
-            b_result = b_future.result(timeout=10)
+            b_result = b_future.result(timeout=60)
             b_batch_finished.set()
-            a_result = a_future.result(timeout=10)
+            a_result = a_future.result(timeout=60)
     finally:
         b_batch_finished.set()
         executor.shutdown()

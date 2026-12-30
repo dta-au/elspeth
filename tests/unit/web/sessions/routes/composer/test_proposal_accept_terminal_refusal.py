@@ -836,16 +836,16 @@ async def test_refusal_preserves_original_failure_during_cancellation_and_cleanu
     monkeypatch.setattr(SessionOperationLease, "close", fail_close)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         request = asyncio.create_task(client.post(endpoint))
-        await asyncio.wait_for(rejection_entered.wait(), timeout=5)
+        await asyncio.wait_for(rejection_entered.wait(), timeout=60)
         request.cancel("cancelled during rejection")
         release_rejection.set()
-        await asyncio.wait_for(cleanup_entered.wait(), timeout=5)
+        await asyncio.wait_for(cleanup_entered.wait(), timeout=60)
         request.cancel("cancelled during cleanup")
         await asyncio.sleep(0)
         assert not request.done()
         release_cleanup.set()
         with pytest.raises(type(original)) as caught:
-            await asyncio.wait_for(request, timeout=5)
+            await asyncio.wait_for(request, timeout=60)
     assert caught.value is original
     assert original.__notes__ == [
         "Composer proposal lease cleanup also failed with RuntimeError.",

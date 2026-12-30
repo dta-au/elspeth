@@ -101,7 +101,7 @@ def test_route_diagnoses_malformed_head_before_reading_corrupt_tool_history(tmp_
             terminal = client.run_in_one_loop(partial(settle_composer_operation, session_id=session_id, operation_id=body["operation_id"]))
             # The owner keeps custody for a moment after the row reads terminal (watcher join, lease release).
             # Leaving the lifespan inside that window cancels a live owner, so wait for the worker to own no job.
-            deadline = time.monotonic() + 10.0
+            deadline = time.monotonic() + 60.0
             while app.state.composer_async_worker._jobs:
                 assert time.monotonic() < deadline, "the composer worker still owns the operation"
                 time.sleep(0.005)

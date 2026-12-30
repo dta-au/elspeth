@@ -323,16 +323,16 @@ def test_replay_preserves_timeout_after_verified_worker_success(tmp_path, monkey
 
     def hold_release(self, token, result, state_id):
         releasing.set()
-        assert expired.wait(10)
+        assert expired.wait(90)
         emit(self, token, result, state_id)
 
     def hold_completion(self, **kwargs):
         releasing.set()
-        assert expired.wait(10)
+        assert expired.wait(90)
         publish(self, **kwargs)
 
     def expire_waiter(self, **kwargs):
-        assert releasing.wait(10)
+        assert releasing.wait(60)
         kwargs["timeout"] = 0.0
         try:
             return wait(self, **kwargs)

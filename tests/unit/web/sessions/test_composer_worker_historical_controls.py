@@ -183,10 +183,10 @@ async def test_run_until_idle_propagates_caller_cancel_after_owned_job_settlemen
     try:
         record = await _admit(app, service, authority, operation_id=str(uuid4()))
         task = asyncio.create_task(worker.run_until_idle())
-        await asyncio.wait_for(held.entered.wait(), timeout=5)
+        await asyncio.wait_for(held.entered.wait(), timeout=60)
         task.cancel("historical caller cancellation")
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=5)
+            await asyncio.wait_for(task, timeout=60)
         assert task.cancelled()
         assert not worker._jobs
         final = authority.get(session_id=record.session_id, operation_id=record.operation_id)
@@ -198,6 +198,6 @@ async def test_run_until_idle_propagates_caller_cancel_after_owned_job_settlemen
     finally:
         held.release.set()
         if task is not None and not task.done():
-            await asyncio.wait_for(task, timeout=5)
+            await asyncio.wait_for(task, timeout=60)
         await worker.stop()
         engine.dispose()

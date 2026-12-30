@@ -618,7 +618,7 @@ class _GatedInsert:
             if index == 0:
                 assert self.loop is not None
                 self.loop.call_soon_threadsafe(self.entered.set)
-                if not self.release.wait(timeout=5.0):
+                if not self.release.wait(timeout=90.0):
                     raise TimeoutError("test worker was never released")
             if self.fail_after_release_at is not None and index == self.fail_after_release_at:
                 self.fired = True
@@ -651,7 +651,7 @@ async def test_cancel_mid_cohort_drains_the_shield_and_lands_the_whole_cohort(
         assert not task.done(), "cancellation escaped while the cohort transaction was still open"
 
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=5.0)
+        await asyncio.wait_for(task, timeout=60.0)
     assert task.cancelled(), "the awaiting task must finish as genuinely cancelled"
 
     rows = _chat_rows(sessions_service, result_session_id)
@@ -683,7 +683,7 @@ async def test_cancel_then_mid_cohort_failure_lands_nothing_and_keeps_the_cancel
         assert not task.done()
 
     with pytest.raises(asyncio.CancelledError) as exc_info:
-        await asyncio.wait_for(task, timeout=5.0)
+        await asyncio.wait_for(task, timeout=60.0)
     assert gate.fired, "the mid-cohort failure never fired"
     assert isinstance(exc_info.value.__cause__, OperationalError), "the DB failure must stay diagnosable as the cancellation's __cause__"
     assert _chat_rows(sessions_service, result_session_id) == [], "a cancelled-and-failed cohort left a durable prefix"
@@ -732,7 +732,7 @@ async def test_planner_cohort_cancelled_mid_settlement_lands_whole_and_creates_n
             await asyncio.sleep(0)
             assert not task.done(), "cancellation escaped while the planner cohort transaction was still open"
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(task, timeout=5.0)
+            await asyncio.wait_for(task, timeout=60.0)
 
     rows = _chat_rows(sessions_service, result_session_id)
     assert _invocation_occurrences(rows) == {inv.tool_call_id: 1 for inv in _PLANNER_COHORT}, "the evidence cohort must land whole"

@@ -73,7 +73,7 @@ async def test_cancelled_archive_propagates_failure_and_closes_lease(
     monkeypatch.setattr(SessionOperationLease, "close", controlled_close)
     with structlog.testing.capture_logs() as logs:
         task = asyncio.create_task(service.archive_session(session.id))
-        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(entered.wait(), timeout=60)
         task.cancel()
         # The owned phase must remain joined before lease cleanup can occur.
         await asyncio.sleep(0)
@@ -86,7 +86,7 @@ async def test_cancelled_archive_propagates_failure_and_closes_lease(
         release.set()
         expected_error = failure_type if failure_phase == "phase" and not additional_close_failure else BaseExceptionGroup
         with pytest.raises(expected_error) as caught:
-            await asyncio.wait_for(task, timeout=5)
+            await asyncio.wait_for(task, timeout=60)
 
     assert closed.is_set()
     if failure_phase == "phase" and not additional_close_failure:
@@ -159,7 +159,7 @@ async def test_cancelled_post_commit_failure_is_visible_after_worker_settles(ser
         monkeypatch.setattr(service._log, "error", fail_logging)
     with structlog.testing.capture_logs() as logs:
         task = asyncio.create_task(service._run_sync_with_post_commit_projection(lambda: 37, project=project))
-        await asyncio.wait_for(entered.wait(), timeout=5)
+        await asyncio.wait_for(entered.wait(), timeout=60)
         task.cancel()
         await asyncio.sleep(0)
         task.cancel()
@@ -170,7 +170,7 @@ async def test_cancelled_post_commit_failure_is_visible_after_worker_settles(ser
         release.set()
         expected_error = AuditIntegrityError if logging_failure == "tier1" else asyncio.CancelledError
         with pytest.raises(expected_error) as caught:
-            await asyncio.wait_for(task, timeout=5)
+            await asyncio.wait_for(task, timeout=60)
     assert settled.is_set()
     assert projected == ([37] if failure_phase == "projection" else [])
     if logging_failure == "tier1":

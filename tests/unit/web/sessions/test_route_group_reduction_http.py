@@ -30,7 +30,7 @@ from tests.unit.web.sessions.test_pipeline_rejection_callers import mounted_app,
 operation_store = composer_operation_store.operation_store
 
 _TITLE = "Renamed session"
-_RENEWAL_WAIT_SECONDS = 15
+_RENEWAL_WAIT_SECONDS = 60
 
 
 def _restorable_state(

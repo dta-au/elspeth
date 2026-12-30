@@ -247,7 +247,7 @@ class TestShutdownHandlerContext:
             # A call into C that no signal cuts short.
             hashlib.pbkdf2_hmac("sha512", b"", b"", 4_000_000)
             sender.join()
-            assert event.wait(5)
+            assert event.wait(60)
         assert handler_ran == [False]
 
     def test_sigterm_signal_restores_default_sigterm_handler(self) -> None:

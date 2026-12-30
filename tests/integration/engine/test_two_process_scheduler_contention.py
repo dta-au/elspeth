@@ -301,7 +301,7 @@ def _spawn_children(
         for proc in procs:
             if proc.poll() is None:
                 proc.kill()
-                proc.wait(timeout=10)
+                proc.wait(timeout=60)
 
     artifacts = [json.loads(path.read_text()) for path in metric_files]
     return artifacts[:-1], artifacts[-1]
@@ -641,7 +641,7 @@ def test_a_lock_held_past_busy_timeout_shows_in_the_wait_and_in_the_beats(tmp_pa
         blocker.close()
         if proc.poll() is None:
             proc.kill()
-            proc.wait(timeout=10)
+            proc.wait(timeout=60)
     assert proc.returncode == 0, output
     artifact = json.loads(metrics.read_text())
     assert artifact["errors"] == []

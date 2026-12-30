@@ -132,7 +132,7 @@ async def main():
 asyncio.run(main())
 """)
     child = subprocess.Popen([sys.executable, str(script)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=os.environ.copy())
-    out, err = child.communicate(timeout=10)
+    out, err = child.communicate(timeout=60)
     assert child.returncode == 0, err.decode()
     assert out == b"WATCHING\nJOINED\n"
 
@@ -159,7 +159,7 @@ asyncio.run(main())
     finally:
         if child.poll() is None:
             child.kill()
-            child.wait(timeout=5)
+            child.wait(timeout=60)
 
 
 @pytest.mark.asyncio

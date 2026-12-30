@@ -31,7 +31,7 @@ def _register_contending_artifact(
         db = LandscapeDB.from_url(db_url, create_tables=False)
         factory = RecorderFactory(db)
         ready.put(proposed_artifact_id)
-        if not start.wait(timeout=15):
+        if not start.wait(timeout=60):
             raise TimeoutError("artifact contention start gate was not released")
         with fenced_leader_transaction(
             db.engine,

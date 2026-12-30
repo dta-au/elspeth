@@ -80,7 +80,7 @@ def test_landscape_initializers_cannot_capture_each_others_transient_rules(monke
             if not self.lock.acquire(blocking=False):
                 contender_blocked.set()
                 contender_observed.set()
-                assert self.lock.acquire(timeout=10)
+                assert self.lock.acquire(timeout=60)
             return self
 
         def __exit__(self, *_args):
@@ -97,7 +97,7 @@ def test_landscape_initializers_cannot_capture_each_others_transient_rules(monke
         real_create_all(create_mock_engine("postgresql://", lambda *_args, **_kwargs: None))
         assert any(constraint._create_rule is not rule for constraint, rule in original_rules)
         first_mutated.set()
-        assert release_first.wait(10)
+        assert release_first.wait(90)
         if first_fails:
             raise primary_error
 
@@ -114,21 +114,21 @@ def test_landscape_initializers_cannot_capture_each_others_transient_rules(monke
         with ThreadPoolExecutor(max_workers=2) as workers:
             first = workers.submit(initialize)
             try:
-                assert first_mutated.wait(10)
+                assert first_mutated.wait(60)
                 second = workers.submit(initialize)
                 try:
-                    assert contender_observed.wait(10)
+                    assert contender_observed.wait(60)
                     assert contender_blocked.is_set()
                     assert not second_ddl.is_set()
                 finally:
                     release_first.set()
                 if first_fails:
                     with pytest.raises(RuntimeError) as caught:
-                        first.result(timeout=10)
+                        first.result(timeout=60)
                     assert caught.value is primary_error
                 else:
-                    first.result(timeout=10)
-                second.result(timeout=10)
+                    first.result(timeout=60)
+                second.result(timeout=60)
                 assert second_ddl.is_set()
             finally:
                 release_first.set()

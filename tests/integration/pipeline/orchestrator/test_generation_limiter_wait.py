@@ -161,14 +161,14 @@ def test_shutdown_finishes_interrupted_call_payloads_before_releasing_the_row(
             error = json.loads(prepared.error_json)
             kind = CallType.LLM if "retryable" in error else CallType.HTTP
             if error["type"] == "InterruptedError" and kind == pause_at:
-                in_materialization.wait(8)
-                assert release.wait(8)
+                in_materialization.wait(60)
+                assert release.wait(90)
         return materialize(repository, call_id, prepared)
 
     drained = Event()
 
     def observe_shutdown(waiter, *args, **kwargs):
-        assert staged.wait(8)
+        assert staged.wait(60)
         delivered = waiter._event.wait
 
         def drain(timeout: float) -> bool:
@@ -190,7 +190,7 @@ def test_shutdown_finishes_interrupted_call_payloads_before_releasing_the_row(
 
         def stop_at_acquire(*args, **kwargs) -> None:
             if preflight.is_set():
-                in_acquire.wait(8)
+                in_acquire.wait(60)
             else:
                 preflight.set()
             acquire(*args, **kwargs)

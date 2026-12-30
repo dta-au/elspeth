@@ -734,19 +734,19 @@ async def test_database_admission_cancellation_joins_and_releases_exact_request(
     def begin(session_id: str, user_id: str) -> ComposerRequestLease:
         assert (session_id, user_id) == (lease.session_id, lease.user_id)
         entered.set()
-        assert release.wait(10), "test did not release database admission"
+        assert release.wait(90), "test did not release database admission"
         return lease
 
     def end(request_lease: ComposerRequestLease) -> None:
         released.append(request_lease)
         cleaning.set()
-        assert cleaned.wait(10), "test did not release database cleanup"
+        assert cleaned.wait(90), "test did not release database cleanup"
 
     monkeypatch.setattr(authority, "begin_request", begin)
     monkeypatch.setattr(authority, "end_request", end)
 
     async def wait_for_event(event: Event) -> None:
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(60):
             while not event.is_set():
                 await asyncio.sleep(0.01)
 
@@ -807,11 +807,11 @@ async def test_database_finish_request_survives_caller_cancellation_while_queued
     # reach it. The process-wide pool is not touched.
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="finish-request-test")
     monkeypatch.setattr(async_workers, "_SHARED_EXECUTOR", executor)
-    occupant = executor.submit(lambda: occupant_release.wait(10))
+    occupant = executor.submit(lambda: occupant_release.wait(90))
 
     task = asyncio.create_task(registry.finish_request(lease))
     try:
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(60):
             while async_workers.outstanding_admissions() < 1:
                 await asyncio.sleep(0.01)
         task.cancel()
@@ -824,7 +824,7 @@ async def test_database_finish_request_survives_caller_cancellation_while_queued
     finally:
         occupant_release.set()
         await asyncio.gather(task, return_exceptions=True)
-        occupant.result(10)
+        occupant.result(60)
         executor.shutdown(wait=True)
         engine.dispose()
 

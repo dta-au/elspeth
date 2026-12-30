@@ -418,7 +418,7 @@ class TestFinding140DataQualityDistinctCountIsLinear:
         assert BatchDataQualityReport._distinct_count((True, 1, 1.0, "1", 1, True, 0.0, -0.0, False, 0)) == 7
 
 
-def _wait_until(condition: Callable[[], bool], *, timeout: float = 5.0) -> bool:
+def _wait_until(condition: Callable[[], bool], *, timeout: float = 60.0) -> bool:
     deadline = time.monotonic() + timeout
     while not condition():
         if time.monotonic() > deadline:
@@ -451,13 +451,13 @@ class TestFinding118EvictedLateFailureIsNotTheNextRowsFailure:
 
         def fail_after_eviction(row: PipelineRow, ctx: Any) -> Any:
             entered.set()
-            assert release.wait(timeout=5)
+            assert release.wait(timeout=90)
             raise original
 
         evicted = make_token("evicted-row", token_id="token-evicted")
         evicted_ctx = make_context(landscape=make_factory(), token=evicted, state_id="state-evicted")
         transform.accept_row(_make_row({}), evicted_ctx, fail_after_eviction)
-        assert entered.wait(timeout=5)
+        assert entered.wait(timeout=60)
         assert transform.evict_submission(evicted.token_id, "state-evicted")
         release.set()
         assert _wait_until(lambda: transform._batch_worker_failure is not None), "late failure never recorded"

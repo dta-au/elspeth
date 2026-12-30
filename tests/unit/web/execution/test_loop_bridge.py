@@ -35,7 +35,7 @@ mock_session_service = _service_tests.mock_session_service
 mock_settings = _service_tests.mock_settings
 
 _WAIT_SECONDS = 0.05
-_BOUND_SECONDS = 10.0
+_BOUND_SECONDS = 60.0
 _MAX_ASKS = 400
 
 

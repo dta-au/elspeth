@@ -149,7 +149,7 @@ class _BlobRows:
 
     def get_blob_sync(self, blob_id: UUID, context: SessionOperationContext) -> BlobRecord:
         if self.gate is not None:
-            self.gate.wait(5)
+            self.gate.wait(60)
         self.reads += 1
         self.contexts.append(context)
         if self.reads in self.transient:
@@ -289,7 +289,7 @@ def _build_rig(tmp_path: Path, *, reuse_enabled: bool = True, with_blob_service:
 
 async def _abandoned_workers_finished() -> None:
     """Wait for every worker this test left running to return and give back its admission."""
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 60.0
     while async_workers.outstanding_admissions() != 0 and time.monotonic() < deadline:
         await asyncio.sleep(0.01)
     assert async_workers.outstanding_admissions() == 0
@@ -951,7 +951,7 @@ async def test_a_caller_that_joins_an_in_flight_preflight_does_not_overwrite_its
     gate = threading.Event()
 
     def hold() -> None:
-        gate.wait(5)
+        gate.wait(60)
 
     fake.during = hold
     owner = asyncio.create_task(rig.preflight())

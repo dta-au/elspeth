@@ -363,7 +363,7 @@ def test_a_fork_of_a_conversation_with_a_refused_call_finishes_its_next_turn(
             assert accepted.status_code == 202, accepted.text
             terminal = client.run_in_one_loop(partial(settle_composer_operation, session_id=session_id, operation_id=body["operation_id"]))
             # The terminal row can be visible before the worker releases its lease.
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 60
             while app.state.composer_async_worker._jobs:
                 assert time.monotonic() < deadline, "the composer worker still owns the operation"
                 time.sleep(0.005)

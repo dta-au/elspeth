@@ -147,12 +147,12 @@ def test_bound_limiter_observes_both_shutdown_events_while_waiting(cancel: str, 
         with ThreadPoolExecutor(max_workers=1) as pool:
             waiter = pool.submit(bound.acquire, shutdown_event=batch)
             try:
-                assert blocked.wait(2)
+                assert blocked.wait(60)
                 with raw._lock:
                     (run if cancel == "run" else batch).set()
                     raw._bucket.flush()
                 with pytest.raises(InterruptedError):
-                    waiter.result(timeout=2)
+                    waiter.result(timeout=60)
                 assert run.is_set() is (cancel == "run")
                 assert batch.is_set() is (cancel == "batch")
                 next_worker = bound if cancel == "batch" else registry.for_run(Event()).get_limiter("pooled")

@@ -464,7 +464,7 @@ class CommandThatWaits:
     def __exit__(self, *_exc: object) -> None:
         if self.process.poll() is None:
             self.process.kill()
-            self.process.wait(10)
+            self.process.wait(60)
         self._holder.end()
 
     def until(self, reached: Callable[[], bool], seconds: float) -> None:

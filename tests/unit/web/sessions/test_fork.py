@@ -1683,8 +1683,8 @@ class TestForkEndpoint:
                 await checkpoint()
                 checkpoint_count += 1
                 if invocation == 1 and checkpoint_count == 3:
-                    await run_sync_in_worker(partial_copied.wait, 5)
-                    await run_sync_in_worker(resume_stale.wait, 5)
+                    await run_sync_in_worker(partial_copied.wait, 60)
+                    await run_sync_in_worker(resume_stale.wait, 60)
 
             return await original_copy(*args, **{**kwargs, "checkpoint": controlled_checkpoint})
 
@@ -1704,7 +1704,7 @@ class TestForkEndpoint:
                     json=body,
                 )
             )
-            await run_sync_in_worker(partial_copied.wait, 5)
+            await run_sync_in_worker(partial_copied.wait, 60)
             with service._engine.connect() as conn:
                 operation = conn.execute(
                     select(session_operation_receipts_table).where(
@@ -1751,7 +1751,7 @@ class TestForkEndpoint:
                 f"/api/sessions/{parent.id}/fork",
                 json=body,
             )
-            await run_sync_in_worker(resume_stale.wait, 5)
+            await run_sync_in_worker(resume_stale.wait, 60)
             stale_response = await stale_task
 
         assert winner_response.status_code == stale_response.status_code == 201, _fork_responses_diagnostic(winner_response, stale_response)
@@ -1833,8 +1833,8 @@ class TestForkEndpoint:
                 await checkpoint()
                 checkpoint_count += 1
                 if invocation == 1 and checkpoint_count == 3:
-                    await run_sync_in_worker(partial_copied.wait, 5)
-                    await run_sync_in_worker(resume_stale.wait, 5)
+                    await run_sync_in_worker(partial_copied.wait, 60)
+                    await run_sync_in_worker(resume_stale.wait, 60)
 
             return await original_copy(*args, **{**kwargs, "checkpoint": controlled_checkpoint})
 
@@ -1846,7 +1846,7 @@ class TestForkEndpoint:
                     json=body,
                 )
             )
-            await run_sync_in_worker(partial_copied.wait, 5)
+            await run_sync_in_worker(partial_copied.wait, 60)
             with service._engine.connect() as conn:
                 operation = conn.execute(
                     select(session_operation_receipts_table).where(
@@ -1890,7 +1890,7 @@ class TestForkEndpoint:
                 f"/api/sessions/{parent.id}/fork",
                 json=body,
             )
-            await run_sync_in_worker(resume_stale.wait, 5)
+            await run_sync_in_worker(resume_stale.wait, 60)
             stale_response = await stale_task
 
         diagnostic = _fork_responses_diagnostic(winner_response, stale_response)

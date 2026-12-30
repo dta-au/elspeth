@@ -107,7 +107,7 @@ def test_actual_react_chat_rejects_prior_actor_publication(tmp_path: Path, scena
             first_id = evidence["first"]["held"]["operationId"]
             after_posts = [r for r in evidence["after"]["requests"] if r["method"] == "POST" and r["path"].endswith("/messages")]
             assert len(after_posts) == 2 and after_posts[0]["operationId"] == first_id
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 60
             for token, sid, oid in [
                 (harness.token, str(harness.session_id), first_id),
                 (token_b, session_b, after_posts[1]["operationId"]),

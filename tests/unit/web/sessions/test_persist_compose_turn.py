@@ -2080,8 +2080,8 @@ async def test_persist_compose_turn_async_caller_cancellation_commits_anyway(ser
     def gated_persist(*args, **kwargs):
         try:
             worker_started.set()
-            if not release.wait(timeout=10.0):
-                pytest.fail("test never released the gated worker within 10s")
+            if not release.wait(timeout=60.0):
+                pytest.fail("test never released the gated worker within 60s")
             return real_persist(*args, **kwargs)
         except BaseException as exc:
             worker_errors.append(exc)

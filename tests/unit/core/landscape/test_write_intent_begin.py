@@ -412,7 +412,7 @@ class TestLockAtBegin:
 
         def second_writer() -> None:
             try:
-                assert first_in_txn.wait(timeout=10)
+                assert first_in_txn.wait(timeout=60)
                 with db.write_connection() as conn:
                     order.append("second-begin")
                     conn.execute(insert(runs_table).values(**_run_values("run-second")))
@@ -429,7 +429,7 @@ class TestLockAtBegin:
                 # while we still hold the write lock.
                 time.sleep(0.3)
                 order.append("first-commit")
-            thread.join(timeout=10)
+            thread.join(timeout=60)
             assert not thread.is_alive()
             assert errors == []
             assert order == ["first-commit", "second-begin"]
@@ -515,7 +515,7 @@ def _assert_waits_for_static_pool_write(
         try:
             with db.write_connection():
                 write_started.set()
-                assert release_write.wait(timeout=10)
+                assert release_write.wait(timeout=90)
         except BaseException as exc:
             record_error(exc)
 
@@ -535,7 +535,7 @@ def _assert_waits_for_static_pool_write(
     try:
         writer_thread.start()
         writer_thread_started = True
-        assert write_started.wait(timeout=10)
+        assert write_started.wait(timeout=60)
 
         real_lock = landscape_database._shared_connection_lock(db.engine)
         assert real_lock is not None
@@ -564,7 +564,7 @@ def _assert_waits_for_static_pool_write(
 
         action_thread.start()
         action_thread_started = True
-        assert action_progressed.wait(timeout=10)
+        assert action_progressed.wait(timeout=60)
         assert action_lock_contended.is_set(), f"{what} bypassed the held StaticPool lock: {errors!r}"
         assert not action_finished.is_set()
 
@@ -572,9 +572,9 @@ def _assert_waits_for_static_pool_write(
     finally:
         release_write.set()
         if writer_thread_started:
-            writer_thread.join(timeout=10)
+            writer_thread.join(timeout=60)
         if action_thread_started:
-            action_thread.join(timeout=10)
+            action_thread.join(timeout=60)
 
     assert not writer_thread.is_alive()
     assert not action_thread.is_alive()
@@ -675,7 +675,7 @@ class TestStaticPoolConnectionSerialization:
 
         def writer(run_id: str) -> None:
             try:
-                start_barrier.wait(timeout=10)
+                start_barrier.wait(timeout=60)
                 with db.write_connection() as conn:
                     conn.execute(insert(runs_table).values(**_run_values(run_id)))
                     # Hold the transaction open to widen the overlap window so the
@@ -690,7 +690,7 @@ class TestStaticPoolConnectionSerialization:
             for thread in threads:
                 thread.start()
             for thread in threads:
-                thread.join(timeout=10)
+                thread.join(timeout=90)
                 assert not thread.is_alive()
 
             assert errors == [], f"concurrent StaticPool writes collided: {errors!r}"

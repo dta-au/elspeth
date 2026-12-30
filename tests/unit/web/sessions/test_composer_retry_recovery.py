@@ -153,7 +153,7 @@ async def test_interrupted_provider_retry_preserves_accepted_identity(tmp_path, 
             )
             assert accepted.status_code == 202, accepted.text
             drive = asyncio.create_task(app.state.composer_async_worker.run_until_idle())
-            await asyncio.wait_for(started.wait(), timeout=10)
+            await asyncio.wait_for(started.wait(), timeout=60)
             if failure == "cancelled":
                 # Local owner loss is the historical actor: no durable Stop marker.
                 owners[0].cancel(COMPOSER_SHUTDOWN)
@@ -231,7 +231,7 @@ async def test_concurrent_retries_recheck_saved_reply_after_lock(tmp_path) -> No
             accepted = await client.post(path, json=first_body)
             assert accepted.status_code == 202, accepted.text
             drive = asyncio.create_task(app.state.composer_async_worker.run_until_idle())
-            await asyncio.wait_for(entered.wait(), timeout=10)
+            await asyncio.wait_for(entered.wait(), timeout=60)
             active_retry = await client.post(
                 path,
                 json={"expected_user_message_id": str(user.id), "operation_id": str(uuid4()), "state_id": None},

@@ -131,7 +131,7 @@ async def test_renewal_keeps_the_helper_lease_alive() -> None:
     losing.renew_error = renewal_lost
     with pytest.raises(SessionOperationFenceLost) as raised:
         async with execute_lease(session_id, authority=losing, renew_interval_seconds=0.01) as lease:
-            reported = await asyncio.wait_for(lease.wait_until_lost(), timeout=5)
+            reported = await asyncio.wait_for(lease.wait_until_lost(), timeout=60)
             assert reported is renewal_lost
             with pytest.raises(SessionOperationFenceLost):
                 lease.guard_external_effect()

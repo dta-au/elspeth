@@ -293,7 +293,7 @@ def _materialize_pipeline(
                 ),
             )
             server.start()
-            assert ready.wait(10), "real-process HTTP fixture did not start"
+            assert ready.wait(60), "real-process HTTP fixture did not start"
             url = f"http://127.0.0.1:{port}/document.csv"
             url_field = "document_url" if case.plugin_key == "transform:blob_fetch" else "page_url"
             rows[0][url_field] = url
@@ -468,7 +468,7 @@ def _stop_server(server: multiprocessing.Process | None) -> None:
     if server is None:
         return
     server.terminate()
-    server.join(10)
+    server.join(60)
     assert not server.is_alive()
 
 

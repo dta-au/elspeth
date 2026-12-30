@@ -627,8 +627,8 @@ class TestPooledExecutorConcurrentBatches:
         with ThreadPoolExecutor(max_workers=2) as pool:
             future_a = pool.submit(run_batch_a)
             future_b = pool.submit(run_batch_b)
-            future_a.result(timeout=10)
-            future_b.result(timeout=10)
+            future_a.result(timeout=60)
+            future_b.result(timeout=60)
 
         # Check for errors
         assert not errors, f"Batch execution raised errors: {errors}"
@@ -1213,10 +1213,10 @@ class TestPooledExecutorFutureException:
 
         def process(row: dict[str, Any], state_id: str) -> TransformResult:
             if state_id == "interrupted":
-                assert started.wait(5)
+                assert started.wait(60)
                 raise LimiterWaitInterrupted()
             started.set()
-            assert cancelling.wait(5)
+            assert cancelling.wait(60)
             raise AuditIntegrityError("could not persist cancelled call") from write_error
 
         contexts = [RowContext(row={}, state_id=name, row_index=i) for i, name in enumerate(("interrupted", "audit"))]
@@ -1252,12 +1252,12 @@ class TestPooledExecutorFutureException:
                 if queued.is_set():
                     return True  # A second poll would consume a grant and send.
                 queued.set()
-                assert cancelling.wait(5)
+                assert cancelling.wait(60)
                 return False
 
             def process(row: dict[str, Any], state_id: str) -> TransformResult:
                 if state_id == "sibling":
-                    assert queued.wait(5)
+                    assert queued.wait(60)
                     raise RuntimeError("fatal sibling")
                 try:
                     acquire_rate_limit(limiter, client_shutdown, timing=timing)

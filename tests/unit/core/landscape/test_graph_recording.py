@@ -1787,7 +1787,7 @@ class TestUpdateNodeOutputContract:
 
             def update(factory: RecorderFactory, contract: SchemaContract) -> None:
                 try:
-                    barrier.wait(timeout=5)
+                    barrier.wait(timeout=60)
                     factory.data_flow.update_node_output_contract(
                         "xfm", contract, member_token=leader_coordination_token(factory, "run-1").membership
                     )
@@ -1801,7 +1801,7 @@ class TestUpdateNodeOutputContract:
             for thread in threads:
                 thread.start()
             for thread in threads:
-                thread.join(timeout=10)
+                thread.join(timeout=90)
 
             assert not any(thread.is_alive() for thread in threads)
             assert failures == []

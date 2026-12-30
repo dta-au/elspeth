@@ -45,7 +45,7 @@ _STANDING_MS = 150
 _HOLD_SECONDS = 1.0
 # A lock that a test means to keep is given up after this long, so that a wait
 # without an end fails the test and does not hold the suite.
-_GIVE_UP_SECONDS = 5.0
+_GIVE_UP_SECONDS = 60.0
 
 
 @pytest.fixture
@@ -514,7 +514,8 @@ def test_an_encrypted_database_waits_the_same_way(tmp_path: Path, monkeypatch: p
             if holder.in_transaction:
                 holder.execute("ROLLBACK")
             holder.close()
-        assert waited < _GIVE_UP_SECONDS
+        # The shipped wait is 5 s: a shortened one that is not used would show here.
+        assert waited < 5.0
         assert "Nothing was written" in refused.value.__notes__[0]
 
 

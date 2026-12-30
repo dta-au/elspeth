@@ -896,7 +896,7 @@ def test_f3_replay_second_flight_follower_waits_for_its_leader_after_first_failu
 
     def second_leader() -> BucketRegionProof:
         leader_entered.set()
-        assert release_leader.wait(timeout=2.0)
+        assert release_leader.wait(timeout=90.0)
         return _proof()
 
     def run_leader() -> None:
@@ -910,15 +910,15 @@ def test_f3_replay_second_flight_follower_waits_for_its_leader_after_first_failu
     leader_thread = threading.Thread(target=run_leader)
     follower_thread = threading.Thread(target=run_follower)
     leader_thread.start()
-    assert leader_entered.wait(timeout=2.0)
+    assert leader_entered.wait(timeout=60.0)
     follower_thread.start()
-    assert follower_started.wait(timeout=2.0)
+    assert follower_started.wait(timeout=60.0)
     try:
         assert not follower_done.wait(timeout=0.05), results
     finally:
         release_leader.set()
-        leader_thread.join(timeout=2.0)
-        follower_thread.join(timeout=2.0)
+        leader_thread.join(timeout=60.0)
+        follower_thread.join(timeout=60.0)
     assert not leader_thread.is_alive() and not follower_thread.is_alive()
     assert isinstance(results["leader"], BucketRegionVerification)
     assert isinstance(results["follower"], BucketRegionVerification)

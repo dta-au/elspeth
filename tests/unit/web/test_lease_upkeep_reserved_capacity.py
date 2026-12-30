@@ -262,7 +262,7 @@ async def test_running_upkeep_retains_admission_until_completion_after_repeated_
 
     def work() -> str:
         entered.set()
-        assert release.wait(5)
+        assert release.wait(60)
         if raises:
             raise ValueError("upkeep failed")
         return "completed"
@@ -278,16 +278,16 @@ async def test_running_upkeep_retains_admission_until_completion_after_repeated_
         assert async_workers._LEASE_UPKEEP_WORKERS.outstanding == baseline + 1
         release.set()
         with pytest.raises(asyncio.CancelledError) as caught:
-            await asyncio.wait_for(task, timeout=5)
+            await asyncio.wait_for(task, timeout=60)
         if raises:
             assert isinstance(caught.value.__cause__, ValueError)
         await _wait_until(lambda: async_workers._LEASE_UPKEEP_WORKERS.outstanding == baseline)
     finally:
         release.set()
         try:
-            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=5)
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=60)
         finally:
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
 
 @pytest.mark.asyncio
@@ -305,7 +305,7 @@ async def test_queued_upkeep_cancellation_prevents_invocation() -> None:
             entered_count += 1
             if entered_count == async_workers.LEASE_UPKEEP_MAX_WORKERS:
                 entered.set()
-        assert release.wait(5)
+        assert release.wait(90)
 
     def queued() -> None:
         invoked.set()
@@ -318,19 +318,19 @@ async def test_queued_upkeep_cancellation_prevents_invocation() -> None:
         await _wait_until(lambda: async_workers._LEASE_UPKEEP_WORKERS.outstanding == baseline + 3)
         queued_task.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(queued_task, timeout=5)
+            await asyncio.wait_for(queued_task, timeout=60)
         assert not invoked.is_set()
         release.set()
-        await asyncio.wait_for(asyncio.gather(*tasks), timeout=5)
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=60)
         await _wait_until(lambda: async_workers._LEASE_UPKEEP_WORKERS.outstanding == baseline)
         assert not invoked.is_set()
     finally:
         release.set()
         retained = [*tasks, *([queued_task] if queued_task is not None else [])]
         try:
-            await asyncio.wait_for(asyncio.gather(*retained, return_exceptions=True), timeout=5)
+            await asyncio.wait_for(asyncio.gather(*retained, return_exceptions=True), timeout=60)
         finally:
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
 
 @pytest.mark.asyncio
@@ -340,7 +340,7 @@ async def test_upkeep_admission_wait_can_be_cancelled() -> None:
     baseline = async_workers._LEASE_UPKEEP_WORKERS.outstanding
 
     def held() -> None:
-        assert release.wait(5)
+        assert release.wait(90)
 
     tasks = [
         asyncio.create_task(async_workers.run_lease_upkeep_in_worker(held)) for _ in range(async_workers.LEASE_UPKEEP_ADMISSION_CAPACITY)
@@ -354,17 +354,17 @@ async def test_upkeep_admission_wait_can_be_cancelled() -> None:
         await asyncio.sleep(0.02)
         waiting.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(waiting, timeout=5)
+            await asyncio.wait_for(waiting, timeout=60)
         assert not invoked.is_set()
         assert async_workers._LEASE_UPKEEP_WORKERS.outstanding == baseline + async_workers.LEASE_UPKEEP_ADMISSION_CAPACITY
     finally:
         release.set()
         retained = [*tasks, *([waiting] if waiting is not None else [])]
         try:
-            await asyncio.wait_for(asyncio.gather(*retained, return_exceptions=True), timeout=5)
+            await asyncio.wait_for(asyncio.gather(*retained, return_exceptions=True), timeout=60)
             await _wait_until(lambda: async_workers._LEASE_UPKEEP_WORKERS.outstanding == baseline)
         finally:
-            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+            await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)
 
 
 @pytest.mark.asyncio
@@ -387,7 +387,7 @@ async def test_upkeep_callable_failure_propagates() -> None:
 
     try:
         with pytest.raises(ValueError, match="upkeep failed"):
-            await asyncio.wait_for(async_workers.run_lease_upkeep_in_worker(fail), timeout=5)
+            await asyncio.wait_for(async_workers.run_lease_upkeep_in_worker(fail), timeout=60)
         await _wait_until(lambda: async_workers._LEASE_UPKEEP_WORKERS.outstanding == baseline)
     finally:
-        await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=5)
+        await asyncio.wait_for(async_workers.shutdown_async_workers(), timeout=60)

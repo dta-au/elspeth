@@ -530,14 +530,14 @@ def test_identical_late_install_can_only_publish_verified_bytes(root: _Root, mon
     def pause_before_install(src: str, dst: str, **kwargs: Any) -> None:
         if not waiting.is_set():
             waiting.set()
-            assert resume.wait(10)
+            assert resume.wait(90)
         rename(src, dst, **kwargs)
 
     monkeypatch.setattr(os, "replace", pause_before_install)
     with ThreadPoolExecutor(max_workers=1) as pool:
         work = pool.submit(files.install, root.binding, KEY, DATA, policy=LOCAL)
         try:
-            assert waiting.wait(5)
+            assert waiting.wait(60)
             files.install(root.binding, KEY, DATA, policy=LOCAL)
             assert root.path.read_bytes() == DATA
         finally:

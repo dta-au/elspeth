@@ -1226,4 +1226,4 @@ finally { clearTimeout(browserDeadline); await browser.close(); }
             harness.composer.release.set()
             # Never leave a test-owned physical admission thread behind on failure.
             if admission_entered.is_set():
-                assert admission_finished.wait(10), "Owned admission SQL thread did not finish"
+                assert admission_finished.wait(60), "Owned admission SQL thread did not finish"

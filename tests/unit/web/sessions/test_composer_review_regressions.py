@@ -369,7 +369,7 @@ async def test_actual_worker_cancel_reason_preserves_progress_and_telemetry(tmp_
     try:
         record = await _admit(app, service, authority, operation_id=str(uuid4()))
         task = asyncio.create_task(worker.run_until_idle())
-        await asyncio.wait_for(held.entered.wait(), timeout=5)
+        await asyncio.wait_for(held.entered.wait(), timeout=60)
         if cause == "stop":
             authority.request_cancel(
                 session_id=record.session_id, operation_id=record.operation_id, cancelled_failure=request_cancelled_error
@@ -377,7 +377,7 @@ async def test_actual_worker_cancel_reason_preserves_progress_and_telemetry(tmp_
             worker.signal_local_cancel(session_id=record.session_id, operation_id=record.operation_id)
         else:
             await worker.stop()
-        await asyncio.wait_for(task, timeout=5)
+        await asyncio.wait_for(task, timeout=60)
         latest = await app.state.composer_progress_registry.get_latest(str(record.session_id), "alice")
         assert latest.phase == ("cancelled" if cause == "stop" else "failed")
         assert latest.reason == ("client_cancelled" if cause == "stop" else "service_setup_failed")

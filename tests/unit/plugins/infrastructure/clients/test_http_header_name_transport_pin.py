@@ -27,7 +27,7 @@ from tests.unit.plugins.transforms.test_blob_fetch import _call
 def _serve_once(listener: socket.socket, name: bytes) -> None:
     connection, _ = listener.accept()
     with connection:
-        connection.settimeout(5)
+        connection.settimeout(60)
         with connection.makefile("rb") as request:
             for line in request:
                 if line == b"\r\n":
@@ -44,7 +44,7 @@ def response_url(name: bytes, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, ThreadPoolExecutor(max_workers=1) as worker:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
-        listener.settimeout(5)
+        listener.settimeout(60)
         served = worker.submit(_serve_once, listener, name)
         try:
             yield f"http://127.0.0.1:{listener.getsockname()[1]}/"

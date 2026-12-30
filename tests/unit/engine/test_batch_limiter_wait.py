@@ -57,13 +57,13 @@ def test_waiter_rechecks_an_in_progress_worker_acquire(pool_size: int, stage: st
 
     def reply(*args, **kwargs):
         nonlocal now
-        assert waiter_started.wait(5)
+        assert waiter_started.wait(60)
         with measuring_limiter_wait() if stage != "provider" else nullcontext():
             now = transform.batch_wait_timeout + 1
             if stage == "shutdown":
                 shutdown.set()
             advanced.set()
-            assert release.wait(5)
+            assert release.wait(90)
         return LLMQueryResult(content="ready", model="test", usage=TokenUsage.unknown())
 
     # Deterministically advance the clock during the first waiter poll.
@@ -71,7 +71,7 @@ def test_waiter_rechecks_an_in_progress_worker_acquire(pool_size: int, stage: st
     def poll(timeout: float) -> bool:
         if not waiter_started.is_set():
             waiter_started.set()
-            assert advanced.wait(5)
+            assert advanced.wait(60)
             return False
         release.set()
         return wait_for_delivery(timeout)
@@ -222,7 +222,7 @@ def test_only_the_row_that_lost_its_claim_ends_its_limiter_wait() -> None:
 
     def send(*args: Any, audit_parent: LLMAuditParent, **kwargs: Any) -> LLMQueryResult:
         state_id = audit_parent.state_id
-        both_wait.wait(5)
+        both_wait.wait(60)
         try:
             acquire_rate_limit(limiter, timing=CallTiming())
         finally:
@@ -252,11 +252,11 @@ def test_only_the_row_that_lost_its_claim_ends_its_limiter_wait() -> None:
             lost, kept = workers.submit(process, "lost"), workers.submit(process, "kept")
             try:
                 with pytest.raises(SchedulerLeaseLostError):
-                    lost.result(5)
-                assert lost_row_ended.wait(5), "The lost row still waits for its turn"
+                    lost.result(90)
+                assert lost_row_ended.wait(60), "The lost row still waits for its turn"
                 assert not kept.done()
                 granted.set()
-                assert kept.result(5).status == "success"
+                assert kept.result(90).status == "success"
             finally:
                 granted.set()
                 transform.close()

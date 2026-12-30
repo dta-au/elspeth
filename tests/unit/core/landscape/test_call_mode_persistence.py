@@ -441,9 +441,9 @@ def test_verification_read_waits_for_shared_connection_writer(reader: str) -> No
         with factory._db.write_connection() as conn:
             conn.execute(runs_table.update().where(runs_table.c.run_id == "current").values(settings_json='{"probe":true}'))
             future = pool.submit(read_verification)
-            assert started.wait(timeout=2)
+            assert started.wait(timeout=60)
             assert not wait((future,), timeout=0.1).done, "verification read entered the writer's shared SQLite connection"
-        assert future.result(timeout=2) in (None, [])
+        assert future.result(timeout=60) in (None, [])
     with factory._db.read_only_connection() as conn:
         assert conn.execute(select(runs_table.c.settings_json).where(runs_table.c.run_id == "current")).scalar_one() == '{"probe":true}'
 

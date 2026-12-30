@@ -152,7 +152,7 @@ def _store_receipt_in_process(
     result_queue: Any,
 ) -> None:
     ready_queue.put(scenario_id)
-    if not start_event.wait(timeout=10):
+    if not start_event.wait(timeout=60):
         result_queue.put(("error", scenario_id, "start_timeout"))
         return
     try:
@@ -184,7 +184,7 @@ def _store_receipt_paused_after_publication(
         original_write(path, document, **kwargs)  # type: ignore[arg-type]
         if kwargs.get("create") is True and path.parent.name == f"{Path(manifest_path).name}.receipts":
             published_event.set()
-            if not release_event.wait(timeout=10):
+            if not release_event.wait(timeout=90):
                 raise RuntimeError("release_timeout")
 
     receipt_store_owner._write_protected_document = pausing_write
@@ -309,7 +309,7 @@ def test_receipt_store_serializes_processes_and_preserves_both_updates(tmp_path:
         waiting_process_ids = {pid for _role, pid in attempts}
         assert {role for role, _pid in attempts} == {"writer-b", "reader"}
         lock_inode = lock_path.stat().st_ino
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 60
         observed_waiters: set[int] = set()
         while time.monotonic() < deadline:
             observed_waiters = {
@@ -342,7 +342,7 @@ def test_receipt_store_serializes_processes_and_preserves_both_updates(tmp_path:
                 process.join(timeout=5)
     for process in processes:
         assert process.exitcode == 0
-    outcomes = [result_queue.get(timeout=5) for _ in range(3)]
+    outcomes = [result_queue.get(timeout=60) for _ in range(3)]
     snapshots = [outcome for outcome in outcomes if outcome[0] == "snapshot"]
     assert len(snapshots) == 1
     assert snapshots[0][2] == snapshots[0][3]

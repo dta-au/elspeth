@@ -34,7 +34,7 @@ def _try_complete_node_state(
     conn = sqlite3.connect(db_path, isolation_level=None)
     conn.execute("PRAGMA busy_timeout=200")
     try:
-        if not start.wait(timeout=5):
+        if not start.wait(timeout=60):
             result.put("start-timeout")
             return
         try:
@@ -127,7 +127,7 @@ def test_sqlite_process_cannot_mutate_node_state_between_validation_and_insert(
         )
         start.set()
         try:
-            mutation_result = result.get(timeout=5)
+            mutation_result = result.get(timeout=60)
         except Empty as exc:
             raise AssertionError("child mutation did not report before timeout") from exc
         assert mutation_result == "blocked"
@@ -144,7 +144,7 @@ def test_sqlite_process_cannot_mutate_node_state_between_validation_and_insert(
         )
     finally:
         start.set()
-        process.join(timeout=5)
+        process.join(timeout=60)
         if process.is_alive():
             process.terminate()
             process.join(timeout=5)

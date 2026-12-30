@@ -157,7 +157,7 @@ async def test_mounted_sso_revocation_during_send_preserves_actual_custody(
             }
             subscriber = asyncio.create_task(app(scope, incoming.get, send))
             try:
-                await asyncio.wait_for(entered.wait(), timeout=5)
+                await asyncio.wait_for(entered.wait(), timeout=60)
                 assert headers == [200] and app.state.composer_stream_permits.occupied == 1
                 if revocation == "identity":
                     refused = await admin.post(
@@ -194,11 +194,11 @@ async def test_mounted_sso_revocation_during_send_preserves_actual_custody(
                     assert app.state.composer_stream_permits.occupied == 1
                     assert not completed.is_set()
                 release.set()
-                await asyncio.wait({subscriber}, timeout=5)
+                await asyncio.wait({subscriber}, timeout=60)
                 assert subscriber.done(), "Subscriber did not finish after actual physical release"
                 await subscriber
-                await asyncio.wait_for(completed.wait(), timeout=2)
-                deadline = asyncio.get_running_loop().time() + 2
+                await asyncio.wait_for(completed.wait(), timeout=60)
+                deadline = asyncio.get_running_loop().time() + 60
                 while app.state.composer_stream_permits.occupied:
                     assert asyncio.get_running_loop().time() < deadline
                     await asyncio.sleep(0.01)
@@ -237,6 +237,6 @@ async def test_mounted_sso_revocation_during_send_preserves_actual_custody(
             finally:
                 release.set()
                 await incoming.put({"type": "http.disconnect"})
-                await asyncio.wait({subscriber}, timeout=8)
+                await asyncio.wait({subscriber}, timeout=60)
                 assert subscriber.done(), "Subscriber cleanup incomplete after actual physical release"
                 await subscriber

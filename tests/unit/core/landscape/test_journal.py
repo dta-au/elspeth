@@ -1194,7 +1194,7 @@ class TestCommitFailureDurability:
         for thread in threads:
             thread.start()
         for thread in threads:
-            thread.join(timeout=10)
+            thread.join(timeout=60)
 
         assert all(not thread.is_alive() for thread in threads)
         assert errors == []

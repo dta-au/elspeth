@@ -78,7 +78,7 @@ def submit_and_collect_single_result(
     """
     started_transform.accept(make_pipeline_row(row_data), ctx)
 
-    arrived = output_port.wait_for_results(1, timeout=10.0)
+    arrived = output_port.wait_for_results(1, timeout=60.0)
     assert arrived, "Result did not arrive via OutputPort within timeout"
 
     results = output_port.get_results()

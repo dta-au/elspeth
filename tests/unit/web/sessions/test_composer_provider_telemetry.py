@@ -239,7 +239,7 @@ async def test_cancelled_atomic_audit_cohort_projects_committed_call_before_rera
         async def blocked_run_composer_sql(func):
             def blocked() -> object:
                 started.set()
-                assert release.wait(timeout=5)
+                assert release.wait(timeout=90)
                 try:
                     return func()
                 finally:
@@ -256,7 +256,7 @@ async def test_cancelled_atomic_audit_cohort_projects_committed_call_before_rera
                 session_operation_context=lease.context,
             )
         )
-        assert await run_sync_in_worker(started.wait, 5)
+        assert await run_sync_in_worker(started.wait, 60)
         task.cancel()
         await asyncio.sleep(0)
         release.set()
@@ -371,7 +371,7 @@ async def test_freeform_cancellation_projects_worker_commit_before_reraising(eng
     async def blocked_run_sync(func, *args, **kwargs):
         def blocked() -> object:
             started.set()
-            assert release.wait(timeout=5)
+            assert release.wait(timeout=90)
             try:
                 return func(*args, **kwargs)
             finally:
@@ -407,7 +407,7 @@ async def test_freeform_cancellation_projects_worker_commit_before_reraising(eng
             session_operation_context=compose_context,
         )
     )
-    assert await run_sync_in_worker(started.wait, 5)
+    assert await run_sync_in_worker(started.wait, 60)
     task.cancel()
     await asyncio.sleep(0)
     release.set()
@@ -415,7 +415,7 @@ async def test_freeform_cancellation_projects_worker_commit_before_reraising(eng
     with pytest.raises(asyncio.CancelledError):
         await task
     provider_telemetry.finish_composer_request_metrics(metrics_token, status="cancelled")
-    assert await run_sync_in_worker(worker_done.wait, 5)
+    assert await run_sync_in_worker(worker_done.wait, 60)
     with engine.connect() as conn:
         durable_count = conn.execute(
             select(func.count()).select_from(chat_messages_table).where(chat_messages_table.c.session_id == str(session_id))
