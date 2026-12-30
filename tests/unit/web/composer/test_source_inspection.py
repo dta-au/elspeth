@@ -689,6 +689,8 @@ class TestJsonInspection:
             (b"!abcd", "The sample may be cut off or malformed."),
             ("!abc😀".encode(), "The sample may be cut off or malformed."),
             (b"!abcde", "The JSON is malformed."),
+            (b"NaN", "The JSON is malformed."),
+            (b'{"x":NaN},{"y":"NaN', "The JSON is malformed."),
         ],
     )
     def test_error_distance_from_cut_is_measured_in_characters(self, tail: bytes, reason: str) -> None:
@@ -702,7 +704,8 @@ class TestJsonInspection:
         for remaining in (5, 6):
             sample = start.ljust(position + remaining)
             facts = inspect_blob_content(content=sample, total_size_bytes=len(sample) + 1, filename="x.json", mime_type="application/json")
-            assert ("The JSON is malformed before the first record." in facts.warnings) is (remaining > 5)
+            certain = remaining > 5 or b"N" in start  # sound JSON holds no NaN, wherever the sample ends
+            assert ("The JSON is malformed before the first record." in facts.warnings) is certain
 
     def test_json_array_of_objects(self) -> None:
         body = json.dumps([{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]).encode()

@@ -268,6 +268,7 @@ def decode_leading_text(sample: bytes, encoding: str, *, complete: bool, errors:
 
 
 _JSON_SPACE: Final[re.Pattern[str]] = re.compile(r"[ \t\n\r]*")
+_JSON_OTHER_ENCODING: Final[re.Pattern[str]] = re.compile(r"[\x00\x1b\ufffd]")
 _JSON_DOCUMENT_PARSE_FAILED: Final = "configured_json_document_parse_failed: bounded sample cannot establish the selected array"
 _BAD_FIRST = "The JSON is malformed before the first record."
 _ARRAY_ADVICE = (
@@ -336,16 +337,18 @@ def _leading_json_records(text: str, data_key: str | None, warnings: list[str], 
                 break
         if text.startswith("]", position):
             after = skip(position + 1)
-            if after < len(text) and (not wrapped or text[after] not in ",}"):
+            if wrapped and text.startswith("}", after):
+                wrapped, after = False, skip(after + 1)
+            if after < len(text) and not (wrapped and text[after] == ","):
                 raise json.JSONDecodeError("Extra data", text, after)
     except (ValueError, RecursionError) as exc:
-        # parse_constant supplies the literal without its offset. Keep the same five-character margin.
-        malformed = type(exc) is _NonFiniteNumber and str(exc) not in text[-5:]
+        malformed = type(exc) is _NonFiniteNumber
         if type(exc) is json.JSONDecodeError:
             if exc.pos == len(text) or exc.msg.startswith("Unterminated string"):
                 return records
             malformed = exc.msg == "Extra data" or len(text) - exc.pos > 5
-        certain = malformed and not _count_replacement_chars(text)
+        # A replacement, NUL or escape character shows that the text may be in another encoding.
+        certain = malformed and _JSON_OTHER_ENCODING.search(text) is None
         if records:
             reason = "The JSON is malformed." if certain else "The sample may be cut off or malformed."
             warnings.append(f"The text after record {len(records)} could not be read. {reason}")

@@ -227,7 +227,9 @@ async def test_named_array_advice_opens_the_records_that_supplied_the_fields(env
     assert [row.row for row in source.load(Mock(spec=SourceContext))] == entries
 
 
-@pytest.mark.parametrize("start", [b'[{"id":1}]\n[{"id":2}]', b'{\n"rows":[{"id":1}] ["other"]}'])
+@pytest.mark.parametrize(
+    "start", [b'[{"id":1}]\n[{"id":2}]', b'{\n"rows":[{"id":1}] ["other"]}', b'{\n"rows":[{"id":1}]}\n{"rows":[{"id":2}]}']
+)
 async def test_pages_after_the_array_are_reported(env: dict[str, Any], start: bytes) -> None:
     data = await _inspect(env, start + b" " * 9000)
     assert data["sample_row_count"] == 1
@@ -242,12 +244,19 @@ async def test_mistake_before_the_first_record(env: dict[str, Any], start: bytes
     assert _EMPTY not in data["warnings"]
 
 
-@pytest.mark.parametrize("start", [b"[]", b'{\n"rows":[],"note":"', b'{\n"data":{"rows":[{}]},"note":"'])
+@pytest.mark.parametrize("start", [b"[]", b"{\n}", b'{\n"rows":[],"note":"', b'{\n"data":{"rows":[{}]},"note":"'])
 async def test_empty_or_nested_collection_does_not_claim_the_first_row_is_long(env: dict[str, Any], start: bytes) -> None:
-    body = start + (b"x" * 9000 + b'"}' if start.startswith(b"{") else b" " * 9000)
+    body = start + (b"x" * 9000 + b'"}' if start.endswith(b'"') else b" " * 9000)
     json.loads(body)
     data = await _inspect(env, body)
     assert data["warnings"] == [_BEGINNING, _EMPTY]
+
+
+@pytest.mark.parametrize("rows", ['{"name":"本"}', '{"id":1},{"name":"本"}'])
+async def test_an_encoding_of_plain_bytes_does_not_condemn_sound_json(env: dict[str, Any], rows: str) -> None:
+    body = f'[{rows},{{"later":"{"x" * 9000}"}}]'.encode("iso2022_jp")
+    json.loads(body.decode("iso2022_jp"))
+    assert not [warning for warning in (await _inspect(env, body))["warnings"] if "The JSON is malformed" in warning]
 
 
 async def test_uncertain_encoding_does_not_condemn_sound_json(env: dict[str, Any]) -> None:
