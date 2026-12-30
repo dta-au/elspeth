@@ -6,7 +6,7 @@ import pytest
 
 from elspeth.core.config import sanitize_node_config_for_audit
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
-from elspeth.plugins.infrastructure.secret_declarations import declared_plugin_secret_config_paths
+from elspeth.plugins.infrastructure.secret_declarations import PluginClass, declared_plugin_secret_config_paths
 
 PluginId = tuple[str, str]
 SecretPath = tuple[str, ...]
@@ -153,7 +153,7 @@ def test_web_discovery_requirements_are_backed_by_shared_secret_declarations() -
 
 def test_every_declared_secret_path_is_removed_from_audit_config(monkeypatch: pytest.MonkeyPatch) -> None:
     manager = get_shared_plugin_manager()
-    plugins = (*manager.get_sources(), *manager.get_transforms(), *manager.get_sinks())
+    plugins: tuple[PluginClass, ...] = (*manager.get_sources(), *manager.get_transforms(), *manager.get_sinks())
     secret_value = "invented declared option material"
     ordinary_value = "ordinary option material"
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "invented test fingerprint key")
