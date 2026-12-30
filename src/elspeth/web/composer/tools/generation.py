@@ -21,7 +21,7 @@ from elspeth.contracts.contract_builder import ContractBuilder
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.json_parser import DUPLICATE_JSON_KEY, parse_json_strict
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, PluginAssistanceExample
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.plugin_roles import require_output_declaring_plugin
@@ -4702,14 +4702,21 @@ def _compute_proof_diagnostics_for_source(
             {
                 "code": "source_inspection_warning",
                 "severity": "info",
-                # A JSON field name comes from the rows. inspect_source names the field.
-                "message": f"A source field {NESTED_FIELD_WARNING}" if warning.endswith(NESTED_FIELD_WARNING) else warning,
+                "message": _without_row_text(warning),
                 "suggested_repair": None,
                 "evidence_locator": {"source": "blob", "blob_id": str(blob_id)},
             }
         )
 
     return diagnostics
+
+
+def _without_row_text(warning: str) -> str:
+    """The two warnings that name a JSON field, without the name: it comes from the rows. inspect_source shows it."""
+    if warning.endswith(NESTED_FIELD_WARNING):
+        return f"A source field {NESTED_FIELD_WARNING}"
+    problem, duplicate, _key = warning.partition(DUPLICATE_JSON_KEY)
+    return f"{problem}an object names the same key twice; inspect_source shows which" if duplicate else warning
 
 
 def _with_listed_type_findings(diagnostics: list[ProofDiagnosticPayload]) -> list[ProofDiagnosticPayload]:

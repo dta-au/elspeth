@@ -335,12 +335,24 @@ def test_the_response_admits_each_finding(case: _Case) -> None:
         _file(
             b'[{"x": 1, "only_in_rows": 2}, {"x": 1}]', "json", "a.json", "application/json", schema={"mode": "fixed", "fields": ["x: int"]}
         ),
+        _file(b'[{"only_in_rows": 1, "only_in_rows": 2}]', "unknown_plugin", "a.json", "application/json"),
+        _file(b'{"only_in_rows": 1, "only_in_rows": 2}\n', "unknown_plugin", "a.jsonl", "application/x-ndjson"),
         _file(b"https://example.com/only_in_rows\n", "text", "a.txt", "text/plain", column="line"),
         _csv(b"x,only_in_rows\nonly_in_rows\n"),
         _csv(b"only_in_rows,2\n3,4\n5\n"),
         _csv(b"only_in_rows,only_in_rows\nonly_in_rows,2\n"),
     ],
-    ids=["nested_json", "undeclared_json", "undeclared_in_some_rows", "link", "short_csv_row", "csv_without_header", "csv_duplicate"],
+    ids=[
+        "nested_json",
+        "undeclared_json",
+        "undeclared_in_some_rows",
+        "key_twice_other_plugin",
+        "key_twice_lines",
+        "link",
+        "short_csv_row",
+        "csv_without_header",
+        "csv_duplicate",
+    ],
 )
 def test_a_finding_on_the_source_repeats_nothing_from_its_rows(produce: Callable[[], Sequence[Mapping[str, object]]]) -> None:
     findings = produce()
