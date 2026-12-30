@@ -14,7 +14,7 @@ from collections.abc import Callable
 from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import httpx
@@ -206,14 +206,14 @@ def pass_often(monkeypatch: pytest.MonkeyPatch) -> None:
 def count_failed_attempts(monkeypatch: pytest.MonkeyPatch) -> list[None]:
     """One entry for each worker that failed and has looked at the run's audit record."""
     attempts: list[None] = []
-    allows_failed = ExecutionServiceImpl._audit_record_allows_failed
+    decide = ExecutionServiceImpl._worker_failure_action
 
-    def counted(self: ExecutionServiceImpl, *args: Any, **kwargs: Any) -> bool:
-        allowed = allows_failed(self, *args, **kwargs)
+    def counted(self: ExecutionServiceImpl, *args: Any, **kwargs: Any) -> Literal["fail", "wait", "recover"]:
+        action = decide(self, *args, **kwargs)
         attempts.append(None)
-        return allowed
+        return action
 
-    monkeypatch.setattr(ExecutionServiceImpl, "_audit_record_allows_failed", counted)
+    monkeypatch.setattr(ExecutionServiceImpl, "_worker_failure_action", counted)
     return attempts
 
 

@@ -1754,7 +1754,13 @@ class LandscapeDB:
         target, _ = _scrub_database_query(parsed, cipher=arguments)
 
         def _creator() -> object:
-            conn = sqlcipher3.connect(arguments.filename, **arguments.kwargs)
+            try:
+                conn = sqlcipher3.connect(arguments.filename, **arguments.kwargs)
+            except sqlcipher3.OperationalError as error:
+                # The pysqlite dialect only reports failed connects for its own driver.
+                failure = sqlite3.OperationalError(*error.args)
+                failure.sqlite_errorcode = sqlite_result_code(error)
+                raise failure from error
             try:
                 # PRAGMA key MUST be the first statement — SQLCipher contract.
                 # Escape double quotes in the passphrase (SQLite literal syntax:
@@ -2447,6 +2453,9 @@ class LandscapeDB:
             else create_engine(parse_database_url(cls._sqlite_read_only_url(url)))
         )
         try:
+            from elspeth.core.landscape.unanswered import record_write_refusal
+
+            event.listen(engine, "handle_error", record_write_refusal)
             cls._configure_sqlite(engine, read_only=True)
             yield engine
         finally:
@@ -2563,6 +2572,8 @@ class LandscapeDB:
         Returns:
             LandscapeDB instance
         """
+        from elspeth.core.landscape.unanswered import record_write_refusal
+
         if read_only and create_tables:
             raise ValueError("read_only=True requires create_tables=False")
         if read_only and dump_to_jsonl:
@@ -2586,6 +2597,7 @@ class LandscapeDB:
             engine = create_engine(parsed, echo=False, hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS, **engine_kwargs)
 
         try:
+            event.listen(engine, "handle_error", record_write_refusal)
             install_transaction_ownership(engine)
             report_refused_sessions(engine)
             keep_connections_alive(engine)
