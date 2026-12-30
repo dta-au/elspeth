@@ -4592,14 +4592,15 @@ def _compute_proof_diagnostics_for_source(
         fetch_transform_names = http_fetch_transform_names()
         downstream_nodes = _runtime_nodes_downstream_of_connection(source.on_success, state.nodes)
         if not any(node.plugin in fetch_transform_names for node in downstream_nodes):
+            url_candidate_count = len(facts.url_candidates)
+            link_word = "link" if url_candidate_count == 1 else "links"
             diagnostics.append(
                 {
                     "code": "text_source_url_without_web_scrape",
                     "severity": "warning",
                     "message": (
-                        f"The source text contains URL candidates {list(facts.url_candidates)}. "
-                        "No compatible HTTP fetch transform is wired downstream from this source, "
-                        "so a link goes on as the text it is. This does not stop the run."
+                        f"The text source contains {url_candidate_count} possible {link_word} and no compatible HTTP fetch transform. "
+                        "If the request needs the page, add one; otherwise change nothing."
                     ),
                     "suggested_repair": (
                         "If the request needs the content of the page, discover an available compatible HTTP fetch transform, "
@@ -4609,7 +4610,7 @@ def _compute_proof_diagnostics_for_source(
                     "evidence_locator": {
                         "source": "blob",
                         "blob_id": str(blob_id),
-                        "url_candidates": list(facts.url_candidates),
+                        "url_candidate_count": url_candidate_count,
                     },
                 }
             )
@@ -5155,7 +5156,7 @@ _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
     "list is not proof of a satisfied contract: `from`, `to` which is "
     "`output:<name>` for a sink, the `producer_guarantees` and "
     "`consumer_requires` field names, the `missing_fields` between them, "
-    "and `satisfied`), `proof_diagnostics` (may include source URLs), "
+    "and `satisfied`), `proof_diagnostics` (never row data), "
     "`structural_preview` when present (an advisory re-check whose "
     "`is_valid` is not the verdict), and a read-only overview: `sources` "
     "(keyed by source name, each with `plugin`, `on_success` and "

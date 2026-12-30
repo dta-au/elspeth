@@ -260,7 +260,7 @@ class ProofEvidencePayload(TypedDict, total=False):
     observed_column_count: ReadOnly[int]
     observed_columns_redacted: ReadOnly[bool]
     sample_row_index: ReadOnly[int]
-    url_candidates: ReadOnly[Sequence[str]]
+    url_candidate_count: ReadOnly[int]
     duplicate_header_class_count: ReadOnly[int]
     duplicate_header_column_count: ReadOnly[int]
     duplicate_header_positions: ReadOnly[Sequence[int]]
@@ -337,7 +337,7 @@ class ProofEvidence(_ResponseRecord):
     observed_column_count: int | None = None
     observed_columns_redacted: bool | None = None
     sample_row_index: int | None = None
-    url_candidates: Strings | None = None
+    url_candidate_count: int | None = Field(default=None, ge=0)
     duplicate_header_class_count: int | None = None
     duplicate_header_column_count: int | None = None
     duplicate_header_positions: Integers | None = None
