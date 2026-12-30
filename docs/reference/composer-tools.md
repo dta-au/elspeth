@@ -780,7 +780,9 @@ Get structural facts about a blob that is to become a source.
 
 **Returns:** `source_kind`, `observed_headers`, `runtime_headers`, `field_name_mapping`, `sample_row_count`, `inferred_types`, `url_candidates`, `warnings`, `byte_range_inspected` and `redacted_identity`. Inspection parses at most 100 rows within the first 8 KiB and streams the whole file for integrity verification. `observed_headers` gives the first CSV record, even without headers, or the union of sampled JSON keys.
 
-**Not yet met in 0.8.22:** the sample stops at 100 rows, but inspection can parse more.
+Inspection describes the structure of the file and returns no row values.
+
+**Not yet met in 0.8.22:** the sample stops at 100 rows, but inspection can parse more. `url_candidates` lists links from the sampled text. For a CSV without a header row, `observed_headers` shows the first record until the source settings say so.
 
 **When to use:** Before fixing a schema. Use `runtime_headers` for headered CSV before mapping. Null is normal outside CSV/TSV. Inferred types are lexical observations that tell you what numeric coercion is needed before any gate or value_transform numeric op. They convert nothing.
 
