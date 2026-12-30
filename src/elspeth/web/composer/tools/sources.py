@@ -993,10 +993,7 @@ def _resolve_source_blob(
                 mime_type=blob["mime_type"],
                 content=content,
             )
-    canonical_error = _canonical_interpretation_requirement_error(
-        merged_options,
-        tool_name=tool_name,
-    )
+    canonical_error = _canonical_interpretation_requirement_error(merged_options, tool_name=tool_name, source=True)
     if canonical_error is not None:
         return _failure_result(
             state,
@@ -1173,10 +1170,7 @@ def _execute_set_source(
         source=True,
         existing_options=stored_source_options,
     )
-    canonical_error = _canonical_interpretation_requirement_error(
-        options,
-        tool_name="set_source",
-    )
+    canonical_error = _canonical_interpretation_requirement_error(options, tool_name="set_source", source=True)
     if canonical_error is not None:
         return _saved_graph_rejection_result(
             state,
@@ -1595,6 +1589,7 @@ def _execute_set_source_from_blob(
         tool_name="set_source_from_blob",
         component_id=_source_component_id(source_name),
         source=True,
+        defer_source_owner_error=True,
     )
     if review_metadata_error is not None:
         return _saved_graph_rejection_result(
@@ -1832,7 +1827,7 @@ def _resolve_source_blobs(
         merged_options = dict(stamped)
     elif "schema" not in merged_options and "schema_config" not in merged_options:
         merged_options["schema"] = {"mode": "observed"}
-    canonical_error = _canonical_interpretation_requirement_error(merged_options, tool_name="set_source_from_blobs")
+    canonical_error = _canonical_interpretation_requirement_error(merged_options, tool_name="set_source_from_blobs", source=True)
     if canonical_error is not None:
         return _saved_graph_rejection_result(
             state, canonical_error, error_code="interpretation_requirements_invalid", rejected_component=_source_component_id(source_name)
@@ -2516,10 +2511,7 @@ def _execute_patch_source_options(
             )
 
     new_options = _apply_merge_patch(current_source.options, dict(patch))
-    canonical_error = _canonical_interpretation_requirement_error(
-        new_options,
-        tool_name="patch_source_options",
-    )
+    canonical_error = _canonical_interpretation_requirement_error(new_options, tool_name="patch_source_options", source=True)
     if canonical_error is not None:
         return _saved_graph_rejection_result(
             state,

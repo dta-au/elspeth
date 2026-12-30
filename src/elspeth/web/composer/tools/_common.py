@@ -201,6 +201,10 @@ _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELD_ORDER: Final[tuple[str, ...]] = (
     "draft",
 )
 _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELDS: Final[frozenset[str]] = frozenset(_AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELD_ORDER)
+_SOURCE_INTERPRETATION_KINDS: Final = frozenset({InterpretationKind.INVENTED_SOURCE, InterpretationKind.SOURCE_DATA_CONTRACT})
+_SOURCE_REVIEW_OWNER_ERROR: Final[str] = (
+    "%s options.interpretation_requirements[%d] kind %s is owned by a node. Source review rows may only be invented_source or source_data_contract. Move this row to its owning node and retry."
+)
 _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELDS_TEXT: Final[str] = (
     ", ".join(
         (
@@ -3222,6 +3226,7 @@ def _resolver_owned_interpretation_requirement_error(
     tool_name: str,
     component_id: str | None = None,
     source: bool = False,
+    defer_source_owner_error: bool = False,
 ) -> str | None:
     """Validate the complete authoring shape for ``interpretation_requirements``.
 
@@ -3259,6 +3264,7 @@ def _resolver_owned_interpretation_requirement_error(
     seen_kind_terms: set[tuple[str, str]] = set()
     seen_normalized_user_terms: set[str] = set()
     seen_projected_ids: set[str] = set()
+    owner_error: str | None = None
     collision_error = (
         f"{tool_name} options.{INTERPRETATION_REQUIREMENTS_KEY} contains duplicate or "
         "colliding interpretation requirement identities. Each authored row must "
@@ -3311,6 +3317,8 @@ def _resolver_owned_interpretation_requirement_error(
             parsed_kind = InterpretationKind(kind)
         except ValueError:
             return malformed_error
+        if source and parsed_kind not in (*_SOURCE_INTERPRETATION_KINDS, InterpretationKind.PIPELINE_DECISION) and owner_error is None:
+            owner_error = _SOURCE_REVIEW_OWNER_ERROR % (tool_name, index, parsed_kind.value)
         if parsed_kind is InterpretationKind.VAGUE_TERM:
             try:
                 _validate_accepted_value_content(draft)
@@ -3346,7 +3354,8 @@ def _resolver_owned_interpretation_requirement_error(
             if projected_id in seen_projected_ids:
                 return collision_error
             seen_projected_ids.add(projected_id)
-    return registration_error
+    deferred_owner = defer_source_owner_error and _source_review_requirement_id("inline_source_data") in seen_projected_ids
+    return registration_error or (None if deferred_owner and owner_error is not None else owner_error)
 
 
 @observation_boundary(
@@ -3363,6 +3372,7 @@ def _canonical_interpretation_requirement_error(
     options: Mapping[str, Any],
     *,
     tool_name: str,
+    source: bool = False,
 ) -> str | None:
     """Enforce the canonical per-component interpretation-review invariant.
 
@@ -3384,13 +3394,17 @@ def _canonical_interpretation_requirement_error(
 
     seen_ids: set[str] = set()
     seen_kind_terms: set[tuple[str, str]] = set()
-    for requirement in requirements:
+    owner_error: str | None = None
+    for index, requirement in enumerate(requirements):
         requirement_id = requirement["id"]
-        kind_term = (requirement["kind"], requirement["user_term"].strip())
+        kind = InterpretationKind(requirement["kind"])
+        kind_term = (kind.value, requirement["user_term"].strip())
         if requirement_id in seen_ids or kind_term in seen_kind_terms:
             return error
         seen_ids.add(requirement_id)
         seen_kind_terms.add(kind_term)
+        if source and kind not in (*_SOURCE_INTERPRETATION_KINDS, InterpretationKind.PIPELINE_DECISION) and owner_error is None:
+            owner_error = _SOURCE_REVIEW_OWNER_ERROR % (tool_name, index, kind.value)
 
         if requirement["status"] == "pending":
             if type(requirement["draft"]) is not str or not requirement["draft"].strip():
@@ -3408,10 +3422,10 @@ def _canonical_interpretation_requirement_error(
             return error
         if type(requirement["accepted_value"]) is not str:
             return error
-        if not resolved_review_evidence_is_coherent(requirement, InterpretationKind(requirement["kind"])):
+        if not resolved_review_evidence_is_coherent(requirement, kind):
             return error
 
-    return None
+    return owner_error
 
 
 def _composition_canonical_interpretation_requirement_error(
@@ -3424,6 +3438,7 @@ def _composition_canonical_interpretation_requirement_error(
         error = _canonical_interpretation_requirement_error(
             source.options,
             tool_name=tool_name,
+            source=True,
         )
         if error is not None:
             return error
