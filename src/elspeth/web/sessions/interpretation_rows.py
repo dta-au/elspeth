@@ -31,12 +31,12 @@ class PublishedInterpretations(list[InterpretationEventRecord]):
 def interpretation_event_record_from_row(row: Row[Any], *, sqlite_text: bool = False) -> InterpretationEventRecord:
     """Decode the same evidence before presenting or retiring a pending review."""
 
-    def read_time(value: Any) -> datetime:
-        if sqlite_text:
-            if not isinstance(value, str):
-                raise ValueError("Expected a stored SQLite timestamp")
-            value = datetime.fromisoformat(value)
-        return restore_utc(value)
+    def read_time(value: str | datetime) -> datetime:
+        if isinstance(value, datetime):
+            return restore_utc(value)
+        if not sqlite_text or not isinstance(value, str):
+            raise ValueError("Expected a stored timestamp")
+        return restore_utc(datetime.fromisoformat(value))
 
     try:
         return InterpretationEventRecord(
