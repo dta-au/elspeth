@@ -1201,7 +1201,7 @@ def _resolve_prompt_template_review(
     # permanently bricked this review whenever a sibling vague_term was resolved
     # first (elspeth-e51216d305: the frozen surfacing draft could never again
     # equal the post-bake template). A genuine prompt edit changes the skeleton
-    # and is still rejected as stale. Legacy no-parts nodes have no skeleton;
+    # and is still rejected as stale. Prompts without parts have no skeleton;
     # they fall back to the original rendered-text equality.
     live_structure_hash = prompt_review_anchor_hash_from_options(options)
     if live_structure_hash is not None or surfacing_structure_hash is not None:

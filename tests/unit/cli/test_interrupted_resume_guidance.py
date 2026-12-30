@@ -29,7 +29,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import nodes_table, run_coordination_table, run_sources_table, runs_table
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import insert_crashed_leader_seat, leader_token_for, make_landscape_db
-from tests.helpers.checkpoint import checkpoint_draft, current_run_manifest_json, remove_recorded_engine_version
+from tests.helpers.checkpoint import change_recorded_engine_version, checkpoint_draft, current_run_manifest_json
 
 
 @pytest.fixture
@@ -186,13 +186,13 @@ def test_earlier_release_prints_restart_instead_of_execute(db: LandscapeDB, caps
     with db.write_connection() as conn:
         _insert_interrupted_run(conn, run_id, lifecycle_state="exhausted")
     _create_checkpoint(db, run_id)
-    remove_recorded_engine_version(db, run_id)
+    change_recorded_engine_version(db, run_id)
 
     _emit_interrupted_resume_guidance(db, run_id)
 
     out = capsys.readouterr().out
     assert "This run cannot be resumed:" in out
-    assert "an earlier release" in out
+    assert "ELSPETH 0.0.1" in out
     assert "Restart the pipeline from the beginning." in out
     assert "--execute" not in out
 

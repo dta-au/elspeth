@@ -177,7 +177,7 @@ def test_cli_advisory_reports_old_version_as_not_resumable(tmp_path: Path, comma
         assert "canonical version changed" in payload["resume_reason"]
 
 
-def test_cli_resume_reports_restart_for_unversioned_manifest(tmp_path: Path) -> None:
+def test_cli_resume_reports_restart_for_different_engine_version(tmp_path: Path) -> None:
     settings = _make_jsonl_settings(tmp_path)
     initial = CliRunner().invoke(app, ["run", "-s", str(settings), "--execute"])
     assert initial.exit_code == 0, initial.output
@@ -185,7 +185,7 @@ def test_cli_resume_reports_restart_for_unversioned_manifest(tmp_path: Path) -> 
     with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db, db.engine.begin() as connection:
         run_id, recorded = connection.execute(select(runs_table.c.run_id, runs_table.c.runtime_val_manifest_json)).one()
         manifest = json.loads(recorded)
-        manifest.pop("engine_version", None)
+        manifest["engine_version"] = "0.0.1"
         connection.execute(
             update(runs_table)
             .where(runs_table.c.run_id == run_id)
@@ -197,7 +197,7 @@ def test_cli_resume_reports_restart_for_unversioned_manifest(tmp_path: Path) -> 
     payload = _resume_refusal(result.stderr)
     assert payload["event"] == "not_resumable"
     assert payload["reason"] == "engine_version_changed"
-    assert "an earlier release" in payload["message"]
+    assert "ELSPETH 0.0.1" in payload["message"]
     assert "Restart" in payload["message"]
 
 

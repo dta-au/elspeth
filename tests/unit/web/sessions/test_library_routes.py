@@ -517,9 +517,7 @@ def test_publish_review_drift_refuses_without_writing(library_client: tuple[Sync
     message = "The approved llm_prompt_template review for transform 'pass' no longer matches the current pipeline. Nothing was published."
     assert refused.json()["detail"] == {
         "error_type": "interpretation_review_drift",
-        "kind": "interpretation_review_drift",
         "detail": message,
-        "message": message,
         "component_id": "pass",
         "component_type": "transform",
         "review_kind": "llm_prompt_template",
@@ -542,9 +540,7 @@ def test_publish_review_capacity_refuses_without_writing(
     message = "Source data-contract review analysis exceeds the bounded work limit. Nothing was published."
     assert refused.json()["detail"] == {
         "error_type": "source_data_contract_analysis_limit_exceeded",
-        "kind": "source_data_contract_analysis_limit_exceeded",
         "detail": message,
-        "message": message,
         "component_id": "source",
         "component_type": "source",
         "review_kind": "source_data_contract",

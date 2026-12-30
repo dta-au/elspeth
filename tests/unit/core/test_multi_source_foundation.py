@@ -99,9 +99,6 @@ transforms:
 
 
 def test_legacy_singular_source_yaml_is_rejected() -> None:
-    """ADR-025 §1: a YAML config that uses 'source:' instead of 'sources:'
-    is a configuration error, not a transition shim activation. The
-    pre-pydantic top-level key check now lists ``source`` as unknown."""
     with pytest.raises(ValueError, match=r"Unknown configuration keys.*source"):
         load_settings_from_yaml_string(
             """
@@ -116,22 +113,21 @@ sinks:
         )
 
 
-def test_legacy_singular_source_pydantic_construct_is_rejected() -> None:
-    """ADR-025 §1: a raw config dict that carries the legacy ``source`` key
-    is rejected by the ``reject_legacy_source_field`` mode-before validator."""
+def test_singular_source_is_an_extra_field() -> None:
     from pydantic import TypeAdapter
     from pydantic import ValidationError as PydanticValidationError
 
     from elspeth.core.config import ElspethSettings
 
     adapter = TypeAdapter(ElspethSettings)
-    with pytest.raises(PydanticValidationError, match="deleted singular 'source:' field"):
+    with pytest.raises(PydanticValidationError) as exc:
         adapter.validate_python(
             {
                 "source": {"plugin": "csv", "on_success": "output"},
                 "sinks": {"output": {"plugin": "csv", "on_write_failure": "discard"}},
             }
         )
+    assert (("source",), "extra_forbidden") in {(err["loc"], err["type"]) for err in exc.value.errors()}
 
 
 def test_settings_round_trip_plural_only() -> None:

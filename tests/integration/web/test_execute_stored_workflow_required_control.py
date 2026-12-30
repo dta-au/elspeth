@@ -256,7 +256,7 @@ async def test_a_stored_workflow_with_an_uncovered_way_is_refused_at_its_start(
 
     assert response.status_code == 422, response.text
     detail = response.json()["detail"]
-    assert detail["kind"] == "pipeline_validation_failure"
+    assert detail["error_type"] == "pipeline_validation_failure"
     [error] = [error for error in detail["errors"] if error["error_code"] == error_code]
     assert error["component_id"] == component_id
     assert text in error["message"]

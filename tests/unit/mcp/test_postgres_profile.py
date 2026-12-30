@@ -32,6 +32,13 @@ def test_profile_accepts_owned_connection_and_canonical_expressions() -> None:
     assert conn.execute.call_count == 3
 
 
+def test_profile_counts_only_origin_enabled_trigger_attachments() -> None:
+    conn = _connection(None)
+    admit_postgres_profile(conn, frozenset({"runs"}))
+    routines = " ".join(str(conn.execute.call_args_list[1].args[0]).split())
+    assert "WHERE t.tgfoid = p.oid AND NOT t.tgisinternal AND t.tgenabled = 'O' AND t.tgnargs = 0" in routines
+
+
 def test_profile_refusal_does_not_continue_to_stored_expressions() -> None:
     conn = _connection("temporary_resolution_objects")
     with pytest.raises(SQLPolicyError, match="temporary_resolution_objects"):

@@ -155,7 +155,7 @@ reset or downgrade.
 
 ### 0.8.22
 
-Sessions epoch 88 records the published pipeline version separately from
+Sessions epoch 89 records the published pipeline version separately from
 turn checkpoints and uses credential detector version 4. It preserves
 declaration order in Composer results and prompt inputs and distinguishes
 automatic source decisions from user answers. It binds the review card of an
@@ -168,7 +168,7 @@ outcomes together when the Landscape opens.
 
 Finish interrupted runs and export pipelines with the old application
 before upgrading. Preserve that installation with its databases and files.
-Provision a fresh Sessions store (epoch 88),
+Provision a fresh Sessions store (epoch 89),
 a fresh Landscape database (epoch 59) and an empty payload folder together.
 The new application refuses earlier Sessions stores. There is no migration.
 

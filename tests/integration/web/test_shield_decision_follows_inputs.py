@@ -49,7 +49,7 @@ async def test_execute_names_the_edit_that_stages_a_missing_shield_card(tmp_path
         assert status == 422, blocked
         assert blocked["detail"]["error_type"] == "interpretation_placeholder_unresolved"
         assert (
-            blocked["detail"]["message"]
+            blocked["detail"]["detail"]
             == "The safety settings changed after this pipeline was saved. Ask Composer to update the pipeline description, "
             "then acknowledge the prompt shield card before running."
         )

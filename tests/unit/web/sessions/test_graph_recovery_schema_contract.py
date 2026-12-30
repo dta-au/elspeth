@@ -14,7 +14,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 
 _PROVENANCE_CHECK = (
     "provenance IN ('tool_call', 'convergence_persist', 'plugin_crash_persist', 'preflight_persist', "
-    "'tutorial_normalization', 'post_compose', 'session_seed', 'session_fork', 'interpretation_resolve', 'graph_recovery')"
+    "'post_compose', 'session_seed', 'session_fork', 'interpretation_resolve', 'graph_recovery')"
 )
 
 
@@ -69,7 +69,7 @@ def _assert_recovery_catalog_contract(engine: Engine) -> None:
 
 
 def test_epoch_74_recovery_schema_matches_independent_catalog_contract(schema_engine: Engine) -> None:
-    assert SESSION_SCHEMA_EPOCH == 88
+    assert SESSION_SCHEMA_EPOCH == 89
     initialize_session_schema(schema_engine)
     _assert_recovery_catalog_contract(schema_engine)
 

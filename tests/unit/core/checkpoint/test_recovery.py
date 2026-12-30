@@ -466,11 +466,17 @@ def test_recovery_refuses_another_engine_release(
     with db.write_connection() as conn:
         conn.execute(update(runs_table).where(runs_table.c.run_id == run_id).values(runtime_val_manifest_json=canonical_json(manifest)))
 
+    if version is None:
+        with pytest.raises(CheckpointCorruptionError, match="manifest"):
+            recovery_manager.can_resume(run_id, graph)
+        with pytest.raises(CheckpointCorruptionError, match="manifest"):
+            recovery_manager.get_resume_point(run_id, graph)
+        return
     check = recovery_manager.can_resume(run_id, graph)
     assert not check.can_resume
     assert check.cause is ResumeRefusalCause.ENGINE_VERSION_CHANGED
     assert check.reason is not None and "Restart" in check.reason
-    assert (version or "an earlier release") in check.reason
+    assert version in check.reason
     assert __version__ in check.reason
     with pytest.raises(NonResumableRunError) as exc_info:
         recovery_manager.get_resume_point(run_id, graph)

@@ -357,10 +357,6 @@ export async function parseResponse<T>(
 }
 
 function buildApiError(status: number, errorBody: unknown, statusText: string, snapshotHeader?: string): ApiError {
-    // Parse the error envelope into one ApiError contract. Canonical backend
-    // fields are `error_type`, `detail`, and optional `errors`; `kind` and
-    // `message` remain accepted as compatibility aliases for older execution
-    // responses.
     let detail = statusText;
     let errorType: string | undefined;
     let inconsistentConversation: ApiError["inconsistent_conversation"];
@@ -399,7 +395,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
 
       errorType = firstStringField(
         [body, nestedDetail],
-        ["error_type", "error_code", "refusal", "code", "kind"],
+        ["error_type", "error_code", "refusal", "code"],
       );
       if (status === 409 && ownField(nestedDetail, "code") === "session_conversation_inconsistent") {
         const message = ownField(nestedDetail, "message");

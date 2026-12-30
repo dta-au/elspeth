@@ -277,34 +277,30 @@ def check_run_engine_version_resumable(db: LandscapeDB, run_id: str) -> ResumeCh
     # Only an intact registry envelope can establish release drift. The
     # orchestrator compares the full registry contents before taking over.
     if (
-        manifest.keys() - {"engine_version"} != {"declaration_contracts", "expected_contract_sites", "tier_1_errors"}
+        manifest.keys() != {"engine_version", "declaration_contracts", "expected_contract_sites", "tier_1_errors"}
         or type(manifest["declaration_contracts"]) is not list
         or type(manifest["expected_contract_sites"]) is not dict
         or type(manifest["tier_1_errors"]) is not list
     ):
         raise CheckpointCorruptionError(f"Run {run_id} runtime VAL manifest has invalid registry fields")
 
-    if "engine_version" not in manifest:
-        recorded_release = "an earlier release"
-    else:
-        version = manifest["engine_version"]
-        if type(version) is not str or not version or not version.isprintable() or any(char.isspace() for char in version):
-            raise CheckpointCorruptionError(f"Run {run_id} runtime VAL manifest has an invalid engine_version")
-        if UNINSTALLED_VERSION in (version, ENGINE_VERSION):
-            return ResumeCheck(
-                can_resume=False,
-                cause=ResumeRefusalCause.ENGINE_VERSION_CHANGED,
-                reason="The ELSPETH release is unknown for this run or installation. Restart the pipeline with an installed release.",
-            )
-        if version == ENGINE_VERSION:
-            return ResumeCheck(can_resume=True)
-        recorded_release = f"ELSPETH {version}"
+    version = manifest["engine_version"]
+    if type(version) is not str or not version or not version.isprintable() or any(char.isspace() for char in version):
+        raise CheckpointCorruptionError(f"Run {run_id} runtime VAL manifest has an invalid engine_version")
+    if UNINSTALLED_VERSION in (version, ENGINE_VERSION):
+        return ResumeCheck(
+            can_resume=False,
+            cause=ResumeRefusalCause.ENGINE_VERSION_CHANGED,
+            reason="The ELSPETH release is unknown for this run or installation. Restart the pipeline with an installed release.",
+        )
+    if version == ENGINE_VERSION:
+        return ResumeCheck(can_resume=True)
 
     return ResumeCheck(
         can_resume=False,
         cause=ResumeRefusalCause.ENGINE_VERSION_CHANGED,
         reason=(
-            f"Checkpoints cannot be resumed across releases. This run was recorded by {recorded_release}. "
+            f"Checkpoints cannot be resumed across releases. This run was recorded by ELSPETH {version}. "
             f"This is ELSPETH {ENGINE_VERSION}. Restart the pipeline from the beginning."
         ),
     )

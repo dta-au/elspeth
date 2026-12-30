@@ -21,7 +21,8 @@ FAIL = "fail_composer_async_operation"
 GRAMMARS = {
     TERMINAL: "4d6310fd50f9e4cd7604f330198ae271af46fa9ee003787ce5fd4b0261c9b57a",
     # The terminal step reports the omitted proposal count once after confirmed completion.
-    COMPLETE: "2ab97d4544b0af30f072e88efb49810a89450634c90354a384a27d152519932b",
+    # Its proposal read leaves out committed and rejected rows; it writes nothing.
+    COMPLETE: "b3874a770f0e594edb3c1ff90197adb724a9599d9800f443e96b361c38285b73",
     FAIL: "c5ef59d9df22213fd351578f763a987a062ae998541457a71ad30d8420556855",
 }
 # Binds every SessionServiceImpl declaration header, with function bodies inert.
@@ -38,7 +39,8 @@ GRAMMARS = {
 # Stored drafts are read as typed records; no statement, lease or lock changed.
 # Stored calls, proposals and events have typed readers; no statement, lease or lock changed.
 # Reviewed: stored proposals, messages and versions are read through their checked decoders, and the restore and fork writers may add the shield review to a version's steps. The terminal step lists readable proposals only.
-NAMESPACE_GRAMMAR = "fc50ec64c5e4807301c5e1a9ea1b29dfe72343978d6eff571c545bce36ebe5bf"
+# The proposal reader takes a status condition in place of one status; no statement, lease or lock changed.
+NAMESPACE_GRAMMAR = "b5a4527cc6a5e8199ed3855a2f1bcb8d2283e4eb5f10cbd460317fa2dfaa876e"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

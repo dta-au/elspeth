@@ -2346,7 +2346,7 @@ async def test_fresh_web_run_defers_only_its_own_membership_loss(
 
 
 @pytest.mark.asyncio
-async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_drift(
+async def test_resume_worker_settles_changed_engine_version_as_implementation_drift(
     world_factory, execution_fixture: ExecutionTestCustody, tmp_path: Path
 ) -> None:
     """A leaderless run with a complete source reaches engine admission and settles through the worker."""
@@ -2356,14 +2356,14 @@ async def test_resume_worker_settles_unversioned_checkpoint_as_implementation_dr
     from elspeth.core.checkpoint import RecoveryManager
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.web.coordination.contracts import RecoveryRequiredReason
-    from tests.helpers.checkpoint import remove_recorded_engine_version
+    from tests.helpers.checkpoint import change_recorded_engine_version
 
     world = await _admitted_world(world_factory)
     execution = _resume_worker(world, execution_fixture, tmp_path)
     pipeline_yaml, _owner = _leaderless_checkpoint(world, execution, tmp_path)
     run_id = str(world.run_id)
     with LandscapeDB.from_url(world.landscape_url, create_tables=False) as db:
-        remove_recorded_engine_version(db, run_id)
+        change_recorded_engine_version(db, run_id)
 
     with patch.object(RecoveryManager, "get_resume_point", autospec=True, side_effect=RecoveryManager.get_resume_point) as get_point:
         async with asyncio.timeout(_WORKER_TEST_DEADLINE_SECONDS):
@@ -2448,7 +2448,7 @@ async def test_engine_release_refusal_marks_recovery_required_when_settlement_de
         factory.run_lifecycle.begin_run({}, CANONICAL_VERSION, run_id=run_id)
         factory.run_coordination.release_seat(token=leader_token_for(db, run_id))
         manifest = canonical_json_loads(factory.run_lifecycle.get_runtime_val_manifest(run_id))
-        manifest.pop("engine_version", None)
+        manifest["engine_version"] = "0.0.1"
         with db.engine.begin() as conn:
             conn.execute(
                 update(landscape_runs).where(landscape_runs.c.run_id == run_id).values(runtime_val_manifest_json=canonical_json(manifest))

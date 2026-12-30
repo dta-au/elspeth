@@ -12,10 +12,6 @@ The canonical definitions in this module are leaf data definitions - they must
 not import runtime orchestration helpers such as validation.py, export.py,
 aggregation.py, or core.py.
 
-Pre-1.0 compatibility re-exports remain available for older callers. New code
-should import internal run-state, value-source, and port types from their
-canonical modules instead of adding new definitions here.
-
 Keep the public config/result/counter surface here with minimal dependencies.
 """
 
@@ -33,41 +29,17 @@ from elspeth.contracts.run_result import RunResult as RunResult  # re-exported
 from elspeth.contracts.sink_effects import SinkEffectRuntimeBinding
 from elspeth.contracts.source_end import SourceCutShort
 from elspeth.engine.orchestrator.plugin_types import RowPlugin
-from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
-from elspeth.engine.orchestrator.run_state import (
-    AggNodeEntry,
-    GraphArtifacts,
-    LoopContext,
-    LoopResult,
-    PendingTokenMap,
-    ResumeState,
-    RunContext,
-    _RunFailedWithPartialResultError,
-)
-from elspeth.engine.orchestrator.value_source_validation import ValueSourceFinding, ValueSourceValidationError
 
 if TYPE_CHECKING:
     from elspeth.contracts import SinkProtocol, SourceProtocol
     from elspeth.core.config import AggregationSettings, CoalesceSettings, GateSettings
 
 __all__ = [
-    "AggNodeEntry",
     "AggregationFlushResult",
     "ExecutionCounters",
-    "GraphArtifacts",
-    "LoopContext",
-    "LoopResult",
-    "PendingTokenMap",
     "PipelineConfig",
-    "ResumeState",
     "RouteValidationError",
-    "RowPlugin",
-    "RunContext",
     "RunResult",
-    "TelemetryManagerProtocol",
-    "ValueSourceFinding",
-    "ValueSourceValidationError",
-    "_RunFailedWithPartialResultError",
 ]
 
 

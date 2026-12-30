@@ -262,7 +262,7 @@ def verify_prompt_review_snapshot_payload(payload: object) -> PromptReviewSnapsh
         has_parts = PROMPT_TEMPLATE_PARTS_KEY in surface
         if has_parts != (INTERPRETATION_REQUIREMENTS_KEY in surface):
             raise ValueError("prompt review skeleton is half present")
-        # A snapshot from before the skeleton existed has neither key and verifies.
+        # A prompt without structured parts has neither key and verifies.
         if has_parts:
             _verify_review_skeleton(surface[PROMPT_TEMPLATE_PARTS_KEY], surface[INTERPRETATION_REQUIREMENTS_KEY])
         if PROMPT_REQUEST_KEY in surface:
