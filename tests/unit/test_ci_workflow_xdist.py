@@ -524,6 +524,22 @@ def test_hosted_jobs_use_the_default_workspace() -> None:
                     assert "path" not in step.get("with", {}), name
 
 
+def test_container_jobs_let_git_use_the_checkout() -> None:
+    # The runner's user owns the workspace and the container runs as root, so
+    # Git refuses the checkout without this step.
+    checked = []
+    for path in all_workflow_paths():
+        for name, job in _executable_jobs(_workflow(path)):
+            steps = job["steps"]
+            for index, step in enumerate(steps):
+                if "container" in job and step.get("uses", "").startswith("actions/checkout@"):
+                    follower = steps[index + 1]
+                    assert follower.get("run") == 'git config --global --add safe.directory "$GITHUB_WORKSPACE"', name
+                    assert "if" not in follower, name
+                    checked.append(name)
+    assert {"static-analysis", "test", "timing-sensitive", "coverage", "integration-shard", "proof"} <= set(checked)
+
+
 def test_no_workflow_references_the_operator_hmac_key() -> None:
     """A key injected at job/workflow scope is as reachable as a step secret."""
     workflow_paths = all_workflow_paths()

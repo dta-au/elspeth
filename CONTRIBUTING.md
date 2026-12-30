@@ -70,7 +70,7 @@ Fork pull requests skip jobs that check out code and fail the required
 A maintainer must review a fork's code and workflow changes before admitting
 them onto a repository branch. Repository Actions settings must require
 approval for all outside contributors (`all_external_contributors`).
-Approval leaves the fork job conditions in place.
+Review the workflow files of the pull request before approving a run.
 
 Report a runner or prerequisite failure to the maintainer with the failing
 Actions job URL. Manual live-provider acceptance still needs its GitHub
