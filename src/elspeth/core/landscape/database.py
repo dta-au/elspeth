@@ -1121,7 +1121,7 @@ _REQUIRED_INDEXES: tuple[tuple[str, str], ...] = (
 )
 
 # PostgreSQL tgtype bits: ROW=1, BEFORE=2, INSERT=4, DELETE=8, UPDATE=16.
-_REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyType(
+REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyType(
     {
         "trg_audit_export_chunk_insert_validate": ("audit_export_snapshot_chunks", "fn_audit_export_chunk_insert_validate", 7),
         "trg_audit_export_snapshot_insert_seal": ("audit_export_snapshots", "fn_audit_export_snapshot_insert_seal", 7),
@@ -1142,7 +1142,7 @@ _REQUIRED_POSTGRES_TRIGGERS: Mapping[str, tuple[str, str, int]] = MappingProxyTy
         },
     }
 )
-_REQUIRED_TRIGGERS: tuple[str, ...] = tuple(_REQUIRED_POSTGRES_TRIGGERS)
+_REQUIRED_TRIGGERS: tuple[str, ...] = tuple(REQUIRED_POSTGRES_TRIGGERS)
 _REQUIRED_SQLITE_TRIGGERS = (
     *_REQUIRED_TRIGGERS,
     "trg_run_payload_insert",
@@ -1245,8 +1245,7 @@ def _collect_missing_triggers(connection: Connection) -> list[str]:
         trigger_names = {
             row.tgname
             for row in trigger_rows
-            if row.tgname in _REQUIRED_POSTGRES_TRIGGERS
-            and (row.relname, row.proname, row.tgtype) == _REQUIRED_POSTGRES_TRIGGERS[row.tgname]
+            if row.tgname in REQUIRED_POSTGRES_TRIGGERS and (row.relname, row.proname, row.tgtype) == REQUIRED_POSTGRES_TRIGGERS[row.tgname]
         }
     return sorted(set(_REQUIRED_TRIGGERS) - trigger_names)
 

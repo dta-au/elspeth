@@ -208,14 +208,15 @@ def _die_during_web_dispatch(session_url, landscape_url, data_dir, seam, connect
                 assert type(function) is MethodType
                 assert function.__self__ is execution
                 assert function.__func__ is ExecutionServiceImpl._run_pipeline
-                assert len(invocation.args) == 6
-                run_id, pipeline_yaml, shutdown_event, frozen, actor, provider = invocation.args
+                assert len(invocation.args) == 7
+                run_id, pipeline_yaml, shutdown_event, frozen, actor, provider, launch_secret_occurrence_id = invocation.args
                 assert type(run_id) is str and str(UUID(run_id)) == run_id
                 assert type(pipeline_yaml) is str and pipeline_yaml
                 assert type(shutdown_event) is threading.Event
                 assert shutdown_event is execution._shutdown_events[run_id]
                 assert type(frozen) is FrozenRunSettings
                 assert (actor, provider) == ("alice", "local")
+                assert launch_secret_occurrence_id is None  # The CSV pipeline resolves no secrets.
                 assert invocation.keywords == {"session_operation_lease": lease, "durable_admission": True}
                 obligation = lease.execution_obligation
                 assert obligation is not None and obligation.lease is lease
