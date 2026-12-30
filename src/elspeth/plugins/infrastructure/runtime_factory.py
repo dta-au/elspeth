@@ -224,7 +224,7 @@ def instantiate_plugins_from_config(
             if plugin_config.plugin == "llm":
                 from elspeth.plugins.transforms.llm.transform import LLMTransform
 
-                candidate: object = transform
+                candidate: TransformProtocol | LLMTransform = transform
                 if isinstance(candidate, LLMTransform):
                     candidate.step_name = plugin_config.name
                     if candidate.profile_alias is not None:

@@ -63,11 +63,12 @@ _Locator = Callable[[tuple[str | int, ...]], tuple[DocumentPathSegment, ...] | N
 
 def bind_model_wait_entries(transforms: Sequence[WiredTransform], admitted: AdmittedSecretSites) -> None:
     """Bind only the admitted credential name, once per step before execution."""
+    from elspeth.contracts import TransformProtocol
     from elspeth.plugins.transforms.llm.transform import LLMTransform
 
     entries = {site.document_path: site.secret_name for site in admitted.sites}
     for wired in transforms:
-        plugin: object = wired.plugin
+        plugin: TransformProtocol | LLMTransform = wired.plugin
         if isinstance(plugin, LLMTransform):
             path = ("transforms", NamedListEntry(wired.settings.name), "options")
             plugin.key_entry = entries.get((*path, "api_key")) or entries.get((*path, "aws_secret_access_key"))
