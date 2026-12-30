@@ -30,6 +30,7 @@ from elspeth.contracts.enums import FrameKind, NodeStateStatus, TerminalOutcome,
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame
 from elspeth.core.landscape.lineage import LineageIntegrityValidator, LineageResult, explain
+from elspeth.core.landscape.schema import coalesce_effects_table, tokens_table
 from elspeth.testing import make_row
 from tests.fixtures.landscape import RecorderSetup, make_recorder_with_run
 from tests.fixtures.merged_row import fork_for_merge, record_merge
@@ -548,6 +549,23 @@ class TestExplainParentIntegrity:
         batch.assert_called_once_with(ids)
         scoped.assert_called_once_with(setup.run_id, child.token_id)
         single.assert_not_called()
+
+    @pytest.mark.parametrize("field", ["step_in_pipeline", "token_data_ref"])
+    @pytest.mark.parametrize("target", ["token", "effect"])
+    def test_merge_identity_must_match_the_recorded_token(
+        self, materialized_merge: tuple[RecorderSetup, Token, list[str]], target: str, field: str
+    ) -> None:
+        setup, child, _ = materialized_merge
+        assert explain(setup.query, setup.data_flow, setup.run_id, token_id=child.token_id) is not None
+        table = tokens_table if target == "token" else coalesce_effects_table
+        key = table.c.token_id if target == "token" else table.c.result_token_id
+        if target == "effect" and field == "token_data_ref":
+            field = "expected_token_data_ref"
+        altered = table.c.step_in_pipeline + 1 if field == "step_in_pipeline" else "0" * 64
+        with setup.db.engine.begin() as conn:
+            assert conn.execute(table.update().where(key == child.token_id).values({field: altered})).rowcount == 1
+        with pytest.raises(AuditIntegrityError, match=r"token_parents.*coalesce_effects"):
+            explain(setup.query, setup.data_flow, setup.run_id, token_id=child.token_id)
 
     def test_join_token_without_parents_raises(self, materialized_merge: tuple[RecorderSetup, Token, list[str]]) -> None:
         """Token with join_group_id but no parents is audit corruption."""

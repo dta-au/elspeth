@@ -52,7 +52,7 @@ class LineageParentReadPort(Protocol):
 
     def get_token_parents(self, token_id: str) -> list[TokenParent]: ...
 
-    def require_coalesce_parents(self, run_id: str, token_id: str, parent_ids: tuple[str, ...]) -> None: ...
+    def require_coalesce_parents(self, token: Token, parent_ids: tuple[str, ...]) -> None: ...
 
     def get_tokens_by_ids(self, token_ids: Sequence[str]) -> list[Token]: ...
 
@@ -98,7 +98,7 @@ class LineageIntegrityValidator:
     ) -> None:
         token_id = token.token_id
         if kind == "join":
-            query.require_coalesce_parents(token.run_id, token_id, tuple(parent.parent_token_id for parent in parents))
+            query.require_coalesce_parents(token, tuple(parent.parent_token_id for parent in parents))
         elif kind in ("fork", "expand"):
             if len(parents) != 1:
                 raise AuditIntegrityError(

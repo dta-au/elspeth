@@ -391,21 +391,20 @@ class QueryRepository:
         db_rows = self._ops.execute_fetchall(query)
         return [self._token_parent_loader.load(r) for r in db_rows]
 
-    def require_coalesce_parents(self, run_id: str, token_id: str, parent_ids: tuple[str, ...]) -> None:
+    def require_coalesce_parents(self, token: Token, parent_ids: tuple[str, ...]) -> None:
         """Both materialized and completed merges have a durable parent identity."""
         e = coalesce_effects_table.c
         query = select(e.step_in_pipeline, e.expected_token_data_ref, e.parent_set_hash, e.effect_hash).where(
-            e.run_id == run_id, e.result_token_id == token_id
+            e.run_id == token.run_id, e.result_token_id == token.token_id
         )
         effect = self._ops.execute_fetchone(query)
-        if effect is None:
-            raise AuditIntegrityError(f"Cannot check ordered token_parents for '{token_id}' against a missing coalesce_effects row.")
+        step, ref = token.step_in_pipeline, token.token_data_ref
+        if effect is None or step is None or ref is None or (step, ref) != (effect.step_in_pipeline, effect.expected_token_data_ref):
+            raise AuditIntegrityError(f"Cannot check token_parents for '{token.token_id}' without a matching coalesce_effects row.")
         try:
-            require_coalesce_hashes(
-                parent_ids, effect.step_in_pipeline, effect.expected_token_data_ref, effect.parent_set_hash, effect.effect_hash
-            )
+            require_coalesce_hashes(parent_ids, step, ref, effect.parent_set_hash, effect.effect_hash)
         except AuditIntegrityError as exc:
-            raise AuditIntegrityError(f"Ordered token_parents for token '{token_id}' do not match the hashes in coalesce_effects.") from exc
+            raise AuditIntegrityError(f"Ordered token_parents for '{token.token_id}' do not match the hashes in coalesce_effects.") from exc
 
     def get_scheduler_events(
         self,
