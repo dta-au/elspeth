@@ -1167,6 +1167,7 @@ def _build_set_pipeline_candidate(
                 stored_options=stored_legacy_options,
                 llm_authored=stored_legacy_options is not None and SOURCE_AUTHORING_KEY in stored_legacy_options,
                 tool_name="set_pipeline",
+                inherit_missing_shape=False,
             )
             if guarantee_stamp_error is not None:
                 return _failure_result(
@@ -1251,6 +1252,7 @@ def _build_set_pipeline_candidate(
                 stored_options=stored_legacy_options,
                 llm_authored=is_llm_authored_creation_modality(prepared_inline_blob.creation_modality),
                 tool_name="set_pipeline",
+                inherit_missing_shape=False,
             )
             if guarantee_stamp_error is not None:
                 return _failure_result(
@@ -1522,6 +1524,7 @@ def _build_set_pipeline_candidate(
                     stored_options=stored_source_options,
                     llm_authored=stored_source_options is not None and SOURCE_AUTHORING_KEY in stored_source_options,
                     tool_name="set_pipeline",
+                    inherit_missing_shape=False,
                 )
             )
             if guarantee_stamp_error is not None:

@@ -750,6 +750,7 @@ def _planner_guarantee_stamp_error(
     stored_options: Mapping[str, Any] | None,
     llm_authored: bool,
     tool_name: str,
+    inherit_missing_shape: bool,
 ) -> str | None:
     """Reject a planner-authored OBSERVED-mode guarantee stamp on non-hash-bound content.
 
@@ -784,7 +785,7 @@ def _planner_guarantee_stamp_error(
             continue
         if not _guarantee_stamp_is_card_owned(
             supplied_options,
-            stored_options=stored_options,
+            stored_options=stored_options if inherit_missing_shape else None,
             schema_key=schema_key,
         ):
             continue
@@ -928,6 +929,7 @@ def _resolve_source_blob(
         stored_options=existing_options,
         llm_authored=is_llm_authored_creation_modality(creation_modality),
         tool_name=tool_name,
+        inherit_missing_shape=False,
     )
     if guarantee_stamp_error is not None:
         return _failure_result(state, guarantee_stamp_error, error_code="source_data_contract_required")
@@ -1223,6 +1225,7 @@ def _execute_set_source(
         stored_options=stored_source_options,
         llm_authored=stored_source_options is not None and SOURCE_AUTHORING_KEY in stored_source_options,
         tool_name="set_source",
+        inherit_missing_shape=False,
     )
     if guarantee_stamp_error is not None:
         return _saved_graph_rejection_result(
@@ -1908,6 +1911,7 @@ def _execute_set_source_from_blobs(
         stored_options=stored_source_options,
         llm_authored=False,
         tool_name="set_source_from_blobs",
+        inherit_missing_shape=False,
     )
     if guarantee_stamp_error is not None:
         return _saved_graph_rejection_result(
@@ -2456,6 +2460,7 @@ def _execute_patch_source_options(
         stored_options=current_source.options,
         llm_authored=SOURCE_AUTHORING_KEY in current_source.options,
         tool_name="patch_source_options",
+        inherit_missing_shape=True,
     )
     if guarantee_stamp_error is not None:
         return _saved_graph_rejection_result(

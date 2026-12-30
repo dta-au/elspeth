@@ -884,6 +884,27 @@ def test_uploaded_observed_guarantee_rejection_has_repair_guidance(tmp_path: Pat
     assert feedback["validation"]["errors"][0]["suggested_fix"] == fix
 
 
+@pytest.mark.parametrize("named_sources", [False, True])
+def test_full_pipeline_replacement_does_not_borrow_stored_schema_fields(tmp_path: Path, named_sources: bool) -> None:
+    stored = SourceSpec(
+        plugin="csv",
+        on_success="rows",
+        options={"path": str(tmp_path / "old.csv"), "schema": {"mode": "flexible", "fields": ["case_study: str"]}},
+        on_validation_failure="discard",
+    )
+    state = replace(_empty_state(), source=stored)
+    args = _linear_args(tmp_path)
+    args["source"]["options"]["schema"] = {"mode": "observed", "guaranteed_fields": ["case_study"]}
+    if named_sources:
+        args["sources"] = {"source": args.pop("source")}
+
+    result = build_set_pipeline_candidate(args, state, _trained_context(data_dir=tmp_path)).result
+
+    assert result.success is False
+    assert result.updated_state is state
+    assert result.validation.errors[0].error_code == "source_data_contract_required"
+
+
 def _reviewed_source_harness(tmp_path: Path) -> tuple[Any, str, str, Any]:
     engine = create_session_engine(
         "sqlite:///:memory:",
