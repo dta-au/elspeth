@@ -1,12 +1,16 @@
-# Nyx CI and Landscape proofs
+# GitHub Actions CI and Landscape proofs
 
 [CI](../../.github/workflows/ci.yaml) runs eight ordinary shards and calls the
 [Landscape proof workflow](../../.github/workflows/landscape-long-run.yml).
-Both use the existing trusted Nyx pool and same-repository PR admission.
-Runner labels and contributor-edited YAML are not an external trust boundary;
-the repository's contributor permissions and fork-approval policy remain
-separate from these source checks. See the
-[runner hardening guide](../runbooks/self-hosted-runner-hardening.md).
+Both use GitHub-hosted `ubuntu-24.04` runners. Each ordinary and Integration
+shard runs two pytest workers. The three `Integration (shard N)` jobs feed
+one required check named `Integration Tests`. It fails if a shard fails or
+is cancelled. An authorised Integration skip also skips the closing job.
+`CI Success` checks both results against the release gate's skip decision.
+
+Repository permissions and approval for all external contributors still
+apply. Maintainers review fork code and workflow changes before moving them
+onto a repository branch.
 
 This CI package is independent of release activation. It does not change the
 package version, schemas, production behavior, runner access or required-check
@@ -18,9 +22,19 @@ Start full CI on a release PR using the
 
 ## Selection and evidence
 
-Each ordinary job uses four pytest workers (`PYTEST_WORKERS`); the matrix runs
-at most four ordinary jobs concurrently (`max-parallel: 4`), bounded in
-practice by the runner pool. Each proof job runs one of these existing cases serially:
+One CI run can use at most 12 runners at once for jobs with limits of an
+hour or more. Up to four ordinary shards run alongside three Landscape
+proofs, three of the four PostgreSQL shards, Playwright and either static
+analysis or the gateway. The gateway waits for static analysis. The three
+Integration shards and one timing job wait for all ordinary shards.
+Shorter jobs and other workflow runs count separately.
+
+Container tests that open managed payload stores use the host mount under
+`$RUNNER_TEMP` to keep payloads off the container overlay. PostgreSQL tests
+use that host path for Docker bind mounts. The preparation script verifies
+directory permissions before pytest starts.
+
+Each proof job runs one of these existing cases serially:
 
 | Case | Test in `test_web_landscape_mutation_fencing.py` |
 | --- | --- |
@@ -85,11 +99,8 @@ requires successful completion with the process group gone. Timeout returns
 returns `128 + signal`. Cancellation during publication invalidates terminal
 evidence.
 
-Proof concurrency is capped at two within its matrix, not across the host.
-The provisional process cap is 14,400 seconds on the covered 3.14 lane; the job
-cap is 270 minutes. These are limits, not timing claims.
-Coordinate broad qualification with other host workloads and avoid launching a
-duplicate local suite alongside candidate CI.
+Up to three proofs run concurrently. Each has a provisional process cap of
+14,400 seconds and a job cap of 350 minutes including setup and upload.
 
 Focused tests cover partition identity, retry recovery, coverage binding,
 failure propagation and process cleanup, with negative controls. Native

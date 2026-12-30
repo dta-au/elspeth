@@ -112,7 +112,7 @@ def _gate_context(context: dict[str, Any], **outputs: str) -> dict[str, Any]:
 
 def _checkout_jobs() -> Iterator[tuple[str, dict[str, Any]]]:
     for name, job in _workflow()["jobs"].items():
-        if name in {"release-gate", "ci-success"}:
+        if name in {"release-gate", "integration", "ci-success"}:
             continue
         if "uses" in job:
             assert job["uses"] == "./.github/workflows/landscape-long-run.yml", name
@@ -143,8 +143,11 @@ def test_ci_success_depends_on_every_required_and_heavy_producer() -> None:
     gate_hold = _expression_body(jobs["release-gate"]["if"])
     assert gate_hold.startswith("!(") and _expression_body(aggregate["if"]) == f"always() && {gate_hold}"
     assert set(aggregate["needs"]) == set(jobs) - {"ci-success"}
-    for check_name, name in REQUIRED_PRODUCERS.items():
-        assert name in aggregate["needs"] and jobs[name]["name"] == check_name
+    for check_name, name in {**REQUIRED_PRODUCERS, "CI Success": "ci-success"}.items():
+        # GitHub adds the matrix values to the name and leaves an expression as it is
+        # when the job is skipped. Either way the branch rule would wait for ever.
+        assert [key for key, job in jobs.items() if job["name"] == check_name] == [name]
+        assert "strategy" not in jobs[name]
 
 
 def _scalars(value: Any, location: str) -> Iterator[tuple[str, str]]:
@@ -162,7 +165,7 @@ def test_integration_job_does_not_reference_actions_secrets() -> None:
     workflow = _workflow()
     # Workflow-level env reaches every job, so it is scanned with the whole Integration job:
     # run scripts, container, services, env, with and every other field.
-    scanned = {"workflow env": workflow.get("env", {}), "integration": workflow["jobs"]["integration"]}
+    scanned = {"workflow env": workflow.get("env", {}), **{name: workflow["jobs"][name] for name in ("integration", "integration-shard")}}
     secret_reference = re.compile(r"\$\{\{[^}]*?(?<![\w.])secrets\b", re.IGNORECASE)
     for root, value in scanned.items():
         for location, text in _scalars(value, root):
@@ -171,7 +174,7 @@ def test_integration_job_does_not_reference_actions_secrets() -> None:
 
 def test_gate_and_aggregate_run_inline_without_checkout_or_fetch() -> None:
     jobs = _workflow()["jobs"]
-    for name in ("release-gate", "ci-success"):
+    for name in ("release-gate", "integration", "ci-success"):
         job = jobs[name]
         assert "uses" not in job and job["steps"]
         for step in job["steps"]:
@@ -344,7 +347,7 @@ def test_release_gate_and_producers_follow_event_admission(
     outputs = _gate_outputs(gate, event, tmp_path / "output")
     assert outputs["run_full"] == str(run_full).lower()
     assert outputs["run_lean_install"] == str(run_lean_install).lower()
-    expected_jobs = {"integration": run_integration, "lean-install": run_lean_install}
+    expected_jobs = {"integration-shard": run_integration, "integration": run_integration, "lean-install": run_lean_install}
     for name, job in jobs.items():
         if name in {"ci-success", "release-gate"}:
             continue
@@ -562,25 +565,12 @@ def test_only_a_draft_release_update_is_held(event: dict[str, Any], tmp_path: Pa
 def test_lean_install_runs_the_shared_script_without_a_matrix_or_uv_cache() -> None:
     job = _workflow()["jobs"]["lean-install"]
     assert "strategy" not in job
-    assert job["timeout-minutes"] > 0
+    assert job["timeout-minutes"] == 40
     setup_uv = _step(job, "Install uv")["with"]
     assert setup_uv == {"version": "${{ env.UV_VERSION }}", "checksum": "${{ env.UV_SHA256 }}", "enable-cache": False}
     check = _step(job, "Check isolated lean profile install")
-    assert check["run"] == 'bash scripts/cicd/check_lean_install.sh "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH-venv"'
+    assert check["run"] == 'bash scripts/cicd/check_lean_install.sh "$RUNNER_TEMP/lean-venv"'
     assert "if" not in check and "continue-on-error" not in check
-
-
-def _assert_lean_install_cleanup(job: dict[str, Any]) -> None:
-    check = _step(job, "Check isolated lean profile install")
-    venv = shlex.split(check["run"])[-1]
-    cleanup = job["steps"][-1]
-    assert cleanup.get("if") == "always()", cleanup
-    assert cleanup.get("working-directory") == "${{ github.workspace }}", cleanup
-    assert cleanup.get("run") == f'rm -rf -- "{venv}"', cleanup
-
-
-def test_lean_install_always_cleans_up_the_job_venv() -> None:
-    _assert_lean_install_cleanup(_workflow()["jobs"]["lean-install"])
 
 
 def _lean_shell_function_command(script: str, name: str) -> list[str]:
@@ -900,7 +890,7 @@ def test_ci_success_refuses_any_other_producer_result(status: str) -> None:
     context = _gate_context(_pr("ready_for_review"), run_full="true", integration_skip_allowed="false", run_lean_install="true")
     results = dict.fromkeys(aggregate["needs"], "success")
     assert _run_results(aggregate, context, results).returncode == 0
-    for name in results.keys() - {"integration"}:
+    for name in results:
         result = _run_results(aggregate, context, {**results, name: status})
         assert result.returncode == 1, (name, status, result.stdout, result.stderr)
 
@@ -914,6 +904,7 @@ def test_ci_success_refuses_any_other_producer_result(status: str) -> None:
         pytest.param(_pr("opened", head="hotfix/x"), False, id="hotfix-head"),
         pytest.param(_pr("opened", head="feature/x"), False, id="feature-head"),
         pytest.param(_pr("opened", head=DEPENDABOT_HEAD), False, id="human-authored-pr"),
+        pytest.param(_pr("opened", head=DEPENDABOT_HEAD, author=DEPENDABOT), True, id="dependabot-opened"),
         pytest.param(_pr("synchronize", head=DEPENDABOT_HEAD, author=DEPENDABOT, actor="developer"), False, id="human-updated-pr"),
         pytest.param(_pr("synchronize", head=DEPENDABOT_HEAD, author=DEPENDABOT), True, id="dependabot-synchronize"),
         pytest.param(_pr("edited", head=DEPENDABOT_HEAD, author=DEPENDABOT), False, id="dependabot-edited"),
@@ -940,13 +931,39 @@ def test_integration_selection_and_result_follow_the_event_table(event: dict[str
     outputs = _gate_outputs(jobs["release-gate"], event, tmp_path / "output")
     assert outputs["run_full"] == "true"
     context = _gate_context(event, **outputs)
-    run_integration = _expression(jobs["integration"]["if"], context)
-    assert run_integration is (not skip_allowed), "Integration job admission must match the event policy"
+    for name in ("integration-shard", "integration"):
+        assert _expression(jobs[name]["if"], context) is (not skip_allowed), name
     aggregate = jobs["ci-success"]
     results = dict.fromkeys(aggregate["needs"], "success")
     if outputs["run_lean_install"] == "false":
         results["lean-install"] = "skipped"
     for status in ("success", "failure", "skipped", "cancelled", "timed_out", ""):
-        result = _run_results(aggregate, context, {**results, "integration": status})
+        result = _run_results(aggregate, context, {**results, "integration-shard": status, "integration": status})
         accepted = status == "success" or (status == "skipped" and skip_allowed)
         assert result.returncode == int(not accepted), (status, result.stdout, result.stderr)
+
+
+@pytest.mark.parametrize("status", ["success", "failure", "cancelled", "skipped", "timed_out", ""])
+def test_integration_closes_only_on_successful_shards(status: str) -> None:
+    jobs = _workflow()["jobs"]
+    shards = jobs["integration-shard"]
+    closing = jobs["integration"]
+    assert closing["needs"] == ["release-gate", "integration-shard"]
+    assert closing["if"].startswith("always() && ")
+    for job in (shards, closing):
+        assert "continue-on-error" not in job
+        assert all("continue-on-error" not in step for step in job["steps"])
+    assert "if" not in _step(shards, "Run integration tests")
+    (step,) = closing["steps"]
+    assert set(step) == {"name", "run"}
+    context = _gate_context(_pr("opened", head="feature"), run_full="true", integration_skip_allowed="false", run_lean_install="true")
+    context["needs"]["integration-shard"] = {"result": status}
+    assert _expression(closing["if"], context) is True
+    result = _run(_interpolate(step["run"], context), {})
+    assert result.returncode == int(status != "success"), result.stderr
+
+    aggregate = jobs["ci-success"]
+    results = dict.fromkeys(aggregate["needs"], "success")
+    results["integration-shard"] = status
+    results["integration"] = "success" if result.returncode == 0 else "failure"
+    assert _run_results(aggregate, context, results).returncode == result.returncode

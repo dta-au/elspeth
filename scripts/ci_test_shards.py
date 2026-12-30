@@ -339,10 +339,14 @@ def pytest_configure(config: pytest.Config) -> None:
     report = config.getoption("ci_shard_report")
     partition = config.getoption("ci_partition")
     case = config.getoption("ci_proof_case")
-    if config.getoption("ci_exclude_engine_long_run") and (
-        count is not None or index is not None or report is not None or partition != "all" or case is not None
-    ):
-        raise pytest.UsageError("--ci-exclude-engine-long-run is separate from CI sharding and proof options")
+    if config.getoption("ci_exclude_engine_long_run"):
+        if report is not None or partition != "all" or case is not None:
+            raise pytest.UsageError("--ci-exclude-engine-long-run cannot produce shard reports or select another partition")
+        if count is None and index is None:
+            return
+        if count is None or index is None or not 0 <= index < count:
+            raise pytest.UsageError("Integration requires a positive --ci-shard-count and --ci-shard-index in range")
+        return
     if (partition == "proof" and case not in LONG_RUN_CASES) or (partition != "proof" and case is not None):
         raise pytest.UsageError("Supply --ci-proof-case only and always for the proof partition")
     if count is None and index is None and report is None and partition == "all":
@@ -393,6 +397,11 @@ def pytest_collection_modifyitems(session: pytest.Session, config: pytest.Config
             deselected = items.copy()
             items.clear()
         else:
+            # Check every anchor against the full collection before assigning whole files.
+            count = config.getoption("ci_shard_count")
+            if count is not None and count > 1:
+                index = config.getoption("ci_shard_index")
+                excluded.update(item.nodeid for item in items if shard_index(item.nodeid.partition("::")[0], count) != index)
             deselected = [item for item in items if item.nodeid in excluded]
             items[:] = [item for item in items if item.nodeid not in excluded]
         config.hook.pytest_deselected(items=deselected)

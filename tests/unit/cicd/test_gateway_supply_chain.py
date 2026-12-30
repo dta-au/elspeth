@@ -105,7 +105,7 @@ def test_required_ci_audits_and_qualifies_the_standalone_gateway() -> None:
     assert "pytest gateway/tests gateway/conformance" in tests
 
     image = _step(gateway, "Build frozen gateway image")["with"]
-    assert image["context"] == "${{ env.CI_CHECKOUT_PATH }}/gateway"
+    assert image["context"] == "gateway"
     assert image["build-args"] == "GATEWAY_REVISION=${{ env.CI_CHECKOUT_SHA }}"
     assert gateway["env"]["GATEWAY_CI_IMAGE"] == "elspeth-llm-gateway-ci:${{ github.event.pull_request.head.sha || github.sha }}"
     assert image["load"] is True and image["push"] is False
@@ -134,7 +134,7 @@ def test_required_ci_audits_and_qualifies_the_standalone_gateway() -> None:
 
 def test_gateway_qualification_helpers_run_from_gateway_package() -> None:
     gateway = _yaml(CI_WORKFLOW)["jobs"]["gateway"]
-    expected_working_directory = "${{ env.CI_CHECKOUT_PATH }}/gateway"
+    expected_working_directory = "gateway"
 
     credentials = _step(gateway, "Allocate isolated gateway qualification ports and credentials")
     assert credentials["working-directory"] == expected_working_directory
@@ -196,7 +196,7 @@ def test_release_publishes_signed_attested_gateway_digest_and_smokes_it() -> Non
 
     assert build["outputs"]["gateway_ghcr_digest"] == "${{ steps.gateway-ghcr-push.outputs.digest }}"
     publish = _step(build, "Build and push gateway to GHCR")["with"]
-    assert publish["context"] == "${{ env.CI_CHECKOUT_PATH }}/gateway"
+    assert publish["context"] == "gateway"
     assert publish["platforms"] == "${{ env.PLATFORMS }}"
     assert publish["build-args"] == "GATEWAY_REVISION=${{ env.IMAGE_SHA }}"
     assert publish["push"] is True

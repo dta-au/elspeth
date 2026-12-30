@@ -18,6 +18,7 @@ from typing import Any
 
 import pytest
 import yaml
+from tests.unit.cicd.test_workflow_runner_isolation import HOSTED
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CI_WORKFLOW = REPO_ROOT / ".github/workflows/ci.yaml"
@@ -117,14 +118,26 @@ def test_state_engine_validation_job_pins_actions_and_frozen_install() -> None:
 
 def test_suites_report_independently_and_ci_success_requires_static_analysis() -> None:
     """Python suites report independently, and the aggregate requires every job."""
-    assert _job("test")["needs"] == ["release-gate"]
-    assert _job("testcontainer-shard")["needs"] == ["release-gate"]
-    assert _job("testcontainer")["needs"] == ["release-gate", "testcontainer-shard"]
-    assert _job("integration")["needs"] == ["release-gate", "test"]
-    assert _job("timing-sensitive")["needs"] == ["release-gate", "test"]
-    for dependant in ("state-engine-validation", "azure-container-apps-bicep", "supply-chain-audit"):
-        assert _job(dependant)["needs"] == ["release-gate", "static-analysis"], dependant
-    ci_success = _job("ci-success")
+    jobs = _workflow()["jobs"]
+    for name in (
+        "static-analysis",
+        "supply-chain-audit",
+        "test",
+        "landscape-proof",
+        "testcontainer-shard",
+        "host-runner-unit",
+        "e2e-frontend",
+        "frontend-unit",
+        "lean-install",
+    ):
+        assert jobs[name]["needs"] == ["release-gate"], name
+    assert jobs["testcontainer"]["needs"] == ["release-gate", "testcontainer-shard"]
+    assert jobs["coverage"]["needs"] == ["release-gate", "test", "landscape-proof", "timing-sensitive"]
+    for name in ("integration-shard", "timing-sensitive"):
+        assert jobs[name]["needs"] == ["release-gate", "test"], name
+    for name in ("state-engine-validation", "azure-container-apps-bicep", "gateway"):
+        assert jobs[name]["needs"] == ["release-gate", "static-analysis"], name
+    ci_success = jobs["ci-success"]
     assert "static-analysis" in ci_success["needs"]
     assert " ".join(ci_success["if"].split()).startswith("${{ always() && ")
     assert 'if [[ "${{ needs.static-analysis.result }}" != "success" ]]' in _run_lines(ci_success)
@@ -165,7 +178,7 @@ def test_test_job_steps_carry_no_marker_expression_of_their_own() -> None:
 
 def test_integration_job_carries_no_marker_expression_of_its_own() -> None:
     """Integration uses the marker selection from pyproject.toml's addopts."""
-    pytest_steps = [step for step in _job("integration")["steps"] if "pytest" in str(step.get("run", ""))]
+    pytest_steps = [step for step in _job("integration-shard")["steps"] if "pytest" in str(step.get("run", ""))]
     assert len(pytest_steps) == 1, [step.get("name") for step in pytest_steps]
     tokens = _pytest_arguments(pytest_steps[0]["run"])
     assert "-m" not in tokens, pytest_steps[0].get("name")
@@ -175,7 +188,7 @@ def test_integration_job_carries_no_marker_expression_of_its_own() -> None:
 def test_no_job_restates_the_marker_selection_except_required_partition_overrides() -> None:
     """One assertion over every job, because two job-named pins stop two jobs.
 
-    The two pins above name ``test`` and ``integration``, which is the shape of
+    The two pins above name ``test`` and ``integration-shard``, which is the shape of
     the defect they each fix: a copy of the marker selection drifts away from
     pyproject addopts', the single owner. A third pytest job added later with
     its own ``-m`` would pass both of them, and this defect has now been found
@@ -240,8 +253,8 @@ def test_testcontainer_job_selects_the_postgresql_matrix() -> None:
       P0 pin test as evidence.
     """
     job = _job("testcontainer-shard")
-    assert job["strategy"] == {"matrix": {"shard": [0, 1, 2, 3]}, "fail-fast": False, "max-parallel": 1}
-    assert "container" not in job and job["timeout-minutes"] == 120
+    assert job["strategy"] == {"matrix": {"shard": [0, 1, 2, 3]}, "fail-fast": False, "max-parallel": 3}
+    assert "container" not in job and job["timeout-minutes"] == 350
     assert job["if"] == _job("test")["if"]
     assert "continue-on-error" not in job
     commands = _run_lines(job)
@@ -262,17 +275,18 @@ def test_testcontainer_job_selects_the_postgresql_matrix() -> None:
     for step, kind, filename in zip(uploads, ("junit", "shard"), ("testcontainer-junit.xml", "shard-manifest.json"), strict=True):
         assert step["if"] == "always()"
         assert step["with"]["name"] == "testcontainer-" + kind + "-${{ matrix.shard }}-attempt-${{ github.run_attempt }}"
-        assert step["with"]["path"] == "${{ env.CI_CHECKOUT_PATH }}/" + filename
+        assert step["with"]["path"] == filename
         assert step["with"]["if-no-files-found"] == "error"
     closing = _job("testcontainer")
     assert closing["name"] == "Testcontainer (PostgreSQL contention proofs)"
     assert closing["if"] == _job("coverage")["if"]
     assert "continue-on-error" not in closing
-    assert all("if" not in step and "continue-on-error" not in step for step in closing["steps"])
+    assert all("continue-on-error" not in step for step in closing["steps"])
+    assert all("if" not in step for step in closing["steps"])
     download, validate = closing["steps"][-2:]
     assert download["uses"].startswith("actions/download-artifact@")
-    assert download["with"] == {"pattern": "testcontainer-shard-*", "path": "${{ env.CI_CHECKOUT_PATH }}/postgres-evidence"}
-    assert validate["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}"
+    assert download["with"] == {"pattern": "testcontainer-shard-*", "path": "postgres-evidence"}
+    assert "working-directory" not in validate
     assert validate["run"] == (
         "uv run python scripts/ci_test_shards.py --artifact-dir postgres-evidence --shard-count 4 --testcontainer --python-version 3.14"
     )
@@ -309,7 +323,7 @@ def test_host_runner_unit_job_proves_the_docker_and_non_root_ids_on_every_push()
     """
     job = _job("host-runner-unit")
     assert "container" not in job
-    assert job["runs-on"] == ["self-hosted", "Linux", "X64", "nyx-ci", "trusted"]
+    assert job["runs-on"] == HOSTED
     run = next(step for step in job["steps"] if "pytest" in str(step.get("run", "")))
     assert run["env"] == {"ELSPETH_CI_DOCKER_REQUIRED": "1", "ELSPETH_CI_NON_ROOT_REQUIRED": "1"}
     tokens = run["run"].replace("\\\n", " ").split()

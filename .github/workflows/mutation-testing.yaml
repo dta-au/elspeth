@@ -28,20 +28,12 @@ env:
 jobs:
   mutation-test:
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.ref_protected
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ubuntu-24.04
     timeout-minutes: 60  # Mutation testing is slow
-    env:
-      CI_CHECKOUT_PATH: mutation-${{ github.run_id }}-${{ github.run_attempt }}-canonical
-      UV_CACHE_DIR: ${{ github.workspace }}/mutation-${{ github.run_id }}-${{ github.run_attempt }}-canonical/.uv-cache
-    defaults:
-      run:
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -54,10 +46,9 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
 
       - name: Install dependencies
-        run: uv sync --frozen --extra dev
+        run: uv sync --frozen --all-extras
 
       - name: Run mutation testing on canonical.py (critical)
         run: |
@@ -84,26 +75,18 @@ jobs:
         if: always()
         with:
           name: mutation-results
-          path: |
-            ${{ env.CI_CHECKOUT_PATH }}/.mutmut-cache
+          path: .mutmut-cache
+          include-hidden-files: true
           retention-days: 30
 
   mutation-test-landscape:
     if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && github.ref_protected
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ubuntu-24.04
     timeout-minutes: 120  # Landscape has more code
-    env:
-      CI_CHECKOUT_PATH: mutation-${{ github.run_id }}-${{ github.run_attempt }}-landscape
-      UV_CACHE_DIR: ${{ github.workspace }}/mutation-${{ github.run_id }}-${{ github.run_attempt }}-landscape/.uv-cache
-    defaults:
-      run:
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
 
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
 
       - name: Set up Python
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
@@ -116,10 +99,9 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
 
       - name: Install dependencies
-        run: uv sync --frozen --extra dev
+        run: uv sync --frozen --all-extras
 
       - name: Run mutation testing on landscape package
         run: |
@@ -143,6 +125,6 @@ jobs:
         if: always()
         with:
           name: mutation-results-landscape
-          path: |
-            ${{ env.CI_CHECKOUT_PATH }}/.mutmut-cache
+          path: .mutmut-cache
+          include-hidden-files: true
           retention-days: 30

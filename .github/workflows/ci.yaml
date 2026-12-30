@@ -1,6 +1,5 @@
 # CI Pipeline - Lint and Test
 #
-# Nyx execution uses trusted-workgroup access and all-external fork approval.
 # Push and PR feedback loop:
 #   - Linting (ruff, mypy) - ~30 seconds
 #   - Testing (eight duration-balanced pytest shards per Python version)
@@ -58,10 +57,6 @@ permissions:
 # GitHub contributor permissions and fork approval enforce the accepted trust
 # boundary; repository-edited YAML cannot enforce it. Outsider runs stay
 # unapproved. Native qualification must verify the complete proof/coverage graph.
-#
-# Self-hosted container jobs can leave root-owned venv/cache artifacts in the
-# default workspace. Every checkout below uses a per-run, per-job path so stale
-# workspace siblings cannot break actions/checkout before project commands run.
 
 jobs:
   # A draft same-repository release PR to main starts no job: a push to its head,
@@ -76,8 +71,8 @@ jobs:
       startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && github.event.pull_request.draft &&
       github.event.action != 'ready_for_review' &&
       !(github.event.action == 'labeled' && github.event.label.name == 'ci:run-release')) }}
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions: {}
     outputs:
       run_full: ${{ steps.select.outputs.run_full }}
@@ -116,26 +111,22 @@ jobs:
   # ===========================================================================
   static-analysis:
     name: Static analysis
-    timeout-minutes: 30
+    timeout-minutes: 60
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ubuntu-24.04
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
-    env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-static-analysis
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # Branch-creation pushes have no event.before. Full history is needed
           # to resolve their complete delta from the default-branch merge base.
           fetch-depth: 0
 
       - name: Check GitHub workflows (actionlint)
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         shell: bash
         env:
           ACTIONLINT_VERSION: "1.7.12"
@@ -165,39 +156,28 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install system dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           apt-get update -q
           apt-get install -y -q libsqlcipher-dev
 
       - name: Install dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --frozen --all-extras
 
       - name: Check code style (ruff)
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv run ruff check src/ tests/ scripts/ examples/ elspeth-lints/src/
 
       - name: Check formatting (ruff format)
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv run ruff format --check src/ tests/ scripts/ examples/ elspeth-lints/src/
 
       - name: Type check (mypy)
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv run mypy src/ elspeth-lints/src/
 
       - name: Check composer skill tool inventory
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv run python scripts/cicd/generate_skill_inventory.py --check
 
       - name: Check composer tool dictionary
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         shell: bash
         env:
           DICTIONARY_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -209,7 +189,6 @@ jobs:
           uv run python -m scripts.cicd.check_composer_tool_dictionary --dictionary-base "$DICTIONARY_BASE"
 
       - name: Enforce contract alignment
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         shell: bash
         env:
           CENSUS_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
@@ -237,35 +216,30 @@ jobs:
           uv run python scripts/check_contracts.py --census-base "$CENSUS_BASE"
 
       - name: Run plugin options metadata elspeth-lints rule
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
             --rules plugin_contract.options_metadata \
             --root .
 
       - name: Run plugin-contract elspeth-lints rules
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
             --rules plugin_contract.component_type,plugin_contract.plugin_hashes \
             --root src/elspeth
 
       - name: Run immutability elspeth-lints rules
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
             --rules immutability.freeze_guards,immutability.frozen_annotations \
             --root src/elspeth
 
       - name: Run audit-evidence elspeth-lints rules
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
             --rules audit_evidence.nominal_base,audit_evidence.tier_1_decoration,audit_evidence.guard_symmetry,audit_evidence.gve_attribution,audit_evidence.bounded_transform \
             --root src/elspeth
 
       - name: Run composer elspeth-lints rules
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
             --rules 'composer/*' \
@@ -273,7 +247,6 @@ jobs:
             --fail-on-inert
 
       - name: Run contract-invariants elspeth-lints rules
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
             --rules 'contract_invariants/*' \
@@ -281,7 +254,6 @@ jobs:
             --fail-on-inert
 
       - name: Run session-engine-factory elspeth-lints rule
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
             --rules contract_invariants.session_engine_factory \
@@ -289,28 +261,24 @@ jobs:
             --fail-on-inert
 
       - name: Run contract-manifest elspeth-lints rule
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
             --rules manifest.contract_manifest \
             --root src/elspeth
 
       - name: Run symbol inventory elspeth-lints rule
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
             --rules manifest.symbol_inventory \
             --root .
 
       - name: Run trust-boundary honesty-gate elspeth-lints rules
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
             --rules trust_boundary.tests,trust_boundary.scope,trust_boundary.tier \
             --root src/elspeth
 
       - name: Forbid new bespoke CI enforcers
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
             --rules meta.no-new-bespoke-cicd-enforcer \
@@ -318,7 +286,6 @@ jobs:
 
       - name: Emit elspeth-lints SARIF artifact
         if: always()
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           set +e
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
@@ -332,7 +299,6 @@ jobs:
 
       - name: Emit elspeth-lints immutability SARIF artifact
         if: always()
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           set +e
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
@@ -346,7 +312,6 @@ jobs:
 
       - name: Emit elspeth-lints plugin-contract SARIF artifact
         if: always()
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           set +e
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
@@ -360,7 +325,6 @@ jobs:
 
       - name: Emit elspeth-lints audit-evidence SARIF artifact
         if: always()
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           set +e
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
@@ -374,7 +338,6 @@ jobs:
 
       - name: Emit elspeth-lints composer SARIF artifact
         if: always()
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           set +e
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
@@ -389,7 +352,6 @@ jobs:
 
       - name: Emit elspeth-lints contract-invariants SARIF artifact
         if: always()
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           set +e
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
@@ -404,7 +366,6 @@ jobs:
 
       - name: Emit elspeth-lints session-engine-factory SARIF artifact
         if: always()
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           set +e
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
@@ -419,7 +380,6 @@ jobs:
 
       - name: Emit elspeth-lints contract-manifest SARIF artifact
         if: always()
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           set +e
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
@@ -433,7 +393,6 @@ jobs:
 
       - name: Emit elspeth-lints symbol-inventory SARIF artifact
         if: always()
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           set +e
           PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli check \
@@ -451,54 +410,181 @@ jobs:
         with:
           name: elspeth-lints-sarif
           path: |
-            ${{ env.CI_CHECKOUT_PATH }}/elspeth-lints.sarif
-            ${{ env.CI_CHECKOUT_PATH }}/elspeth-lints-immutability.sarif
-            ${{ env.CI_CHECKOUT_PATH }}/elspeth-lints-plugin-contract.sarif
-            ${{ env.CI_CHECKOUT_PATH }}/elspeth-lints-audit-evidence.sarif
-            ${{ env.CI_CHECKOUT_PATH }}/elspeth-lints-composer.sarif
-            ${{ env.CI_CHECKOUT_PATH }}/elspeth-lints-contract-invariants.sarif
-            ${{ env.CI_CHECKOUT_PATH }}/elspeth-lints-session-engine-factory.sarif
-            ${{ env.CI_CHECKOUT_PATH }}/elspeth-lints-contract-manifest.sarif
-            ${{ env.CI_CHECKOUT_PATH }}/elspeth-lints-symbol-inventory.sarif
+            elspeth-lints.sarif
+            elspeth-lints-immutability.sarif
+            elspeth-lints-plugin-contract.sarif
+            elspeth-lints-audit-evidence.sarif
+            elspeth-lints-composer.sarif
+            elspeth-lints-contract-invariants.sarif
+            elspeth-lints-session-engine-factory.sarif
+            elspeth-lints-contract-manifest.sarif
+            elspeth-lints-symbol-inventory.sarif
           retention-days: 7
 
       - name: Compare shadow-mode lints
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           PYTHONPATH=elspeth-lints/src uv run python scripts/cicd/parity_harness.py \
             --manifest config/cicd/lint_migration_status.yaml \
             --root .
+
+  supply-chain-audit:
+    name: Dependency and License Audit
+    timeout-minutes: 40
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    container:
+      image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
+    needs: [release-gate]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
+        with:
+          version: ${{ env.UV_VERSION }}
+          checksum: ${{ env.UV_SHA256 }}
+          enable-cache: false
+
+      - name: Install system dependencies
+        run: |
+          apt-get update -q
+          apt-get install -y -q libsqlcipher-dev
+
+      - name: Install dependencies
+        run: uv sync --frozen --all-extras --group audit
+
+      - name: Audit Python dependencies
+        run: |
+          uv lock --check
+          uv export \
+            --quiet \
+            --frozen \
+            --all-extras \
+            --no-emit-project \
+            --no-emit-package elspeth-lints \
+            --format requirements-txt \
+            --output-file requirements-audit.txt
+          # pip-audit takes no exceptions. PyJWT advisories PYSEC-2026-175/177/
+          # 178/179 and CVE-2026-102274 are covered by the authored floor: uv.lock
+          # selects PyJWT 2.15.0 or newer.
+          uv run --frozen --all-extras --group audit pip-audit \
+            --strict \
+            --timeout 60 \
+            --requirement requirements-audit.txt \
+            --no-deps \
+            --disable-pip \
+            --progress-spinner=off
+
+      - name: Audit standalone gateway dependencies
+        run: |
+          uv lock --check --project gateway
+          uv export \
+            --project gateway \
+            --quiet \
+            --frozen \
+            --all-extras \
+            --all-groups \
+            --no-emit-project \
+            --format requirements-txt \
+            --output-file gateway-requirements-audit.txt
+          uv run --project gateway --frozen --group audit --no-default-groups pip-audit \
+            --strict \
+            --requirement gateway-requirements-audit.txt \
+            --no-deps \
+            --disable-pip \
+            --progress-spinner=off
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: "24"
+
+      # Audits the locked npm trees straight from the lockfiles (no install).
+      # The frontend lockfile is what the release image compiles into its
+      # static assets; the root lockfile is test tooling (Playwright, Azurite).
+      # Any advisory at any severity fails the job, as pip-audit does above.
+      - name: Audit frontend npm dependencies
+        working-directory: src/elspeth/web/frontend
+        run: npm audit --package-lock-only --audit-level=low
+
+      - name: Audit root npm tooling dependencies
+        run: npm audit --package-lock-only --audit-level=low
+
+      - name: Install root npm tooling
+        run: npm ci
+
+      - name: Prove required Azurite blob integration
+        run: >-
+          uv run --frozen --all-extras python -m pytest
+          tests/e2e/external/test_blob_source.py
+          tests/e2e/external/test_blob_sink.py
+          --require-azurite -n 0 -q -rA
+
+      - name: Report Python dependency licences
+        run: |
+          uv run --frozen --all-extras --group audit pip-licenses \
+            --format=markdown \
+            --output-file=python-license-report.md
+
+      - name: Report standalone gateway dependency licences
+        run: |
+          uv run --project gateway --frozen --all-extras --all-groups pip-licenses \
+            --format=markdown \
+            --output-file=gateway-python-license-report.md
+
+      - name: Locate Python dependency metadata
+        id: licence-paths
+        run: |
+          root_site=$(uv run --frozen --all-extras --group audit python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          gateway_site=$(uv run --project gateway --frozen --all-extras --all-groups python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
+          printf 'root=%s\ngateway=%s\n' "$root_site" "$gateway_site" >> "$GITHUB_OUTPUT"
+
+      - name: Enforce Python dependency licence policy
+        env:
+          ELSPETH_LICENCE_ENVIRONMENTS: |
+            root=${{ steps.licence-paths.outputs.root }}
+            gateway=${{ steps.licence-paths.outputs.gateway }}
+        run: >-
+          uv run --frozen --all-extras --group audit elspeth-lints check
+          --rules supply_chain.dependency-licence-allowlist --root .
+
+      - name: Upload Python license report
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: python-license-report
+          path: |
+            python-license-report.md
+            gateway-python-license-report.md
+          retention-days: 30
 
   # ===========================================================================
   # Stage 3: Test (eight duration-balanced shards per interpreter)
   # ===========================================================================
   test:
     name: Test (Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
-    timeout-minutes: 120
+    timeout-minutes: 350
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ubuntu-24.04
     container:
       image: ${{ matrix.ci-container-image }}
-      # Docker 29 on the self-hosted runners starts containers with a soft
-      # open-file limit of 1024 (measured: `ulimit -Sn` in
-      # python:3.13-bookworm). With 2 workers each xdist process runs ~30k
-      # tests, and on 2026-09-29 worker gw0 hit `OSError: [Errno 24] Too many
-      # open files` at 25%: 108 failed + 1661 errors on that one worker, none
-      # on any other (run 36526535297).
+      # Large pytest workers can exhaust Docker's default file descriptor limit.
       options: --ulimit nofile=65536:524288
     env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-test-${{ matrix.python-version }}-${{ matrix.shard }}
       UV_PYTHON: ${{ matrix.python-version }}
-      # Four workers per shard since the trusted pool halved (2026-11-14), so
-      # the shards keep their overall throughput on the remaining runners.
-      PYTEST_WORKERS: "4"
+      # Keep headroom on GitHub's 16 GB machines.
+      PYTEST_WORKERS: "2"
       COVERAGE_FILE: coverage-data
     # Run tests even if static analysis fails, so both results are visible.
     strategy:
       fail-fast: false
-      # At most four ordinary jobs (sixteen pytest workers) run at once.
-      # Proof jobs share the same trusted runners.
+      # At most 12 hour-plus jobs at once. Timing and Integration follow Test.
+      # Allow three proofs, three PostgreSQL shards, Playwright and either
+      # static analysis or the gateway alongside these four.
       max-parallel: 4
       matrix:
         python-version: ["3.14"]
@@ -514,7 +600,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # Full history: tests/unit/docs/test_adr_public_integrity.py and
           # tests/unit/deployment/test_aws_ecs_terraform_package.py resolve
@@ -529,13 +614,8 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install system dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         # ripgrep: tests/unit/architecture/test_sink_publication_callers.py's alias
         # sweep; sqlite3: examples/multi_worker_showcase/outcome_stats.sh
         # under tests/e2e/examples. These dependencies were absent from the
@@ -547,7 +627,6 @@ jobs:
           apt-get install -y -q libsqlcipher-dev jq unzip nodejs ripgrep sqlite3
 
       - name: Install pinned Caddy for TLS acceptance
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         # Bookworm's Caddy 2.6.2 does not support the response_buffers control
         # and does not propagate the idle-cutoff failure used by this harness.
         # SHA256 is pinned to the official caddyserver/caddy release asset.
@@ -566,13 +645,9 @@ jobs:
       - name: Set up Node.js for Python TLS browser acceptance
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version-file: ${{ env.CI_CHECKOUT_PATH }}/.node-version
-
-      - name: Use checkout-local browser cache
-        run: echo "PLAYWRIGHT_BROWSERS_PATH=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.playwright-browsers" >> "$GITHUB_ENV"
+          node-version-file: .node-version
 
       - name: Install locked TLS browser prerequisites
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           npm install --global "$(node -p 'require("./package.json").packageManager')"
           test "$(node --version)" = "v$(cat .node-version)"
@@ -584,7 +659,6 @@ jobs:
           "$caddy_binary" version
 
       - name: Install Terraform (native deployment-package contract tests)
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         # Without a terraform binary the native mock-plan contract tests in
         # tests/unit/deployment/test_aws_ecs_terraform_package.py skipped
         # silently, so CI proved nothing about the shipped package
@@ -601,7 +675,6 @@ jobs:
           terraform version
 
       - name: Install Bicep (Azure Container Apps bundle contract tests)
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         # tests/unit/deployment/test_azure_container_apps_bundle.py compiles
         # the tracked Bicep bundle and asserts on the compiled ARM. Like the
         # Terraform step above, the binary is pinned by version and SHA-256
@@ -617,16 +690,13 @@ jobs:
           bicep --version
 
       - name: Install dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --frozen --all-extras
 
       - name: Prepare the folder for test files
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: python3 scripts/ci_prepare_test_files.py "$RUNNER_TEMP/test-files"
 
       - name: Run tests with coverage
         if: matrix.coverage
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           # No `-m` here: the marker selection is pyproject addopts' (the
           # single source of truth, pinned in tests/unit/cicd). A later `-m`
@@ -663,17 +733,12 @@ jobs:
             --basetemp="$RUNNER_TEMP/test-files/run" \
             --junitxml=pytest-junit.xml
 
-      - name: Remove the test files
-        if: always()
-        # The container writes as root, so the runner's own user cannot delete it.
-        run: rm -rf "$RUNNER_TEMP/test-files"
-
       - name: Upload JUnit report
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: pytest-junit-${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
-          path: ${{ env.CI_CHECKOUT_PATH }}/pytest-junit.xml
+          path: pytest-junit.xml
           retention-days: 7
 
       - name: Upload shard coverage and selection evidence
@@ -682,37 +747,28 @@ jobs:
         with:
           name: ordinary-shard-${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: |
-            ${{ env.CI_CHECKOUT_PATH }}/coverage-data
-            ${{ env.CI_CHECKOUT_PATH }}/shard-manifest.json
+            coverage-data
+            shard-manifest.json
           if-no-files-found: error
           retention-days: 7
 
-  # Serial execution isolates these tests from this run's ordinary shards.
-  # Other workflow runs can still occupy the host. Deliberately do not add a
-  # concurrency group: GitHub cancels pending runs in a group, silently dropping
-  # a required job instead of queueing every timing-sensitive run.
   timing-sensitive:
     name: Timing-sensitive tests (Python ${{ matrix.python-version }})
     needs: [release-gate, test]
     # !cancelled(), not always(): this must run after failed ordinary shards,
     # but with always() it also started after a cancelled run and then ignored
-    # every cancel request for up to its 120-minute timeout.
+    # every cancel request for up to its job timeout.
     if: ${{ !cancelled() && (needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    timeout-minutes: 120
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
     container:
       image: ${{ matrix.ci-container-image }}
       options: --ulimit nofile=65536:524288
     env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-timing-${{ matrix.python-version }}
       UV_PYTHON: ${{ matrix.python-version }}
       COVERAGE_FILE: coverage-data
     strategy:
       fail-fast: false
-      # One Python version at a time. The runners share one host, so two lanes
-      # of load-sensitive tests running together contend with each other: on
-      # 2026-11-11 both lanes failed the same process-death test within three
-      # seconds, each child blocked on disk.
       max-parallel: 1
       matrix:
         python-version: ["3.14"]
@@ -724,7 +780,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
@@ -734,19 +789,13 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install system dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           apt-get update -q
           apt-get install -y -q libsqlcipher-dev jq unzip nodejs ripgrep sqlite3
 
       - name: Install pinned Caddy for TLS acceptance
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           CADDY_VERSION=2.11.6
           CADDY_SHA256=22c84f8d2d4e4e0e2d422f8049fdd0fc1ed8d5665d0fe166f506c7fd863b4555
@@ -762,13 +811,9 @@ jobs:
       - name: Set up Node.js for Python TLS browser acceptance
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version-file: ${{ env.CI_CHECKOUT_PATH }}/.node-version
-
-      - name: Use checkout-local browser cache
-        run: echo "PLAYWRIGHT_BROWSERS_PATH=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.playwright-browsers" >> "$GITHUB_ENV"
+          node-version-file: .node-version
 
       - name: Install locked TLS browser prerequisites
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           npm install --global "$(node -p 'require("./package.json").packageManager')"
           test "$(node --version)" = "v$(cat .node-version)"
@@ -780,16 +825,13 @@ jobs:
           "$caddy_binary" version
 
       - name: Install dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --frozen --all-extras
 
       - name: Prepare the folder for test files
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: python3 scripts/ci_prepare_test_files.py "$RUNNER_TEMP/test-files"
 
       - name: Run timing-sensitive tests with coverage
         if: matrix.coverage
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           uv run python -m pytest tests/ -p scripts.ci_test_shards \
             --ci-partition=timing \
@@ -799,17 +841,12 @@ jobs:
             --cov=src/elspeth --cov-report= --cov-fail-under=0 \
             -n 0 -q -rfE --basetemp="$RUNNER_TEMP/test-files/run" --junitxml=pytest-junit.xml
 
-      - name: Remove the test files
-        if: always()
-        # The container writes as root, so the runner's own user cannot delete it.
-        run: rm -rf "$RUNNER_TEMP/test-files"
-
       - name: Upload JUnit report
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: timing-junit-${{ matrix.python-version }}-attempt-${{ github.run_attempt }}
-          path: ${{ env.CI_CHECKOUT_PATH }}/pytest-junit.xml
+          path: pytest-junit.xml
           retention-days: 7
 
       - name: Upload timing coverage and selection evidence
@@ -818,8 +855,8 @@ jobs:
         with:
           name: timing-shard-${{ matrix.python-version }}-attempt-${{ github.run_attempt }}
           path: |
-            ${{ env.CI_CHECKOUT_PATH }}/shard-manifest.json
-            ${{ env.CI_CHECKOUT_PATH }}/coverage-data
+            shard-manifest.json
+            coverage-data
           if-no-files-found: error
           retention-days: 7
 
@@ -831,16 +868,14 @@ jobs:
 
   coverage:
     name: Combined coverage
-    timeout-minutes: 20
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    timeout-minutes: 40
+    runs-on: ubuntu-24.04
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
     needs: [release-gate, test, landscape-proof, timing-sensitive]
     # !cancelled(), not always(): see the timing-sensitive job. This still runs
     # after failed shards, and no longer starts after a cancelled run.
     if: ${{ !cancelled() && (needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
-    env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-coverage
     steps:
       - name: Require every test shard and exhaustive proof to pass
         run: |
@@ -860,7 +895,6 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Install uv
@@ -869,19 +903,13 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install system dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           apt-get update -q
           apt-get install -y -q libsqlcipher-dev
 
       - name: Install dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --frozen --all-extras
 
       # One step for the ordinary and timing shards, on purpose. The action puts
@@ -893,20 +921,18 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           pattern: "*-shard-3.14-*"
-          path: ${{ env.CI_CHECKOUT_PATH }}/proof-evidence/3.14
+          path: proof-evidence/3.14
 
       - name: Download Python 3.14 proof evidence
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           pattern: landscape-proof-*-3.14-attempt-*
-          path: ${{ env.CI_CHECKOUT_PATH }}/proof-evidence/3.14
+          path: proof-evidence/3.14
 
       - name: Validate Python 3.14 selection and combine coverage
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv run python scripts/ci_test_shards.py --artifact-dir proof-evidence/3.14 --shard-count 8 --partitioned --python-version 3.14
 
       - name: Enforce overall and audit-critical coverage floors
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           # Floors apply to eight ordinary shards, all three case proofs, and timing tests. Checking
           # every floor together makes all coverage deficits visible per run.
@@ -924,22 +950,19 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: coverage-report-attempt-${{ github.run_attempt }}
-          path: ${{ env.CI_CHECKOUT_PATH }}/coverage.xml
+          path: coverage.xml
           retention-days: 7
 
   # ===========================================================================
   # Stage 5: Integration Tests for protected-branch qualification
   # ===========================================================================
-  integration:
-    name: Integration Tests
-    # The limit covers the whole job. The selection (8,071 tests, 459 files)
-    # needs about 8 hours of test time on a busy machine (measured
-    # 2026-12-29), which is about 2 hours with four workers.
-    timeout-minutes: 240
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+  integration-shard:
+    name: Integration (shard ${{ matrix.part }})
+    timeout-minutes: 350
+    runs-on: ubuntu-24.04
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
-      # Same open-file limit as the Test job (see the note there).
+      # Same open-file limit as the Test job.
       options: --ulimit nofile=65536:524288
     needs: [release-gate, test]
     if: >-
@@ -947,13 +970,15 @@ jobs:
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       ((github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/RC'))) ||
        (github.event_name == 'pull_request' && needs.release-gate.outputs.integration_skip_allowed != 'true'))
-    env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-integration
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        part: [0, 1, 2]
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Install uv
@@ -962,19 +987,13 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install system dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           apt-get update -q
           apt-get install -y -q libsqlcipher-dev
 
       - name: Install pinned Caddy for TLS acceptance
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         # Keep the integration lane on the same transport as the Python shards.
         run: |
           CADDY_VERSION=2.11.6
@@ -991,13 +1010,9 @@ jobs:
       - name: Set up Node.js for Python TLS browser acceptance
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version-file: ${{ env.CI_CHECKOUT_PATH }}/.node-version
-
-      - name: Use checkout-local browser cache
-        run: echo "PLAYWRIGHT_BROWSERS_PATH=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.playwright-browsers" >> "$GITHUB_ENV"
+          node-version-file: .node-version
 
       - name: Install locked TLS browser prerequisites
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           npm install --global "$(node -p 'require("./package.json").packageManager')"
           test "$(node --version)" = "v$(cat .node-version)"
@@ -1009,26 +1024,36 @@ jobs:
           "$caddy_binary" version
 
       - name: Install dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --frozen --all-extras
 
       - name: Prepare the folder for test files
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: python3 scripts/ci_prepare_test_files.py "$RUNNER_TEMP/test-files"
 
       - name: Run integration tests
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           # Use the default markers and exclude the engine sweeps run by the Test shards.
           # Run without provider credentials.
           # Every nonzero pytest exit fails the job, including exit 5 (empty selection).
           # --basetemp: see the Test job.
-          uv run python -m pytest tests/integration/ -n 4 -v -p scripts.ci_test_shards --ci-exclude-engine-long-run \
+          uv run python -m pytest tests/integration/ -n 2 -v \
+            -p scripts.ci_test_shards --ci-exclude-engine-long-run \
+            --ci-shard-count=3 --ci-shard-index=${{ matrix.part }} \
             --basetemp="$RUNNER_TEMP/test-files/run"
 
-      - name: Remove the test files
-        if: always()
-        run: rm -rf "$RUNNER_TEMP/test-files"
+  # This required name must stay literal even when Integration is skipped.
+  integration:
+    name: Integration Tests
+    needs: [release-gate, integration-shard]
+    if: >-
+      always() && needs.release-gate.outputs.run_full == 'true' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      needs.release-gate.outputs.integration_skip_allowed != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Require every Integration shard to pass
+        run: test "${{ needs.integration-shard.result }}" = "success"
 
   # ===========================================================================
   # Stage 5b: Testcontainer proofs (real PostgreSQL contention via Docker)
@@ -1039,26 +1064,23 @@ jobs:
     # daemon directly; container jobs do not expose that daemon.
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ubuntu-24.04
     # Run PostgreSQL proofs even if static analysis fails. CI Success requires both.
-    timeout-minutes: 120
+    timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: 3
       matrix:
         shard: [0, 1, 2, 3]
     env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-testcontainer-${{ matrix.shard }}
       UV_PYTHON: "3.14"
     defaults:
       run:
         shell: bash
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
@@ -1077,20 +1099,17 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install system dependencies
         run: |
-          dpkg-query -W libsqlcipher-dev
+          sudo apt-get update -q
+          sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3
 
       - name: Install dependencies
         run: uv sync --frozen --all-extras
 
       - name: Prepare the folder for test files
-        run: python3 scripts/ci_prepare_test_files.py "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/test-files"
+        run: python3 scripts/ci_prepare_test_files.py "$RUNNER_TEMP/test-files"
 
       - name: Run testcontainer suite
         # The whole tree, not tests/testcontainer/: modules under
@@ -1103,8 +1122,7 @@ jobs:
         # The junit report is the evidence Phase 7 cites for the P0 pin test
         # tests/testcontainer/web/test_schema_probe_postgres.py::
         # test_fresh_create_reaches_current (elspeth-d8749aeaa3).
-        # PrivateTmp isolates the runner's /tmp from the host Docker daemon.
-        # Bind-mounted TLS fixture files must live in the shared checkout.
+        # Keep TLS fixtures on the host where Docker can bind-mount them.
         run: |
           uv run python -m pytest tests/ -p scripts.ci_test_shards \
             --ci-partition=testcontainer \
@@ -1113,7 +1131,7 @@ jobs:
             -v \
             -m testcontainer \
             -n 0 \
-            --basetemp="$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/test-files/run" \
+            --basetemp="$RUNNER_TEMP/test-files/run" \
             --junitxml=testcontainer-junit.xml
 
       - name: Upload testcontainer junit report
@@ -1121,7 +1139,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: testcontainer-junit-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
-          path: ${{ env.CI_CHECKOUT_PATH }}/testcontainer-junit.xml
+          path: testcontainer-junit.xml
           if-no-files-found: error
           retention-days: 30
 
@@ -1130,7 +1148,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: testcontainer-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
-          path: ${{ env.CI_CHECKOUT_PATH }}/shard-manifest.json
+          path: shard-manifest.json
           if-no-files-found: error
           retention-days: 30
 
@@ -1138,16 +1156,13 @@ jobs:
     name: Testcontainer (PostgreSQL contention proofs)
     needs: [release-gate, testcontainer-shard]
     if: ${{ !cancelled() && (needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    timeout-minutes: 20
-    env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-testcontainer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     steps:
       - name: Require every PostgreSQL shard to pass
         run: test "${{ needs.testcontainer-shard.result }}" = "success"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
         with:
@@ -1157,21 +1172,19 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
       - name: Install system dependencies
-        run: dpkg-query -W libsqlcipher-dev
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3
+
       - name: Install dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --frozen --all-extras
       - name: Download PostgreSQL selection evidence
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
         with:
           pattern: testcontainer-shard-*
-          path: ${{ env.CI_CHECKOUT_PATH }}/postgres-evidence
+          path: postgres-evidence
       - name: Validate PostgreSQL shards
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv run python scripts/ci_test_shards.py --artifact-dir postgres-evidence --shard-count 4 --testcontainer --python-version 3.14
 
   host-runner-unit:
@@ -1187,20 +1200,17 @@ jobs:
     # push rather than silently absent (elspeth-bc97e06221 B1, B3).
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    timeout-minutes: 15
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-host-runner-unit
       UV_PYTHON: "3.14"
     defaults:
       run:
         shell: bash
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
@@ -1219,14 +1229,11 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install system dependencies
         run: |
-          dpkg-query -W libsqlcipher-dev
+          sudo apt-get update -q
+          sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3
 
       - name: Install dependencies
         run: uv sync --frozen --all-extras
@@ -1249,21 +1256,18 @@ jobs:
   state-engine-validation:
     name: State-engine catalog and selector validation
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ubuntu-24.04
     needs: [release-gate, static-analysis]
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-state-engine-validation
       UV_PYTHON: "3.14"
     defaults:
       run:
         shell: bash
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
@@ -1277,14 +1281,11 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install system dependencies
         run: |
-          dpkg-query -W libsqlcipher-dev
+          sudo apt-get update -q
+          sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3
 
       - name: Install dependencies
         run: uv sync --frozen --all-extras
@@ -1315,21 +1316,18 @@ jobs:
   azure-container-apps-bicep:
     name: Azure Container Apps Bicep bundle
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ubuntu-24.04
     needs: [release-gate, static-analysis]
-    timeout-minutes: 15
+    timeout-minutes: 30
     env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-azure-container-apps-bicep
       UV_PYTHON: "3.14"
     defaults:
       run:
         shell: bash
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
@@ -1341,7 +1339,7 @@ jobs:
         run: |
           BICEP_VERSION=0.46.1
           BICEP_SHA256=3e011d629ea4311b7a7dd8f0040ab2b1a072ea4ff5d02cb75e0e55a9a6703fb9
-          bicep_dir="$RUNNER_TEMP/bicep-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-$CI_CHECKOUT_PATH"
+          bicep_dir="$RUNNER_TEMP/bicep"
           mkdir -p "$bicep_dir"
           curl --retry 4 --retry-delay 2 --retry-max-time 120 --connect-timeout 15 --max-time 60 -fsSLo "$bicep_dir/bicep" \
             "https://github.com/Azure/bicep/releases/download/v${BICEP_VERSION}/bicep-linux-x64"
@@ -1368,191 +1366,33 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install system dependencies
         run: |
-          dpkg-query -W libsqlcipher-dev
+          sudo apt-get update -q
+          sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3
 
       - name: Install dependencies
         run: uv sync --frozen --all-extras
 
       - name: Run the compiled-ARM bundle contract test
-        # Run this single contract test serially within the shared Nyx budget.
         run: uv run pytest tests/unit/deployment/test_azure_container_apps_bundle.py -n 0 -v
-
-  supply-chain-audit:
-    name: Dependency and License Audit
-    timeout-minutes: 20
-    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    container:
-      image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
-    needs: [release-gate, static-analysis]
-    env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-supply-chain-audit
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
-        with:
-          version: ${{ env.UV_VERSION }}
-          checksum: ${{ env.UV_SHA256 }}
-          enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
-
-      - name: Install system dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: |
-          apt-get update -q
-          apt-get install -y -q libsqlcipher-dev
-
-      - name: Install dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: uv sync --frozen --all-extras --group audit
-
-      - name: Audit Python dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: |
-          uv lock --check
-          uv export \
-            --quiet \
-            --frozen \
-            --all-extras \
-            --no-emit-project \
-            --no-emit-package elspeth-lints \
-            --format requirements-txt \
-            --output-file requirements-audit.txt
-          # pip-audit takes no exceptions. PyJWT advisories PYSEC-2026-175/177/
-          # 178/179 and CVE-2026-102274 are covered by the authored floor: uv.lock
-          # selects PyJWT 2.15.0 or newer.
-          uv run --frozen --all-extras --group audit pip-audit \
-            --strict \
-            --timeout 60 \
-            --requirement requirements-audit.txt \
-            --no-deps \
-            --disable-pip \
-            --progress-spinner=off
-
-      - name: Audit standalone gateway dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: |
-          uv lock --check --project gateway
-          uv export \
-            --project gateway \
-            --quiet \
-            --frozen \
-            --all-extras \
-            --all-groups \
-            --no-emit-project \
-            --format requirements-txt \
-            --output-file gateway-requirements-audit.txt
-          uv run --project gateway --frozen --group audit --no-default-groups pip-audit \
-            --strict \
-            --requirement gateway-requirements-audit.txt \
-            --no-deps \
-            --disable-pip \
-            --progress-spinner=off
-
-      - name: Set up Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
-        with:
-          node-version: "24"
-
-      # Audits the locked npm trees straight from the lockfiles (no install).
-      # The frontend lockfile is what the release image compiles into its
-      # static assets; the root lockfile is test tooling (Playwright, Azurite).
-      # Any advisory at any severity fails the job, as pip-audit does above.
-      - name: Audit frontend npm dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend
-        run: npm audit --package-lock-only --audit-level=low
-
-      - name: Audit root npm tooling dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: npm audit --package-lock-only --audit-level=low
-
-      - name: Install root npm tooling
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: npm ci
-
-      - name: Prove required Azurite blob integration
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: >-
-          uv run --frozen --all-extras python -m pytest
-          tests/e2e/external/test_blob_source.py
-          tests/e2e/external/test_blob_sink.py
-          --require-azurite -n 0 -q -rA
-
-      - name: Report Python dependency licences
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: |
-          uv run --frozen --all-extras --group audit pip-licenses \
-            --format=markdown \
-            --output-file=python-license-report.md
-
-      - name: Report standalone gateway dependency licences
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: |
-          uv run --project gateway --frozen --all-extras --all-groups pip-licenses \
-            --format=markdown \
-            --output-file=gateway-python-license-report.md
-
-      - name: Locate Python dependency metadata
-        id: licence-paths
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        run: |
-          root_site=$(uv run --frozen --all-extras --group audit python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-          gateway_site=$(uv run --project gateway --frozen --all-extras --all-groups python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
-          printf 'root=%s\ngateway=%s\n' "$root_site" "$gateway_site" >> "$GITHUB_OUTPUT"
-
-      - name: Enforce Python dependency licence policy
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
-        env:
-          ELSPETH_LICENCE_ENVIRONMENTS: |
-            root=${{ steps.licence-paths.outputs.root }}
-            gateway=${{ steps.licence-paths.outputs.gateway }}
-        run: >-
-          uv run --frozen --all-extras --group audit elspeth-lints check
-          --rules supply_chain.dependency-licence-allowlist --root .
-
-      - name: Upload Python license report
-        if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
-        with:
-          name: python-license-report
-          path: |
-            ${{ env.CI_CHECKOUT_PATH }}/python-license-report.md
-            ${{ env.CI_CHECKOUT_PATH }}/gateway-python-license-report.md
-          retention-days: 30
 
   # ===========================================================================
   # Standalone LLM gateway: frozen tests and built-image qualification
   # ===========================================================================
   gateway:
     name: Gateway (locked tests and image)
-    timeout-minutes: 30
+    timeout-minutes: 60
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ubuntu-24.04
     needs: [release-gate, static-analysis]
     env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-gateway
       GATEWAY_CI_IMAGE: elspeth-llm-gateway-ci:${{ github.event.pull_request.head.sha || github.sha }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
@@ -1566,17 +1406,11 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install frozen gateway test environment
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --project gateway --frozen --extra test --no-default-groups
 
       - name: Run gateway tests and in-process conformance
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           uv run --project gateway --frozen --extra test --no-default-groups \
             pytest gateway/tests gateway/conformance -q
@@ -1587,7 +1421,7 @@ jobs:
       - name: Build frozen gateway image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
         with:
-          context: ${{ env.CI_CHECKOUT_PATH }}/gateway
+          context: gateway
           build-args: GATEWAY_REVISION=${{ env.CI_CHECKOUT_SHA }}
           load: true
           push: false
@@ -1604,7 +1438,7 @@ jobs:
           exit-code: "1"
 
       - name: Allocate isolated gateway qualification ports and credentials
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}/gateway
+        working-directory: gateway
         run: |
           uv run --frozen --extra test --no-default-groups python - <<'PY'
           import os
@@ -1612,7 +1446,7 @@ jobs:
 
           from mock.stack import MOCK_CLIENT_ID, MOCK_CLIENT_SECRET, MOCK_INBOUND_BEARER
 
-          base = 20000 + (int(os.environ["GITHUB_RUN_ID"]) % 10000) * 3
+          base = 20000
           values = {
               "GATEWAY_PORT": str(base),
               "GATEWAY_OAUTH_PORT": str(base + 1),
@@ -1621,7 +1455,7 @@ jobs:
               "GATEWAY_CLIENT_SECRET": MOCK_CLIENT_SECRET,
               "GATEWAY_INBOUND_BEARER": MOCK_INBOUND_BEARER,
               "GATEWAY_MODEL_ALIAS": "mock-model",
-              "GATEWAY_CONTAINER": f"gateway-ci-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}",
+              "GATEWAY_CONTAINER": "gateway-ci",
           }
           with Path(os.environ["GITHUB_ENV"]).open("a", encoding="utf-8") as stream:
               for key, value in values.items():
@@ -1629,15 +1463,15 @@ jobs:
           PY
 
       - name: Start deterministic gateway qualification backends
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}/gateway
+        working-directory: gateway
         run: |
           set -euo pipefail
           uv run --frozen --extra test --no-default-groups \
             python -m mock.backends \
             --oauth-port "$GATEWAY_OAUTH_PORT" \
             --upstream-port "$GATEWAY_UPSTREAM_PORT" \
-            >"$RUNNER_TEMP/gateway-mock-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.log" 2>&1 &
-          echo "$!" >"$RUNNER_TEMP/gateway-mock-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.pid"
+            >"$RUNNER_TEMP/gateway-mock.log" 2>&1 &
+          echo "$!" >"$RUNNER_TEMP/gateway-mock.pid"
           for port in "$GATEWAY_OAUTH_PORT" "$GATEWAY_UPSTREAM_PORT"; do
             ready=false
             for _ in $(seq 1 100); do
@@ -1651,7 +1485,6 @@ jobs:
           done
 
       - name: Start gateway image read-only as its fixed non-root identity
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           set -euo pipefail
           test "$(docker run --rm --entrypoint id "$GATEWAY_CI_IMAGE" -u)" = 65532
@@ -1689,7 +1522,6 @@ jobs:
           exit 1
 
       - name: Run conformance against the read-only gateway image
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
           GATEWAY_CONFORMANCE_URL="http://127.0.0.1:${GATEWAY_PORT}" \
           GATEWAY_CONFORMANCE_BEARER="$GATEWAY_INBOUND_BEARER" \
@@ -1702,7 +1534,7 @@ jobs:
         run: |
           docker logs "$GATEWAY_CONTAINER" || true
           docker rm --force "$GATEWAY_CONTAINER" || true
-          pid_file="$RUNNER_TEMP/gateway-mock-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}.pid"
+          pid_file="$RUNNER_TEMP/gateway-mock.pid"
           if [[ -f "$pid_file" ]]; then
             kill "$(cat "$pid_file")" || true
           fi
@@ -1715,17 +1547,14 @@ jobs:
   # browser journey blocks merge instead of being waved through.
   e2e-frontend:
     name: Frontend E2E (Playwright)
-    timeout-minutes: 45
+    timeout-minutes: 90
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-e2e-frontend
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
@@ -1739,18 +1568,13 @@ jobs:
           version: ${{ env.UV_VERSION }}
           checksum: ${{ env.UV_SHA256 }}
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install system dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: |
-          dpkg-query -W libsqlcipher-dev
+          sudo apt-get update -q
+          sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3
 
       - name: Install Python dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --frozen --all-extras
 
       - name: Set up Node.js
@@ -1758,30 +1582,23 @@ jobs:
         with:
           node-version: "24"
           cache: "npm"
-          cache-dependency-path: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend/package-lock.json
+          cache-dependency-path: src/elspeth/web/frontend/package-lock.json
 
       - name: Install frontend dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend
+        working-directory: src/elspeth/web/frontend
         run: npm ci
 
+      - name: Install GitHub runner browser dependencies
+        working-directory: src/elspeth/web/frontend
+        run: npx playwright install-deps chromium
+
       - name: Install Playwright browser
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend
+        working-directory: src/elspeth/web/frontend
         run: npx playwright install chromium
 
       - name: Assign isolated Playwright ports
         run: |
-          # One job runs per runner service. Disjoint pairs for each service
-          # prevent simultaneous push and PR runs from sharing a port.
-          if [[ ! "$RUNNER_NAME" =~ ^nyx-elspeth-([1-9][0-9]{0,4})$ ]]; then
-            echo "Unsupported local runner name: $RUNNER_NAME" >&2
-            exit 1
-          fi
-          runner_index="${BASH_REMATCH[1]}"
-          port_base=$((20000 + 2 * runner_index))
-          if (( port_base + 1 > 65535 )); then
-            echo "Runner index exceeds the Playwright port range: $runner_index" >&2
-            exit 1
-          fi
+          port_base=20002
           python - "$port_base" <<'PY'
           import socket
           import sys
@@ -1794,7 +1611,7 @@ jobs:
           echo "PLAYWRIGHT_FRONTEND_PORT=$((port_base + 1))" >> "$GITHUB_ENV"
 
       - name: Run Playwright tests
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend
+        working-directory: src/elspeth/web/frontend
         env:
           CI: "true"
         run: npm run test:e2e
@@ -1804,7 +1621,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: playwright-report
-          path: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend/playwright-report/
+          path: src/elspeth/web/frontend/playwright-report/
           retention-days: 7
 
       - name: Upload Playwright traces
@@ -1812,7 +1629,7 @@ jobs:
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: playwright-traces
-          path: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend/test-results/
+          path: src/elspeth/web/frontend/test-results/
           retention-days: 7
 
   # ===========================================================================
@@ -1828,17 +1645,14 @@ jobs:
   # blocks merge.
   frontend-unit:
     name: Frontend unit (vitest + typecheck)
-    timeout-minutes: 20
+    timeout-minutes: 40
     needs: [release-gate]
     if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-frontend-unit
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Node.js
@@ -1846,18 +1660,18 @@ jobs:
         with:
           node-version: "24"
           cache: "npm"
-          cache-dependency-path: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend/package-lock.json
+          cache-dependency-path: src/elspeth/web/frontend/package-lock.json
 
       - name: Install frontend dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend
+        working-directory: src/elspeth/web/frontend
         run: npm ci
 
       - name: Type check
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend
+        working-directory: src/elspeth/web/frontend
         run: npm run typecheck
 
       - name: Run vitest
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}/src/elspeth/web/frontend
+        working-directory: src/elspeth/web/frontend
         env:
           CI: "true"
         run: npm test -- --run
@@ -1878,19 +1692,15 @@ jobs:
       needs.release-gate.outputs.run_full == 'true' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       needs.release-gate.outputs.run_lean_install == 'true'
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
-    timeout-minutes: 20
-    env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-lean-install
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Set up Python
@@ -1906,20 +1716,15 @@ jobs:
           enable-cache: false
 
       - name: Check isolated lean profile install
-        run: bash scripts/cicd/check_lean_install.sh "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH-venv"
-
-      - name: Clean up the lean install environment
-        if: always()
-        working-directory: ${{ github.workspace }}
-        run: rm -rf -- "$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH-venv"
+        run: bash scripts/cicd/check_lean_install.sh "$RUNNER_TEMP/lean-venv"
 
   # ===========================================================================
   # Summary Job - Required for branch protection
   # ===========================================================================
   ci-success:
     name: CI Success
-    timeout-minutes: 5
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
     permissions:
       statuses: write
     needs:
@@ -1938,6 +1743,7 @@ jobs:
       - e2e-frontend
       - frontend-unit
       - gateway
+      - integration-shard
       - integration
       - lean-install
     if: >-
@@ -1951,7 +1757,7 @@ jobs:
           IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           if [[ "$IS_FORK_PR" == "true" ]]; then
-            echo "Fork pull requests cannot run on the trusted local runners."
+            echo "Fork pull requests are excluded from these checks."
             exit 1
           fi
 
@@ -2027,6 +1833,11 @@ jobs:
             exit 1
           fi
           integration_result="${{ needs.integration.result }}"
+          shard_result="${{ needs.integration-shard.result }}"
+          if [[ "$shard_result" != "$integration_result" ]]; then
+            echo "Integration shards reported $shard_result and Integration Tests reported $integration_result"
+            exit 1
+          fi
           if [[ "$integration_result" != "success" && ( "$INTEGRATION_SKIP_ALLOWED" != "true" || "$integration_result" != "skipped" ) ]]; then
             echo "Integration Tests job did not pass (result: $integration_result)"
             exit 1

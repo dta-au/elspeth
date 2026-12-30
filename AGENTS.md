@@ -69,7 +69,7 @@ only.
 ```bash
 source .venv/bin/activate      # uv-managed venv (Python 3.14)
 pytest tests/                  # CI splits this selection between Test shards and Landscape long-run proofs. Excludes slow, stress, performance, live_provider, testcontainer and timing_sensitive
-pytest tests/ -m testcontainer -n 0   # Full local selection (Docker, serial). CI runs four whole-file shards one at a time.
+pytest tests/ -m testcontainer -n 0   # Full local selection (Docker, serial). CI runs four whole-file shards, up to three at once.
 pytest tests/ -m timing_sensitive -n 0   # all timing-sensitive tests, serial (CI exclusions below)
 pytest tests/path::test -n 0   # ONE test: -n 0 disables the default 12 workers (needed for pdb / -s)
 ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
@@ -331,7 +331,8 @@ first test run, HANDOFF or merge. These rules bind every session:
 
 ## Shared CI runners
 
-There are only four shared CI runners. Do not push a release branch (e.g.
+CI uses GitHub-hosted Ubuntu runners. Manual live-provider acceptance uses
+temporary AWS runners. Do not push a release branch (e.g.
 `release/0.8.N+1`) until its predecessor (`release/0.8.N`) has landed. Push
 only when the branch can actually merge, and say why the push is needed before
 doing it.

@@ -2008,8 +2008,7 @@ def test_workflow_requires_all_shards_and_combined_unchanged_floors() -> None:
     matrix = jobs["test"]["strategy"]["matrix"]
     assert matrix["shard"] == list(range(8))
     assert jobs["test"]["strategy"]["max-parallel"] == 4
-    assert jobs["test"]["env"]["PYTEST_WORKERS"] == "4"
-    assert "matrix.shard" in jobs["test"]["env"]["CI_CHECKOUT_PATH"]
+    assert jobs["test"]["env"]["PYTEST_WORKERS"] == "2"
     aggregate = jobs["coverage"]
     assert aggregate["needs"] == ["release-gate", "test", "landscape-proof", "timing-sensitive"]
     # Runs after failed shards but not after a cancelled run: with always() the
@@ -2048,6 +2047,7 @@ def _assert_activation_contract(jobs: dict[str, Any]) -> None:
         args = tokens[tokens.index("pytest") + 1 :]
         assert args[:3] == ["tests/", "-p", "scripts.ci_test_shards"]
         assert args.count("--ci-partition=ordinary") == 1
+        assert args[args.index("-n") + 1] == "$PYTEST_WORKERS"
         assert "--ci-shard-count=8" in args and "--ci-shard-index=${{ matrix.shard }}" in run
         assert "--ci-shard-report=shard-manifest.json" in args
         assert not any(arg == "-m" or arg.startswith("--markexpr") or arg in {"-o", "--override-ini"} for arg in args)
@@ -2055,8 +2055,8 @@ def _assert_activation_contract(jobs: dict[str, Any]) -> None:
     assert upload["if"] == "always()"  # Every shard publishes complete selection evidence, even on failure.
     assert upload["with"]["name"] == "ordinary-shard-${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}"
     assert set(upload["with"]["path"].splitlines()) == {
-        "${{ env.CI_CHECKOUT_PATH }}/coverage-data",
-        "${{ env.CI_CHECKOUT_PATH }}/shard-manifest.json",
+        "coverage-data",
+        "shard-manifest.json",
     }
     assert upload["with"]["if-no-files-found"] == "error"
     junit = _activation_step(jobs["test"], "Upload JUnit report")
@@ -2084,11 +2084,11 @@ def _assert_activation_contract(jobs: dict[str, Any]) -> None:
     ):
         download = _activation_step(aggregate, f"Download Python {LANE} {partition} evidence")
         assert download["uses"] == "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c"
-        assert download["with"] == {"pattern": pattern, "path": "${{ env.CI_CHECKOUT_PATH }}/proof-evidence/" + LANE}
+        assert download["with"] == {"pattern": pattern, "path": "proof-evidence/" + LANE}
     downloads = [step["name"] for step in aggregate["steps"] if str(step.get("uses", "")).startswith("actions/download-artifact@")]
     assert len(downloads) == 2, f"unexpected evidence downloads: {downloads}"
     validation = _activation_step(aggregate, f"Validate Python {LANE} selection and combine coverage")
-    assert validation["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}"
+    assert "working-directory" not in validation
     assert shlex.split(validation["run"]) == [
         "uv",
         "run",
@@ -2179,7 +2179,7 @@ def test_activation_contract_refuses_disconnected_proof_paths(mutation: str) -> 
         steps = jobs["coverage"]["steps"]
         retired = copy.deepcopy(_activation_step(jobs["coverage"], f"Download Python {LANE} proof evidence"))
         retired["name"] = "Download Python 3.13 proof evidence"
-        retired["with"] = {"pattern": "landscape-proof-*-3.13-attempt-*", "path": "${{ env.CI_CHECKOUT_PATH }}/proof-evidence/3.13"}
+        retired["with"] = {"pattern": "landscape-proof-*-3.13-attempt-*", "path": "proof-evidence/3.13"}
         steps.insert(steps.index(_activation_step(jobs["coverage"], f"Download Python {LANE} proof evidence")) + 1, retired)
     elif mutation == "retired_lane_validation":
         steps = jobs["coverage"]["steps"]
