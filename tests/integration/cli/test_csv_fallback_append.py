@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import csv
 import json
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -128,7 +130,7 @@ def test_quarantine_and_good_rows_use_existing_columns(tmp_path: Path, custom: b
         assert [row["Extra"] for row in rows] == ["keep", "", "", "", ""]
 
 
-def test_sparse_after_encoding_refusal_keeps_named_rows(tmp_path: Path) -> None:
+def test_a_row_that_cannot_be_written_opens_no_column_for_later_rows(tmp_path: Path) -> None:
     settings = _quarantine_settings(tmp_path)
     config = yaml.safe_load(settings.read_text())
     config["sinks"]["aux"]["options"]["encoding"] = "ascii"
@@ -142,7 +144,13 @@ def test_sparse_after_encoding_refusal_keeps_named_rows(tmp_path: Path) -> None:
     ]
     (tmp_path / "in.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
     _run(settings, expected=1)
-    assert (tmp_path / "aux.csv").read_text(encoding="ascii") == "dest,id,name\naux,5,\naux,2,good2\naux,3,good3\n"
+    # The first row that is written decides the columns, as if the refused one had never come.
+    assert (tmp_path / "aux.csv").read_text(encoding="ascii") == "dest,id\naux,5\n"
+    with closing(sqlite3.connect(tmp_path / "audit.db")) as conn:
+        assert conn.execute("SELECT count(*) FROM token_outcomes WHERE completed = 1").fetchone() == (len(rows),)
+        errors = [text for (text,) in conn.execute("SELECT error_json FROM node_states WHERE error_json IS NOT NULL")]
+    assert sum("CSV encoding (ascii) failed" in text for text in errors) == 1
+    assert sum("fields outside the established columns: name" in text for text in errors) == 2
 
 
 def test_two_outputs_share_a_new_file(tmp_path: Path) -> None:
