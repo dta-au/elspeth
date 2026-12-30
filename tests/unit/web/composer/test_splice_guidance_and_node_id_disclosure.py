@@ -47,7 +47,7 @@ def test_splice_validation_failed_resolves_to_direct_guidance() -> None:
     )
     # The upsert_node fallback is refused while any node configuration is
     # invalid (_post_mutation_invariant_error), so its condition is stated.
-    assert "when no node configuration is invalid, add the step with upsert_node" in suggested_fix
+    assert "where no node configuration is invalid, add the step with upsert_node" in suggested_fix
     # The per-entry claim runs one way only: every added error is listed, not
     # every listed entry is added (a standing error the splice rewords can be
     # listed when its code is outside the complete-detail set).
