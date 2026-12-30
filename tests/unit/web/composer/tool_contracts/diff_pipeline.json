@@ -12,7 +12,7 @@
     ["If `total_changes` is 0, report no component or metadata differences from `from_version` (the validated baseline or request start as indicated). `order_changed` names reordered collections.", "check_read", "Zero, metadata, addition and source order totals"],
     ["Each counts toward `total_changes`.", "check_read", "Zero, metadata, addition and source order totals"],
     ["Reordering a merge's branches marks it `modified`. `data`: `from_version` (baseline), `sources_changed`, `metadata_changed`, `total_changes`, `warnings_introduced`, `warnings_resolved`, and per-collection `added` / `removed` / `modified` lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`.", "open", "recorded, not proved"],
-    ["Without a baseline, `validation.errors` starts with `diff_baseline_unavailable` and the failure gives `data.error` and `data.error_code`.", "check_read", "First validation error and exact failure data without a baseline"],
+    ["Without a baseline, `validation.errors` starts with `diff_baseline_unavailable` and the failure gives `error` and `error_code` in `data`.", "check_read", "First validation error and exact failure data without a baseline"],
     ["This tool takes no semantic arguments.", "check_rules", "closed schema, decoder and retry"],
     ["Call it with {\"_elspeth_no_arguments\": true} exactly.", "check_rules", "closed schema, decoder and retry"],
     ["- **State / preview:** `get_pipeline_state` (for full state omit component or pass null if required, as node IDs and output names override full, all, pipeline and the empty string), `preview_pipeline`, `diff_pipeline`", "open", "recorded, not proved"],

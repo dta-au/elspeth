@@ -36,7 +36,7 @@ def test_splice_validation_failed_resolves_to_direct_guidance() -> None:
         "entries that follow this one name each error the insertion added, attributed to the component it concerns in "
         "rejected_component. An entry that shares its error_code with an error the pipeline already had may be that "
         "error, reworded. When no rejected_mutation entry follows, the insertion added no error: the errors were there "
-        "before the splice. Nothing was mutated."
+        "before the splice. Nothing was mutated. If you repeated an insertion, the step is still in place and unchanged."
     )
     assert suggested_fix == (
         "Repair each error the insertion added: fix the inserted node's options (for a schema_contract_violation, "

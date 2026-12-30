@@ -119,7 +119,6 @@ from elspeth.web.composer.tools._generation_responses import (
     LIST_MODELS_RESPONSE_CONTRACT,
     PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
     PREVIEW_PIPELINE_RESPONSE_CONTRACT,
-    MissingBaselineResponse,
     ProofDiagnosticPayload,
     ProofEvidencePayload,
     StructuralCheckPayload,
@@ -1773,8 +1772,9 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     ),
     DirectValidationGuidance(
         "splice_replay_conflict",
-        "The inserted-node ID already names a different splice definition. Only an identical splice can be replayed without advancing the version.",
-        "Inspect the existing inserted node and retry its identical definition if replay is intended. For a different transform, choose an intentional distinct ID and path; do not overwrite the existing splice implicitly.",
+        "The inserted-node ID is already in use. Only an identical splice can be replayed without advancing the version.",
+        "To change the description, repeat the stored on_error value exactly. For an identical replay, inspect and resend "
+        "the existing node's definition. For a different transform, use a distinct ID and path to preserve the existing splice.",
     ),
     DirectValidationGuidance(
         "splice_derivation_conflict",
@@ -1790,7 +1790,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "entries that follow this one name each error the insertion added, attributed to the component it concerns in "
         "rejected_component. An entry that shares its error_code with an error the pipeline already had may be that "
         "error, reworded. When no rejected_mutation entry follows, the insertion added no error: the errors were there "
-        "before the splice. Nothing was mutated.",
+        "before the splice. Nothing was mutated. If you repeated an insertion, the step is still in place and unchanged.",
         "Repair each error the insertion added: fix the inserted node's options (for a schema_contract_violation, "
         "remove or satisfy the fields it names) or splice at a position whose producer supplies those fields. Existing "
         "errors, even reworded, block retries unless the insertion fixes them. Repair them first or, when no node "
@@ -5205,7 +5205,7 @@ def _execute_diff_pipeline(
         validation = context.catalog.validate_composition_state(state).validation
         return replace(
             rejection,
-            data=MissingBaselineResponse(error="No comparison baseline is available.", error_code="diff_baseline_unavailable").model_dump(),
+            data={"error": "No comparison baseline is available.", "error_code": "diff_baseline_unavailable"},
             validation=replace(validation, errors=(rejection.validation.errors[0], *validation.errors)),
             _validation_snapshot_hash=context.plugin_snapshot.snapshot_hash,
         )
@@ -5242,7 +5242,7 @@ _DIFF_PIPELINE_DECLARATION = ToolDeclaration(
     "`metadata_changed`, `total_changes`, `warnings_introduced`, "
     "`warnings_resolved`, and per-collection `added` / `removed` / `modified` "
     "lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`. "
-    "Without a baseline, `validation.errors` starts with `diff_baseline_unavailable` and the failure gives `data.error` and `data.error_code`.",
+    "Without a baseline, `validation.errors` starts with `diff_baseline_unavailable` and the failure gives `error` and `error_code` in `data`.",
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
     cacheable=False,
 )

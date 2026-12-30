@@ -176,7 +176,7 @@ _PASS_THROUGH_SOURCES: dict[SiteKey, tuple[Upstream, ...]] = {
     ("composer/tools/state_inspection.py", "enforce_state_inspection_limit", "primary.error_code"): (_ENTRY,),
     ("composer/tools/transforms.py", "_apply_guarded_node_option_patch", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
     ("composer/tools/transforms.py", "_commit_node_candidate", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
-    ("composer/tools/transforms.py", "_execute_splice_transform", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
+    ("composer/tools/transforms.py", "_splice_refusal", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
     ("composer/turn_audit.py", "_state_payload_for_compose_turn", "error.error_code"): (_ENTRY,),
     ("execution/_validation_authoring.py", "lower_plugin_policy", "item.error_code"): (_POLICY_FINDING,),
     ("execution/_validation_diagnostics.py", "_reframe_settings_missing_parts", "_SETTINGS_MISSING_PART_REFRAMES[part][0]"): (

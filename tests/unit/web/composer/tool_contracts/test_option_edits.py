@@ -789,8 +789,8 @@ def test_variations(case: str, live: Any) -> None:
             assert refusal.error_code == "splice_validation_failed"
             assert result.validation.errors[1:]
             return
-        assert refusal.error_code == "failure_route_required"
-        assert refusal.message == "To change the description, repeat the splice with the existing on_error value."
+        assert refusal.error_code == "splice_replay_conflict"
+        assert refusal.message == 'To change the description, repeat the splice with on_error set to "discard".'
         args["node"]["on_error"] = state.nodes[1].on_error
         result = execute_tool(n, args, state, live[1], plugin_snapshot=live[1].snapshot)
     assert result.success

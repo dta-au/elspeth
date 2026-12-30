@@ -544,7 +544,8 @@ def pipeline_state_changes(baseline: CompositionState, current: CompositionState
     changes: list[StateFieldSet | StateFieldRemoval] = []
 
     def compare(old: JsonValue, new: JsonValue, path: tuple[str, ...]) -> None:
-        if type(old) is dict and type(new) is dict:
+        # A filled empty branch map is set as a whole: its order is part of the pipeline.
+        if type(old) is dict and type(new) is dict and (old or path[-1:] != ("branches",)):
             for key in sorted(old.keys() - new.keys()):
                 changes.append(StateFieldRemoval((*path, key)))
             for key in sorted(new):

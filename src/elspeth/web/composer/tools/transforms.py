@@ -1373,7 +1373,7 @@ def _normalized_splice_node_projection(node: NodeSpec) -> dict[str, Any]:
         "id": node.id,
         "plugin": node.plugin,
         "on_error": node.on_error,
-        "options": serialize_authoring_review_options(node.options),
+        "options": deep_thaw(serialize_authoring_review_options(node.options)),
     }
 
 
@@ -1730,8 +1730,8 @@ def _execute_splice_transform(
         updated = state
         if "description" in node_args.model_fields_set and replay_node.description != existing.description:
             if "on_error" not in node_args.model_fields_set:
-                message = "To change the description, repeat the splice with the existing on_error value."
-                return _saved_graph_rejection_result(state, message, error_code="failure_route_required", rejected_component=node_ref)
+                message = f"To change the description, repeat the splice with on_error set to {json.dumps(existing.on_error)}."
+                return _saved_graph_rejection_result(state, message, error_code="splice_replay_conflict", rejected_component=node_ref)
             updated = state.with_node(replace(existing, description=replay_node.description))
         if refusal := _splice_refusal(state, updated, context, validated):
             return refusal
