@@ -9,7 +9,8 @@ Used by the edit battery's ``setup`` action. In order:
 4. resolve each prompt review card the import raised, accepted as drafted,
    only after checking that the card belongs to one of the fixture's LLM
    steps and shows exactly the text of the files uploaded for that step;
-5. require the resulting graph to be valid with no review left pending.
+5. accept and log prompt shield recommendations for the fixture's LLM steps;
+6. require the resulting graph to be valid with no review left pending.
 
 A review of any other kind is left for the operator and setup fails, naming
 it. Nothing here writes to the database or calls a provider.
@@ -21,6 +22,7 @@ import json
 from collections.abc import Callable, Mapping
 from typing import Any
 
+from scripts.staging.edit_plan import DECISION_KIND, DECISION_TERMS
 from scripts.staging.large_graph_fixture import LoadedFixture
 from scripts.staging.opslib import ApiError, JsonObject, OperationFailed, WebClient, require_dict, require_list
 
@@ -77,8 +79,15 @@ def setup_fixture(client: WebClient, session_id: str, fixture: LoadedFixture, *,
         node = entry["slot"].split(":", 1)[1].split(".", 1)[0]
         expected.setdefault(node, {})[blob_ids[entry["name"]]] = fixture.contents[entry["name"]].decode("utf-8")
     approved: list[str] = []
+    risk_cards_accepted: list[str] = []
     left: list[str] = []
     for event in _pending(client, session_id):
+        if event["kind"] == DECISION_KIND and event["user_term"] in DECISION_TERMS and event["affected_node_id"] in manifest["llm_steps"]:
+            node = event["affected_node_id"]
+            client.post_json(f"/api/sessions/{session_id}/interpretations/{event['id']}/resolve", {"choice": "accepted_as_drafted"})
+            risk_cards_accepted.append(node)
+            emit("fixture_risk_accepted", node_id=node, event_id=event["id"], user_term=event["user_term"])
+            continue
         if event["kind"] != PROMPT_REVIEW_KIND:
             left.append(f"{event['kind']}:{event['affected_node_id'] if 'affected_node_id' in event else '?'}")
             continue
@@ -108,6 +117,7 @@ def setup_fixture(client: WebClient, session_id: str, fixture: LoadedFixture, *,
         ][:10],
         "files_uploaded": len(blob_ids),
         "prompt_reviews_approved": sorted(approved),
+        "risk_cards_accepted": sorted(risk_cards_accepted),
         "reviews_left": sorted(left)
         + [f"{event['kind']}" for event in _pending(client, session_id) if event["kind"] == PROMPT_REVIEW_KIND],
         "nodes": len(state["nodes"]),
