@@ -836,7 +836,7 @@ def explicit_owned_test_telemetry(monkeypatch: pytest.MonkeyPatch) -> Iterator[N
 
 
 # ---------------------------------------------------------------------------
-# Timing-sensitive tests start from a collected, frozen heap
+# Collect and freeze the heap between tests
 # ---------------------------------------------------------------------------
 #
 # CI runs the timing_sensitive selection serially in one process, so by the
@@ -855,14 +855,38 @@ def explicit_owned_test_telemetry(monkeypatch: pytest.MonkeyPatch) -> Iterator[N
 # The heap stays frozen while consecutive timing_sensitive tests run, so the
 # next test's collection does not rescan it. A frozen object that later
 # becomes cyclic garbage is not reclaimed until the heap is unfrozen, so it
-# stays in memory until then. Only objects alive when a marked test starts
-# are frozen; the previous test's dead objects are collected first. The heap is
-# unfrozen before any test without the marker runs, and at the end of the
-# session, so tests without the marker never see a frozen heap.
+# stays in memory until then. Ordinary tests refresh the frozen generation
+# before setup every 256 tests per worker. Automatic GC stays on for new
+# objects. Thaw on entry to a timed sequence so its first collection sees
+# the whole heap, just as it does in a timing-only run.
+
+_ORDINARY_TESTS = pytest.StashKey[int]()
+_SEPARATE_SELECTIONS = {"timing_sensitive", "testcontainer", "landscape_long_run", "live_provider", "slow", "stress", "performance"}
 
 
 def _is_timing_sensitive(item: pytest.Item) -> bool:
     return item.get_closest_marker("timing_sensitive") is not None
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_protocol(item: pytest.Item) -> None:
+    stash = item.session.stash
+    if any(mark.name in _SEPARATE_SELECTIONS for mark in item.iter_markers()):
+        if _ORDINARY_TESTS in stash:
+            gc.unfreeze()
+            del stash[_ORDINARY_TESTS]
+        return
+    count = stash.get(_ORDINARY_TESTS, 0)
+    if count % 256 == 0:
+        gc.unfreeze()
+        gc.collect()
+        gc.freeze()
+    stash[_ORDINARY_TESTS] = count + 1
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    if _ORDINARY_TESTS in session.stash:
+        gc.unfreeze()
 
 
 @pytest.fixture(autouse=True)
