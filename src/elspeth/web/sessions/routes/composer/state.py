@@ -262,8 +262,8 @@ async def _surface_reverted_interpretation_reviews(
             sessions_service=service,
             session_id=str(session_id),
             current_state_id=str(state_record.id),
-            # The revert consults no LLM: the origin names the route and the
-            # LLM provenance stays empty rather than carrying a label.
+            # A revert or a copied session consults no LLM: the origin names the
+            # server's own pass and the LLM provenance stays empty.
             surface_origin=InterpretationSurfaceOrigin.STATE_REVERT,
             model_identifier=None,
             model_version=None,
@@ -1754,6 +1754,9 @@ async def revert_state(
         method=method,
         route=route,
     )
+    # With reviews switched off the pass above settles its cards in a version of
+    # its own, and the next message must build on that one.
+    new_state = await service.get_current_state(session.id) or new_state
 
     return _state_response(new_state)
 
