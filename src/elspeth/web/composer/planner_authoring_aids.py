@@ -528,9 +528,9 @@ _GATE_ROUTING_RULES: Final[tuple[str, ...]] = (
 _FORK_ROW_UNION_RULES: Final[tuple[str, ...]] = (
     "Use row_union for require_all N-to-N reconvergence: every fork branch contributes its original rows, "
     "and the barrier releases all of them in declared branch order without merging fields.",
-    "Key branches by the upstream gate's fork_to branch names. Each value is the unique connection published "
-    "by that branch's final transform.",
-    "Set input to the first branch connection exactly. It is an adapter placeholder; all branches values are the real consuming bindings.",
+    "Key branches by the upstream gate's fork_to branch names. Map each to itself for a direct join "
+    "or to its last step's output connection.",
+    "Set input to the first branch value. It is a placeholder. The branches values are the real inputs.",
     "Set on_success to a downstream processing connection, never directly to a sink. Omit plugin, options, "
     "on_error, policy, merge, gate routing, and aggregation fields.",
     "timeout_seconds is optional; when present it must be finite and greater than zero.",
@@ -580,12 +580,12 @@ _USER_DISCLOSURE_RULES: Final[tuple[str, ...]] = (
     "before describing it: say 'verbatim' or 'exactly as written' only for unchanged text. Adding row variables, "
     "rewording a question, or adding output instructions is an adaptation. Name those adaptations and distinguish "
     "them from an unchanged system prompt; a review card does not replace this explanation.",
-    "Disclose each LLM node's selected profile alias, or its discovery-backed literal model. Name the concrete "
+    "Disclose each LLM node's selected profile alias, or its discovered model on local MCP. Name the concrete "
     "model behind a profile only when the current session's served evidence supplies that binding; otherwise "
     "say the profile is operator-managed and the concrete model is not exposed here. Never infer a model or "
     "version from an alias. Operator custody exempts a profile from model-choice approval, not disclosure.",
-    "Explain effective saved failure policies before asking the user to proceed. Discard routing can omit rows; "
-    "inspect the selected plugin's schema and assistance before declaring a requested retention policy unsupported. "
+    "Explain effective saved failure policies before asking the user to proceed. Discard drops rows. Only the audit trail records the outcome. "
+    "Inspect the selected plugin's schema and assistance before declaring a requested retention policy unsupported. "
     "CSV require_all_rows=true makes row refusal fail preparation; on_write_failure is still required, and discard does not override it. "
     "A route named fail is not a stop enum. "
     "include_audit_context=true requires require_all_rows=true, observed schema, normalized/default headers and mode=write. "
@@ -622,26 +622,18 @@ def _model_custody_rules(profile_alias: str | None) -> list[str]:
     if profile_alias is not None:
         rules.append(
             f"This deployment serves the llm operator profile alias '{profile_alias}'. "
-            "Author llm nodes with options.profile set to that alias and OMIT "
+            "Web LLM nodes require options.profile. Use that alias and OMIT "
             "model/provider/credential options entirely: operator policy supplies "
             "the concrete model, and a profile-bound node carries NO "
             "llm_model_choice review card."
         )
     else:
         rules.append(
-            "No llm operator profile is currently usable in this deployment: "
-            "bind a model only through a literal slug from a fresh list_models "
-            "result in THIS session."
+            "No llm operator profile is currently usable. In Web Composer, report the missing profile. Never substitute a model ID."
         )
     rules.append(
-        "Author options.model ONLY with a slug from a fresh list_models result, "
-        "never invented or recalled from training. A literal slug "
-        "auto-stages the llm_model_choice review, which must be surfaced and "
-        "resolved before the pipeline can run."
-    )
-    rules.append(
-        "Omitting the model binding entirely is not compliance — an llm node "
-        "needs either options.profile or a discovery-served options.model."
+        "Only on local MCP, where the schema allows options.model, use a fresh list_models result. "
+        "Never invent or recall a model ID. The server adds the llm_model_choice review."
     )
     return rules
 
@@ -869,7 +861,8 @@ _REVIEW_REGISTRY_RULES: Final[tuple[str, ...]] = (
     "it does not, the staged requirement rides in that gate node's own options. "
     "Review may be automatic or deferred. "
     "The row is valid only on a gate node; the review pins "
-    "the gate's condition, route destinations, fork targets and on_error.",
+    "the gate's condition, route destinations, fork targets and on_error. "
+    "In the review draft, explain why rows split here. Check later steps before saying a field is used only here.",
 )
 
 
@@ -2066,7 +2059,7 @@ _DISCOVERY_DIGEST_GUIDANCE: Final[str] = (
     "Entries carry no worked example; the worked shapes validated for this "
     "deployment are the other authoring_aids sections. "
     "You rarely need list_sources/list_transforms/"
-    "list_sinks calls. Literal model identifiers come only from a fresh "
+    "list_sinks calls. Web LLMs require options.profile. On local MCP, literal model identifiers come only from a fresh "
     "list_models result, never from training. Usable operator-profile aliases "
     "are already listed for each plugin; profile-bound authoring needs no "
     "model-catalog lookup. Blob/secret "

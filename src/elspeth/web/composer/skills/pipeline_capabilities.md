@@ -107,8 +107,8 @@ authorized, missing credential, no operator profile); name that distinction
 instead of collapsing every unavailability into "policy-denied."
 <!-- taught:end -->
 
-Model identifiers come from the supplied model catalog where the request
-provides one, and otherwise only from `list_models`. Read the complete
+Web LLMs require an offered `options.profile`. For local MCP model IDs use
+the supplied catalog or `list_models`. Read the complete
 `list_secret_refs` result before describing credential state, validate the
 selected reference, and use the discovered schema's secret-reference object;
 never invent an identifier or substitute a raw value, `secret://` URI, or
@@ -158,10 +158,9 @@ component; `row_union` requires an explicit `on_success` connection.
   its discovered schema declares.
 - [capability-node:gate] A `gate` evaluates `condition` and publishes through
   named `routes`. Conditional filtering and error routing are topology, not
-  assignment-transform emulation. Condition expressions read row values ONLY
-  by subscripting the row namespace — `row['field']`; a bare field name is
-  not in scope and is rejected. `get_expression_grammar` is the full grammar
-  authority. A boolean `condition` routes on exactly the labels `"true"` and
+  assignment-transform emulation. Use `row['field']` or `row.get('field')`
+  without a default. Bare field names are rejected. `get_expression_grammar`
+  is the full grammar authority. A boolean `condition` routes on exactly the labels `"true"` and
   `"false"`. For text, use the returned labels. Map each label to a sink,
   downstream `input`, `fork`, or `discard`. Supply `fork_to` with all branch
   names exactly when a route targets `fork`.
@@ -170,7 +169,8 @@ component; `row_union` requires an explicit `on_success` connection.
   returns neither a boolean nor text (null, a number, or a list).
   Name a declared sink to keep those rows. In a group, name the step that
   closes it to count the row as lost.
-  Choose `discard` to send those rows to no output.
+  Choose `discard` to send those rows to no output. Explain that the rows
+  are dropped and only the audit trail records what happened.
   Ask the user if the choice is unclear. Use `discard` for a gate that only copies rows.
   Gate semantics are the user's, never invented: use the user's stated
   thresholds and comparison values VERBATIM in `condition`; never invent a
@@ -211,10 +211,9 @@ component; `row_union` requires an explicit `on_success` connection.
   of `union`, `nested` (the engine's `select` needs a `select_branch` the
   composer cannot author and is rejected). `best_effort` merges whichever
   branches arrive before the timeout, where `require_all` drops the row when
-  any branch is missing. A coalesce consumes
-  ONLY the connections named in its `branches` values; its own `input` field
-  is schema-required but is not a consuming binding — set it to the first
-  branch's arriving connection by convention.
+  any branch is missing. Map each fork branch to itself for a direct join,
+  or to its last step's output connection. Set the required `input` placeholder
+  to the first branch value.
 - [capability-node:collector] A `collector` closes a declared EXPAND scope: it
   buffers every row a multi-row transform expanded from one input row and
   flushes them as ONE batch when the group is complete, in expansion order —
@@ -241,10 +240,9 @@ component; `row_union` requires an explicit `on_success` connection.
   barrier that waits for every declared fork branch, then releases the
   original branch rows in declared order without merging fields. Declare at
   least two ordered `branches` as `{fork_branch_name: input_connection}`: each
-  key is a name from the upstream gate's `fork_to`, each value the connection
-  that branch's last node publishes; list form normalizes to an identity
-  mapping. Every branch value is a consuming
-  binding. The schema-required `input` is only an adapter placeholder and must
+  key is a name from the upstream gate's `fork_to`. Map it to itself for a
+  direct join (also the list form). Only a branch mapped to its last step's
+  output consumes a connection. The required `input` placeholder must
   equal the first branch value. Set required `on_success` to a downstream
   processing connection, never a sink. Optional top-level `timeout_seconds`
   must be finite and positive. A row union publishes an observed schema and

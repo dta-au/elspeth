@@ -1761,9 +1761,8 @@ class TestDiscoveryDigest:
         # closed either way — a supplied catalog is the same policy-projected
         # fact list_models returns, so pre-supplying it removes a discovery
         # turn without widening where an identifier may come from.
-        assert (
-            "Model identifiers come from the supplied model catalog where the request provides one, and otherwise only from `list_models`"
-        ) in core_flat
+        assert "Web LLMs require an offered `options.profile`" in core_flat
+        assert "For local MCP model IDs use the supplied catalog or `list_models`" in core_flat
         assert "list_secret_refs" in core
 
     def test_payload_carries_digest_with_discovery_short_circuit_guidance(self) -> None:
@@ -1999,7 +1998,8 @@ class TestModelCatalogAid:
         view, _snapshot = _trained_view()
 
         guidance = build_planner_authoring_aids(view)["discovery_digest"]["guidance"]
-        assert "Literal model identifiers come only from a fresh list_models result, never from training" in guidance
+        assert "Web LLMs require options.profile." in guidance
+        assert "On local MCP, literal model identifiers come only from a fresh list_models result, never from training" in guidance
         assert "Usable operator-profile aliases are already listed for each plugin" in guidance
         assert "profile-bound authoring needs no model-catalog lookup" in guidance
 
@@ -2535,6 +2535,8 @@ class TestModelCustody:
         assert "options.profile" in rules
         assert "llm_model_choice" in rules
         assert "list_models" in rules
+        assert "Web LLM nodes require options.profile" in rules
+        assert "either options.profile or" not in rules
 
     def test_model_custody_without_a_profile_teaches_discovery_only(self) -> None:
         # The trained fixture serves no llm operator profile: the section must
@@ -2544,6 +2546,8 @@ class TestModelCustody:
         rules = " ".join(build_planner_authoring_aids(view)["model_custody"]["rules"])
         assert "No llm operator profile" in rules
         assert "list_models" in rules
+        assert "In Web Composer, report the missing profile." in rules
+        assert "Only on local MCP, where the schema allows options.model, use a fresh list_models result" in rules
 
     def test_llm_output_contract_blesses_one_string_and_multi_query_only(self) -> None:
         view, _snapshot = _trained_view()
