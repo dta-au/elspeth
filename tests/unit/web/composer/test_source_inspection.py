@@ -662,19 +662,26 @@ class TestCsvSampleRecordBoundaries:
 
 
 class TestJsonInspection:
-    def test_no_cut_of_a_sound_document_is_called_malformed(self) -> None:
-        document = (
+    @pytest.mark.parametrize("prefix", [b"", b'{\n"rows":', b'{"rows":'])
+    def test_no_cut_of_a_sound_document_is_called_malformed(self, prefix: bytes) -> None:
+        records = (
             r'[{"id":1},{"s":"text \" \\ \/ \b \f \n \r \t \u1234 \ud83d\ude00 😀",'
             r'"v":[true,false,null,-12,0.12,-3.75e-19,1E+5,{"nested":[{},[]]}]}]'
         ).encode()
-        assert len(json.loads(document)) == 2
+        document = prefix + records + (',"note":"café 😀"}'.encode() if prefix else b"")
+        parsed = json.loads(document)
+        assert len(parsed["rows"] if prefix else parsed) == 2
         for cut in range(len(document)):
             facts = inspect_blob_content(
                 content=document[:cut], total_size_bytes=len(document), filename="x.json", mime_type="application/json"
             )
-            assert "Only the beginning of the file was inspected." in facts.warnings
+            if not prefix or facts.source_kind != "unknown" or facts.sample_row_count:
+                assert "Only the beginning of the file was inspected." in facts.warnings
+            else:
+                assert any(w.startswith("json_or_jsonl_undecided") for w in facts.warnings)
             assert not any("The JSON is malformed." in warning for warning in facts.warnings), (cut, document[:cut])
-            assert facts.sample_row_count == int(cut >= len(b'[{"id":1}')) + int(cut == len(document) - 1)
+            assert not any("malformed before" in warning for warning in facts.warnings)
+            assert facts.sample_row_count == int(cut >= len(prefix + b'[{"id":1}')) + int(cut >= len(prefix + records) - 1)
 
     @pytest.mark.parametrize(
         ("tail", "reason"),
@@ -688,6 +695,14 @@ class TestJsonInspection:
         sample = b'[{"id":1},' + tail
         facts = inspect_blob_content(content=sample, total_size_bytes=len(sample) + 1, filename="x.json", mime_type="application/json")
         assert facts.warnings[-1] == f"The text after record 1 could not be read. {reason}"
+
+    @pytest.mark.parametrize("start", [b"[!", b"[NaN", b'[{"a":NaN'])
+    def test_five_character_margin_before_the_first_record(self, start: bytes) -> None:
+        position = start.index(b"!" if b"!" in start else b"N")
+        for remaining in (5, 6):
+            sample = start.ljust(position + remaining)
+            facts = inspect_blob_content(content=sample, total_size_bytes=len(sample) + 1, filename="x.json", mime_type="application/json")
+            assert ("The JSON is malformed before the first record." in facts.warnings) is (remaining > 5)
 
     def test_json_array_of_objects(self) -> None:
         body = json.dumps([{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]).encode()

@@ -163,7 +163,7 @@ def inspect_blob_content(
         return _inspect_json(inspected, redacted_identity, byte_range, truncated=truncated)
     if kind == "unknown" and _is_named_json(filename, mime_type):
         candidate = _inspect_json(inspected, redacted_identity, byte_range, truncated=truncated)
-        if candidate.sample_row_count:
+        if candidate.sample_row_count or _BAD_FIRST in candidate.warnings:
             return replace(candidate, source_kind=kind, warnings=(*candidate.warnings, _JSON_KIND_UNDECIDED))
     if kind == "text":
         return _inspect_text(inspected, redacted_identity, byte_range, truncated=truncated)
@@ -269,18 +269,23 @@ def decode_leading_text(sample: bytes, encoding: str, *, complete: bool, errors:
 
 _JSON_SPACE: Final[re.Pattern[str]] = re.compile(r"[ \t\n\r]*")
 _JSON_DOCUMENT_PARSE_FAILED: Final = "configured_json_document_parse_failed: bounded sample cannot establish the selected array"
+_BAD_FIRST = "The JSON is malformed before the first record."
+_ARRAY_ADVICE = (
+    "The fields come from the first top-level array of objects, {!r}. "
+    "If its entries are the records and this is one JSON document, set data_key to that name."
+)
+
+
+class _NonFiniteNumber(ValueError):
+    """A non-JSON constant in a sampled record."""
 
 
 def _reject_nonfinite(constant: str) -> None:
-    raise ValueError("non-finite JSON number")
+    raise _NonFiniteNumber(constant)
 
 
-def _leading_json_records(text: str, data_key: str | None, *, discovery: list[str] | None = None) -> list[Any]:
-    """The complete records at the start of a JSON array, when the text may end before the array does.
-
-    The array is the document itself or, with ``data_key``, that member of the
-    top-level object. Only discovery looks for the first array starting with an object.
-    """
+def _leading_json_records(text: str, data_key: str | None, warnings: list[str], *, discover: bool = False) -> list[Any]:
+    """Read complete leading records. Only discovery chooses the first top-level array starting with an object."""
     decoder = json.JSONDecoder(parse_constant=_reject_nonfinite)
     records: list[Any] = []
 
@@ -293,46 +298,59 @@ def _leading_json_records(text: str, data_key: str | None, *, discovery: list[st
         return found, skip(end)
 
     position = skip(0)
+    wrapped = text.startswith("{", position)
     try:
-        if data_key or (discovery is not None and text.startswith("{", position)):
-            if text[position : position + 1] != "{":
+        if data_key or (discover and wrapped):
+            if not wrapped or text.startswith("}", skip(position + 1)):
                 return []
             while True:
                 name, position = value(position + 1)
                 if type(name) is not str or text[position : position + 1] != ":":
-                    return []
-                if name == data_key:
-                    position = skip(position + 1)
-                    break
+                    raise json.JSONDecodeError("Invalid object member", text, position)
                 start = skip(position + 1)
-                if discovery is not None and text.startswith("[", start) and text.startswith("{", skip(start + 1)):
-                    discovery.append("If this is one JSON document, set data_key to the name of the array of records.")
+                if name == data_key or (discover and text.startswith("[", start) and text.startswith("{", skip(start + 1))):
+                    data_key = name
                     position = start
                     break
                 _skipped, position = value(position + 1)
-                if text[position : position + 1] != ",":
+                if text.startswith("}", position):
                     return []
+                if text[position : position + 1] != ",":
+                    raise json.JSONDecodeError("Invalid member separator", text, position)
         if text[position : position + 1] != "[":
             return []
         while len(records) < _MAX_ROWS:
+            if not records and text.startswith("]", skip(position + 1)):
+                position = skip(position + 1)
+                break
             record, position = value(position + 1)
             separator = text[position : position + 1]
             if not separator and type(record) not in (dict, list):
                 break  # the sample may have cut this value short
             records.append(record)
-            if discovery is not None and separator not in ("", ",", "]"):
+            if discover and wrapped and len(records) == 1:
+                warnings.append(_ARRAY_ADVICE.format(data_key))
+            if separator not in ("", ",", "]"):
                 raise json.JSONDecodeError("Invalid array separator", text, position)
             if separator != ",":
                 break
+        if text.startswith("]", position):
+            after = skip(position + 1)
+            if after < len(text) and (not wrapped or text[after] not in ",}"):
+                raise json.JSONDecodeError("Extra data", text, after)
     except (ValueError, RecursionError) as exc:
-        if discovery is not None and records:
-            reason = "The sample may be cut off or malformed."
-            if type(exc) is json.JSONDecodeError:
-                if exc.pos == len(text) or exc.msg.startswith("Unterminated string"):
-                    return records
-                if len(text) - exc.pos > 5:
-                    reason = "The JSON is malformed."
-            discovery.append(f"The text after record {len(records)} could not be read. {reason}")
+        # parse_constant supplies the literal without its offset. Keep the same five-character margin.
+        malformed = type(exc) is _NonFiniteNumber and str(exc) not in text[-5:]
+        if type(exc) is json.JSONDecodeError:
+            if exc.pos == len(text) or exc.msg.startswith("Unterminated string"):
+                return records
+            malformed = exc.msg == "Extra data" or len(text) - exc.pos > 5
+        certain = malformed and not _count_replacement_chars(text)
+        if records:
+            reason = "The JSON is malformed." if certain else "The sample may be cut off or malformed."
+            warnings.append(f"The text after record {len(records)} could not be read. {reason}")
+        elif certain:
+            warnings.append(_BAD_FIRST)
     return records
 
 
@@ -393,7 +411,7 @@ def inspect_json_source_content(
                 records.append(None)
                 warnings.append("configured_json_record_parse_failed: a sampled record is invalid")
     elif total_size_bytes > len(sample):
-        records = _leading_json_records(text, config.data_key)
+        records = _leading_json_records(text, config.data_key, warnings)
         if not records:
             warnings.append(_JSON_DOCUMENT_PARSE_FAILED)
     elif text:
@@ -984,9 +1002,13 @@ def _inspect_json(
             warnings.append(f"json parse error (full content sampled, document is malformed): {parse_error}")
     else:
         warnings.append("Only the beginning of the file was inspected.")
-        loaded = _leading_json_records(text, None, discovery=warnings)
-        if not any(isinstance(item, dict) for item in loaded):
-            warnings.append("No sampled entries are objects." if loaded else "The sample may end before or inside the first record.")
+        loaded = _leading_json_records(text, None, warnings, discover=True)
+        if not loaded and _BAD_FIRST not in warnings:
+            warnings.append(
+                "No whole record was found at the start of the file; it may be longer than the sample, or the records may be elsewhere."
+            )
+        elif loaded and not any(isinstance(item, dict) for item in loaded):
+            warnings.append("No sampled entries are objects.")
 
     if isinstance(loaded, list):
         for item in loaded[:_MAX_ROWS]:
@@ -994,12 +1016,12 @@ def _inspect_json(
                 objects.append(item)
     elif isinstance(loaded, dict):
         # Wrapped data_key shapes — look for the first list-of-dicts value.
-        for value in loaded.values():
+        for name, value in loaded.items():
             if isinstance(value, list) and value and isinstance(value[0], dict):
                 for item in value[:_MAX_ROWS]:
                     if isinstance(item, dict):
                         objects.append(item)
-                warnings.append("json appears to be a wrapped object — set data_key on the source plugin")
+                warnings.append(_ARRAY_ADVICE.format(name))
                 break
         if not objects:
             # No list-of-dicts value found. Treating the wrapper as a single

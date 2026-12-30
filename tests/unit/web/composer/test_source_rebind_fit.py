@@ -485,6 +485,8 @@ _WRAPPED = {"data_key": "rows", **_JSON_ORDERS}
         (_WRAPPED, '{"meta": {"rows": [1]}, "rows": ' + _long({"name": "x", "email": "y"}) + "}", "schema"),
         (_WRAPPED, _long(_ORDER), "data_key"),
         (_JSON_ORDERS, _cut_character(), "fits"),
+        (_JSON_ORDERS, json.dumps([_ORDER]) + "\n" + _long(_ORDER), "fits"),
+        (_JSON_ORDERS, "[" + json.dumps(_ORDER) + ",oops" + " " * 9000, "fits"),
         # A byte-order mark is not part of the first record.
         (_JSON_ORDERS, "\ufeff" + _long(_ORDER), "fits"),
         # The first record does not end inside the sample.
@@ -501,6 +503,8 @@ _WRAPPED = {"data_key": "rows", **_JSON_ORDERS}
         "selected-other-keys",
         "selection-gone",
         "sample-ends-inside-a-character",
+        "two-pages-keep-the-first-record",
+        "mistake-after-a-whole-record",
         "byte-order-mark",
         "first-record-too-large",
         "array-starts-too-late",

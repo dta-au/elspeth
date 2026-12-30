@@ -6,13 +6,18 @@ import json
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
 import pytest_asyncio
 
 from elspeth.contracts.composer_effect_receipts import UserRequest
+from elspeth.contracts.contexts import SourceContext
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.plugins.sources.json_source import JSONSource
 from elspeth.web.blobs.service import BlobServiceImpl, LockedBlobContent
+from elspeth.web.composer.tools._common import _source_options_for_prevalidation
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer.conftest import build_test_sessions_service
@@ -20,8 +25,11 @@ from tests.unit.web.composer.test_source_rebind_keeps_description import _empty_
 
 pytestmark = pytest.mark.asyncio
 _BEGINNING = "Only the beginning of the file was inspected."
-_EMPTY = "The sample may end before or inside the first record."
-_WRAPPED = "If this is one JSON document, set data_key to the name of the array of records."
+_EMPTY = "No whole record was found at the start of the file; it may be longer than the sample, or the records may be elsewhere."
+_WRAPPED = (
+    "The fields come from the first top-level array of objects, {!r}. "
+    "If its entries are the records and this is one JSON document, set data_key to that name."
+)
 
 
 @pytest_asyncio.fixture
@@ -119,7 +127,7 @@ async def test_stop_at_record_100_and_bind_the_selected_array(env: dict[str, Any
     assert data["inferred_types"] == {"id": "int"}
     assert _BEGINNING in data["warnings"]
     if prefix:
-        assert _WRAPPED in data["warnings"]
+        assert _WRAPPED.format("rows") in data["warnings"]
         if "\n" not in prefix:
             assert data["source_kind"] == "unknown"
             assert any(w.startswith("json_or_jsonl_undecided") for w in data["warnings"])
@@ -182,7 +190,7 @@ async def test_complete_documents_and_json_lines_keep_their_texts(env: dict[str,
     full = await _inspect(env, b'[{"id":1}]'.ljust(8192))
     assert full["inferred_types"] == {"id": "int"} and full["warnings"] == []
     wrapped = await _inspect(env, b'{"rows":[{"id":1}]}')
-    assert wrapped["warnings"] == ["json appears to be a wrapped object — set data_key on the source plugin"]
+    assert wrapped["warnings"] == [_WRAPPED.format("rows")]
     bad = await _inspect(env, b'[{"id":1},')
     assert bad["sample_row_count"] == 0
     assert bad["warnings"] == [
@@ -192,3 +200,60 @@ async def test_complete_documents_and_json_lines_keep_their_texts(env: dict[str,
     assert lines["source_kind"] == "jsonl" and lines["sample_row_count"] == 2
     assert lines["inferred_types"] == {"id": "int"}
     assert lines["warnings"] == ["1 jsonl line(s) failed to parse as objects"]
+
+
+@pytest.mark.parametrize("key", ["fields", "a'\n\t\\b", "a" * 300])
+@pytest.mark.parametrize("large", [True, False])
+async def test_named_array_advice_opens_the_records_that_supplied_the_fields(env: dict[str, Any], key: str, large: bool) -> None:
+    entries = [{"id": "_id", "type": "int"}]
+    body = json.dumps({key: entries, "records": [{"amount": 1}], "note": "x" * (270000 if large else 0)}).encode()
+    data = await _inspect(env, body)
+    assert data["observed_headers"] == ["id", "type"]
+    assert _WRAPPED.format(key) in data["warnings"]
+    file = {"blob_id": data["redacted_identity"]["blob_id"]}
+    if large:
+        refused = _execute("get_blob_content", file, _empty_state(), env)
+        assert not refused.success and refused.validation.errors[0].error_code == "blob_content_size_limit"
+    options = {"schema": {"mode": "observed"}, "data_key": key}
+    bound = _execute(
+        "set_source_from_blob",
+        {**file, "options": options, "on_success": "rows", "on_validation_failure": "discard"},
+        _empty_state(),
+        env,
+    )
+    assert bound.success, bound.validation.errors
+    spec = bound.updated_state.sources["source"]
+    source = JSONSource({**deep_thaw(_source_options_for_prevalidation(spec.options)), "on_validation_failure": spec.on_validation_failure})
+    assert [row.row for row in source.load(Mock(spec=SourceContext))] == entries
+
+
+@pytest.mark.parametrize("start", [b'[{"id":1}]\n[{"id":2}]', b'{\n"rows":[{"id":1}] ["other"]}'])
+async def test_pages_after_the_array_are_reported(env: dict[str, Any], start: bytes) -> None:
+    data = await _inspect(env, start + b" " * 9000)
+    assert data["sample_row_count"] == 1
+    assert "The text after record 1 could not be read. The JSON is malformed." in data["warnings"]
+
+
+@pytest.mark.parametrize("start", [b"[!", b"[NaN,", b'{\n"a":1 oops,"rows":[{}]}', b'{\n"rows" [{}]}'])
+async def test_mistake_before_the_first_record(env: dict[str, Any], start: bytes) -> None:
+    data = await _inspect(env, start + b" " * 9000)
+    assert data["sample_row_count"] == 0
+    assert "The JSON is malformed before the first record." in data["warnings"]
+    assert _EMPTY not in data["warnings"]
+
+
+@pytest.mark.parametrize("start", [b"[]", b'{\n"rows":[],"note":"', b'{\n"data":{"rows":[{}]},"note":"'])
+async def test_empty_or_nested_collection_does_not_claim_the_first_row_is_long(env: dict[str, Any], start: bytes) -> None:
+    body = start + (b"x" * 9000 + b'"}' if start.startswith(b"{") else b" " * 9000)
+    json.loads(body)
+    data = await _inspect(env, body)
+    assert data["warnings"] == [_BEGINNING, _EMPTY]
+
+
+async def test_uncertain_encoding_does_not_condemn_sound_json(env: dict[str, Any]) -> None:
+    body = ('[{"id":1},{"name":"表"},{"later":"' + "x" * 9000 + '"}]').encode("shift_jis")
+    assert len(json.loads(body.decode("shift_jis"))) == 3
+    data = await _inspect(env, body)
+    assert data["sample_row_count"] == 1
+    assert data["warnings"][0].startswith("binary_or_non_utf8_content:")
+    assert data["warnings"][-1] == "The text after record 1 could not be read. The sample may be cut off or malformed."

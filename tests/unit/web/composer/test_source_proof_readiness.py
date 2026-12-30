@@ -195,6 +195,25 @@ def test_preview_of_undeclared_fields_in_a_prefix_warns_without_blocking(
     assert "rejected a sampled record" in findings[1]["message"]
 
 
+@pytest.mark.parametrize(
+    ("head", "options", "message"),
+    [
+        ('[{"amount":1}]\n[{"amount":2}]', {}, "The text after record 1 could not be read. The JSON is malformed."),
+        ('[{"amount":1},oops]', {}, "The text after record 1 could not be read. The JSON is malformed."),
+        ('{"rows":[{"amount":1}] !}', {"data_key": "rows"}, "The text after record 1 could not be read. The JSON is malformed."),
+        ("[!", {}, "The JSON is malformed before the first record."),
+    ],
+)
+def test_cut_json_preview_relays_reader_findings_without_blocking(
+    proof_store: tuple[Engine, str, str, CompositionState, Path], tmp_path: Path, head: str, options: dict[str, str], message: str
+) -> None:
+    _, result = _preview_json(proof_store, tmp_path, head + " " * 9000, **options)
+    data = admit_discovery_result("preview_pipeline", result).to_dict()["data"]
+    assert data["preview_is_valid"] and not data["preview_errors"]
+    assert all(item["severity"] == "info" for item in data["proof_diagnostics"])
+    assert message in [item["message"] for item in data["proof_diagnostics"]]
+
+
 @pytest.mark.parametrize("case", ["wrong-key", "long-first-record", "sound"])
 def test_long_json_preview_reports_only_an_unavailable_selection(
     proof_store: tuple[Engine, str, str, CompositionState, Path], tmp_path: Path, case: str
