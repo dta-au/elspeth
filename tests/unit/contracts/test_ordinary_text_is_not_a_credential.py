@@ -11,6 +11,7 @@ import hashlib
 import json
 import secrets
 import string
+import time
 
 import pytest
 
@@ -134,6 +135,38 @@ def test_authorization_header_bearer_is_found_and_redacted_by_the_shared_table(h
     assert finding is not None
     assert finding.pattern_name == "authorization_bearer"
     assert _redact_sensitive_content(text) == "<redacted-sensitive:authorization_bearer>"
+
+
+@pytest.mark.parametrize(
+    ("shown", "expected"),
+    [
+        ('{"Authorization": "Bearer <token>", "z": 1}', '{"<hidden>", "z": 1}'),
+        ('{"Proxy-Authorization": "Bearer <token>", "z": 1}', '{"<hidden>", "z": 1}'),
+        ("{'Authorization': 'Bearer <token>', 'z': 1}", "{'<hidden>', 'z': 1}"),
+        (r'"{\"Authorization\": \"Bearer <token>\", \"z\": 1}"', r'"{\"<hidden>\", \"z\": 1}"'),
+    ],
+)
+def test_a_quoted_authorization_header_is_redacted_with_its_name(shown: str, expected: str) -> None:
+    text = shown.replace("<token>", "aB3xC7dE9fG2hJ5kL8mNpQ4r")
+    assert _redact_sensitive_content(text) == expected.replace("<hidden>", "<redacted-sensitive:authorization_bearer>")
+
+
+def test_authorization_header_match_work_grows_linearly_with_backslash_runs() -> None:
+    pattern = next(item.pattern for item in credential_material_module.CREDENTIAL_PATTERNS if item.name == "authorization_bearer")
+
+    def measured_cpu_seconds(size: int) -> float:
+        # The best of several runs, so that a busy machine does not decide the ratio.
+        runs = []
+        for _ in range(7):
+            started = time.process_time()
+            assert pattern.search("\\" * size) is None
+            runs.append(time.process_time() - started)
+        return min(runs)
+
+    short_seconds = measured_cpu_seconds(20_000)
+    long_seconds = measured_cpu_seconds(40_000)
+
+    assert long_seconds < short_seconds * 3.5, (short_seconds, long_seconds)
 
 
 @pytest.mark.parametrize("host", ["example.test", "[::1", "exam]ple.test"])
