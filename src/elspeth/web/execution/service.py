@@ -6129,6 +6129,7 @@ class ExecutionServiceImpl:
                 # The cancel is durable. Keep the run recoverable until the audit agrees.
                 try:
                     if read_audit_run_status(self._settings, run_id) is not RunStatus.INTERRUPTED:
+                        self._note_left_to_recovery(run_id, session_operation_lease.execution_obligation)
                         return None
                 except (SQLAlchemyError, LandscapeRecordError, DamagedRunRecordError) as unread:
                     slog.warning("run_cancel_audit_record_not_read", run_id=run_id, exc_class=type(unread).__name__)
@@ -6295,9 +6296,10 @@ class ExecutionServiceImpl:
                         operator_action="none; the next recovery pass settles or continues this run",
                     )
                 self._left_open[run_id] = (class_chain, not only_the_worker_ended or (logged and failure_logged))
-                if handed_to_engine and action == "recover" and not write_refused:
-                    # A failure before the engine waits for the periodic pass:
-                    # asking at once would repeat the same setup at once.
+                if handed_to_engine and ((action == "recover" and not write_refused) or self._stop_cause(run_id) is StopCause.USER):
+                    # A failure before the engine and a refused write wait for the
+                    # periodic pass: asking at once would repeat the same step at
+                    # once. A run that its user cancelled repeats nothing.
                     self._note_left_to_recovery(run_id, session_operation_lease.execution_obligation)
                 # A run whose payload store cannot be used, whose own record is
                 # damaged, or that a store gave no answer, waits: it does not

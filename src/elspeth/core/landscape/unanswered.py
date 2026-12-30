@@ -22,7 +22,7 @@ from weakref import WeakKeyDictionary
 
 from sqlalchemy import Engine, event
 from sqlalchemy.engine import ExceptionContext
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 import elspeth.contracts.errors as contract_errors
@@ -79,7 +79,8 @@ def record_write_refusal(ctx: ExceptionContext) -> None:
         if isinstance(original, sqlcipher3.OperationalError):
             cause = sqlite3.OperationalError(*original.args)
             cause.sqlite_errorcode = sqlite_result_code(original)
-            error = DBAPIError(ctx.statement, None, cause)
+            # The class that plain SQLite raises here, so one handler meets both stores.
+            error = OperationalError(ctx.statement, None, cause)
             # BEGIN keeps its driver error for the existing write-lock waiter.
             busy = ctx.statement != "BEGIN IMMEDIATE" and transient_reason(error, ctx.engine) == "lock"
             if busy or driver_refused_write(error, ctx.engine) or sqlite_storage_is_away(error, ctx.engine):

@@ -1833,7 +1833,10 @@ class RunRecoveryCoordinator:
                 return
             if goes_on and observation.status == RunStatus.INTERRUPTED:
                 await self._require_resume_record(str(run.id))
-            if early and (observation.status is None or (goes_on and str(run.id) in self._handed_over_since_periodic)):
+            # Without an audit record only a start that this server tried has to
+            # wait. A run that an earlier server left queued starts now.
+            tried_here = str(run.id) in self._on_hold or str(run.id) in self._execution.get_left_open_runs()
+            if early and ((observation.status is None and tried_here) or (goes_on and str(run.id) in self._handed_over_since_periodic)):
                 self._keeps_logged_state.add(str(run.id))
                 slog.info("run_recovery_left_to_the_periodic_pass", run_id=str(run.id), leader_epoch=observation.leader_epoch)
                 return
