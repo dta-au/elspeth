@@ -966,6 +966,10 @@ class ComposerAsyncOperationAuthority:
                         jobs.c.claim_expires_at > now,
                     )
                 )
+            if failure.error_type == ComposerOperationDamagedError.error_type:
+                # Only a sound envelope may lose its unreadable body.
+                envelope = _record_from_row(row)
+                failure = failure.model_copy(update={"body": {**failure.body, "request_id": envelope.request_id}})
             selected = _select_failure_on_connection(row, failure, now=now, authoritative_failure=authoritative_failure)
             result = conn.execute(
                 update(jobs).where(*predicates).values(**_terminal_values(selected, now=now, settled_by="settle_unstarted"))
@@ -986,7 +990,7 @@ class ComposerAsyncOperationAuthority:
         return tuple_(jobs.c.session_id, jobs.c.operation_id).not_in(rows) if rows else true()
 
     def _report_damaged(self, damaged: _DamagedRows) -> None:
-        """Report each damaged stored row once in this process.
+        """Report each damaged envelope or settlement dependency once in this process.
 
         The row is left exactly as stored: it never runs, its own reads still
         refuse it, and its session admits no new turn until it is repaired.

@@ -65,6 +65,7 @@ from elspeth.web.sessions.composer_operations import (
     COMPOSER_SHUTDOWN,
     ComposerOperationCancelledBeforeStart,
     ComposerOperationClaim,
+    ComposerOperationDamagedError,
     ComposerOperationError,
     ComposerOperationFenceLost,
     ComposerOperationPreconditionRefused,
@@ -626,9 +627,21 @@ class ComposerAsyncWorker:
     async def _job(self, claim: ComposerOperationClaim) -> _AdoptionSettlementHandoff | None:
         services = composer_app_services(self._app)
         lock: asyncio.Lock = await services.compose_locks.get_lock(str(claim.session_id))
-        record = await _owned(
-            run_sync_in_worker(self._authority.get_for_turn, session_id=claim.session_id, operation_id=claim.operation_id)
-        )
+        sid, operation_id = claim.session_id, claim.operation_id
+        try:
+            record = await _owned(run_sync_in_worker(self._authority.get_for_turn, session_id=sid, operation_id=operation_id))
+        except ComposerOperationDamagedError as damage:
+            code = damage.error_type
+            detail = "This request could not be read and was not carried out. Please send it again."
+            failure = ComposerOperationError(
+                http_status=409, failure_code="http_error", error_type=code, body={"error_type": code, "detail": detail}, diagnostic_id=None
+            )
+            settled = await _owned(
+                run_sync_in_worker(self._authority.settle_unstarted, claim, session_id=sid, operation_id=operation_id, failure=failure)
+            )
+            if settled.attempt == claim.attempt and settled.failure_code == "http_error":
+                slog.error("composer_operation.request_unreadable", session_id=str(sid), operation_id=operation_id, reason=str(damage))
+            return None
         if record is None:
             raise AuditIntegrityError("Claimed composer operation disappeared")
         acquired = False

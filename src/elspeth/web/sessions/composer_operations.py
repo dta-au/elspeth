@@ -418,9 +418,11 @@ class ComposerOperationAssistantWrite:
 class ComposerOperationDamagedError(AuditIntegrityError):
     """One stored operation cannot be read as the record its writers store.
 
-    It names damage to that operation alone, so a caller can refuse its
-    session and keep serving the others. The stored row is not changed.
+    A damaged envelope stays unchanged and refuses only its own session.
+    With a sound envelope the worker can fail an unreadable request before start.
     """
+
+    error_type: Final = "composer_operation_damaged"
 
 
 class ComposerOperationConflictError(RuntimeError):

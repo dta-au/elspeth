@@ -24,7 +24,7 @@ TURN = "src/elspeth/web/sessions/composer_turn.py"
 # the direct constructor statement. No tail or source coordinates authorize it.
 REVIEWED_GRAMMARS = {
     "ComposerAsyncWorker.__init__": "1e0eda5bd4296aba49bb22d3168a9affb11aae07c894fee8cc76249762fc5694",
-    "ComposerAsyncWorker._job": "0b6543ca0bbd391d45d731408c79490a0ae3c64a611456f0708fdd3e40b0d835",
+    "ComposerAsyncWorker._job": "7db1eb6f2c8fd72bfbcef1b50125b675cf4d3431bfa0c255fcc0f49298eb4d4d",
     "ComposerAsyncWorker._run_started": "3bac6518c02e38c7556a14d4b2db4d98d07fe26f623486fd93d158f8af13804f",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     # 0.8.18: the body-size middleware takes max_upload_bytes from settings.
