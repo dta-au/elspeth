@@ -10,6 +10,7 @@ from typing import Annotated, Literal, NotRequired, TypedDict
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
 from sqlalchemy import Dialect
 
+from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobRecord
 from elspeth.contracts.blobs_inline import (
     INLINE_BLOB_NOT_TEXT_CODE,
@@ -20,7 +21,7 @@ from elspeth.contracts.blobs_inline import (
 )
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.enums import is_llm_authored_creation_modality
-from elspeth.contracts.errors import TIER_1_ERRORS, AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import DeferredSecretValueValidation, WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
@@ -280,7 +281,7 @@ async def open_cards_of_a_copied_session(service: SessionServiceProtocol, *, ses
         head = await service.get_current_state(session_id)
         if head is not None:
             await _surface_reverted_interpretation_reviews(service, session_id=session_id, state_record=head, method=method, route=route)
-    except TIER_1_ERRORS:
+    except contract_errors.TIER_1_ERRORS:
         raise
     except Exception as failure:
         slog.warning("session.fork_review_surfacing_failed", session_id=str(session_id), exc_class=type(failure).__name__)
