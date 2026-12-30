@@ -174,8 +174,17 @@ def _findings(state: CompositionState, capability: PluginCapability) -> tuple[tu
         (_state(_model(on_success="shield_in"), _shield("shield", "shield_in", "main")), False),
         (
             _state(
+                _shield("shield", "raw", "tidy_in"),
+                _plain("tidy", "tidy_in", "model_in"),
+                _model(),
+                source_target="raw",
+            ),
+            True,
+        ),
+        (
+            _state(
                 _shield("shield", "raw", "rewrite_in"),
-                _plain("rewrite", "rewrite_in", "model_in"),
+                _node("rewrite", "value_transform", "rewrite_in", "model_in"),
                 _model(),
                 source_target="raw",
             ),
@@ -682,7 +691,7 @@ def test_refusal_names_model_fields_and_intervening_neighbor() -> None:
     )
     input_state = _state(
         _shield("shield", "raw", "tidy_in"),
-        _plain("tidy", "tidy_in", "model_in"),
+        _node("tidy", "value_transform", "tidy_in", "model_in"),
         _model(),
         source_target="raw",
     )
