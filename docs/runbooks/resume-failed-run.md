@@ -337,6 +337,10 @@ elspeth resume <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --ex
 
 A web run that is already `failed` or `interrupted` needs no `abandon`.
 
+**Not yet met in 0.8.22.** If the web server freezes or its host sleeps,
+the session lease expires 30 seconds after its last renewal by default.
+If a source is still loading, recovery can then end the run.
+
 ---
 
 ### "The storage has not shown this file yet"

@@ -143,10 +143,10 @@ def check_each_worker_records_each_of_its_contracts_once(db: LandscapeDB) -> Non
 def check_a_joined_worker_with_another_type_is_refused_at_its_first_row(db: LandscapeDB) -> None:
     setup, leader, joined = _run(db)
     leader.row(0, "a", 0)
-    with pytest.raises(FrameworkBugError, match="'a' has conflicting types 'int' and 'str'"):
+    with pytest.raises(FrameworkBugError, match=r"field 'a' different types \('int' and 'str'\)"):
         joined.row(1, "a", "text")
     # Refused, so not remembered: the next row meets the record again.
-    with pytest.raises(FrameworkBugError, match="'a' has conflicting types 'int' and 'str'"):
+    with pytest.raises(FrameworkBugError, match=r"field 'a' different types \('int' and 'str'\)"):
         joined.row(2, "a", "text")
     leader.row(3, "a", 3)
     assert (len(leader.calls), len(joined.calls)) == (1, 2)
@@ -156,10 +156,12 @@ def check_a_joined_worker_with_another_type_is_refused_at_its_first_row(db: Land
 
 def check_another_type_from_the_same_worker_is_not_taken_for_recorded(db: LandscapeDB) -> None:
     setup, leader, _joined = _run(db)
-    leader.row(0, "a", 0)
+    leader.row(0, "a", 927113)
     # Same field names, another type: it goes to the record, which refuses it.
-    with pytest.raises(FrameworkBugError, match="'a' has conflicting types 'int' and 'str'"):
-        leader.row(1, "a", "text")
+    with pytest.raises(FrameworkBugError, match=r"field 'a' different types \('int' and 'str'\)") as raised:
+        leader.row(1, "a", "row-marker")
+    assert "927113" not in str(raised.value)
+    assert "row-marker" not in str(raised.value)
     assert leader.calls == [_emits("a", int), _emits("a", str)]
     assert _record(setup) == {"id": (int, True), "a": (int, True)}
 

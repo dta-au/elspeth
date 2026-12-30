@@ -553,6 +553,10 @@ writes nothing; the dry run says so too. To take such a run over, end
 it first with [`elspeth abandon`](#leaderless-runs-abandon), then resume it. A
 web run that is already `failed` or `interrupted` can be resumed directly.
 
+**Not yet met in 0.8.22.** If the web server freezes or its host sleeps,
+the session lease expires 30 seconds after its last renewal by default.
+If a source is still loading, recovery can then end the run.
+
 ### Leaderless Runs (`abandon`)
 
 In a multi-worker pack (`elspeth run` leader plus `elspeth join` followers),

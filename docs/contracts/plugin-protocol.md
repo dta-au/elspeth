@@ -208,6 +208,10 @@ If a transform receives `"42"` when its `input_schema` says `int`, the row is re
 | **Our Code** | Internal state causes error | Let it crash | Record in audit, halt pipeline |
 | **Lifecycle** | `on_start`/`on_complete`/`close` fails | Let it crash | Halt pipeline (config/code bug) |
 
+**Not yet met in 0.8.22.** After `blob_csv_expand` returns, the run stops if
+a CSV column from one row shares a name with a field carried through from
+another row and their types differ.
+
 **Rules:**
 - Plugins MUST wrap operations on row values and return error results on failure
 - Sources MAY coerce source input; transforms MAY coerce fresh external responses they fetch; transforms and sinks MUST NOT coerce already-validated pipeline rows

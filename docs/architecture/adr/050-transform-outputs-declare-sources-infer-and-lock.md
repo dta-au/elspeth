@@ -228,6 +228,11 @@ rows meet.**
    bug in owned code and is re-raised as `FrameworkBugError`, value-free.
    Sources share the writer and keep raising: invariant 6 for sources is
    unchanged.
+
+   **Not yet met in 0.8.22.** In `blob_csv_expand`, a CSV column from one
+   row and a field carried through from another can have the same name but
+   different types. That data conflict also stops the run here.
+
 7. **J1 at the two multi-producer seams only.** `SchemaContract.merge_for_batch`
    is now the description join `join_batch_contracts`: equal types keep
    their type, different types become `object` (`int ⊔ float` and `bool ⊔
