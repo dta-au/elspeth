@@ -36,6 +36,44 @@ def _json_inspection_text(serialized: str) -> str:
     return "".join(pieces)
 
 
+def _json_value_ends(serialized: str) -> Iterator[int]:
+    offset = 0
+    while offset < len(serialized):
+        character = serialized[offset]
+        if character == '"':
+            offset += 1
+            while serialized[offset] != '"':
+                offset += 2 if serialized[offset] == "\\" else 1
+            offset += 1
+            lookahead = offset
+            while lookahead < len(serialized) and serialized[lookahead] in " \t\r\n":
+                lookahead += 1
+            if lookahead == len(serialized) or serialized[lookahead] != ":":
+                yield offset
+        else:
+            offset += 1
+            if character in "-0123456789tfn":
+                while offset < len(serialized) and serialized[offset] not in ",]} \t\r\n":
+                    offset += 1
+            if character in "-0123456789tfn]}":
+                yield offset
+
+
+def _exact_argument_parts(serialized: str) -> tuple[PromptGuardContentPart, ...]:
+    parts: list[str] = []
+    start = 0
+    candidate: int | None = None
+    for end in _json_value_ends(serialized):
+        if end - start > 10_000:
+            cut = candidate if candidate is not None else end
+            parts.append(serialized[start:cut])
+            start = cut
+        candidate = end
+    if start < len(serialized):
+        parts.append(serialized[start:])
+    return tuple(PromptGuardContentPart(text, inspection_text=_json_inspection_text(text)) for text in parts)
+
+
 def json_content_parts(
     serialized: str,
     *,
@@ -132,8 +170,7 @@ def json_argument_content_parts(serialized: str) -> tuple[PromptGuardContentPart
 
     Tool admission has already parsed this argument object. Accept the common
     JSON encoder renderings only when reconstruction is byte-identical. Any
-    other formatting remains one complete untrusted string; never normalize
-    or cut provider-authored bytes to obtain admission.
+    other formatting splits only at exact value boundaries without normalizing provider bytes.
     """
     for ensure_ascii in (True, False):
         for separators in (None, (",", ":")):
@@ -141,4 +178,4 @@ def json_argument_content_parts(serialized: str) -> tuple[PromptGuardContentPart
                 return json_content_parts(serialized, ensure_ascii=ensure_ascii, separators=separators)
             except AuditIntegrityError:
                 continue
-    return (PromptGuardContentPart(serialized, inspection_text=_json_inspection_text(serialized)),)
+    return _exact_argument_parts(serialized)

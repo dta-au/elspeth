@@ -34,7 +34,7 @@ function factName(fact: DecisionFact): string {
 }
 
 function factValue(fact: DecisionFact): string {
-  if (fact.name === "on_error" && fact.value === "discard") return "no output (discard)";
+  if (fact.name === "on_error" && fact.value === "discard") return "no output (discard). These rows are dropped and only recorded in the audit trail.";
   if (fact.name === "llm_step" || fact.name === "model_input" || fact.name === "shield_field") return JSON.stringify(fact.value);
   if (fact.name === "step_before" || fact.name === "shield_before") {
     const step = JSON.stringify(fact.value);

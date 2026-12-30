@@ -307,6 +307,27 @@ class TestKeywordFilterProcessing:
         assert result.row is not None
         assert result.row.to_dict() == row
 
+    @pytest.mark.parametrize("fields", ["content", ["content"], "all"])
+    def test_every_success_configuration_preserves_input_values(self, fields: str | list[str]) -> None:
+        """Coverage crosses this step, so a passing row must stay as it is for every scan scope."""
+        from elspeth.plugins.transforms.keyword_filter import KeywordFilter
+
+        transform = KeywordFilter(
+            {
+                "fields": fields,
+                "blocked_patterns": [r"\bblocked\b"],
+                "schema": {"mode": "observed"},
+            }
+        )
+        row = {"content": "safe", "nested": {"text": "also safe"}, "count": 3}
+
+        result = transform.process(make_pipeline_row(row), make_context())
+
+        assert transform.passes_through_input is True
+        assert result.status == "success"
+        assert result.row is not None
+        assert result.row.to_dict() == row
+
     def test_row_with_match_returns_error(self) -> None:
         """Rows with pattern matches return error result."""
         from elspeth.plugins.transforms.keyword_filter import KeywordFilter

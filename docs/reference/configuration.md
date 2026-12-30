@@ -2595,10 +2595,12 @@ among untrusted-content producers.
 When a control mode is `required`, the web surface checks each `llm` source or
 transform separately. A required prompt shield stands directly before each
 model transform. A required content-safety control stands directly after each
-model source or transform. A gate, queue, row union or another pass-through
-prompt/content check may stand between the model and its required control;
-ordinary processing may not. Every fork branch, gate route and queue input
-must satisfy the same rule.
+model source or transform. Before a model, gates, queues, row unions,
+coalesces with `merge: union`, `passthrough`, `keyword_filter` and pass-through
+checks may intervene
+only when every arm is covered and no step adds fields or changes values. After
+a model, only gates, queues, row unions and pass-through checks may intervene.
+Every fork branch, gate route and queue input must satisfy the same rule.
 Every intervening step uses `on_error: discard`, except that a content-safety
 check may route its own rejected rows separately.
 

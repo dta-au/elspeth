@@ -584,6 +584,72 @@ def test_resolved_source_contract_survives_unrelated_source_patch() -> None:
     assert carried["accepted_artifact_hash"] == source_data_contract_artifact_hash(["colour"])
 
 
+@pytest.mark.parametrize("kind", list(InterpretationKind), ids=lambda kind: kind.value)
+def test_only_server_owned_source_contract_is_kept_when_the_model_omits_it(kind: InterpretationKind) -> None:
+    user_term = PROMPT_SHIELD_USER_TERM if kind is InterpretationKind.PIPELINE_DECISION else kind.value
+    row = _requirement(requirement_id=f"review:{kind.value}", kind=kind, user_term=user_term)
+    previous = _state(
+        nodes=(_node(plugin="passthrough"),),
+        source_options={
+            "path": "rows.csv",
+            "schema": {"mode": "observed"},
+            INTERPRETATION_REQUIREMENTS_KEY: [row],
+        },
+    )
+    source = previous.sources["source"]
+    proposed = previous.with_named_source(
+        "source", replace(source, options={key: value for key, value in source.options.items() if key != INTERPRETATION_REQUIREMENTS_KEY})
+    )
+
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
+
+    kept = reconciled.sources["source"].options.get(INTERPRETATION_REQUIREMENTS_KEY, ())
+    assert (list(kept) == [row]) is (kind is InterpretationKind.SOURCE_DATA_CONTRACT)
+
+
+def test_omitted_resolved_source_contract_stays_settled_for_same_content() -> None:
+    previous = _resolved_source_contract_state(required_fields=["colour"])
+    source = previous.sources["source"]
+    proposed = previous.with_named_source(
+        "source", replace(source, options={key: value for key, value in source.options.items() if key != INTERPRETATION_REQUIREMENTS_KEY})
+    )
+
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
+
+    assert reconciled.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY] == source.options[INTERPRETATION_REQUIREMENTS_KEY]
+    assert interpretation_sites(reconciled) == ()
+
+
+def test_set_pipeline_keeps_an_omitted_resolved_source_contract_settled() -> None:
+    previous = _resolved_source_contract_state(required_fields=["colour"])
+    proposal = deep_thaw(_exact_arguments(previous).data)
+    proposal["source"]["options"].pop(INTERPRETATION_REQUIREMENTS_KEY)
+
+    result = call_declared_tool("set_pipeline", proposal, previous, _trained_context())
+
+    assert result.success, result.data
+    assert (
+        result.updated_state.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY]
+        == previous.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY]
+    )
+    assert interpretation_sites(result.updated_state) == ()
+
+
+def test_omitted_resolved_source_contract_reopens_when_its_guarantee_is_removed() -> None:
+    previous = _resolved_source_contract_state(required_fields=["colour"])
+    source = previous.sources["source"]
+    proposed = previous.with_named_source(
+        "source",
+        replace(source, options={"path": "rows.csv", "schema": {"mode": "observed"}}),
+    )
+
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
+
+    (reopened,) = reconciled.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY]
+    assert reopened["status"] == "pending"
+    assert reopened["event_id"] is None
+
+
 @pytest.mark.parametrize("compact_shell", [False, True])
 @pytest.mark.parametrize("skip_rows", [0, 1])
 def test_public_set_source_preserves_unchanged_acknowledgement(tmp_path: Path, compact_shell: bool, skip_rows: int) -> None:

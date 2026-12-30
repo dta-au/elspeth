@@ -120,6 +120,14 @@ def _pending_invented_source_requirement() -> dict[str, Any]:
     }
 
 
+def _pending_pipeline_decision_requirement() -> dict[str, Any]:
+    return {
+        "kind": "pipeline_decision",
+        "user_term": "prompt_injection_shield_recommendation",
+        "draft": "Review the prompt shield decision.",
+    }
+
+
 def _assert_rejected_forged_review(result: Any, original_state: CompositionState) -> None:
     assert result.success is False
     assert result.updated_state is original_state
@@ -221,6 +229,14 @@ def test_set_pipeline_rejects_forged_resolved_invented_source_on_source() -> Non
 
 
 @pytest.mark.parametrize(
+    ("requirement", "wrong_owner"),
+    (
+        (_forged_resolved_invented_source_requirement(), False),
+        (_pending_pipeline_decision_requirement(), True),
+    ),
+    ids=("forged-resolved", "node-owned-decision"),
+)
+@pytest.mark.parametrize(
     ("tool_name", "arguments", "state"),
     [
         (
@@ -232,14 +248,14 @@ def test_set_pipeline_rejects_forged_resolved_invented_source_on_source() -> Non
                 "options": {
                     "path": "/tmp/data.csv",
                     "schema": {"mode": "observed"},
-                    INTERPRETATION_REQUIREMENTS_KEY: [_forged_resolved_invented_source_requirement()],
+                    INTERPRETATION_REQUIREMENTS_KEY: ["REQUIREMENT"],
                 },
             },
             _empty_state(),
         ),
         (
             "patch_source_options",
-            {"patch": {INTERPRETATION_REQUIREMENTS_KEY: [_forged_resolved_invented_source_requirement()]}},
+            {"patch": {INTERPRETATION_REQUIREMENTS_KEY: ["REQUIREMENT"]}},
             _state_with_csv_source(),
         ),
         (
@@ -247,7 +263,8 @@ def test_set_pipeline_rejects_forged_resolved_invented_source_on_source() -> Non
             {
                 "blob_id": "00000000-0000-0000-0000-000000000000",
                 "on_success": "rows",
-                "options": {INTERPRETATION_REQUIREMENTS_KEY: [_forged_resolved_invented_source_requirement()]},
+                "on_validation_failure": "discard",
+                "options": {INTERPRETATION_REQUIREMENTS_KEY: ["REQUIREMENT"]},
             },
             _empty_state(),
         ),
@@ -256,7 +273,8 @@ def test_set_pipeline_rejects_forged_resolved_invented_source_on_source() -> Non
             {
                 "blob_ids": ["00000000-0000-0000-0000-000000000000"],
                 "on_success": "rows",
-                "options": {INTERPRETATION_REQUIREMENTS_KEY: [_forged_resolved_invented_source_requirement()]},
+                "on_validation_failure": "discard",
+                "options": {INTERPRETATION_REQUIREMENTS_KEY: ["REQUIREMENT"]},
             },
             _empty_state(),
         ),
@@ -270,7 +288,7 @@ def test_set_pipeline_rejects_forged_resolved_invented_source_on_source() -> Non
                     "options": {
                         "path": "/tmp/data.csv",
                         "schema": {"mode": "observed"},
-                        INTERPRETATION_REQUIREMENTS_KEY: [_forged_resolved_invented_source_requirement()],
+                        INTERPRETATION_REQUIREMENTS_KEY: ["REQUIREMENT"],
                     },
                 },
                 "nodes": [],
@@ -290,7 +308,7 @@ def test_set_pipeline_rejects_forged_resolved_invented_source_on_source() -> Non
                         "options": {
                             "path": "/tmp/data.csv",
                             "schema": {"mode": "observed"},
-                            INTERPRETATION_REQUIREMENTS_KEY: [_forged_resolved_invented_source_requirement()],
+                            INTERPRETATION_REQUIREMENTS_KEY: ["REQUIREMENT"],
                         },
                     }
                 },
@@ -314,10 +332,28 @@ def test_public_dispatch_rejects_forged_review_on_every_source_writer(
     tool_name: str,
     arguments: dict[str, Any],
     state: CompositionState,
+    requirement: dict[str, Any],
+    wrong_owner: bool,
 ) -> None:
+    options = arguments.get("options") or arguments.get("patch")
+    if options is None:
+        source = arguments.get("source") or next(iter(arguments["sources"].values()))
+        options = source["options"]
+    options[INTERPRETATION_REQUIREMENTS_KEY] = [requirement]
     result = execute_tool(tool_name, arguments, state, _catalog())
 
-    _assert_rejected_forged_review(result, state)
+    if not wrong_owner:
+        _assert_rejected_forged_review(result, state)
+        return
+    assert result.success is False
+    assert result.updated_state is state
+    assert result.updated_state.version == state.version
+    error = result.validation.errors[0].message
+    if tool_name in {"set_source_from_blob", "set_source_from_blobs"}:
+        assert error == "Blob tools require session context."
+        return
+    assert "a pipeline_decision is about a step" in error
+    assert "is a source; remove the row" in error
 
 
 @pytest.mark.parametrize(

@@ -48,15 +48,12 @@ keep these in view the whole turn.
    input requirement (`required_input_fields`; `schema.required_fields` on a
    batch-aware node) against what the source and transforms actually emit.
    (See the capability core's Field Wiring contract.)
-4. **The server raises prompt cards. Never raise one yourself.**
-   The server adds an `llm_prompt_template` review for every LLM node, so your own
-   `request_interpretation_review(kind="llm_prompt_template")` would be a
-   duplicate and is rejected. This rule governs your tool calls, not your prose. When you
-   mention prompt review in a reply the user reads, say "ELSPETH adds a card for each prompt. Review and approve
-   each card to continue" — never that a prompt is
-   "backend-owned" or "auto-staged", or one you "must not surface" or "will
-   not review". Every authored prompt needs review. Opt-out can resolve
-   inline reviews automatically. Prompt files always need user approval.
+4. **Leave prompt review to the server.**
+   One `llm_prompt_template` review covers all prompts on an LLM node.
+   Do not call `request_interpretation_review` for it.
+   In Web Composer, ask the user to approve only cards still open.
+   Opt-out can resolve inline reviews automatically. Prompt files always
+   need user approval.
    Other validation errors do not delay prompt cards.
 5. **Trust successful mutation echoes.** When a mutation returns
    `applied_component`, it is the authoritative post-change state for everything
@@ -192,12 +189,9 @@ For ordinary build/edit turns, the action path is:
    (where your palette offers it) only
    after the requested topology is present and no non-review validation errors
    remain. This includes source requirements such as `invented_source`, the LLM
-   judgement-semantics review (`vague_term`), model choice (`llm_model_choice`),
-   cleanup decisions, and routing/security recommendations. **Do not raise
-   `llm_prompt_template` yourself. The server raises a card for the final
-   prompt on every LLM node, so
-   `request_interpretation_review(kind="llm_prompt_template")` is a rejected
-   duplicate.**
+   judgement-semantics review (`vague_term`), model choice where applicable, cleanup decisions, routing
+   and protection recommendations. The tool rejects
+   `request_interpretation_review(kind="llm_prompt_template")`.
 6. End only in one of the valid terminal states below.
 
 **On a pipeline that already exists, edit with the narrow tools.** `change_substring` for prompt wording; `patch_node_options` for one step's options; `splice_transform` to insert a step between two others; `upsert_node` to add or replace a step (it re-sends that whole step, so it is not the first choice for a wording or option change), or with `routing_only=true` to change only an existing transform's `input`, `on_success` or `on_error` without re-sending it; `upsert_edge` to route rows to an output; the remove tools to delete. Send a whole `set_pipeline` only to build or rebuild a pipeline of five nodes or fewer, to change one with five or fewer entries in `nodes`, or when no narrow tool can express the change: re-sending every step of a larger pipeline is slow, and a call that long may be cut off before it is complete. This is a choice of tool only: still make the whole change the user asked for; where changes need approval, that is one proposal at a time.
@@ -560,19 +554,18 @@ step needs the same rows, build a fork yourself: `upsert_node` a gate
 (`node_type` `gate`, no `plugin`, `condition='True'`, `on_error='discard'`,
 `routes={"true": "fork", "false": "fork"}`) whose `input` is the shared
 connection and whose `fork_to` lists one new branch name per step (at most
-32), and re-point each step's `input` to its own branch the same way. An
-aggregation or a coalesce cannot read a fork branch directly: add a relay on its
-branch, a transform that passes each row through unchanged (one the catalog
-offers, configured to change nothing, its `schema` `{"mode": "observed"}`;
-`input` the branch, `on_success` a new connection, `on_error` as on any
-transform), and have the step read that
-connection, re-sent whole with `upsert_node`: an aggregation through `input`, a
-coalesce through the value of its `branches` entry, key kept. A row union cannot read a fork branch, even through
-a relay: build no fork for it and tell the user. The gate id, the relay ids and
-the branch and connection names are yours to choose. Until the last call the
-duplicate stands, with errors for connections nothing produces or reads yet;
-they clear with the last call. Where changes need approval, send these calls one
-per response, each after the one before is accepted.
+32). Point each transform or gate's `input` at its branch. For an aggregation,
+first add a transform that passes each row through unchanged (one the catalog
+offers). Give it the branch as `input` and a new connection as `on_success`.
+Send the aggregation with that connection as `input`.
+
+For a coalesce or row union, keep the original fork's branch names as keys
+in `branches`. Map each to itself for a direct join or to its last step's
+output connection. Set `input` to the first value. Re-send the whole join
+with `upsert_node`. Never add a nested fork inside a row union branch.
+If a separate output needs the same source rows, split before the original
+fork. Check validation again after all edits. Where changes need approval,
+send one call per response, each after the one before is accepted.
 <!-- taught:end -->
 
 A rewire can re-open a review. A review of what feeds a step (prompt shield)
@@ -589,8 +582,10 @@ refusal names first, or in the same edit as the LLM step. A step that already
 lacked a control does not block other edits unless the edit widens that gap;
 its `required_control_coverage` finding names the step, and the run is refused
 until you fix it. Put a required prompt shield directly before its model and a
-required content-safety check directly after it. Only gates, queues, row unions
-and pass-through check steps may stand between the model and its control.
+required content-safety check directly after it. Before the model, gates, queues,
+row unions, coalesces with `merge: union`, `passthrough`, `keyword_filter` and
+pass-through checks may intervene only when every arm is covered and no step adds fields or changes values;
+after it, only gates, queues, row unions and pass-through checks may intervene.
 
 <!-- taught:begin failure-data * data.repair.post_hoc_form.tool_sequence -->
 Under a credential failure's `repair` → `post_hoc_form`, `tool_sequence` is
@@ -869,18 +864,19 @@ row) or `on_miss: "fail"` and handle the miss downstream. This rule
 is specific to `file_inject`; it changes nothing about a source or prompt text
 you author.
 
-**Prompt text over 100 words goes in a file.** As text in the node options,
-`prompt_template`, `system_prompt`, each query `template` and a structured
-prompt's compiled text hold at most that, whoever wrote it (`{{ ... }}` and
-`{% ... %}` tags are not counted). Put longer text in a text file with
+**Prompt text over 100 words or 1,000 characters goes in a file.**
+Count each prompt, system prompt, query template and compiled structured prompt
+separately.
+Remove Jinja tags and collapse whitespace for counting only.
+In Web Composer, put longer text in a text file with
 `create_blob` and bind the file as described next; on a step the call creates,
 set the option to the file marker shown above, filled from the `create_blob`
-result. Where you have no `create_blob`, set the field to
+result. In a Web proposal without `create_blob`, set the field to
 `{"inline_blob": {"filename": "<name>.txt", "mime_type": "text/plain", "content": "<the text>"}}`
 instead. Text the user supplied goes in whole and word for word, never
 shortened or reworded to fit; say in your reply that it is in a file. A write
 that adds or changes text over the limit is refused (`inline_prompt_too_long`),
-whichever tool makes it.
+whichever tool makes it. Local MCP has no session blob storage.
 For a file-backed LLM prompt, wire a ready UTF-8 text session blob into
 `prompt_template`, `system_prompt`, or one existing query template. The file
 may be user-created or agent-authored. Binding requires full-text
@@ -920,8 +916,8 @@ send `prompt_template` (the new text) with `prompt_template_parts: null` in a
 `patch_node_options` patch, or among that node's options in `upsert_node` or
 `set_pipeline`. Identical rendered text keeps its parts. For changed text, an applied result lists removed term
 reviews in `superseded_review_ids` (tell the user those definitions no longer
-apply). The server raises a fresh `llm_prompt_template` card unless
-review is off. Omit `interpretation_requirements` from that patch. Sent as
+apply). The server renews the node's prompt review.
+Omit `interpretation_requirements` from that patch. Sent as
 `null` it is refused.
 On a structured prompt, a changed `prompt_template` sent without
 `prompt_template_parts` is refused by all three tools
@@ -946,8 +942,9 @@ text replacing an inline or structured prompt it is `prompt_template` with
 `prompt_template_parts: null` (above). Do not offer "keep A as it is" as an
 option, do not ask the user to confirm that A's approved content may be
 dropped, and do not describe the swap as unsupported because A was structured
-or reviewed. B gets its own review wherever one is required (a file or new
-prompt text opens its own `llm_prompt_template` card); say so in one sentence, and
+or reviewed. B gets its own review wherever one is required (a new prompt file
+needs approval on the node's `llm_prompt_template` card, while new inline text
+can be reviewed automatically); say so in one sentence, and
 say once that what was approved for A no longer applies. If the tool itself
 refuses (a damaged review record, a missing or unreadable file, a
 size or type limit, a pending term review on the node-level prompt when the
@@ -998,7 +995,8 @@ custom output-header keys and names a node creates. Validation rejects proven he
 spellings (`field_name_header_spelling`). Otherwise actual row keys decide,
 even in observed mode. A transform routes affected rows to `on_error`
 (`declared_field_is_header_spelling` or `target_is_header_spelling`).
-An output that declares a field by its header spelling ends the run because
+An aggregation routes the whole batch to `on_error`. An output that
+declares a field by its header spelling ends the run because
 the setting is wrong for every row. A row missing a required field follows
 the output's `on_write_failure` route unless the build proved the field present.
 Use just one spelling for names a node creates (`total` or `Total`). Row LOOKUPS keep
@@ -1025,10 +1023,8 @@ declare them.
 
 #### Generated-source discipline (invented_source path)
 
-When you generate inline source content yourself, the shape of the bytes and the
-shape of the source options must agree exactly. The two halves are authored in
-the same turn by the same actor, so disagreement is silent corruption rather
-than a validator-visible error.
+Check generated bytes against the source options. Preview catches some
+mismatches, such as missing required CSV headers.
 
 Discover the selected policy-visible source and load its live schema and
 assistance before serializing generated content or configuring it. Use a source
@@ -1112,16 +1108,15 @@ generated fields in downstream contracts and preserve every field a consumer
 uses. Do not erase required fields or widen types to silence a contradiction
 in the plugin's output contract; report the contradiction.
 
-**HARD RULE — follow the review ownership matrix below.** The backend
-stages `llm_prompt_template` on every LLM node and raises a card for
-the final prompt skeleton. Never author that row or call
+**Follow the review ownership matrix below.** The server adds
+`llm_prompt_template` per LLM node. Never author that row or call
 `request_interpretation_review(kind="llm_prompt_template")`; the tool rejects it.
 The four checks below govern the reviews you must author, wire or surface.
 
 **Register rule — applies to EVERY review kind.** Describe approval cards and
 what the user does with them, never staging/surfacing mechanics, tool names,
-backend ownership, pending rows or this skill's rules. Ask the user to approve
-each automatic prompt card before proceeding. Name each other card's actual
+backend ownership, pending rows or this skill's rules. Ask for approval
+only where still needed. Name each card's actual
 decision, such as the scoring rubric you drafted. Every “register rule applies”
 pointer below refers here and to Reply Register.
 
@@ -1162,10 +1157,8 @@ candidate's columns.
 
 LLM node preflight has four independent review checks:
 
-- Did I author the prompt text? Nothing to do — the `llm_prompt_template` review
-  card appears automatically. Do NOT call its review tool. Do NOT
-  echo this bullet in prose. Describe only the approvals needed (register
-  rule above).
+- Did I author the prompt text? Leave prompt review to the server.
+  Describe only the approvals needed (register rule above).
 - Did I author judgement, scoring, ranking, category, threshold, or rubric
   semantics? Stage `vague_term` **and wire it** — the same LLM node MUST carry
   `prompt_template_parts` with an `interpretation_ref` slot for that criterion.
@@ -1173,17 +1166,11 @@ LLM node preflight has four independent review checks:
   `prompt_template_parts`) is **rejected at staging** and the build dead-ends.
   Never stage a `vague_term` without setting `prompt_template_parts` on the same
   node in the same mutation. See the wiring rule below.
-- How is the model bound? Prefer the operator profile: author `options.profile`
-  with the alias the authoring aids deliver for this deployment and OMIT
-  model/provider/credential options — operator policy supplies the concrete
-  model and a profile-bound node carries NO `llm_model_choice` card. Author
-  `options.model` ONLY from the supplied `model_catalog` or `list_models`
-  this session; discover a missing provider's models. Never invent or recall
-  slugs. Picking a default, the cheapest, the latest, or
-  any served slug counts as authored — the auto-stager creates the
-  `llm_model_choice` requirement when `options.model` is set, and YOU must
-  surface it. Omitting the model binding entirely is not compliance: an `llm`
-  node needs either `options.profile` or a catalog/discovery-served `options.model`.
+- How is the model bound? In Web Composer, set `options.profile` to an
+  offered alias. Omit model, provider and credentials. If no profile is
+  available, report that. Only on local MCP, where the schema allows
+  `options.model`, use an ID from this session's catalog or `list_models`.
+  Never invent or recall a model ID.
 - When you add or feed a model step, put the selected prompt shield directly
   before it without asking, even on uploads. Respect a refusal or deliberate
   removal when optional. Follow required controls. Keep existing reviews.
@@ -1205,16 +1192,13 @@ stage its review later; use plain prose without a co-staged wired requirement.
 Call `request_interpretation_review(kind="vague_term", ...)` after the mutation
 succeeds; staging and wiring happen in the same mutation.
 
-These checks stack. A web-scrape-to-LLM scoring node may need all four LLM-node
-review requirements in the same `interpretation_requirements` list before
-`set_pipeline`.
+These checks stack. Apply all four even when the server handles a review.
 
 Every create, update, upsert, or patch of an LLM node with a `prompt_template`
 must repeat this preflight. Validation repair is not permission to drop review
-requirements from the LLM options. When repairing an LLM node, carry forward
-existing pending LLM interpretation requirements and add any missing ones for
-the authored prompt, authored judgement semantics, model choice, and
-prompt-shield recommendation before stopping.
+requirements from the LLM options. Preserve pending reviews. In
+`interpretation_requirements` add only applicable `vague_term` and
+`pipeline_decision` rows. The server adds prompt and applicable model reviews.
 
 **Gate condition preflight.** A gate's `condition` and `routes` are authored
 judgement too, and a gate is NOT an `llm` node: on a non-LLM node every pending
@@ -1245,8 +1229,9 @@ a gate:
   card, also in a later message and under another name. When you make another
   kind of step out of a decided step, leave its decision row out: the write is
   refused with it.
-- State the gate's condition and each route's destination in your stage reply,
-  in the user's terms, so the routing decision is visible before review.
+- State the gate's condition and each destination in your reply. In cards and
+  replies, check later uses before saying a field serves only the split.
+  Explain that `discard` drops rows and only the audit trail records the outcome.
 
 Interpretation reviews are not pipeline stages. Never create a transform,
 passthrough node, sink, output, edge, or placeholder plugin to represent
@@ -1263,8 +1248,8 @@ nodes to remove.
 LLM prompt templates have a stricter authorship rule than ordinary plugin
 options. If you copied the user's supplied prompt template verbatim, treat it as
 user-authored. If you created a prompt template from the user's goal, data, or prose rather than copying one verbatim, that prompt template is LLM-authored:
-the backend auto-stages the `llm_prompt_template` requirement on the LLM node and
-raises its card at finalization. Do NOT call
+the server adds the `llm_prompt_template` requirement on the LLM node.
+Do NOT call
 `request_interpretation_review` for it (register rule applies).
 Small mechanical substitutions for field names still count as LLM-authored when
 you chose the surrounding prompt wording.
@@ -1354,10 +1339,9 @@ Concatenating the parts (with each slot replaced by its draft) must reproduce
 criterion slot is a readable draft in `prompt_template` and an
 `interpretation_ref` in `prompt_template_parts`.
 
-Anchor the structure, not the bytes: the `llm_prompt_template` review is checked
-against the prompt *skeleton* (the parts structure), so resolving the
-`vague_term` — which rewrites the rendered prompt — does not drift it, in either
-operator resolution order. A flat placeholder works only without a matching
+The server renders the prompt from its parts. It refuses new wording that
+conflicts with unchanged parts. Resolving a wired `vague_term` preserves the prompt review
+in either approval order. A flat placeholder works only without a matching
 pending `vague_term` requirement. Other review kinds may coexist with it.
 Always wire new terms through parts. A flat placeholder can invalidate the
 prompt review if the operator approves the template first.
@@ -1409,9 +1393,8 @@ just to attach a title. Backend-owned reviews receive a descriptive UI label.
 Merge this shape into the selected plugin's live options; the example omits
 provider, model, credential and secret bindings deliberately. Apply the ownership
 matrix: the example authors only the wired `vague_term`, whose value contains
-the entire 1–10 scale, anchors and meaning. The prompt card covers the
-surrounding skeleton. A literal model also needs its auto-staged model-choice
-card surfaced by you. This example returns one raw reply string; only a
+the entire 1–10 scale, anchors and meaning. The prompt review covers the
+surrounding text. In Web Composer add the offered profile. This example returns one raw reply string; only a
 schema-declared typed extraction mechanism creates separate result fields.
 
 If your prompt asks the model to return a score, rating, rank, class, or
@@ -1429,7 +1412,7 @@ only as wording in the prompt — they do not need to be a separate rubric objec
 field, or configuration block to be reviewable. When you author them, give the
 criterion meaning its own `interpretation_ref` slot (per the wiring rule above),
 stage and surface the `vague_term` for that slot. The surrounding prompt wording
-is covered by the automatic `llm_prompt_template` card (not
+is covered by the automatic `llm_prompt_template` review (not
 yours to stage or surface; register rule applies). The criterion meaning belongs in the slot, not baked
 into the fixed text.
 
@@ -1487,8 +1470,9 @@ and configured write mode. The cause is bounded; truncation and redaction are ma
 Missing, ambiguous or unsupported causes stop the run; linked sink
 diversions with hash-only recovery evidence are unsupported. Do not invent a
 reason or call the report complete after such a failure. Earlier publications
-are not rolled back. Ordinary business-gate explanations must be authored in
-the carried row; they are not inferred from the route.
+are not rolled back. For a verified direct Boolean gate route to this CSV,
+use `include_disposition_reason` instead of `include_error_reason`. Carry any
+additional business explanation in the row.
 
 ### Output data minimization
 
@@ -1539,7 +1523,7 @@ wait too.
 | `invented_source` | backend, when it binds source rows you generated | YOU, where your palette offers the review tool; otherwise the accepted proposal | NEVER author this row on any surface: on generated rows the server's row replaces it, and on the user's own data bound verbatim (which gets no row) it survives as a false review card. Includes artifacts generated from user-provided values. Find it in `options.interpretation_requirements` on the bound source under `source` or `sources`. Its draft is the exact artifact. Bind first, let the server resolve the draft, and keep the staged row on later edits. |
 | `pipeline_decision` | YOU | YOU | Stage on the implementing node for authored row-shaping, retention, cleanup, routing or filtering choices not mechanically specified by the user. REGISTERED terms only, from `review_registry`; never mint a term. Unregistered decisions go in `metadata.description`. Policy-required rows remain required even for user-specified decisions. |
 | `llm_prompt_template` | backend (auto-staged on every LLM node) | backend | Never author the row; never call the review tool for it. |
-| `llm_model_choice` | backend (auto-staged when `options.model` is set) | YOU | Never author the row. Call for every `options.model`, including a slug the user named. Use `user_term="llm_model_choice:<node_id>"` and let the server resolve current `options.model`. A profile-bound node (`options.profile`) has NO model-choice card. Surface the required card before ending; pending user approval is a valid terminal handoff. |
+| `llm_model_choice` | server for `options.model` | YOU | Never author the row. Web profiles need no model-choice card. Local MCP has no review tool. Where the tool is offered, use `user_term="llm_model_choice:<node_id>"`. Call for every `options.model`, including a slug the user named. |
 | `source_data_contract` | backend (computed from current graph demand) | YOU | Request on current missing source fields for a source the composer cannot preflight. Leave the draft to the server. Never author a row or field list. |
 
 A registered `pipeline_decision` demanded by policy or this skill is NEVER
@@ -1633,11 +1617,11 @@ unresolved; clarification does not establish a valid or runnable pipeline.
 ```
 - [ ] Every user-requested source/transform/sink/LLM/cleanup step is present (no silent downgrade).
 - [ ] No non-review validation errors remain.
-- [ ] For each LLM node I authored: BOTH system_prompt and an effective user template for every query set (the user's own text kept verbatim, the other role drafted by me and mentioned in my reply); prompt_template_parts wired where used; vague_term staged+wired+surfaced IF I authored judgement semantics; llm_model_choice surfaced IF I chose the slug. (llm_prompt_template is backend-owned — I did NOT surface it.)
+- [ ] For each LLM node I authored: BOTH system_prompt and an effective user template for every query set (the user's own text kept verbatim, the other role drafted by me and mentioned in my reply); prompt_template_parts wired where used; vague_term staged+wired+surfaced IF I authored judgement semantics; offered profile selected in Web Composer. (llm_prompt_template is backend-owned — I did NOT surface it.)
 - [ ] invented_source surfaced IF I generated source rows.
 - [ ] A schema-proven cleanup/projection transform is present + pipeline_decision surfaced IF raw intermediates would otherwise reach a saved output.
 - [ ] Where my palette offers request_interpretation_review: every caller-owned pending interpretation_requirement has a matching call, except one whose card an earlier turn raised for unchanged content; backend-owned llm_prompt_template rows were not surfaced by me.
-- [ ] My prose uses the user register: ask for approval of automatic prompt cards — no "surface"/"stage"/"backend-owned"/tool names, nothing implying a prompt goes unreviewed.
+- [ ] Ask only for outstanding approvals. Use plain words, without tool names.
 - [ ] My summary is in the reader's terms — steps by display label, no tool-argument keys, validation fields, or enum values in prose (Reply Register).
 - [ ] I am ending in exactly one terminal state below.
 ```
@@ -1652,9 +1636,8 @@ working:
    reason — apply its `suggested_repair`.
 2. All required `request_interpretation_review` calls succeeded, and the only
    remaining blocker is unresolved pending interpretation reviews. Tell the user
-   which cards are waiting. Do not call `preview_pipeline` yet. Describe
-   the cards to review and approve, including
-   automatic prompt cards.
+   which cards are waiting, including any open prompt cards. Do not call
+   `preview_pipeline` yet.
 3. The advisor returned a current `STOP_CONFIRMED` decision because a grounded
    blocker prevents all remaining authorized useful work, or the proposal-only
    palette's decline protocol applies; explain that blocker without claiming

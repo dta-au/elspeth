@@ -155,25 +155,25 @@ PARAMETERS = {
 CHANGES = {
     "set_source": """Source "orders", plugin: "csv" becomes "null".
 Source "orders", description: not set becomes "Emit no rows.".
-Source "orders": options change (values not shown).""".splitlines(),
+Source "orders": other settings change. Their values are hidden.""".splitlines(),
     "clear_source": (
-        'Source "source" is removed. It had: plugin "csv", on_success "raw", on_validation_failure "other", options (values not shown).',
+        'Source "source" is removed. It had: plugin "csv", on_success "raw", on_validation_failure "other", other settings hidden.',
     ),
     "set_output": """Output "main", plugin: "csv" becomes "json".
 Output "main", description: not set becomes "Write orders.".
-Output "main": options change (values not shown).""".splitlines(),
+Output "main": other settings change. Their values are hidden.""".splitlines(),
     "remove_output": (
-        'Output "main" is removed. It had: plugin "csv", on_write_failure "other", options (values not shown).',
+        'Output "main" is removed. It had: plugin "csv", on_write_failure "other", other settings hidden.',
         'Edge "send" from "step" to "main" is removed.',
     ),
     "upsert_node": """Node "prep", input: "raw" becomes "fresh".
 Node "prep", on_success: "mid" becomes "other".
 Node "prep", on_error: "discard" becomes "archive".
 Node "prep", description: not set becomes "Forward each order.".
-Node "prep": options change (values not shown).""".splitlines(),
+Node "prep": other settings change. Their values are hidden.""".splitlines(),
     "remove_node": (
         'Node "prep" is removed. It had: node_type "transform", plugin "passthrough", input "raw", on_success "mid", '
-        'on_error "discard", options (values not shown).',
+        'on_error "discard", other settings hidden.',
         'Edge "feed" from "source" to "prep" is removed.',
         'Edge "link" from "prep" to "step" is removed.',
     ),

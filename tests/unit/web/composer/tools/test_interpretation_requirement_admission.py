@@ -15,6 +15,7 @@ from typing import Any, Final
 
 import pytest
 
+from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.plugins.infrastructure.manager import PluginManager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -53,6 +54,34 @@ from tests.unit.web.composer.test_authoring_reconciliation import _resolved_sour
 from tests.unit.web.composer.test_set_source_from_blobs import _create_ready_blob
 
 harness = plural_blob_tests.harness
+
+
+@pytest.mark.parametrize("kind", tuple(InterpretationKind))
+def test_source_review_owner_matrix_and_repair_advice(kind: InterpretationKind) -> None:
+    user_term = "prompt_injection_shield_recommendation" if kind is InterpretationKind.PIPELINE_DECISION else "review_term"
+    options = {INTERPRETATION_REQUIREMENTS_KEY: [{"kind": kind.value, "user_term": user_term, "draft": "Review this."}]}
+
+    error = _resolver_owned_interpretation_requirement_error(options, tool_name="set_source", component_id="source", source=True)
+
+    if kind in (InterpretationKind.INVENTED_SOURCE, InterpretationKind.SOURCE_DATA_CONTRACT, InterpretationKind.PIPELINE_DECISION):
+        assert error is None
+        return
+    assert error is not None
+    assert f"{kind.value} is owned by a node" in error
+    assert "Source review rows may only be invented_source or source_data_contract" in error
+    assert _resolver_owned_interpretation_requirement_error(options, tool_name="upsert_node", component_id="step") is None
+
+
+@pytest.mark.parametrize("kind", tuple(InterpretationKind))
+def test_canonical_source_review_owner_matrix(kind: InterpretationKind) -> None:
+    options = {INTERPRETATION_REQUIREMENTS_KEY: [_canonical_pending_requirement(kind=kind.value)]}
+
+    error = common_tools._canonical_interpretation_requirement_error(options, tool_name="import_pipeline", source=True)
+
+    if kind in (InterpretationKind.INVENTED_SOURCE, InterpretationKind.SOURCE_DATA_CONTRACT, InterpretationKind.PIPELINE_DECISION):
+        assert error is None
+    else:
+        assert error is not None and f"{kind.value} is owned by a node" in error
 
 
 @pytest.mark.parametrize(
@@ -646,6 +675,48 @@ def _empty_state() -> CompositionState:
         metadata=PipelineMetadata(),
         version=1,
     )
+
+
+def test_current_version_source_review_export_import_is_admitted() -> None:
+    catalog = _catalog()
+    base = _splice_state()
+    source = base.sources["source"]
+    state = replace(
+        base,
+        sources={
+            "source": replace(
+                source,
+                options={
+                    **source.options,
+                    INTERPRETATION_REQUIREMENTS_KEY: [_canonical_pending_requirement(kind="source_data_contract")],
+                },
+            )
+        },
+        outputs=(
+            OutputSpec(
+                name="out",
+                plugin="json",
+                options={"path": "/tmp/out.jsonl", "schema": {"mode": "observed"}},
+                on_write_failure="discard",
+            ),
+        ),
+    )
+    serialized, error = _serialize_set_pipeline_arguments(state)
+    assert error is None and serialized is not None
+    exported = dict(deep_thaw(serialized))
+    exported["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(
+        state.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY]
+    )
+
+    imported = _execute(
+        "set_pipeline",
+        exported,
+        _empty_state(),
+        catalog=catalog,
+        interpretation_requirements_are_internal=True,
+    )
+
+    assert imported.success, imported.validation.errors
 
 
 def _state_with_source() -> CompositionState:

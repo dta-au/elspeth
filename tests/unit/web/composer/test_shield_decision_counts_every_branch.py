@@ -123,6 +123,11 @@ def _check_all_fields(state: CompositionState) -> CompositionState:
     return replace(state, nodes=nodes)
 
 
+def _with_unions(state: CompositionState) -> CompositionState:
+    """A union keeps every field under its name, so a check before it still counts."""
+    return replace(state, nodes=tuple(replace(node, merge="union") if node.node_type == "coalesce" else node for node in state.nodes))
+
+
 def _check_after_join(state: CompositionState) -> CompositionState:
     model = _model_of(state)
     guard = _node("final_guard", "azure_prompt_shield", {**SHIELD_OPTIONS, "fields": "all"}, input_name=model.input, output="final_check")
@@ -256,35 +261,138 @@ def test_one_shielded_branch_does_not_shield_the_other(kind: JoinKind, first: st
 
 
 @F6
-def test_shields_cover_a_row_union_but_a_coalesce_needs_a_check_after_it(kind: JoinKind, first: str, input_name: str) -> None:
-    state = _check_all_fields(_joined(kind, left="shield", right="shield", first=first))
+def test_shields_on_every_branch_cover_both_join_kinds(kind: JoinKind, first: str, input_name: str) -> None:
+    state = _with_unions(_check_all_fields(_joined(kind, left="shield", right="shield", first=first)))
     state = state.with_node(replace(state.nodes[-2], input=input_name))
     assert not state.validate().errors
-    if kind == "coalesce":
-        assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD)
-        assert _shield_state(state) == "B"
-        [(_, message)] = _warnings(state)
-        assert "join" in message
-        state = _check_after_join(state)
     assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD) == ()
     assert _shield_state(state) == "A"
     assert _warnings(state) == ()
 
 
+@FIRST_BRANCH
+def test_one_shield_before_a_fork_covers_value_preserving_branches_and_their_coalesce(first: str) -> None:
+    joined = _with_unions(_joined("coalesce", left="pass", right="pass", first=first))
+    guard = _step("guard", "shield", "rows", "checked")
+    split, *tail = joined.nodes
+    state = _check_all_fields(replace(joined, nodes=(guard, replace(split, input="checked"), *tail)))
+
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD) == ()
+    assert _shield_state(state) == "A"
+
+
+@FIRST_BRANCH
+def test_a_value_changing_branch_breaks_coverage_before_a_coalesce(first: str) -> None:
+    joined = _with_unions(_joined("coalesce", left="pass", right="pass", first=first))
+    guard = _step("guard", "shield", "rows", "checked")
+    split, left, _right, join, model = joined.nodes
+    rewrite = _node(
+        "right_step",
+        "value_transform",
+        {**PASS, "operations": [{"target": "text", "expression": "row['text'] + '!'"}]},
+        input_name="right",
+        output="right_out",
+    )
+    state = _check_all_fields(replace(joined, nodes=(guard, replace(split, input="checked"), left, rewrite, join, model)))
+
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD)
+    assert _shield_state(state) == "B"
+
+
+@pytest.mark.parametrize(
+    ("plugin", "options"),
+    [
+        ("blob_csv_expand", PASS),
+        ("blob_json_expand", PASS),
+        ("llm", {"system_prompt": "You summarise.", "prompt_template": "Summarise the text.", **PASS}),
+        ("web_scrape", _scrape_options(CONTACT)),
+    ],
+)
+@pytest.mark.parametrize("branch", [False, True], ids=["in_line", "in_a_branch"])
+def test_a_step_that_adds_fields_after_the_shield_leaves_the_model_uncovered(plugin: str, options: dict[str, object], branch: bool) -> None:
+    guard = _step("guard", "shield", "rows", "checked")
+    if branch:
+        joined = _with_unions(_joined("coalesce", left="pass", right="pass", first="left"))
+        split, left, _right, join, model = joined.nodes
+        adds = _node("right_step", plugin, options, input_name="right", output="right_out")
+        state = replace(joined, nodes=(guard, replace(split, input="checked"), left, adds, join, model))
+    else:
+        state = _state(guard, _node("adds", plugin, options, input_name="checked", output="added"), _model("added"))
+    state = _check_all_fields(state)
+
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD)
+    assert _shield_state(state) == "B"
+
+
+@pytest.mark.parametrize("fields", [["left"], "all"], ids=["named_field", "all_fields"])
+def test_a_nested_join_after_the_shields_needs_its_own_check(fields: object) -> None:
+    """The join names a whole branch row ``left``, with fields the branch shield did not read."""
+    joined = _joined("coalesce", left="shield", right="shield", first="left")
+    *steps, join, model = (
+        replace(node, options={**node.options, "fields": fields}) if node.plugin == "azure_prompt_shield" else node for node in joined.nodes
+    )
+    model = replace(model, options={**model.options, "prompt_template": "Summarise {{ row.left }}.", "required_input_fields": ["left"]})
+    state = replace(joined, nodes=(*steps, replace(join, merge="nested"), model))
+
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD)
+    assert _shield_state(state) == "B"
+
+
+@pytest.mark.parametrize("node_type", ["aggregation", "collector"])
+def test_only_a_transform_counts_as_an_unchanged_step(node_type: str) -> None:
+    guard = _step("guard", "shield", "rows", "checked")
+    batch = replace(_step("batch", "pass", "checked", "batched"), node_type=node_type)
+    state = _check_all_fields(_state(guard, batch, _model("batched")))
+
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD)
+
+
+def test_another_check_between_the_shield_and_the_model_keeps_coverage() -> None:
+    guard = _step("guard", "shield", "rows", "checked")
+    safety = _node("safety", "azure_content_safety", {**SHIELD_OPTIONS, "fields": "all"}, input_name="checked", output="safe")
+    state = _check_all_fields(_state(guard, safety, _model("safe")))
+
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD) == ()
+    assert _shield_state(state) == "A"
+
+
+def test_every_transform_allowed_after_a_shield_keeps_its_row_and_adds_no_field() -> None:
+    from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+    from elspeth.web.plugin_policy.coverage import _is_input_adjacent_passthrough
+
+    allowed = {
+        plugin.name
+        for plugin in get_shared_plugin_manager().get_transforms()
+        if _is_input_adjacent_passthrough(_node("step", plugin.name, {}, input_name="in", output="out")) and not plugin.policy_capabilities
+    }
+    assert allowed == {"passthrough", "keyword_filter"}
+
+
+def test_keyword_filter_between_a_shield_and_model_preserves_coverage() -> None:
+    guard = _step("guard", "shield", "rows", "checked")
+    keyword_filter = _node(
+        "filter",
+        "keyword_filter",
+        {**PASS, "fields": ["text"], "blocked_patterns": ["blocked"]},
+        input_name="checked",
+        output="filtered",
+    )
+    state = _check_all_fields(_state(guard, keyword_filter, _model("filtered")))
+
+    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD) == ()
+    assert _shield_state(state) == "A"
+
+
 @pytest.mark.parametrize("inner_first", [True, False], ids=["inner_is_input", "inner_is_second"])
 def test_a_branch_inside_a_branch_counts(inner_first: bool) -> None:
-    unshielded = _nested(inner="web_scrape", outer="shield", inner_first=inner_first)
-    checked_branches = _check_all_fields(_nested(inner="shield", outer="shield", inner_first=inner_first))
+    unshielded = _check_all_fields(_nested(inner="web_scrape", outer="shield", inner_first=inner_first))
+    checked_branches = _with_unions(_check_all_fields(_nested(inner="shield", outer="shield", inner_first=inner_first)))
 
     assert _shield_state(unshielded) == "B"
     [(_, message)] = _warnings(unshielded)
     assert "produced by web_scrape without" in message
-    assert _shield_state(checked_branches) == "B"
-    [(_, message)] = _warnings(checked_branches)
-    assert "outer_join" in message
-    shielded = _check_after_join(checked_branches)
-    assert _shield_state(shielded) == "A"
-    assert _warnings(shielded) == ()
+    assert _shield_state(checked_branches) == "A"
+    assert _warnings(checked_branches) == ()
 
 
 @pytest.mark.parametrize("kind", ["coalesce", "row_union"])
@@ -313,10 +421,7 @@ def test_shielding_one_branch_leaves_the_decision_owed(kind: JoinKind, first: st
 def test_covering_the_joined_inputs_settles_the_decision(kind: JoinKind, first: str, accepted: bool) -> None:
     before = _decided(_joined(kind, left="pass", right="web_scrape", first=first), "model", PROMPT_SHIELD_USER_TERM, accepted=accepted)
 
-    changed = _check_all_fields(_joined(kind, left="shield", right="shield", first=first))
-    if kind == "coalesce":
-        assert _statuses(reconcile_authoritative_reviews(before, _with_rows_of(before, changed), turn_start=before)) == ["pending"]
-        changed = _check_after_join(changed)
+    changed = _with_unions(_check_all_fields(_joined(kind, left="shield", right="shield", first=first)))
     after = reconcile_authoritative_reviews(before, _with_rows_of(before, changed), turn_start=before)
     assert _statuses(after) == []
 
@@ -599,9 +704,9 @@ def _joins(kind: JoinKind, pairs: int) -> CompositionState:
 @JOIN
 def test_the_description_grows_with_the_steps_not_with_the_ways_through_them(kind: JoinKind) -> None:
     def entries(pairs: int) -> int:
-        state = _check_all_fields(_joins(kind, pairs))
+        state = _with_unions(_check_all_fields(_joins(kind, pairs)))
         assert not state.validate().errors
-        assert _shield_state(state) == "B"
+        assert _shield_state(state) == "A"
         assert _shield_state(_check_after_join(state)) == "A"
         return sum(len(path) for path in _prompt_shield_matter(_model_of(state), state)["upstream_paths"])
 
