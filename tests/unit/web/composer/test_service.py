@@ -50,6 +50,7 @@ from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_audit import persist_advisor_checkpoint_pass
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner, AdvisorCheckpointVerdict
 from elspeth.web.composer.audit import BufferingRecorder
+from elspeth.web.composer.call_arguments import RedactedToolArguments
 from elspeth.web.composer.composition_completion import _MAX_REPAIR_TURNS, _compose_preflight_repair_message
 from elspeth.web.composer.planning_application import (
     _freeform_planner_conversation_context,
@@ -72,6 +73,7 @@ from elspeth.web.composer.protocol import (
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
+from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import (
     CompositionState,
@@ -1643,6 +1645,12 @@ class TestComposerSingleToolCall:
         sessions_service = composer_service_with_real_sessions._sessions_service
         assert sessions_service is not None
         session_uuid = UUID(result_session_id)
+        arguments = {
+            "source": {"plugin": "csv", "on_success": "main", "on_validation_failure": "discard", "options": {}},
+            "nodes": [],
+            "edges": [],
+            "outputs": [{"sink_name": "main", "plugin": "json", "options": {}, "on_write_failure": "discard"}],
+        }
 
         proposal = await sessions_service.create_composition_proposal(
             session_id=session_uuid,
@@ -1651,8 +1659,8 @@ class TestComposerSingleToolCall:
             summary="Replace the pipeline.",
             rationale="Composer proposed a pipeline update.",
             affects=["graph"],
-            arguments_json={"source": {"plugin": "csv", "options": {}}},
-            arguments_redacted_json={"source": {"plugin": "csv", "options": {}}},
+            arguments_json=arguments,
+            arguments_redacted_json=RedactedToolArguments.of_call("set_pipeline", arguments, telemetry=NoopRedactionTelemetry()).to_wire(),
             base_state_id=None,
             actor="assistant",
             composer_model_identifier=" openai/gpt-5-mini ",

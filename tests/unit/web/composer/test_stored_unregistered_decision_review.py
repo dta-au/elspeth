@@ -4,8 +4,7 @@ Every reader that meets such a review in STORED data raises
 ``UnregisteredStoredDecisionReviewError``; none skips, drops or reinterprets
 it. A term the planner proposes now keeps its ordinary admission refusal.
 
-The stored row in every test is the shape an earlier release wrote
-(``tests.helpers.earlier_release_reviews``).
+The inconsistent row has the current stored shape and an unregistered term.
 """
 
 from __future__ import annotations
@@ -189,23 +188,19 @@ def test_accepted_head_cohort_preparation_refuses_a_stored_earlier_release_revie
 async def test_committed_pipeline_replay_refuses_before_preparing_its_review_cohort() -> None:
     from unittest.mock import AsyncMock, Mock
 
-    from elspeth.web.composer.pipeline_proposal import PipelineProposal
     from elspeth.web.required_work import RequiredWorkTicket
     from elspeth.web.sessions.composer_app_services import ComposerAppServices
-    from elspeth.web.sessions.protocol import AuthoritativePipelineProposal, CompositionProposalRecord, SessionServiceProtocol
+    from elspeth.web.sessions.proposal_decoder import _restore_authoritative_pipeline_proposal
+    from elspeth.web.sessions.protocol import SessionServiceProtocol
     from elspeth.web.sessions.routes.composer.pipeline_settlement import _settle_pipeline_proposal_under_compose_lock
+    from tests.unit.web.sessions.test_pipeline_proposal_reader import _proposal, _stored
 
     head = _checkpoint_record(earlier_release_state_dict())
-    proposal_row = Mock(
-        spec=CompositionProposalRecord,
-        id=uuid4(),
-        session_id=head.session_id,
-        tool_call_id="committed-tool-call",
-        status="committed",
-        committed_state_id=head.id,
+    row, event = _stored(_proposal())
+    authority = _restore_authoritative_pipeline_proposal(
+        row=replace(row, session_id=head.session_id, status="committed", committed_state_id=head.id),
+        creation_event=replace(event, session_id=head.session_id),
     )
-    draft_hash = "a" * 64
-    authority = Mock(spec=AuthoritativePipelineProposal, row=proposal_row, proposal=Mock(spec=PipelineProposal, draft_hash=draft_hash))
 
     async def read_state(state_id: UUID, *, required_work: RequiredWorkTicket) -> CompositionStateRecord:
         assert state_id == head.id
@@ -226,7 +221,7 @@ async def test_committed_pipeline_replay_refuses_before_preparing_its_review_coh
             services=services,
             user_id="alice",
             authority=authority,
-            draft_hash=draft_hash,
+            draft_hash=authority.proposal.draft_hash,
             session_operation_context=make_compose_context(str(head.session_id)),
             commit_timeout_seconds=1,
         )

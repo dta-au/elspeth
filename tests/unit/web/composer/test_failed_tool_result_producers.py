@@ -277,6 +277,17 @@ def test_only_web_batch_constructs_tool_outcomes() -> None:
     assert _tool_outcome_construction_paths() == {"web/composer/tool_batch.py"}
 
 
+def _check_successful_preview(found: _Found) -> bool:
+    """MCP attaches card advice only inside the successful preview branch."""
+    assert found.function_node is not None
+    return ast.unparse(found.node) == "replace(result, validation=validation)" and any(
+        isinstance(branch, ast.If)
+        and ast.unparse(branch.test) == "tool_name == 'preview_pipeline' and result.success"
+        and any(found.node in ast.walk(statement) for statement in branch.body)
+        for branch in ast.walk(found.function_node)
+    )
+
+
 def _check_success_only_cache(found: _Found) -> bool:
     """The only store into the discovery cache is guarded by ``result.success``."""
     tree = ast.parse((_PACKAGE_ROOT / "web/composer/tool_batch.py").read_text(encoding="utf-8"))
@@ -303,9 +314,11 @@ _CHECKS: dict[str, Callable[[_Found], bool]] = {
     "a refusal keeps its own validation": _check_refusal_keeps_own_validation,
     "replaces data only": _check_to_tool_result_replaces_data_only,
     "unreachable: only successes are cached": _check_success_only_cache,
+    "unreachable: preview_pipeline and result.success": _check_successful_preview,
 }
 
 _EXPECTED: dict[_Site, str] = {
+    _Site("composer_mcp/server.py", "_dispatch_tool", "replace"): "unreachable: preview_pipeline and result.success",
     _Site("web/composer/discovery_cache.py", "result_from_cached_discovery_payload", "construct"): "unreachable: only successes are cached",
     _Site("web/composer/discovery_response.py", "AdmittedDiscoveryResult.to_tool_result", "to_tool_result"): "replaces data only",
     _Site("web/composer/pipeline_planner.py", "_missing_source_rejection", "construct"): "leads with a coded refusal",

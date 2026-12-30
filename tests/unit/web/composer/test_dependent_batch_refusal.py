@@ -34,6 +34,7 @@ from tests.unit.web.composer import _helpers as composer_helpers
 from tests.unit.web.composer.test_compose_loop_persistence import _text_response, _tool_batch_response
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
 from tests.unit.web.composer.test_tools import _empty_state
+from tests.unit.web.composer.tool_dictionary.drafts import shield_review
 
 _stub_advisor_end_gate_clean = composer_helpers._stub_advisor_end_gate_clean
 
@@ -48,6 +49,12 @@ def _node(node_id, input_name, output_name="main"):
         "on_error": "discard",
         "options": {"schema": {"mode": "observed"}},
     }
+
+
+def _with_risk_card(node: NodeSpec) -> NodeSpec:
+    """The first successful edit adds just the outstanding decision to this reviewed node."""
+    reviews = (*node.options["interpretation_requirements"], shield_review(node.id, available=True))
+    return replace(node, options={**node.options, "interpretation_requirements": reviews})
 
 
 def _predecessor(state, *, refused=True, output_name="refused_connection"):
@@ -104,8 +111,9 @@ async def test_refused_reviewed_route_does_not_admit_dependent_successor():
     assert outcomes[1].pre_version == outcomes[1].post_version
     assert outcomes[2].response.success and outcomes[3].response.success
     updated = outcomes[2].response.updated_state
-    assert updated.nodes == state.nodes
-    assert updated.nodes[0].options == state.nodes[0].options
+    expected = _with_risk_card(state.nodes[0])
+    assert updated.nodes == (expected,)
+    assert updated.nodes[0].options == expected.options
     assert updated.metadata.description == "independent survives"
     assert handlers == ["upsert_node", "set_metadata", "get_pipeline_state"]
     assert state.to_dict() == before
@@ -158,7 +166,7 @@ async def test_existing_connection_and_same_component_remain_independently_edita
     assert not outcomes[0].response.success
     assert outcomes[1].response.success and outcomes[2].response.success
     assert handlers == ["upsert_node", "upsert_node", "upsert_node"]
-    assert outcomes[1].response.updated_state.nodes[0].options == state.nodes[0].options
+    assert outcomes[1].response.updated_state.nodes[0].options == _with_risk_card(state.nodes[0]).options
 
 
 @pytest.mark.asyncio
@@ -182,7 +190,7 @@ async def test_fully_admitted_dependency_and_fresh_turn_repair_are_allowed():
     outcomes = result.tool_outcomes_for_assertion
     assert all(outcome.response.success for outcome in outcomes)
     assert handlers == ["upsert_node", "upsert_node"]
-    assert outcomes[0].response.updated_state.nodes[0].options == state.nodes[0].options
+    assert outcomes[0].response.updated_state.nodes[0].options == _with_risk_card(state.nodes[0]).options
 
 
 @pytest.mark.asyncio

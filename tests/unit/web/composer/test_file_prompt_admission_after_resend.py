@@ -61,6 +61,7 @@ from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
+from tests.unit.web.composer.tool_dictionary.drafts import shield_review
 
 blob_env = blob_tools.blob_env
 
@@ -225,7 +226,7 @@ async def _bound_file_prompt(service: SessionServiceImpl, env: dict[str, Any], t
     """Bind a session file as ``classify``'s prompt with the real tool; return the tool's state and the blob id."""
     # The node is authored the way the composer authors one, with upsert_node:
     # that stages its llm_model_choice review. wire_blob_inline_ref alone
-    # stages only the prompt review, and the hand-built fixture node carries
+    # stages the prompt and risk reviews, and the hand-built fixture node carries
     # no rows, so without this step the model card is never opened and every
     # run is refused for it.
     placed = _placed_state(env, tmp_path)
@@ -501,7 +502,7 @@ def _file_gate(service: ExecutionServiceImpl, approved: Any, state_id: UUID) -> 
 
 
 def _resend_landed(approved: Any, writer: str, pre_move_export: dict[str, Any], paths: tuple[Path, Path], tmp_path: Path) -> Any:
-    """Re-send node ``first`` (or the pipeline) unchanged and save it; return the saved revision."""
+    """Re-send the approved file unchanged and answer the newly staged risk card."""
     source_path, output_path = paths
     moved = json.loads(
         json.dumps(pre_move_export)
@@ -526,7 +527,35 @@ def _resend_landed(approved: Any, writer: str, pre_move_export: dict[str, Any], 
             session_operation_authority=approved.service.session_operation_authority,
         )
     assert result.success, result.to_dict()
-    return landed._save_state(approved, result.updated_state.to_dict())
+    resent = landed._save_state(approved, result.updated_state.to_dict())
+    assert resent.id != approved.record.id
+    risk = shield_review("first", available=False)
+    assert _first(resent)["interpretation_requirements"] == [*_first(approved.record)["interpretation_requirements"], risk]
+    session_id = UUID(approved.session_id)
+    with fenced_operation_context(approved.blob_service._engine, approved.session_id) as operation:
+        opened = asyncio.run(
+            approved.service.create_pending_interpretation_event(
+                session_id=session_id,
+                composition_state_id=resent.id,
+                affected_node_id="first",
+                tool_call_id="resend-review",
+                user_term=risk["user_term"],
+                kind=InterpretationKind.PIPELINE_DECISION,
+                llm_draft=risk["draft"],
+                model_identifier="test-model",
+                model_version="1",
+                provider="test-provider",
+                composer_skill_hash="a" * 64,
+                session_operation_context=operation,
+            )
+        )
+    landed._approve_card(approved.service, approved.blob_service, approved.session_id, opened.event.id, prompt_card=False)
+    current = asyncio.run(approved.service.get_current_state(session_id))
+    assert current is not None
+    *prior, decision = _first(current)["interpretation_requirements"]
+    assert prior == _first(approved.record)["interpretation_requirements"]
+    assert (decision["kind"], decision["user_term"], decision["status"]) == ("pipeline_decision", risk["user_term"], "resolved")
+    return current
 
 
 def _pre_move_export(approved: Any) -> dict[str, Any]:
@@ -567,7 +596,6 @@ def test_landed_harness_real_preflight_admits_before_and_after_an_unchanged_rese
         assert resent_record.id != before_record.id
         stored_after = _first(resent_record)
         assert stored_after["prompt_template"] == stored_before["prompt_template"]
-        assert stored_after["interpretation_requirements"] == stored_before["interpretation_requirements"]
 
         validate_after = _route_validate(service, approved, resent_record.id)
         (snapshot_after,) = _file_gate(service, approved, resent_record.id)

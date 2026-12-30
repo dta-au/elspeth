@@ -462,7 +462,15 @@ async def test_recompose_tool_prefix_is_eligible_bare_narration_is_not(operation
         "I started",
         writer_principal="compose_loop",
         session_operation_context=context,
-        tool_calls=[{"id": "call-1", "type": "function", "function": {"name": "set_metadata", "arguments": "{}"}}],
+        tool_calls=[
+            {
+                "id": "call-1",
+                "type": "function",
+                "function": {"name": "set_metadata", "arguments": "{}"},
+                "strict_sent": None,
+                "wire_conformant": None,
+            }
+        ],
     )
     repository.release(context)
     request = RecomposeRequest(operation_id=str(uuid4()), expected_user_message_id=user.id)

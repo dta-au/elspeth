@@ -273,8 +273,10 @@ def test_resolved_multi_query_surface_review_reopens_after_user_blob_wire(blob_e
     wired = result.updated_state
     assert _requirement_status(wired, "classify", "llm_prompt_template") == "pending"
     assert _requirement_status(wired, "classify", "llm_model_choice") == "resolved"
-    assert [(site.component_id, site.kind.value) for site in pending_execution_interpretation_sites(wired)] == [
-        ("classify", "llm_prompt_template")
+    assert _requirement_status(wired, "classify", "pipeline_decision") == "pending"
+    assert [(site.component_id, site.kind.value, site.user_term) for site in pending_execution_interpretation_sites(wired)] == [
+        ("classify", "llm_prompt_template", "llm_prompt_template:classify"),
+        ("classify", "pipeline_decision", "prompt_injection_shield_recommendation"),
     ]
     assert isinstance(materialize_state_for_execution(wired), InterpretationReviewPending)
 

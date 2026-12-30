@@ -76,6 +76,7 @@ from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.tool_calls import begin_dispatch, execute_tool
 from tests.unit.web.composer._probe_lifecycle_helpers import DelegatingPluginManagerDouble
+from tests.unit.web.composer.tool_dictionary.drafts import shield_review
 
 
 def _empty_state() -> CompositionState:
@@ -3757,15 +3758,8 @@ def test_candidate_build_walks_the_reconciled_state_once(
 ) -> None:
     """Two whole-graph walks per build, and never twice after reconciliation.
 
-    Negative control (recorded in the fix-15 evidence): on the pre-fix tree
-    this yields three full walks, the last two receiving the same reconciled
-    object by identity.
-
-    Since fix 14, reconciliation returns its input when it changes nothing, so
-    for these fresh builds (no review evidence to carry) the pre-reconcile
-    invariant walk receives the very object the candidate carries. That walk
-    still runs before reconciliation to keep its failure precedence; whether
-    it can now reuse or be reused is a separate decision, not asserted here.
+    The invariant walk precedes the risk card. Builds with no reviews to
+    add keep the same object for the authoritative walk.
     """
     args = factory(tmp_path)
     context = _trained_context(data_dir=tmp_path)
@@ -3777,10 +3771,14 @@ def test_candidate_build_walks_the_reconciled_state_once(
     final = candidate.result.updated_state
     full = _full_graph_walks(walked, final)
     assert len(full) == 2, [id(state) for state in full]
-    # Walk 1 is the pre-reconcile invariant check; walk 2 is the authority's
-    # walk of the exact object the candidate carries. Reconciliation was a
-    # no-op here, so it returned walk 1's object itself (fix 14 identity).
-    assert full[0] is final
+    if factory is _structured_llm_args:
+        before = full[0].to_dict()
+        reviews = before["nodes"][0]["options"]["interpretation_requirements"]
+        assert [(row["kind"], row["status"]) for row in reviews] == [("llm_prompt_template", "pending")]
+        reviews.append(shield_review("classify", available=True))
+        assert final.to_dict() == before
+    else:
+        assert full[0] is final
     assert full[1] is final
     probes = len(walked) - len(full)
     # One probe per source and per plugin-bearing node (transform, aggregation).
