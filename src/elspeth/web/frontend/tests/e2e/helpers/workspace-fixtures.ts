@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 
 import type { Page, Route } from "@playwright/test";
@@ -115,6 +116,29 @@ const TALL_DIALOG_PROMPT_REVIEW_DRAFT =
 const TALL_DIALOG_PROMPT_TEMPLATE_HASH =
   "87501a0726a4fb95c5b20f5157a4884bf76ae62539753535dda5aa2faf5082f8";
 
+const TALL_DIALOG_SHIELD_TERM = "prompt_injection_shield_recommendation";
+const TALL_DIALOG_SHIELD_DRAFT =
+  "Whoever writes the text could steer the model toward a decision that benefits them. You can go on.";
+
+// What the server binds an accepted prompt-shield decision to
+// (interpretation_state._prompt_shield_matter): SHA-256 of the canonical JSON,
+// so the keys stand in sorted order. Each stage reads the stage before it and
+// the first one reads the source. A drift from the server's form leaves the
+// decision open, and assertTallDialogLivePreflight fails.
+function tallDialogShieldHash(nodeIds: readonly string[], index: number): string {
+  const matter = {
+    llm_node_id: nodeIds[index]!,
+    merge_order: [],
+    read_fields: [["Text", "category"]],
+    review_kind: "prompt_shield_recommendation",
+    shielding_steps: [],
+    sources: index === 0 ? [[nodeIds[0]!, "source", "csv"]] : [],
+    upstream_paths: [index === 0 ? [] : [[nodeIds[index - 1]!, "llm"]]],
+    whole_row: false,
+  };
+  return createHash("sha256").update(JSON.stringify(matter)).digest("hex");
+}
+
 function deferredSignal(): DeferredSignal {
   let release: (() => void) | undefined;
   const promise = new Promise<void>((resolve) => {
@@ -207,6 +231,19 @@ async function seedCanonicalComposition(
             accepted_value: TALL_DIALOG_PROMPT_REVIEW_DRAFT,
             accepted_artifact_hash: null,
             resolved_prompt_template_hash: TALL_DIALOG_PROMPT_TEMPLATE_HASH,
+            event_id: null,
+          },
+          // No shield stands before these stages, so each also carries the
+          // decision to go on without one.
+          {
+            id: `${TALL_DIALOG_SHIELD_TERM}:${id}`,
+            kind: "pipeline_decision",
+            user_term: TALL_DIALOG_SHIELD_TERM,
+            status: "resolved",
+            draft: TALL_DIALOG_SHIELD_DRAFT,
+            accepted_value: TALL_DIALOG_SHIELD_DRAFT,
+            accepted_artifact_hash: tallDialogShieldHash(tallDialogNodeIds, index),
+            resolved_prompt_template_hash: null,
             event_id: null,
           },
         ],
