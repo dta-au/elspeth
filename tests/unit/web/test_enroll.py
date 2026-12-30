@@ -114,7 +114,7 @@ def check_empty_pair(settings: WebSettings, target: ActivationTarget) -> None:
         target.require_active().require_binding(binding)
         with db.read_only_connection() as conn:
             roots = conn.exec_driver_sql("SELECT store_id, schema_epoch, root_id FROM payload_namespaces").all()
-            assert {(store, epoch) for store, epoch, _ in roots} == {(binding.store_id, 60)}
+            assert {(store, epoch) for store, epoch, _ in roots} == {(binding.store_id, 59)}
             assert len({root for _, _, root in roots}) == len(roots) == 2
             assert conn.exec_driver_sql("SELECT count(*) FROM payload_uses").scalar_one() == 0
 

@@ -61,7 +61,7 @@ def assert_enrollment(tmp_path: Path, url: str) -> None:
         with LandscapeDB.from_url(url, create_tables=False, read_only=True) as db:
             active.require_binding(require_ready_payload_root(db, tmp_path / "payloads"))
             with db.read_only_connection() as conn:
-                assert conn.exec_driver_sql("SELECT DISTINCT schema_epoch FROM payload_namespaces").scalars().all() == [60]
+                assert conn.exec_driver_sql("SELECT DISTINCT schema_epoch FROM payload_namespaces").scalars().all() == [59]
                 assert conn.exec_driver_sql("SELECT count(*) FROM payload_uses").scalar_one() == 0
                 assert conn.exec_driver_sql("SELECT env_var_name, outcome FROM secret_resolutions ORDER BY timestamp").all() == [
                     ("PURGE_TEST_URL", "success")

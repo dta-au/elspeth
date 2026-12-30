@@ -609,7 +609,7 @@ def test_existing_checks_require_current_schema_and_bound_files_without_repair(t
     root = tmp_path / "payloads"
     with target.launch() as active:
         with LandscapeDB.from_url(f"sqlite:///{database}") as db:
-            assert SQLITE_SCHEMA_EPOCH == 60
+            assert SQLITE_SCHEMA_EPOCH == 59
             active.require_binding(require_ready_payload_root(db, root))
         active.verify_existing()
         identity = root / IDENTITY_RECORD_NAME

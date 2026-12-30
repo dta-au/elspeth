@@ -72,8 +72,7 @@ def test_current_epoch_and_required_landscape_shape() -> None:
     # Epoch 56 records a source that was not read to its end as cut_short.
     # Epoch 57 records immutable payload use/refusal and damaged file events.
     # Epoch 58 records insertion order. Epoch 59 records declared secret accesses and call settlement.
-    # Epoch 60 records model refusals that a running row waits for.
-    assert SQLITE_SCHEMA_EPOCH == 60
+    assert SQLITE_SCHEMA_EPOCH == 59
     assert {("calls", "settled_at"), ("calls", "effect_class")} <= set(_REQUIRED_COLUMNS)
     assert {("calls", "calls_settlement"), ("calls", "calls_effect_class")} <= set(_REQUIRED_CHECK_CONSTRAINTS)
     assert ("token_work_items", "creation_seq") in _REQUIRED_COLUMNS
@@ -111,8 +110,8 @@ def test_epoch_54_requires_pending_decision_shape() -> None:
             assert f"'{kind}'" in ddl
 
 
-@pytest.mark.parametrize("prior", [54, 56, 57, 58, 59])
-def test_epoch_60_refuses_prior_landscape_without_restamping(tmp_path: Path, prior: int) -> None:
+@pytest.mark.parametrize("prior", [54, 56, 57, 58])
+def test_epoch_59_refuses_prior_landscape_without_restamping(tmp_path: Path, prior: int) -> None:
     url = f"sqlite:///{tmp_path / 'prior.db'}"
     with LandscapeDB.from_url(url) as db, db.engine.begin() as conn:
         conn.execute(schema_identity_table.update().values(schema_epoch=prior))

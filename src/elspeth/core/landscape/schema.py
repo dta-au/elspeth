@@ -536,8 +536,7 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #   58 → The work journal records insertion order across claims and lease recovery.
 #   59 → Secret accesses have a committed begin and exactly one terminal settlement.
 #        Calls record the admitted request, its effect and the time of settlement.
-#   60 → Model call errors distinguish key refusal and exhausted credit for replay.
-SQLITE_SCHEMA_EPOCH = 60
+SQLITE_SCHEMA_EPOCH = 59
 
 schema_identity_table = create_schema_identity_table(metadata)
 
