@@ -345,15 +345,15 @@ def _completed(result: Result) -> None:
 @pytest.mark.parametrize(
     ("cut", "plugin", "after_the_kill", "first_node", "second_node"),
     [
-        pytest.param("in-the-request", "web_scrape", 200, [(1, 0, 0, "open", 0), (1, 1, 1, "completed", 1)], None, id="request-web"),
-        pytest.param("in-the-request", "blob_fetch", 200, [(1, 0, 0, "open", 0), (1, 1, 1, "completed", 1)], None, id="request-blob"),
-        pytest.param("in-the-request", "web_scrape", 404, [(1, 0, 0, "open", 0), (1, 1, 1, "failed", 1)], None, id="then-the-row-fails"),
+        pytest.param("in-the-request", "web_scrape", 200, [(1, 0, 0, "open", 1), (1, 1, 1, "completed", 1)], None, id="request-web"),
+        pytest.param("in-the-request", "blob_fetch", 200, [(1, 0, 0, "open", 1), (1, 1, 1, "completed", 1)], None, id="request-blob"),
+        pytest.param("in-the-request", "web_scrape", 404, [(1, 0, 0, "open", 1), (1, 1, 1, "failed", 1)], None, id="then-the-row-fails"),
         pytest.param(
             "in-the-next-node",
             "web_scrape",
             200,
             [(1, 0, 0, "completed", 1), (1, 1, 1, "completed", 1)],
-            [(1, 0, 0, "open", 0), (1, 1, 1, "completed", 1)],
+            [(1, 0, 0, "open", 1), (1, 1, 1, "completed", 1)],
             id="next-node",
         ),
         pytest.param(
@@ -361,14 +361,14 @@ def _completed(result: Result) -> None:
             "llm",
             200,
             [(1, 0, 0, "completed", 1), (1, 1, 1, "completed", 1)],
-            [(1, 0, 0, "open", 0), (1, 1, 1, "completed", 1)],
+            [(1, 0, 0, "open", 1), (1, 1, 1, "completed", 1)],
             id="after-the-llm",
         ),
         pytest.param(
             "in-the-retry",
             "web_scrape",
             200,
-            [(1, 0, 0, "failed", 1), (1, 1, 0, "open", 0), (1, 2, 2, "completed", 1)],
+            [(1, 0, 0, "failed", 1), (1, 1, 0, "open", 1), (1, 2, 2, "completed", 1)],
             None,
             id="retry",
         ),
@@ -485,7 +485,7 @@ def test_the_work_behind_a_batch_is_repeated_for_a_row_that_was_cut_before_it(tm
         router.route().mock(side_effect=_answer)
         resumed = _resume(tmp_path, run_id)
         assert resumed.exit_code == 0, resumed.output
-        assert _visits(pipeline, run_id, "fetch") == sorted([*_WHOLE, (1, 0, 0, "open", 0), (1, 1, 1, "completed", 1)])
+        assert _visits(pipeline, run_id, "fetch") == sorted([*_WHOLE, (1, 0, 0, "open", 1), (1, 1, 1, "completed", 1)])
         # The first row was waiting at the second batch when the run was killed, so that batch gave it a new attempt.
         # The second row lost a claim, so all its later work begins above its recorded attempts.
         assert _visits(pipeline, run_id, "again") == [(0, 1, 1, "completed", 1), (1, 2, 2, "completed", 1), (2, 0, 0, "completed", 1)]
