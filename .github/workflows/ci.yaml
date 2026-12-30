@@ -126,6 +126,9 @@ jobs:
           # to resolve their complete delta from the default-branch merge base.
           fetch-depth: 0
 
+      - name: Let Git use the checkout in the container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Check GitHub workflows (actionlint)
         shell: bash
         env:
@@ -430,6 +433,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Let Git use the checkout in the container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
@@ -596,6 +602,9 @@ jobs:
           # is missing (their own rule, elspeth-af1efcb8d8); the default
           # depth-1 checkout made both red on every push (elspeth-bc97e06221 B4).
           fetch-depth: 0
+
+      - name: Let Git use the checkout in the container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
@@ -777,6 +786,9 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
+      - name: Let Git use the checkout in the container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
@@ -891,6 +903,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
 
+      - name: Let Git use the checkout in the container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
@@ -974,6 +989,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+      - name: Let Git use the checkout in the container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
