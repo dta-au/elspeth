@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from itertools import chain, repeat
 from threading import Event, Timer
@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 
 from elspeth.contracts import TokenInfo, TransformResult
+from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import SchedulerLeaseLostError
 from elspeth.contracts.generation import LLMClientError, MalformedGenerationError, ModelWaitNotice
@@ -25,6 +26,7 @@ from elspeth.engine.admission import admit_work
 from elspeth.engine.executors import TransformExecutor
 from elspeth.plugins.infrastructure.clients.llm import ContentPolicyError, NetworkError, RateLimitError, ServerError
 from elspeth.plugins.transforms.llm.provider import LLMQueryResult
+from elspeth.plugins.transforms.llm.providers.gateway import _failure_without_gateway_code
 from tests.fixtures.executors import _make_factory, _make_span_factory
 from tests.fixtures.factories import make_context
 from tests.unit.engine.conftest import make_test_step_resolver
@@ -94,6 +96,108 @@ def test_a_row_waits_until_the_service_is_back(clock: _Clock, way: str) -> None:
     assert clock.pauses == [1, 2, 4, 8, 16, *[30] * 35]
 
 
+@pytest.mark.parametrize("way", _EVERY_WAY)
+@pytest.mark.parametrize(("status", "reason"), [(401, "key_refused"), (402, "no_credit")])
+def test_refusal_on_third_row_recovers_in_place(way: str, status: int, reason: str, request: pytest.FixtureRequest) -> None:
+    options = dict(_EVERY_WAY[way])
+    if "queries" in options:
+        options["queries"] = {"sibling": {**_QUERY, "template": "Sibling: {{ row.text }}"}, "target": _QUERY}
+    if way == "parallel":
+        options["recovery_step_ms"] = 1
+    else:
+        request.getfixturevalue("clock")
+    transform, provider = _make_transform_with_mock_provider(_make_config(**options))
+    transform.node_id = "score"
+    transform.key_entry = "MODEL"
+    seen: list[ModelWaitNotice | None] = []
+    asked: list[str] = []
+
+    def reply(messages: Sequence[ChatMessage], **_kwargs: Any) -> LLMQueryResult:
+        prompt = messages[-1].content
+        assert isinstance(prompt, str)
+        if prompt.startswith("Sibling:"):
+            asked.append(prompt)
+        else:
+            seen.append(model_wait_of_run("run-123"))
+            if len(seen) in (3, 4):
+                assert prompt == "Classify: 2"
+                raise _failure_without_gateway_code(status)
+        return LLMQueryResult(content="ok", model="test", usage=TokenUsage.unknown())
+
+    provider.execute_query.side_effect = reply
+    try:
+        rows = [transform._process_row(_make_row({"text": str(i)}), _make_ctx()).status for i in range(6)]
+    finally:
+        transform.close()
+    assert rows == ["success"] * 6
+    assert asked == ([f"Sibling: {i}" for i in range(6)] if "queries" in options else [])
+    assert len(seen) == 8 and seen[:3] == [None] * 3 and seen[5:] == [None] * 3
+    first, second = seen[3:5]
+    assert first is not None and second is not None
+    assert (first.kind, first.step, first.key_entry) == (reason, "score", "MODEL")
+    assert first.until is not None and first.until > first.since == second.since
+
+
+@pytest.mark.parametrize("way", _WAYS)
+@pytest.mark.parametrize("status", [401, 402])
+def test_each_row_has_its_own_refusal_budget(clock: _Clock, way: str, status: int) -> None:
+    transform, provider = _make_transform_with_mock_provider(_make_config(**_WAYS[way]))
+    _answers(provider, chain((_failure_without_gateway_code(status) for _ in range(126)), ["ok"]))
+    try:
+        first = transform._process_row(_make_row(), _make_ctx())
+        assert first.reason is not None and first.reason["reason"] == "retry_timeout"
+        assert clock.now == 3600 and provider.execute_query.call_count == 125
+        assert transform._process_row(_make_row(), _make_ctx()).status == "success"
+        assert clock.now == 3601 and provider.execute_query.call_count == 127
+    finally:
+        transform.close()
+
+
+@pytest.mark.parametrize("status", [401, 402])
+def test_pool_waits_again_after_a_row_exhausts_its_budget(clock: _Clock, monkeypatch: pytest.MonkeyPatch, status: int) -> None:
+    from elspeth.plugins.infrastructure.pooling import PooledExecutor
+
+    def pause(_pool: PooledExecutor, seconds: float, *_events: Event | None) -> tuple[bool, float]:
+        clock.sleep(seconds)
+        return False, seconds * 1000
+
+    monkeypatch.setattr(PooledExecutor, "_wait_interruptibly", pause)
+    transform, provider = _make_transform_with_mock_provider(_make_config(**_EVERY_WAY["parallel"], max_capacity_retry_seconds=10))
+
+    _answers(provider, chain((_failure_without_gateway_code(status) for _ in range(5)), ["ok"]))
+    try:
+        first = transform._process_row(_make_row(), _make_ctx())
+        assert first.reason is not None and first.reason["reason"] == "retry_timeout"
+        assert clock.now == 10 and provider.execute_query.call_count == 4
+        assert transform._process_row(_make_row(), _make_ctx()).status == "success"
+        assert clock.now > 10 and provider.execute_query.call_count == 6
+    finally:
+        transform.close()
+
+
+@pytest.mark.parametrize("way", _EVERY_WAY)
+@pytest.mark.parametrize("status", [400, 403])
+def test_permanent_http_failure_after_key_refusal(way: str, status: int, request: pytest.FixtureRequest) -> None:
+    if way != "parallel":
+        request.getfixturevalue("clock")
+    options = {**_EVERY_WAY[way], "recovery_step_ms": 1}
+    result, calls = _row(iter([_failure_without_gateway_code(401), _failure_without_gateway_code(status), "too late"]), **options)
+    assert (result.status, calls) == ("error", 2)
+
+
+@pytest.mark.parametrize("status", [401, 402])
+def test_replay_of_refused_calls_never_pauses(clock: _Clock, status: int) -> None:
+    ctx = _make_ctx()
+    ctx.run_mode, ctx.replay_from, ctx.call_mode_session = RunMode.REPLAY, "source", _session(RunMode.REPLAY, None)
+    transform, provider = _make_transform_with_mock_provider()
+    _answers(provider, iter([_failure_without_gateway_code(status), "ok"]))
+    try:
+        assert transform._process_row(_make_row(), ctx).status == "success"
+    finally:
+        transform.close()
+    assert provider.execute_query.call_count == 2 and clock.pauses == []
+
+
 @pytest.mark.parametrize("way", _WAYS)
 def test_the_notice_tracks_the_actual_retry_limit(clock: _Clock, monkeypatch: pytest.MonkeyPatch, way: str) -> None:
     start = datetime(2026, 3, 4, 14, 3, tzinfo=UTC)
@@ -143,7 +247,8 @@ def test_the_wait_leaves_on_an_exception_even_in_the_pool(way: str) -> None:
 
 
 @pytest.mark.parametrize("way", _WAYS)
-def test_run_stop_interrupts_the_pause_before_the_engine_leaves(clock: _Clock, way: str) -> None:
+@pytest.mark.parametrize("status", [429, 503, 401, 402])
+def test_run_stop_interrupts_the_pause_before_the_engine_leaves(clock: _Clock, way: str, status: int) -> None:
     """The worker can see shutdown while the engine still waits for this row."""
 
     class Signal(Event):
@@ -160,7 +265,7 @@ def test_run_stop_interrupts_the_pause_before_the_engine_leaves(clock: _Clock, w
     ctx = _make_ctx()
     ctx.shutdown_event = shutdown
     transform, provider = _make_transform_with_mock_provider(_make_config(**_WAYS[way]))
-    _answers(provider, iter([_away(), "too late"]))
+    _answers(provider, iter([_away() if status == 429 else _failure_without_gateway_code(status), "too late"]))
     try:
         with cancel_limiter_waits_on(wait_ended):
             result = transform._process_row(_make_row(), ctx)
@@ -340,7 +445,8 @@ def test_the_claim_is_renewed_while_the_step_waits_for_the_service(engine: _Engi
 
 
 @_THREE_WAYS
-def test_a_claim_lost_in_the_wait_ends_the_tries_too(engine: _Engine) -> None:
+@pytest.mark.parametrize("status", [429, 401])
+def test_a_claim_lost_in_the_wait_ends_the_tries_too(engine: _Engine, status: int) -> None:
     asked, asked_again = Event(), Event()
 
     def before() -> None:
@@ -349,26 +455,38 @@ def test_a_claim_lost_in_the_wait_ends_the_tries_too(engine: _Engine) -> None:
     def renew() -> None:
         raise SchedulerLeaseLostError(work_item_id="item", lease_owner="worker", run_id="run")
 
-    _away_for(engine, 3, before=before)
+    if status == 429:
+        _away_for(engine, 3, before=before)
+    else:
+        _answers(engine.provider, iter([_failure_without_gateway_code(status), "too late"]), before=before)
     with pytest.raises(SchedulerLeaseLostError):
         engine.invoke(shutdown=Event(), renew=renew)
     assert not asked_again.wait(2.5), "A step without its claim still asks the service"
 
 
 @_THREE_WAYS
-def test_a_stop_ends_the_wait_at_once(engine: _Engine) -> None:
+@pytest.mark.parametrize("status", [429, 402])
+def test_a_stop_ends_the_wait_at_once(engine: _Engine, status: int) -> None:
     """The engine then decides by the cause of the stop. The step makes no further request."""
     shutdown, asked_again = Event(), Event()
     stops: list[Timer] = []
+    signalled: list[float] = []
+
+    def stop_run() -> None:
+        signalled.append(time.monotonic())
+        shutdown.set()
 
     def before() -> None:
         if shutdown.is_set():
             asked_again.set()
         if not stops:
-            stops.append(Timer(0.2, shutdown.set))
+            stops.append(Timer(0.2, stop_run))
             stops[0].start()
 
-    _away_for(engine, 3, before=before)
+    if status == 429:
+        _away_for(engine, 3, before=before)
+    else:
+        _answers(engine.provider, iter([_failure_without_gateway_code(status), "too late"]), before=before)
     started = time.monotonic()
     try:
         # The step can deliver its own words for the stop before the engine sees the signal.
@@ -381,4 +499,5 @@ def test_a_stop_ends_the_wait_at_once(engine: _Engine) -> None:
         for stop in stops:
             stop.join()
     assert time.monotonic() - started < 2
+    assert time.monotonic() - signalled[0] < 1
     assert not asked_again.wait(2.5), "A stopped step still asks the service"

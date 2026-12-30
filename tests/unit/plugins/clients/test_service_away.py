@@ -102,9 +102,10 @@ def _failure(
     record = execution.record_operation_call if preflight else execution.record_call
     recorded = record.call_args.kwargs["error"]
     assert recorded.retryable is caught.value.retryable
-    if answer in (401, 403):
+    if answer in (401, 402, 403):
         assert recorded.message == "LLM provider request failed"
-        assert recorded.category == "client"
+        assert recorded.category == {401: "key_refused", 402: "no_credit", 403: "client"}[answer]
+        assert _provider_error(recorded.category).refusal == caught.value.refusal
     return caught.value
 
 
@@ -137,8 +138,8 @@ _REFUSED: tuple[_Answer, ...] = (400, 401, 403, 404, 409, 422, httpx.Unsupported
 
 
 @_SDKS
-@pytest.mark.parametrize("status", [401, 403])
-def test_key_refusal_only_at_startup_on_401(make: Callable[[httpx.MockTransport], Any], model: str, status: int) -> None:
+@pytest.mark.parametrize("status", [401, 402, 403])
+def test_refusal_survives_startup_and_row_dispatch(make: Callable[[httpx.MockTransport], Any], model: str, status: int) -> None:
     row = _failure(make, model, status, "Access denied")
     check = _failure(make, model, status, "Access denied", preflight=True)
     reason = "LLM provider request failed"
@@ -153,6 +154,8 @@ def test_key_refusal_only_at_startup_on_401(make: Callable[[httpx.MockTransport]
     with pytest.raises(RuntimePreflightFailedError) as caught:
         transform.runtime_preflight(ctx)
     assert isinstance(caught.value.cause, ModelKeyRefused) is (status == 401)
+    assert not caught.value.retryable
+    assert row.refusal == check.refusal == {401: "key_refused", 402: "no_credit", 403: None}[status]
     assert str(caught.value.cause) == ("The model service refused the key." if status == 401 else reason)
 
 

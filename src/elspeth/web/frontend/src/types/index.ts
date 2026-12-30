@@ -921,6 +921,7 @@ export interface RunWaitingFrame {
 }
 
 export type ModelWait =
+  | { kind: "key_refused" | "no_credit"; since: string; until: string; step: string; key_entry: string | null }
   | { kind: "service_away" | "one_request"; since: string; until: string }
   | { kind: "startup"; since: string; until: null };
 

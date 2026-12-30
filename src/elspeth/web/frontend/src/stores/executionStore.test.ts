@@ -1697,6 +1697,16 @@ describe("executionStore WebSocket lifecycle", () => {
       `The model service has failed on one row since ${time.format(start)}. If it goes on failing, the row goes to the error output and the run goes on. ${limit}`,
     )).toBeInTheDocument();
     expect(screen.getAllByText(/model service/)).toHaveLength(1);
+    const refusal = { since, until, step: "score", key_entry: "MODEL" };
+    act(() => handlers.onModelWait?.({ ...refusal, kind: "key_refused" }));
+    expect(screen.getByText(
+      "The model service refuses the key since 14:03. The run waits and goes on by itself once the key is accepted again.",
+    )).toBeInTheDocument();
+    act(() => handlers.onModelWait?.({ ...refusal, kind: "no_credit" }));
+    expect(screen.getByText(
+      "The model service reports no credit since 14:03. The run waits and goes on by itself once there is credit again.",
+    )).toBeInTheDocument();
+    expect(container).not.toHaveTextContent("MODEL");
     act(() => handlers.onModelWait?.(null));
     expect(screen.queryByText(/model service/)).not.toBeInTheDocument();
     act(() => handlers.onModelWait?.({ kind: "startup", since, until: null }));

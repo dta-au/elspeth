@@ -44,6 +44,12 @@ function waitTime(since: string): string {
 }
 
 function modelWaitNotice(wait: ModelWait): string {
+  if (wait.kind === "key_refused" || wait.kind === "no_credit") {
+    const since = new Date(wait.since).toTimeString().slice(0, 5);
+    return wait.kind === "key_refused"
+      ? `The model service refuses the key since ${since}. The run waits and goes on by itself once the key is accepted again.`
+      : `The model service reports no credit since ${since}. The run waits and goes on by itself once there is credit again.`;
+  }
   const since = waitTime(wait.since);
   const away = `The model service is not answering or is busy since ${since}.`;
   if (wait.kind === "startup") {

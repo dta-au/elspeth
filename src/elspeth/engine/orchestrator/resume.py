@@ -1630,7 +1630,7 @@ class ResumeCoordinator:
                         run_ctx.transforms,
                         run_ctx.ctx,
                         retry_manager=preflight_retry_manager,
-                        require_closed_failure=True,
+                        resuming=True,
                         shutdown_event=shutdown_event,
                         check_coordination_latch=latch,
                     )

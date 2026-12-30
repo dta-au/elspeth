@@ -24,7 +24,9 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, cast
 
 from elspeth.contracts import errors as contract_errors
+from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import GracefulShutdownError, OrchestrationInvariantError, PluginRetryableError
+from elspeth.contracts.generation import LLMClientError
 from elspeth.core.operations import track_operation
 from elspeth.engine.admission import AdmissionPermit, admit_work, caller_latch, confirm_user_stop
 from elspeth.engine.orchestrator.cleanup import plugin_node_scope
@@ -83,7 +85,7 @@ def run_transform_runtime_preflights(
     ctx: PluginContext,
     *,
     retry_manager: RetryManager | None = None,
-    require_closed_failure: bool = False,
+    resuming: bool = False,
     shutdown_event: threading.Event | None = None,
     check_coordination_latch: Callable[[], None] | None,
 ) -> None:
@@ -118,6 +120,7 @@ def run_transform_runtime_preflights(
                     input_data={"transform_plugin": transform.name},
                 ) as handle:
                     operation_id = handle.operation.operation_id
+                    deferred = None
                     try:
                         # Capture this iteration's transform; retries invoke the
                         # same admission and actual-attempt accounting boundary.
@@ -139,11 +142,19 @@ def run_transform_runtime_preflights(
                                 shutdown_event=shutdown_event,
                                 check_coordination_latch=latch,
                             )
+                    except contract_errors.RuntimePreflightFailedError as error:
+                        if not (resuming or ctx.run_mode is RunMode.REPLAY) or (latch is not None and latch.raised(error)):
+                            raise
+                        if not isinstance(error.cause, LLMClientError) or error.cause.refusal is None:
+                            raise
+                        # Complete this check so replay selects its refused call, then check the remaining steps.
+                        deferred = error.cause.refusal
                     finally:
-                        handle.output_data = retry_metadata.output_data()
+                        decision = {} if deferred is None else {"deferred_to_rows": deferred}
+                        handle.output_data = {**retry_metadata.output_data(), **decision}
         except contract_errors.MaxRetriesExceeded as exc:
             # track_operation can preserve the original error if the closing write failed.
-            if require_closed_failure and not (latch is not None and latch.raised(exc)):
+            if resuming and not (latch is not None and latch.raised(exc)):
                 recorded = factory.execution.get_operation(operation_id) if operation_id is not None else None
                 if recorded is None or recorded.status != "failed":
                     raise contract_errors.AuditIntegrityError("Runtime preflight failure was not recorded") from exc

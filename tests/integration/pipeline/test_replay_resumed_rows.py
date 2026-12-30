@@ -615,7 +615,7 @@ def test_the_checks_of_the_last_start_are_the_ones_repeated(tmp_path: Path, monk
 
         def refuse(request: httpx.Request) -> httpx.Response:
             checks.append(_asked(request))
-            return httpx.Response(401) if len(checks) == 2 else _checked(request, 2)
+            return httpx.Response(403) if len(checks) == 2 else _checked(request, 2)
 
         with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
             router.route().mock(side_effect=refuse)

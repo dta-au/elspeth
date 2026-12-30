@@ -503,7 +503,7 @@ def _failure_of(provider: GatewayLLMProvider, response: httpx.Response) -> LLMCl
 # What a status says when the gateway itself gave no code: tried again, and service away. 599 stands for a status that nobody knows.
 _FINAL, _AWAY, _THIS_REQUEST = (False, False), (True, True), (True, False)
 _BY_STATUS = {
-    **dict.fromkeys((400, 401, 403, 404, 408, 409, 413, 422, 500, 507, 520, 599), _FINAL),
+    **dict.fromkeys((400, 401, 402, 403, 404, 408, 409, 413, 422, 500, 507, 520, 599), _FINAL),
     **dict.fromkeys((429, 502, 503, 521, 522, 523, 529), _AWAY),
     **dict.fromkeys((504, 524), _THIS_REQUEST),
 }
@@ -548,9 +548,10 @@ class TestAnswerInFrontOfTheGateway:
     ) -> None:
         error = _failure_of(provider, _gateway_response(_error_body(code), status_code=status))
         assert (error.retryable, error.service_away) == expected
+        assert error.refusal is None
 
     @respx.mock
-    @pytest.mark.parametrize("status", [429, 502, 503, 504, 521])
+    @pytest.mark.parametrize("status", [401, 402, 429, 502, 503, 504, 521])
     @pytest.mark.parametrize(
         "declared", [{"error": {"code": "content_policy_rejected"}}, {"choices": [{"finish_reason": "content_filter"}]}]
     )
@@ -559,7 +560,8 @@ class TestAnswerInFrontOfTheGateway:
     ) -> None:
         """A readable stop still holds when the body is labelled as HTML."""
         response = httpx.Response(status, content=json.dumps(declared).encode(), headers={"content-type": "text/html"})
-        assert _failure_of(provider, response).retryable is False
+        error = _failure_of(provider, response)
+        assert not error.retryable and not error.wait_for_service
 
     @respx.mock
     def test_declared_stop_survives_invalid_json_number_on_503(self, provider: GatewayLLMProvider) -> None:
@@ -1242,7 +1244,7 @@ class TestRuntimePreflight:
     @pytest.mark.parametrize(
         "status, code", [(401, None), (403, None), (401, "inbound_authentication_failed"), (502, "upstream_unauthorized")]
     )
-    def test_key_refusal_is_only_a_startup_diagnosis(
+    def test_key_refusal_is_a_startup_diagnosis_and_a_row_wait(
         self, provider: GatewayLLMProvider, audit_recorder: FakeAuditRecorder, status: int, code: str | None
     ) -> None:
         def response() -> httpx.Response:
@@ -1252,6 +1254,8 @@ class TestRuntimePreflight:
         assert type(row) is LLMClientError and str(row) == "Gateway LLM request failed"
         recorded = audit_recorder.calls[-1]["error"]
         assert (recorded.type, recorded.message) == ("LLMClientError", str(row))
+        assert recorded.category == ("client" if status == 403 else "key_refused")
+        assert not recorded.retryable and row.wait_for_service is (status != 403)
         respx.get(f"{_READYZ_ROOT}/readyz").mock(return_value=_gateway_response(_readyz_body()))
         respx.post(f"{_ENDPOINT}/chat/completions").mock(return_value=response())
         transform, mock = _make_transform_with_mock_provider(
@@ -1273,7 +1277,7 @@ class TestRuntimePreflight:
             provider.runtime_preflight(coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="standard")
         assert ready.call_count == 1
         assert (caught.value.retryable, caught.value.service_away) == _BY_STATUS[status]
-        assert caught.value.key_refused is (status == 401)
+        assert caught.value.refusal == {401: "key_refused", 402: "no_credit"}.get(status)
         if status == 403:
             assert str(caught.value) == "Gateway reports not ready"
 

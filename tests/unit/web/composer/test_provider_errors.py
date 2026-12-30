@@ -28,6 +28,7 @@ from pydantic import ValidationError
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.generation import EXHAUSTED_CREDIT_CODES
 from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
 from elspeth.web.composer.provider_errors import (
@@ -635,10 +636,11 @@ def test_rate_limit_budget_uses_exact_typed_evidence() -> None:
     assert no_type is not None and no_type.retryable
 
 
-def test_structured_insufficient_quota_code_stops_retry_without_message_matching() -> None:
-    """A directly raised SDK 429 with the structured quota code is not retried."""
+@pytest.mark.parametrize("code", sorted(EXHAUSTED_CREDIT_CODES))
+def test_structured_insufficient_quota_code_stops_retry_without_message_matching(code: str) -> None:
+    """A directly raised SDK 429 with a structured code for used-up credit is not retried."""
     response = httpx.Response(429, request=httpx.Request("POST", "https://example.invalid"))
-    exhausted = classify_provider_failure(OpenAIRateLimitError(_SECRET, response=response, body={"code": "insufficient_quota"}))
+    exhausted = classify_provider_failure(OpenAIRateLimitError(_SECRET, response=response, body={"code": code}))
     near_miss = classify_provider_failure(OpenAIRateLimitError(_SECRET, response=response, body={"code": "quota_nearly_full"}))
     assert exhausted is not None and not exhausted.retryable
     assert near_miss is not None and near_miss.retryable

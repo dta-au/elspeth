@@ -12,9 +12,14 @@ from fastapi import WebSocket
 
 from elspeth.contracts.generation import ModelWaitNotice
 from elspeth.contracts.limiter_wait import cancel_limiter_waits_on
+from elspeth.contracts.secrets import AdmittedSecretSite, AdmittedSecretSites, NamedListEntry
 from elspeth.core import service_waits
+from elspeth.core.config import TransformSettings
+from elspeth.core.dag.wiring import WiredTransform
 from elspeth.core.service_waits import ModelWait, model_wait_of_run
 from elspeth.web.execution.routes import _say_whether_it_waits
+from elspeth.web.execution.secret_sites import bind_model_wait_entries
+from tests.unit.plugins.llm.test_transform import _make_config, _make_transform_with_mock_provider
 from tests.unit.web.execution.test_websocket import FakeWebSocket, _create_ws_test_app
 
 
@@ -60,8 +65,30 @@ async def test_only_the_serving_process_with_a_wait_speaks(monkeypatch: pytest.M
         assert await _say_whether_it_waits(ws, "run", said) == said
         (frame,) = socket.sent_json
         assert frame == {"run_id": "run", "event_type": "model_wait", "wait": frame["wait"]}
-        assert set(frame["wait"]) == {"kind", "since", "until"}
+        assert set(frame["wait"]) == {"kind", "since", "until", "step", "key_entry"}
+        assert frame["wait"]["step"] is frame["wait"]["key_entry"] is None
         assert frame["wait"]["kind"] == "service_away"
         assert datetime.fromisoformat(frame["wait"]["until"]) > datetime.fromisoformat(frame["wait"]["since"])
     assert await _say_whether_it_waits(ws, "run", said) == (None, None)
     assert socket.sent_json[1:] == [{"run_id": "run", "event_type": "model_wait", "wait": None}]
+
+
+@pytest.mark.asyncio
+async def test_wait_frame_names_only_the_steps_admitted_entry() -> None:
+    transform, _ = _make_transform_with_mock_provider(_make_config(api_key="private-runtime-material"))
+    settings = TransformSettings(name="score", plugin="llm", input="in", on_success="out", on_error="discard", options={})
+    sites = AdmittedSecretSites(
+        tuple(
+            AdmittedSecretSite(("transforms", NamedListEntry(step), "options", "api_key"), name, "server", "marker", "operator_profile")
+            for step, name in (("other", "OTHER"), ("score", "MODEL"))
+        )
+    )
+    socket = FakeWebSocket(_create_ws_test_app())
+    bind_model_wait_entries([WiredTransform(transform, settings)], sites)
+    with closing(transform), closing(ModelWait("run", step="score", key_entry=transform.key_entry)) as wait:
+        wait.retry(away=True, remaining=60, refusal="key_refused")
+        await _say_whether_it_waits(cast(WebSocket, socket), "run", (None, None))
+    (frame,) = socket.sent_json
+    notice = frame["wait"]
+    assert notice == {"kind": "key_refused", "step": "score", "key_entry": "MODEL", "since": notice["since"], "until": notice["until"]}
+    assert datetime.fromisoformat(notice["until"]) - datetime.fromisoformat(notice["since"]) == timedelta(minutes=1)
