@@ -59,6 +59,7 @@ from elspeth.web.composer.hint_requirements import validate_hint_requirements
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.source_inspection import (
+    NESTED_FIELD_WARNING,
     ConfiguredJsonInspection,
     SourceInspectionFacts,
     derive_extra_column_risk,
@@ -4701,7 +4702,8 @@ def _compute_proof_diagnostics_for_source(
             {
                 "code": "source_inspection_warning",
                 "severity": "info",
-                "message": warning,
+                # A JSON field name comes from the rows. inspect_source names the field.
+                "message": f"A source field {NESTED_FIELD_WARNING}" if warning.endswith(NESTED_FIELD_WARNING) else warning,
                 "suggested_repair": None,
                 "evidence_locator": {"source": "blob", "blob_id": str(blob_id)},
             }
