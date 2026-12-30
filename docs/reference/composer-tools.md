@@ -295,8 +295,6 @@ Web chat compares with the latest available validated baseline, which can be the
 
 **Returns:** `baseline_kind` (`last_validated` or `request_start`, absent on MCP), `from_version`, `sources_changed`, `metadata_changed`, `total_changes`, `warnings_introduced`, `warnings_resolved`, and `added` / `removed` / `modified` lists under `nodes`, `edges`, `outputs` and, when they changed, `sources`. `order_changed` names reordered collections. Each counts toward `total_changes`. Reordering a merge's branches marks it `modified`. Without a baseline the call fails with `error` and `error_code`.
 
-**Not yet met in 0.8.22:** without a baseline, `validation.errors` starts with `diff_baseline_unavailable` instead.
-
 For `last_validated`, `from_version` is a validated milestone selectable in the version menu.
 
 **Not yet met in 0.8.22:** the menu marks validated milestones but can omit older versions.
@@ -603,8 +601,6 @@ Insert one transform between two connected steps.
 | `node` | object | **Yes** | `{id, plugin, options, on_error, description?}`. A new insertion needs an explicit, nonempty `on_error`. Omit only on a verified identical replay to preserve its choice. The tool derives `node_type`, `input` and `on_success`; do not send them. |
 
 **Behaviour:** The two steps must be joined by one direct `on_success` connection that nothing else reads, and neither may have a routed error branch. The whole resulting pipeline must validate, or the splice is refused and nothing changes; that includes errors that were there before the splice, unless the insertion repairs them.
-
-**Not yet met in 0.8.22:** a repeat can succeed with existing errors and change the description even when `on_error` is omitted.
 
 **Returns:** `inserted_node_id`, `predecessor_id`, `successor_id` and `derived_connection` (the inserted node’s `on_success`), with `replaced_edge_id` and `new_edge_id` when an edge was split. Repeating an identical call returns `already_applied: true`.
 

@@ -682,9 +682,9 @@ def teaching(n: str, registry: Any) -> list[list[str]]:
             "The missing output prevents a new insertion and leaves the draft intact",
         ]
         for sentence in (
-            "Repeating an insertion may omit on_error to keep its existing choice.",
-            "Omit on a repeat to keep the route, even when editing the description.",
-            "A repeat reports existing errors without refusing the same insertion.",
+            "Only an identical repeat may omit on_error.",
+            "To change the description, repeat the splice with the existing on_error value.",
+            "A repeat must also leave the whole pipeline valid.",
             "A changed description updates only that text.",
         ):
             labels[sentence] = ["test_variations", "Repeat with a changed description, a missing output or an omitted error route"]
@@ -782,6 +782,17 @@ def test_variations(case: str, live: Any) -> None:
         patch = {"prompt_template": STRUCTURED, "prompt_template_parts": None} if case == "prompt" else {"delimiter": "|"}
         n, args = (NODE if case == "prompt" else OUTPUT), dict(EDITS[case], patch=patch)
     result = execute_tool(n, args, state, live[1], plugin_snapshot=live[1].snapshot)
+    if case in ("description_only", "missing_output"):
+        assert not result.success and result.updated_state is state
+        refusal = result.validation.errors[0]
+        if case == "missing_output":
+            assert refusal.error_code == "splice_validation_failed"
+            assert result.validation.errors[1:]
+            return
+        assert refusal.error_code == "splice_replay_conflict"
+        assert refusal.message == 'To change the description, repeat the splice with on_error set to "discard".'
+        args["node"]["on_error"] = state.nodes[1].on_error
+        result = execute_tool(n, args, state, live[1], plugin_snapshot=live[1].snapshot)
     assert result.success
     if n == SPLICE:
         data = result.to_dict()["data"]
@@ -794,8 +805,6 @@ def test_variations(case: str, live: Any) -> None:
             assert again.success and again.updated_state is result.updated_state and again.to_dict()["data"]["already_applied"] is True
         else:
             assert data["already_applied"] is True and result.updated_state is state
-            if case == "missing_output":
-                assert result.validation.errors
     if case == "prompt":
         assert result.updated_state.nodes[0].options["prompt_template_parts"] == state.nodes[0].options["prompt_template_parts"]
     if case in ("prompt", "sink"):

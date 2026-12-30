@@ -391,13 +391,9 @@ def _node(value: object) -> NodeSpec:
         scope_opener=_optional_text(wire["scope_opener"]),
         scope_policy=_optional_text(wire["scope_policy"]),
     )
-    # SourceSpec/NodeSpec freeze configuration without rewriting it. Only
-    # these node fields normalize or collapse in the existing serializer;
-    # compare them without thawing the entire options tree a second time.
+    # Check normalized fields without thawing the entire options tree a second time.
     _require(result.policy == wire["policy"] and result.merge == wire["merge"])
     _require(_json(result.branches) == _json(wire["branches"]))
-    for name in ("routes", "fork_to", "branches", "trigger"):
-        _require(wire[name] is None or bool(wire[name]))
     return result
 
 
@@ -548,7 +544,8 @@ def pipeline_state_changes(baseline: CompositionState, current: CompositionState
     changes: list[StateFieldSet | StateFieldRemoval] = []
 
     def compare(old: JsonValue, new: JsonValue, path: tuple[str, ...]) -> None:
-        if type(old) is dict and type(new) is dict:
+        # A filled empty branch map is set as a whole: its order is part of the pipeline.
+        if type(old) is dict and type(new) is dict and (old or path[-1:] != ("branches",)):
             for key in sorted(old.keys() - new.keys()):
                 changes.append(StateFieldRemoval((*path, key)))
             for key in sorted(new):

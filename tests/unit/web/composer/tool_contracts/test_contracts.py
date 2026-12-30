@@ -1112,6 +1112,7 @@ def check_read(n: str, live: Any, doc: Row, fixtures: dict[str, Start], calls: l
         assert changed["total_changes"] == 2 and changed["outputs"] == empty | {"added": [state.outputs[0].name]}
         unavailable = query({})
         assert not unavailable.success and unavailable.to_dict()["validation"]["errors"][0]["error_code"] == "diff_baseline_unavailable"
+        assert unavailable.to_dict()["data"] == {"error": "No comparison baseline is available.", "error_code": "diff_baseline_unavailable"}
         (source,) = state.sources.values()
         pair = replace(state, sources={"first": source, "second": source})
         reordered = replace(pair, sources={"second": source, "first": source})

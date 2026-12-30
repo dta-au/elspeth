@@ -1865,7 +1865,7 @@ def _build_set_pipeline_candidate(
                 _record_component_rejection(_plugin_policy_failure(state, plugin_error, rejected_component=node_ref))
                 continue
             batch_placement_error = _batch_aware_placement_error(
-                node_id, node_type, node_plugin, node.output_mode, node.trigger.model_dump() if node.trigger is not None else None
+                node_id, node_type, node_plugin, node.output_mode, node.trigger.authored_fields() if node.trigger is not None else None
             )
             if batch_placement_error is not None:
                 _record_component_rejection(
@@ -2163,7 +2163,7 @@ def _build_set_pipeline_candidate(
             # :class:`NodeSpec.trigger` is typed ``Mapping[str, Any] | None`` and
             # is deep-frozen by ``freeze_fields("trigger")``; the freeze contract
             # requires a Mapping, not a Pydantic model instance.
-            trigger=n.trigger.model_dump() if n.trigger is not None else None,
+            trigger=n.trigger.authored_fields() if n.trigger is not None else None,
             output_mode=n.output_mode,
             expected_output_count=n.expected_output_count,
             timeout_seconds=n.timeout_seconds,

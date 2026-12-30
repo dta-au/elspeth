@@ -1974,7 +1974,6 @@ def _serialize_node(node: NodeSpec) -> _SetPipelineNodePayload:
     call site.
     """
     stored = _serialize_composition_node(node)
-    # Keep the diagnostic treatment of empty optional containers as null.
     return {
         "id": stored["id"],
         "node_type": stored["node_type"],
@@ -1984,12 +1983,12 @@ def _serialize_node(node: NodeSpec) -> _SetPipelineNodePayload:
         "on_error": stored["on_error"],
         "options": stored["options"],
         "condition": stored["condition"] if "condition" in stored else None,
-        "routes": stored["routes"] if "routes" in stored and stored["routes"] else None,
-        "fork_to": stored["fork_to"] if "fork_to" in stored and stored["fork_to"] else None,
-        "branches": stored["branches"] if "branches" in stored and stored["branches"] else None,
+        "routes": stored["routes"] if "routes" in stored else None,
+        "fork_to": stored["fork_to"] if "fork_to" in stored else None,
+        "branches": stored["branches"] if "branches" in stored else None,
         "policy": stored["policy"] if "policy" in stored else None,
         "merge": stored["merge"] if "merge" in stored else None,
-        "trigger": stored["trigger"] if "trigger" in stored and stored["trigger"] else None,
+        "trigger": stored["trigger"] if "trigger" in stored else None,
         "output_mode": stored["output_mode"] if "output_mode" in stored else None,
         "expected_output_count": stored["expected_output_count"] if "expected_output_count" in stored else None,
         "timeout_seconds": stored["timeout_seconds"] if "timeout_seconds" in stored else None,

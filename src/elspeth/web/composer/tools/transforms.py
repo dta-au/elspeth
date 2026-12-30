@@ -58,6 +58,7 @@ from elspeth.web.composer.state import (
     on_error_guidance,
     queue_node_contract_error,
 )
+from elspeth.web.composer.state_comparison import same_value
 from elspeth.web.composer.tools._common import (
     _LLM_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
@@ -781,7 +782,7 @@ def _execute_upsert_queue_node(
         branches=branches,
         policy=validated.policy,
         merge=validated.merge,
-        trigger=validated.trigger.model_dump(exclude_unset=True) if validated.trigger is not None else None,
+        trigger=validated.trigger.authored_fields() if validated.trigger is not None else None,
         output_mode=validated.output_mode,
         expected_output_count=validated.expected_output_count,
         timeout_seconds=validated.timeout_seconds,
@@ -985,7 +986,7 @@ def _execute_upsert_node(
             node_type,
             plugin,
             validated.output_mode,
-            validated.trigger.model_dump(exclude_unset=True) if validated.trigger is not None else None,
+            validated.trigger.authored_fields() if validated.trigger is not None else None,
         )
         if batch_placement_error is not None:
             return _saved_graph_rejection_result(
@@ -1064,9 +1065,7 @@ def _execute_upsert_node(
                 state, f"Node '{node_id}': {parity_error}", error_code="gate_route_labels_mismatch", rejected_component=node_ref
             )
     if node_type == "aggregation":
-        trigger_error = _validate_aggregation_trigger(
-            validated.trigger.model_dump(exclude_unset=True) if validated.trigger is not None else None
-        )
+        trigger_error = _validate_aggregation_trigger(validated.trigger.authored_fields() if validated.trigger is not None else None)
         if trigger_error is not None:
             return _saved_graph_rejection_result(
                 state, f"Node '{node_id}': {trigger_error}", error_code="aggregation_trigger_invalid", rejected_component=node_ref
@@ -1094,7 +1093,7 @@ def _execute_upsert_node(
         branches=branches,
         policy=validated.policy,
         merge=validated.merge,
-        trigger=validated.trigger.model_dump(exclude_unset=True) if validated.trigger is not None else None,
+        trigger=validated.trigger.authored_fields() if validated.trigger is not None else None,
         output_mode=validated.output_mode,
         expected_output_count=validated.expected_output_count,
         timeout_seconds=validated.timeout_seconds,
@@ -1374,7 +1373,7 @@ def _normalized_splice_node_projection(node: NodeSpec) -> dict[str, Any]:
         "id": node.id,
         "plugin": node.plugin,
         "on_error": node.on_error,
-        "options": serialize_authoring_review_options(node.options),
+        "options": deep_thaw(serialize_authoring_review_options(node.options)),
     }
 
 
@@ -1701,7 +1700,7 @@ def _execute_splice_transform(
             return prepared_replay
         replay_node = cast(NodeSpec, prepared_replay)
         try:
-            identical = _normalized_splice_node_projection(replay_node) == _normalized_splice_node_projection(existing)
+            identical = same_value(_normalized_splice_node_projection(replay_node), _normalized_splice_node_projection(existing))
         except (KeyError, TypeError, ValueError):
             return _saved_graph_rejection_result(
                 state,
@@ -1730,7 +1729,12 @@ def _execute_splice_transform(
         # The same insertion may carry an edit to the Spec text alone.
         updated = state
         if "description" in node_args.model_fields_set and replay_node.description != existing.description:
+            if "on_error" not in node_args.model_fields_set:
+                message = f"To change the description, repeat the splice with on_error set to {json.dumps(existing.on_error)}."
+                return _saved_graph_rejection_result(state, message, error_code="splice_replay_conflict", rejected_component=node_ref)
             updated = state.with_node(replace(existing, description=replay_node.description))
+        if refusal := _splice_refusal(state, updated, context, validated):
+            return refusal
         already_applied = updated is state
         return _mutation_result(
             updated,
@@ -1851,6 +1855,26 @@ def _execute_splice_transform(
             error_code="interpretation_requirements_invalid",
             rejected_component=None,
         )
+    if refusal := _splice_refusal(state, reconciled, context, validated):
+        return refusal
+    new_state = replace(reconciled, version=state.version + 1)
+    return _mutation_result(
+        new_state,
+        (predecessor_id, prepared_node.id, successor.id),
+        data={
+            "already_applied": False,
+            "predecessor_id": predecessor_id,
+            "successor_id": successor.id,
+            "inserted_node_id": prepared_node.id,
+            "derived_connection": connection_name,
+            **edge_data,
+        },
+    )
+
+
+def _splice_refusal(
+    state: CompositionState, reconciled: CompositionState, context: ToolContext, validated: SpliceTransformArgumentsModel
+) -> ToolResult | None:
     review_contract_error = composition_review_contract_error(reconciled)
     if review_contract_error is not None:
         return _saved_graph_rejection_result(
@@ -1865,22 +1889,10 @@ def _execute_splice_transform(
             state,
             candidate_errors=profile_validation.validation.errors,
             prior_errors=context.catalog.validate_composition_state(state).validation.errors,
-            predecessor_id=predecessor_id,
-            inserted_node_id=prepared_node.id,
+            predecessor_id=validated.predecessor_id,
+            inserted_node_id=validated.node.id,
         )
-    new_state = replace(reconciled, version=state.version + 1)
-    return _mutation_result(
-        new_state,
-        (predecessor_id, prepared_node.id, successor.id),
-        data={
-            "already_applied": False,
-            "predecessor_id": predecessor_id,
-            "successor_id": successor.id,
-            "inserted_node_id": prepared_node.id,
-            "derived_connection": connection_name,
-            **edge_data,
-        },
-    )
+    return None
 
 
 _SPLICE_VALIDATION_FAILED_MESSAGE: Final[str] = "Spliced pipeline failed context-aware validation."
@@ -3177,7 +3189,7 @@ _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
         "and no other consumers or visual branches on that path. When visual edges exist, exactly one must "
         "directly connect the endpoints; an entirely edge-free graph stays edge-free. "
         "A new insertion must fix any earlier errors and leave the whole pipeline valid, or nothing changes. "
-        "A repeat reports existing errors without refusing the same insertion. A changed description updates only that text. "
+        "A repeat must also leave the whole pipeline valid. A changed description updates only that text. "
         "Use this for insert/between/before/after edits; the server derives input, on_success, connection, and edge IDs. "
         "Returns `inserted_node_id`, `predecessor_id`, `successor_id`, `derived_connection` (the inserted node's on_success), plus `replaced_edge_id` and `new_edge_id` only when visual edges were split; "
         "repeating an identical splice returns `already_applied`: true with the node ids but no edge ids, instead of failing."
@@ -3197,7 +3209,7 @@ _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
                 "type": "object",
                 "description": (
                     "The single transform to insert: provide id, plugin, options, and an explicit non-empty on_error choice for a NEW insertion. "
-                    "Repeating an insertion may omit on_error to keep its existing choice. Description is optional. "
+                    "Only an identical repeat may omit on_error. Description is optional. "
                     "Do not supply node_type, input, or on_success: the tool authors the transform kind and derives routing "
                     "from the insertion point."
                 ),
@@ -3210,7 +3222,7 @@ _SPLICE_TRANSFORM_DECLARATION = ToolDeclaration(
                     },
                     "on_error": {
                         "type": ["string", "null"],
-                        "description": "Explicit non-empty failure choice required for a NEW insertion. Omit on a repeat to keep the route, even when editing the description. Null/empty is invalid; no default.",
+                        "description": "Explicit non-empty failure choice required for a NEW insertion. To change the description, repeat the splice with the existing on_error value. Null/empty is invalid; no default.",
                     },
                     "description": {
                         "type": ["string", "null"],

@@ -519,6 +519,80 @@ def test_splice_transform_identical_replay_rejects_noncanonical_retained_require
     assert replay.updated_state.version == retained.version
 
 
+def test_splice_repeat_distinguishes_boolean_and_integer_options() -> None:
+    context = _context()
+    options = {"schema": {"mode": "observed"}, "mapping": {"text": "copy"}, "select_only": False}
+    args = _arguments(options=options)
+    args["node"]["plugin"] = "field_mapper"
+    first = call_declared_tool("splice_transform", args, _state(), context)
+    assert first.success
+    options["select_only"] = 0
+    repeated = call_declared_tool("splice_transform", args, first.updated_state, context)
+    assert not repeated.success and repeated.updated_state is first.updated_state
+    assert repeated.validation.errors[0].error_code == "splice_replay_conflict"
+
+
+def test_splice_repeat_distinguishes_nested_boolean_and_integer_options() -> None:
+    context = _context()
+    fields = {"text": 1}
+    args = _arguments(options={"schema": {"mode": "observed"}, "fields": fields, "suffix": ""})
+    args["node"]["plugin"] = "truncate"
+    first = call_declared_tool("splice_transform", args, _state(), context)
+    assert first.success
+
+    fields["text"] = True
+    conflict = call_declared_tool("splice_transform", args, first.updated_state, context)
+    assert not conflict.success and conflict.updated_state is first.updated_state
+    assert conflict.validation.errors[0].error_code == "splice_replay_conflict"
+
+    fields["text"] = 1
+    replay = call_declared_tool("splice_transform", args, first.updated_state, context)
+    assert replay.success and replay.updated_state is first.updated_state
+    assert replay.data["already_applied"] is True
+
+
+def test_splice_description_retry_uses_the_named_route_from_the_refusal() -> None:
+    context = _context()
+    state = _state()
+    errors = replace(state.outputs[0], name="bad", options={**state.outputs[0].options, "path": "bad.jsonl"})
+    state = replace(state, outputs=(*state.outputs, errors))
+    args = _arguments()
+    args["node"]["on_error"] = "bad"
+    first = execute_tool("splice_transform", args, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    assert first.success
+
+    del args["node"]["on_error"]
+    args["node"]["description"] = "Keep the text."
+    saved = first.updated_state
+    refused = execute_tool("splice_transform", args, saved, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    assert not refused.success and refused.updated_state is saved
+    error = refused.validation.errors[0]
+    assert error.error_code == "splice_replay_conflict"
+    assert refused.validation_guidance is not None
+    advice = refused.validation_guidance["codes"][error.error_code]["suggested_fix"]
+    assert "To change the description, repeat the stored on_error value exactly." in advice
+    assert error.message == 'To change the description, repeat the splice with on_error set to "bad".'
+    args["node"]["on_error"] = json.loads(error.message.partition("on_error set to ")[2].removesuffix("."))
+    retry = execute_tool("splice_transform", args, saved, context.catalog, plugin_snapshot=context.plugin_snapshot)
+    assert retry.success and retry.data["already_applied"] is False
+    assert retry.updated_state.nodes[1] == replace(saved.nodes[1], description="Keep the text.")
+
+
+def test_splice_repeat_checks_review_contract_before_applying_description() -> None:
+    context = _context()
+    args = _arguments()
+    first = call_declared_tool("splice_transform", args, _state(), context)
+    assert first.success
+    before, inserted, after = first.updated_state.nodes
+    scrape = replace(before, plugin="web_scrape", options={"content_field": "html"})
+    mapper = replace(after, plugin="field_mapper", options={"mapping": {"text": "copy"}, "select_only": True})
+    state = replace(first.updated_state, nodes=(scrape, inserted, mapper))
+    args["node"]["description"] = "Pass the text through."
+    repeat = call_declared_tool("splice_transform", args, state, context)
+    assert not repeat.success and repeat.updated_state is state
+    assert repeat.validation.errors[0].error_code == "interpretation_review_contract_unsatisfied"
+
+
 def test_splice_transform_same_id_divergent_retry_is_atomic() -> None:
     context = _context()
     first = call_declared_tool("splice_transform", _arguments(), _state(), context)

@@ -33,7 +33,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.audit import BufferingRecorder, dispatch_with_audit
 from elspeth.web.composer.discovery_cache import serialize_tool_result
 from elspeth.web.composer.pipeline_planner import _allowlisted_candidate_feedback
-from elspeth.web.composer.pipeline_proposal import reviewed_anchor_hash
+from elspeth.web.composer.pipeline_proposal import composition_content_hash, reviewed_anchor_hash
 from elspeth.web.composer.planner_authoring_aids import planner_plugin_contract
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.reviewed_source_authority import resolve_reviewed_source_authority
@@ -1766,6 +1766,33 @@ def _gate_args(tmp_path: Path) -> dict[str, Any]:
     ]
     args["metadata"] = {"name": "gate"}
     return args
+
+
+@pytest.mark.parametrize(
+    ("trigger", "expected_hash"),
+    [
+        ({"count": 5}, "65bbc8229ba5e2c76290681c463404cf50e71f577d3336d79f1f49972b49dccf"),
+        ({"count": 5, "condition": None}, "9e5137d915b85e909cf1942617db4cc576eaa098435deb8f276e7b301f5275a0"),
+        ({"count": 5, "timeout_seconds": None, "condition": None}, "67ea4b208dceb596ae3f3001dd54f7867f4fefc12c832019e652c0d80df37027"),
+        ({}, "e3fde2d3af910973b54ffe94c29b833cfe91ad4ae0ec7c285c90c08d2271b9ac"),
+    ],
+)
+def test_full_and_incremental_writes_preserve_authored_trigger(trigger, expected_hash) -> None:
+    root = Path("/workspace")
+    context = _trained_context(data_dir=root)
+    args = _aggregation_args(root)
+    node = args["nodes"][0]
+    node["trigger"] = trigger
+    placement = sessions_tools._batch_aware_placement_error
+    with patch.object(sessions_tools, "_batch_aware_placement_error", wraps=placement) as check:
+        full = call_declared_tool("set_pipeline", args, _empty_state(), context)
+    check.assert_called_once_with("stats", "aggregation", "batch_stats", None, trigger)
+    assert full.success
+    incremental = call_declared_tool("upsert_node", node, replace(full.updated_state, nodes=()), context)
+    assert incremental.success
+    for state in (incremental.updated_state, full.updated_state):
+        assert state.to_dict()["nodes"][0]["trigger"] == trigger
+        assert composition_content_hash(state) == expected_hash
 
 
 def _aggregation_args(tmp_path: Path) -> dict[str, Any]:

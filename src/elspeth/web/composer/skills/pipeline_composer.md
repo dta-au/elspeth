@@ -520,10 +520,9 @@ takes several changes, make them one proposal at a time: send the first change
 alone, then tell the user what follows; send each next change after the one
 before it is accepted. A pipeline between narrow changes does not have to
 validate: a narrow change that leaves errors is still recorded as a proposal,
-and the errors clear with the last change. A `set_pipeline` or new insertion
-with `splice_transform` must leave the whole pipeline valid, or it is refused with
-no proposal; for a `splice_transform`, that includes errors that were there
-before it, unless the insertion repairs them. Some other changes also refuse
+and the errors clear with the last change. Every `set_pipeline` or `splice_transform`
+call, including a repeated insertion, must leave the whole pipeline valid
+or it is refused with no proposal, so an insertion must fix any earlier errors. Some other changes also refuse
 an invalid node configuration anywhere in the pipeline, even one already
 there. The rule to continue from each saved batch within the same request
 applies only where changes apply directly. `create_blob` is not a composition

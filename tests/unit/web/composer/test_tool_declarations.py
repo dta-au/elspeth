@@ -608,7 +608,7 @@ class TestStep3DiscoveryTierMigration:
             "(baseline), `sources_changed`, `metadata_changed`, `total_changes`, `warnings_introduced`, "
             "`warnings_resolved`, and per-collection `added` / `removed` / `modified` lists under `nodes`, `edges`, "
             "`outputs`, and — only when `sources_changed` — `sources`. Without a baseline, `validation.errors` starts "
-            "with `diff_baseline_unavailable`.",
+            "with `diff_baseline_unavailable` and the failure gives `error` and `error_code` in `data`.",
             "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
         }
 

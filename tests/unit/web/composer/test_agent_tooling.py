@@ -791,7 +791,7 @@ class TestDiffPipelineTool:
         assert result.success is False
         assert "No baseline" in result.validation.errors[0].message
         assert result.validation.errors[0].error_code == "diff_baseline_unavailable"
-        assert result.data is None
+        assert result.data == {"error": "No comparison baseline is available.", "error_code": "diff_baseline_unavailable"}
 
     def test_returns_changes_with_baseline(self) -> None:
         s1 = _empty_state()

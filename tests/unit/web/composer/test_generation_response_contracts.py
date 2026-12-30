@@ -232,17 +232,31 @@ def test_preview_contract_admits_declared_input_type_budget_evidence(producer_re
         responses.PREVIEW_PIPELINE_RESPONSE_CONTRACT.admit(raw)
 
 
-def test_failed_diff_stays_validation_only():
+def test_failed_diff_has_one_closed_answer_on_all_surfaces(tmp_path):
+    from elspeth.composer_mcp.server import _dispatch_tool
     from elspeth.web.composer.discovery_response import admit_discovery_result
+    from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result
+    from elspeth.web.composer.received_arguments import ReceivedToolArguments
+    from elspeth.web.dependencies import create_catalog_service
 
-    result = execute_tool("diff_pipeline", {}, _empty_state(), _mock_catalog())
-    assert not result.success
-    assert result.data is None
+    state = _empty_state()
+    result = execute_tool("diff_pipeline", {}, state, _mock_catalog())
     admitted = admit_discovery_result("diff_pipeline", result)
-    assert "data" not in admitted.to_dict()
-    assert any(entry["error_code"] == "diff_baseline_unavailable" for entry in admitted.to_dict()["validation"]["errors"])
+    expected = {"error": "No comparison baseline is available.", "error_code": "diff_baseline_unavailable"}
+    call = _ParsedToolCall(call_id="diff", name="diff_pipeline", raw_arguments="{}", arguments=ReceivedToolArguments({}))
+    planner = json.loads(_serialize_provider_discovery_result(call=call, result=admitted))
+    mcp = _dispatch_tool("diff_pipeline", {}, state, create_catalog_service(), tmp_path)
+    for wire in (result.to_dict(), admitted.to_dict(), planner, mcp):
+        assert wire["success"] is False
+        assert wire["validation"]["errors"][0]["error_code"] == expected["error_code"]
+        assert wire["data"] == expected
+    for bad in (None, {"error_code": expected["error_code"]}, expected | {"extra": True}, expected | {"error": "other"}):
+        with pytest.raises(FrameworkBugError):
+            admit_discovery_result("diff_pipeline", replace(result, data=bad))
     with pytest.raises(FrameworkBugError, match="Failed discovery response has unexpected data"):
-        admit_discovery_result("diff_pipeline", replace(result, data={"error_code": "diff_baseline_unavailable"}))
+        admit_discovery_result("get_pipeline_state", result)
+    with pytest.raises(FrameworkBugError, match="Failed discovery response has unexpected data"):
+        admit_discovery_result("diff_pipeline", replace(result, validation=state.validate()))
 
 
 @pytest.mark.parametrize(

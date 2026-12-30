@@ -16,7 +16,11 @@ from elspeth.web.composer.response_contracts import AdmittedResponse, ResponseCo
 from elspeth.web.composer.source_inspection import SourceInspectionWire
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolResult, ToolResultAugmentations, ToolValidationPayload
-from elspeth.web.composer.tools._generation_responses import PLUGIN_ASSISTANCE_RESPONSE_CONTRACT, PREVIEW_PIPELINE_RESPONSE_CONTRACT
+from elspeth.web.composer.tools._generation_responses import (
+    MISSING_BASELINE_RESPONSE_CONTRACT,
+    PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
+    PREVIEW_PIPELINE_RESPONSE_CONTRACT,
+)
 from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT, PluginSchemaWire
 from elspeth.web.composer.tools._registry import response_contract_for
 from elspeth.web.composer.tools.blobs import BlobContentPayload, BlobInventoryPayload, BlobMetadataPayload, ComposerBlobsPayload
@@ -138,6 +142,14 @@ def admit_discovery_result(tool_name: str, result: ToolResult) -> AdmittedDiscov
     if result.success:
         if result.data is None:
             raise FrameworkBugError("Successful discovery response has no data")
+        response = contract.admit(result.data)
+    elif (
+        tool_name == "diff_pipeline"
+        and result.validation.errors
+        and result.validation.errors[0].component == "rejected_mutation"
+        and result.validation.errors[0].error_code == "diff_baseline_unavailable"
+    ):
+        contract = MISSING_BASELINE_RESPONSE_CONTRACT
         response = contract.admit(result.data)
     else:
         if result.data is not None:
