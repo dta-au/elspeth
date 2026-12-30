@@ -3,47 +3,12 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
-from threading import Lock
-
-import httpx
 
 from elspeth.contracts.prompt_guard import PromptGuardRole
-from elspeth.core.litellm_policy import configure_litellm_pricing
+from elspeth.core.litellm_policy import configure_litellm_clients, configure_litellm_pricing
 from elspeth.core.provider_environment import require_provider_namespace
 
 configure_litellm_pricing()
-
-_LITELLM_CLIENT_INSTALL_LOCK = Lock()
-
-
-def _configure_litellm_clients() -> None:
-    def configured[**P, T: httpx.Client | httpx.AsyncClient | None](factory: Callable[P, T]) -> Callable[P, T]:
-        if vars(factory).get("_elspeth_configured_address") is True:
-            return factory
-
-        def create(*args: P.args, **kwargs: P.kwargs) -> T:
-            client = factory(*args, **kwargs)
-            if client is not None and client is not litellm.client_session and client is not litellm.aclient_session:
-                client.follow_redirects = False
-            return client
-
-        create.__dict__["_elspeth_configured_address"] = True
-        return create
-
-    with _LITELLM_CLIENT_INSTALL_LOCK:
-        try:
-            import litellm
-            from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
-            from litellm.llms.openai.common_utils import BaseOpenAILLM
-
-            type.__setattr__(AsyncHTTPHandler, "create_client", configured(AsyncHTTPHandler.create_client))
-            type.__setattr__(HTTPHandler, "create_client", configured(HTTPHandler.create_client))
-            type.__setattr__(BaseOpenAILLM, "_get_async_http_client", staticmethod(configured(BaseOpenAILLM._get_async_http_client)))
-            type.__setattr__(BaseOpenAILLM, "_get_sync_http_client", staticmethod(configured(BaseOpenAILLM._get_sync_http_client)))
-        except (ImportError, AttributeError):
-            raise RuntimeError("LiteLLM client construction changed; update ELSPETH before starting.") from None
-
 
 # One retry policy for Composer convergence and every planner surface.
 LLM_API_MAX_ATTEMPTS = 3
@@ -105,7 +70,7 @@ class ProviderRouteMismatch(Exception):
 
 
 def _require_provider_route(provider: str, model: str, api_base: str | None) -> None:
-    _configure_litellm_clients()
+    configure_litellm_clients()
     import litellm
     from litellm.exceptions import BadRequestError
 
@@ -129,6 +94,7 @@ def require_provider_environment(model: str, *, api_base: str | None = None, exp
     """Admit configured provider namespaces. Empty values are valid header values."""
     provider = infer_provider_from_model_name(model) or infer_provider_from_unprefixed_model_name(model)
     if provider is None or provider not in PROVIDER_REQUIRED_ENV_KEYS:
+        configure_litellm_clients()
         return
     _require_provider_route(provider, model, api_base)
     require_provider_namespace(provider, has_explicit_key=explicit_key_role is not None)

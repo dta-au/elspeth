@@ -928,7 +928,7 @@ class TestLLMTransformAzurePipelining:
             scoped=False,
         )
         with (
-            patch("elspeth.plugins.transforms.llm.providers.azure.deadline_bound_client", return_value=client),
+            patch("elspeth.plugins.transforms.llm.providers.azure.deadline_bound_client", return_value=client) as client_factory,
             patch("openai.AzureOpenAI") as mock_azure_class,
         ):
             azure_client = _make_azure_sdk_client(_make_azure_sdk_response())
@@ -941,6 +941,10 @@ class TestLLMTransformAzurePipelining:
             assert isinstance(http_client, GuardedClient)
             assert http_client.timeout == DEFAULT_TIMEOUT
             assert not http_client.follow_redirects
+            assert client_factory.call_count == 1
+            assert client_factory.call_args.kwargs["timeout"] == DEFAULT_TIMEOUT
+            assert client_factory.call_args.kwargs["follow_redirects"] is False
+            assert client_factory.call_args.kwargs["scoped"] is False
             for status in (301, 307, 308):
                 before = len(paths)
                 assert http_client.get(f"https://configured.example/{status}").status_code == status

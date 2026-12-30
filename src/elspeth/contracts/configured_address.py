@@ -13,5 +13,5 @@ def configured_address_response(exc: BaseException) -> bool:
         status = current.response.status_code if isinstance(current, httpx.HTTPStatusError) else current.__dict__.get("status_code")
         if type(status) is int and status in (301, 302, 303, 307, 308):
             return True
-        current = current.__cause__ or current.__context__
+        current = current.__cause__ if current.__cause__ is not None else (None if current.__suppress_context__ else current.__context__)
     return False

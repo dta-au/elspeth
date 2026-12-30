@@ -29,8 +29,6 @@ import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 
-from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
-
 if TYPE_CHECKING:
     from azure.keyvault.secrets import SecretClient
 
@@ -262,8 +260,6 @@ class KeyVaultSecretLoader:
             try:
                 secret = client.get_secret(name)
             except Exception as e:
-                if configured_address_response(e):
-                    raise RuntimeError(CONFIGURED_ADDRESS_ERROR) from None
                 # HTTP 404 - secret genuinely doesn't exist in Key Vault.
                 # This is the ONLY Azure exception that triggers fallback; all
                 # other Azure exceptions (auth errors, rate limits, network issues)

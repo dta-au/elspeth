@@ -385,7 +385,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:73b2705e0071c820"
+    source_file_hash: str | None = "sha256:49e9e3e5f2725bef"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -635,8 +635,11 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
             properties = self._get_container_client().get_blob_client(blob_path).get_blob_properties()
         except _azure_missing_exception_type():
             return RemoteObjectObservation(False, None, None, None)
-        except _azure_provider_exception_types():
-            raise RemoteObjectPreconditionError("Azure blob inspection failed before effect dispatch") from None
+        except _azure_provider_exception_types() as exc:
+            message = (
+                CONFIGURED_ADDRESS_ERROR if configured_address_response(exc) else "Azure blob inspection failed before effect dispatch"
+            )
+            raise RemoteObjectPreconditionError(message) from None
         return self._observation_from_properties(properties)
 
     def write_target(self) -> SinkWriteTarget | None:

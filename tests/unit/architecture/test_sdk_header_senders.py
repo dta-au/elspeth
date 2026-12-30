@@ -133,6 +133,18 @@ def test_sdk_header_senders() -> None:
     _check(actual, _REVIEWED)
 
 
+def test_litellm_completion_senders_are_exactly_the_two_dispatch_boundaries() -> None:
+    actual: Counter[Site] = Counter()
+    for parsed in iter_gate_sources(_ROOT):
+        actual.update(_sites(parsed.path.relative_to(_ROOT).as_posix(), parsed.tree))
+    assert Counter({site: count for site, count in actual.items() if site[1].startswith("litellm.")}) == Counter(
+        {
+            ("plugins/transforms/llm/providers/bedrock.py:_LiteLLMSDKAdapter.create", "litellm.completion"): 1,
+            ("web/composer/provider_gateway.py:_litellm_acompletion", "litellm.acompletion"): 1,
+        }
+    )
+
+
 @pytest.mark.parametrize("sender", sorted(_SENDERS))
 def test_new_sender_requires_review(sender: str) -> None:
     source = f"def send():\n    dispatch = {sender}\n    dispatch()"

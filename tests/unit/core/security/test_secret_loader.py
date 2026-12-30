@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import builtins
 import json
-import re
 import sys
 import threading
 from collections.abc import Mapping
@@ -19,7 +18,6 @@ from azure.core.exceptions import HttpResponseError
 from azure.core.pipeline.transport import RequestsTransport
 from azure.core.pipeline.transport._requests_basic import RequestsTransportResponse
 
-from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.core.security.secret_loader import (
     CachedSecretLoader,
     CompositeSecretLoader,
@@ -143,7 +141,7 @@ def test_keyvault_client_sends_once_to_the_configured_address(monkeypatch: pytes
     monkeypatch.setattr(azure.keyvault.secrets, "SecretClient", client)
     loader = KeyVaultSecretLoader("https://unit-test-vault.vault.azure.net")
 
-    with pytest.raises(RuntimeError, match=re.escape(CONFIGURED_ADDRESS_ERROR)):
+    with pytest.raises(HttpResponseError):
         loader.get_secret("EXAMPLE")
     assert len(transport.urls) == 1
 
@@ -173,10 +171,7 @@ def test_keyvault_configured_address_response_has_operator_message(status_code: 
     loader = KeyVaultSecretLoader("https://unit-test-vault.vault.azure.net")
     loader._client = _KeyVaultClientDouble(error=failure)
 
-    with pytest.raises(
-        RuntimeError,
-        match=re.escape(CONFIGURED_ADDRESS_ERROR),
-    ):
+    with pytest.raises(HttpResponseError):
         loader.get_secret("EXAMPLE")
 
 

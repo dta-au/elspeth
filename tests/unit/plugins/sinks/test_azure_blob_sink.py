@@ -18,7 +18,7 @@ import pytest
 
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
-from elspeth.plugins.sinks._remote_object_effects import RemoteObjectEffectError
+from elspeth.plugins.sinks._remote_object_effects import RemoteObjectEffectError, RemoteObjectPreconditionError
 from elspeth.plugins.sinks.azure_blob_sink import AzureBlobSink, AzureBlobSinkConfig
 from tests.fixtures.base_classes import inject_write_failure
 
@@ -69,6 +69,7 @@ class _CallRecorder:
 class _BlobClientFake:
     def __init__(self) -> None:
         self.upload_blob = _CallRecorder()
+        self.get_blob_properties = _CallRecorder()
 
 
 class _ContainerClientFake:
@@ -258,6 +259,27 @@ class TestAzureBlobSinkLifecycle:
             pytest.raises(RemoteObjectEffectError) as caught,
         ):
             sink.commit_effect(plan, ctx)
+        assert str(caught.value) == (
+            "The service answered with a redirect, and ELSPETH does not follow it. Put the service's final address in the settings."
+        )
+
+    def test_output_inspection_redirect_reaches_the_sink_error(self) -> None:
+        sink = inject_write_failure(AzureBlobSink(_base_config()))
+        blob_client = _BlobClientFake()
+        sink._container_client = _ContainerClientFake(blob_client)
+        request = httpx.Request("HEAD", "https://configured.example/output.csv")
+        blob_client.get_blob_properties.side_effect = httpx.HTTPStatusError(
+            "provider-controlled text",
+            request=request,
+            response=httpx.Response(307, request=request),
+        )
+
+        with (
+            patch("elspeth.plugins.sinks.azure_blob_sink._azure_provider_exception_types", return_value=(httpx.HTTPStatusError,)),
+            pytest.raises(RemoteObjectPreconditionError) as caught,
+        ):
+            sink._observe_effect_target("output.csv")
+
         assert str(caught.value) == (
             "The service answered with a redirect, and ELSPETH does not follow it. Put the service's final address in the settings."
         )

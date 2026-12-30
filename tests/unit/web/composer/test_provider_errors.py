@@ -101,6 +101,23 @@ def test_openai_route_keeps_configured_address_status_after_litellm_mapping(stat
     assert classified is not None and classified.retryable is False
 
 
+def test_configured_address_response_honours_suppressed_context_and_explicit_cause() -> None:
+    request = httpx.Request("POST", "https://configured.example/v1")
+    redirect = httpx.HTTPStatusError("external text", request=request, response=httpx.Response(307, request=request))
+
+    suppressed = RuntimeError("owned failure")
+    suppressed.__context__ = redirect
+    suppressed.__suppress_context__ = True
+    assert not configured_address_response(suppressed)
+
+    unsuppressed = RuntimeError("owned failure")
+    unsuppressed.__context__ = redirect
+    assert configured_address_response(unsuppressed)
+
+    suppressed.__cause__ = redirect
+    assert configured_address_response(suppressed)
+
+
 def test_ambiguous_failures_are_not_proof_of_a_free_attempt() -> None:
     from litellm.exceptions import APIConnectionError, ContentPolicyViolationError
 

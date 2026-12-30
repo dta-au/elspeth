@@ -208,6 +208,7 @@ from elspeth.web.composer.provider_errors import (
     ProviderTransportEncodingFailure,
     classify_provider_failure,
     provider_size_reason,
+    public_provider_error_class,
     request_size_rejection,
 )
 from elspeth.web.composer.provider_gateway import INCOMPLETE_ANSWER_NOTICE, _litellm_acompletion
@@ -4514,7 +4515,7 @@ async def _plan_pipeline_inner(
                                 await asyncio.sleep(remaining)
                         continue
                 raise _planner_error(
-                    f"planner provider call failed ({type(exc).__name__})",
+                    f"planner provider call failed ({public_provider_error_class(exc)})",
                     code=ComposerPlannerCode.PROVIDER_ERROR,
                 ) from None
 

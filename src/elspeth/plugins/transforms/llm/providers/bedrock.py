@@ -17,11 +17,13 @@ from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import CompletionCheck
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.http_header_values import require_bearer_token, require_http_header_value, require_provider_headers
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.contracts.value_source import ValueSource
+from elspeth.core.litellm_policy import configure_litellm_clients
 from elspeth.core.provider_environment import ProviderCredentialConflictError, require_provider_namespace
 from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
@@ -310,6 +312,7 @@ class _LiteLLMSDKAdapter:
         # in case they changed while the admission attempt was recorded.
         self._credentials.check_environment()
         try:
+            configure_litellm_clients()
             response = litellm.completion(**kwargs, logger_fn=reply)
         except (BadRequestError, APIConnectionError):
             if reply.received:
@@ -333,7 +336,9 @@ def _redacted_bedrock_error(error: LLMClientError) -> LLMClientError:
     if isinstance(error, (EmptyCompletionError, FilteredCompletionError, MalformedGenerationError)):
         return error
     redacted: LLMClientError
-    if isinstance(error, RateLimitError):
+    if str(error) == CONFIGURED_ADDRESS_ERROR:
+        redacted = LLMClientError(CONFIGURED_ADDRESS_ERROR, retryable=False)
+    elif isinstance(error, RateLimitError):
         redacted = RateLimitError(_STATIC_BEDROCK_ERROR)
     elif isinstance(error, ContentPolicyError):
         redacted = ContentPolicyError(_STATIC_BEDROCK_ERROR)

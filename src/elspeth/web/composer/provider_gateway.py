@@ -25,6 +25,7 @@ from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence, PromptGuardMode, PromptGuardRole
 from elspeth.contracts.provider_rejection import ReasonSource
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.core.litellm_policy import configure_litellm_clients
 from elspeth.plugins.transforms.llm.model_catalog import OPENROUTER_LITELLM_PREFIX
 from elspeth.web.composer._compose_loop_carriers import (
     UnusableModelResponse,
@@ -630,6 +631,7 @@ async def _litellm_acompletion(
             raise
     provider_custody.mark_sdk_entered()
     try:
+        configure_litellm_clients()
         return await litellm.acompletion(**kwargs)
     except Exception as exc:
         if not _provider_header_failure(exc):

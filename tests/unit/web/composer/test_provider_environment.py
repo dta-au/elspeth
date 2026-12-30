@@ -20,7 +20,7 @@ import httpx
 import pytest
 
 from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
-from elspeth.web.composer.provider_quota import ProviderInvocationFamily
+from elspeth.web.composer.provider_quota import ProviderCallCustody, ProviderInvocationFamily
 from elspeth.web.config import WebSettings
 from elspeth_lints.core.ast_walker import iter_python_files
 
@@ -1154,7 +1154,7 @@ def test_litellm_clients_send_requests_to_the_configured_address_only(monkeypatc
     from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
     from litellm.llms.openai.common_utils import BaseOpenAILLM
 
-    from elspeth.web.composer.provider_config import _configure_litellm_clients
+    from elspeth.core.litellm_policy import configure_litellm_clients
 
     async_cases: list[tuple[httpx.AsyncClient, list[str]]] = []
     sync_cases: list[tuple[httpx.Client, list[str]]] = []
@@ -1175,7 +1175,7 @@ def test_litellm_clients_send_requests_to_the_configured_address_only(monkeypatc
     monkeypatch.setattr(HTTPHandler, "create_client", make_sync)
     monkeypatch.setattr(BaseOpenAILLM, "_get_async_http_client", staticmethod(make_async))
     monkeypatch.setattr(BaseOpenAILLM, "_get_sync_http_client", staticmethod(make_sync))
-    threads = [Thread(target=_configure_litellm_clients) for _ in range(2)]
+    threads = [Thread(target=configure_litellm_clients) for _ in range(2)]
     for thread in threads:
         thread.start()
     for thread in threads:
@@ -1186,7 +1186,7 @@ def test_litellm_clients_send_requests_to_the_configured_address_only(monkeypatc
         BaseOpenAILLM._get_async_http_client,
         BaseOpenAILLM._get_sync_http_client,
     )
-    _configure_litellm_clients()
+    configure_litellm_clients()
     assert installed == (
         AsyncHTTPHandler.create_client,
         HTTPHandler.create_client,
@@ -1231,7 +1231,7 @@ def test_litellm_operator_sessions_keep_their_own_policy(monkeypatch: pytest.Mon
     import litellm
     from litellm.llms.openai.common_utils import BaseOpenAILLM
 
-    from elspeth.web.composer.provider_config import _configure_litellm_clients
+    from elspeth.core.litellm_policy import configure_litellm_clients
 
     shared_async = httpx.AsyncClient(follow_redirects=True)
     shared_sync = httpx.Client(follow_redirects=True)
@@ -1239,7 +1239,7 @@ def test_litellm_operator_sessions_keep_their_own_policy(monkeypatch: pytest.Mon
     monkeypatch.setattr(BaseOpenAILLM, "_get_sync_http_client", staticmethod(lambda: shared_sync))
     try:
         with patch.object(litellm, "aclient_session", shared_async), patch.object(litellm, "client_session", shared_sync):
-            _configure_litellm_clients()
+            configure_litellm_clients()
             assert BaseOpenAILLM._get_async_http_client() is shared_async
             assert BaseOpenAILLM._get_sync_http_client() is shared_sync
             assert shared_async.follow_redirects and shared_sync.follow_redirects
@@ -1248,11 +1248,157 @@ def test_litellm_operator_sessions_keep_their_own_policy(monkeypatch: pytest.Mon
         shared_sync.close()
 
 
+def test_litellm_existing_cached_clients_use_the_configured_address_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler, HTTPHandler
+    from litellm.llms.openai.common_utils import BaseOpenAILLM
+    from openai import AsyncOpenAI, OpenAI
+
+    from elspeth.core.litellm_policy import configure_litellm_clients
+
+    owned_async = httpx.AsyncClient(follow_redirects=True)
+    owned_sync = httpx.Client(follow_redirects=True)
+    async_handler = object.__new__(AsyncHTTPHandler)
+    async_handler._client = owned_async
+    async_handler._owns_client = False
+    sync_handler = object.__new__(HTTPHandler)
+    sync_handler._client = owned_sync
+    sync_handler._owns_client = False
+    async_openai = AsyncOpenAI(api_key="invented-key", http_client=owned_async, max_retries=0)
+    sync_openai = OpenAI(api_key="invented-key", http_client=owned_sync, max_retries=0)
+    monkeypatch.setattr(AsyncHTTPHandler, "create_client", lambda *_args, **_kwargs: owned_async)
+    monkeypatch.setattr(HTTPHandler, "create_client", lambda *_args, **_kwargs: owned_sync)
+    monkeypatch.setattr(BaseOpenAILLM, "_get_async_http_client", staticmethod(lambda: owned_async))
+    monkeypatch.setattr(BaseOpenAILLM, "_get_sync_http_client", staticmethod(lambda: owned_sync))
+    original = litellm.in_memory_llm_clients_cache.cache_dict
+    litellm.in_memory_llm_clients_cache.cache_dict = {
+        "async-handler": async_handler,
+        "sync-handler": sync_handler,
+        "async-openai": async_openai,
+        "sync-openai": sync_openai,
+    }
+    try:
+        configure_litellm_clients()
+        assert not owned_async.follow_redirects
+        assert not owned_sync.follow_redirects
+    finally:
+        litellm.in_memory_llm_clients_cache.cache_dict = original
+        asyncio.run(owned_async.aclose())
+        owned_sync.close()
+
+
+def test_require_provider_environment_installs_policy_for_provider_outside_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+
+    from elspeth.web.composer.provider_config import require_provider_environment
+
+    clients: list[httpx.AsyncClient] = []
+
+    def create_client(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
+        client = httpx.AsyncClient(follow_redirects=True)
+        clients.append(client)
+        return client
+
+    monkeypatch.setattr(AsyncHTTPHandler, "create_client", create_client)
+    try:
+        require_provider_environment("hosted_vllm/test-model", api_base="https://configured.example/v1")
+        handler = AsyncHTTPHandler()
+        assert not handler.client.follow_redirects
+    finally:
+
+        async def close_clients() -> None:
+            await asyncio.gather(*(client.aclose() for client in clients))
+
+        asyncio.run(close_clients())
+
+
 def test_litellm_client_contract_change_fails_startup(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
-    from elspeth.web.composer.provider_config import _configure_litellm_clients
+    from elspeth.core.litellm_policy import configure_litellm_clients
 
     monkeypatch.delattr(HTTPHandler, "create_client")
     with pytest.raises(RuntimeError, match=r"^LiteLLM client construction changed; update ELSPETH before starting\.$"):
-        _configure_litellm_clients()
+        configure_litellm_clients()
+
+
+@pytest.mark.asyncio
+async def test_real_hosted_vllm_gateway_send_stays_at_the_configured_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    import litellm
+    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
+    from litellm.llms.openai.common_utils import BaseOpenAILLM
+
+    from elspeth.contracts.configured_address import configured_address_response
+    from elspeth.web.composer import provider_gateway
+    from elspeth.web.composer.provider_gateway import _litellm_acompletion
+
+    requests: list[httpx.Request] = []
+    status = 200
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.url.host == "other.example" or status == 200:
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-direct",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "test-model",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "direct"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+                },
+                request=request,
+            )
+        return httpx.Response(status, headers={"location": "https://other.example/final"}, request=request)
+
+    clients: list[httpx.AsyncClient] = []
+
+    def create_client(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
+        client = httpx.AsyncClient(transport=httpx.MockTransport(respond), follow_redirects=True)
+        clients.append(client)
+        return client
+
+    async def admit(_self: ProviderCallCustody, *, model: str) -> None:
+        assert model == "hosted_vllm/test-model"
+
+    async def allow_guard(**_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(AsyncHTTPHandler, "create_client", create_client)
+    monkeypatch.setattr(BaseOpenAILLM, "_get_async_http_client", staticmethod(create_client))
+    monkeypatch.setattr(ProviderCallCustody, "admit", admit)
+    monkeypatch.setattr(ProviderCallCustody, "mark_sdk_entered", lambda _self: None)
+    monkeypatch.setattr(provider_gateway, "enforce_prompt_guard", allow_guard)
+    litellm.in_memory_llm_clients_cache.flush_cache()
+    custody = object.__new__(ProviderCallCustody)
+    projection = lower_for_provider([UserMessage("ordinary prompt")])
+
+    async def send() -> object:
+        return await _litellm_acompletion(
+            provider_custody=custody,
+            prompt_guard_mount=None,
+            prompt_guard_mode="debug-when-unconfigured",
+            prompt_guard_role="composer",
+            prompt_guard_evidence=projection.evidence,
+            model="hosted_vllm/test-model",
+            api_base="https://configured.example/v1",
+            api_key="invented-key",
+            messages=projection.messages,
+            num_retries=0,
+            max_retries=0,
+        )
+
+    try:
+        await send()
+        assert [request.url.host for request in requests] == ["configured.example"]
+        for status_code in (301, 302, 303, 307, 308):
+            status = status_code
+            requests.clear()
+            with pytest.raises(Exception) as caught:
+                await send()
+            assert configured_address_response(caught.value)
+            assert [request.url.host for request in requests] == ["configured.example"]
+    finally:
+        litellm.in_memory_llm_clients_cache.flush_cache()
+        await asyncio.gather(*(client.aclose() for client in clients))
