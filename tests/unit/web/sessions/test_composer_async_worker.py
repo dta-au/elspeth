@@ -1777,8 +1777,8 @@ def _damage_stored_operation(engine: Engine, record, damage: str) -> tuple[str, 
 async def test_unreadable_stored_operations_never_stop_the_worker(tmp_path, damage: str) -> None:
     # Two damaged rows, older than a sound job, fill the worker's whole scan
     # limit. A row its scan cannot decode is set aside and reported once; one that
-    # can still be claimed fails in its own job. The sound job still runs and
-    # nothing asks the process to restart.
+    # can still be claimed ends as failed and tells its owner to send it again.
+    # The sound job still runs and nothing asks the process to restart.
     app, service, engine, composer = _file_app(tmp_path)
     authority = ComposerAsyncOperationAuthority(
         engine, owner_instance_id=service.session_operation_owner_instance_id, claim_lease_seconds=30
@@ -1818,14 +1818,19 @@ async def test_unreadable_stored_operations_never_stop_the_worker(tmp_path, dama
             if damage not in ("queued_identity", "claimable_body"):
                 with pytest.raises((AuditIntegrityError, ValueError)):
                     authority.get(session_id=UUID(stored[0][0]), operation_id=stored[0][1])
+            if damage == "claimable_body":
+                for session_id, operation_id in stored:
+                    ended = authority.get(session_id=UUID(session_id), operation_id=operation_id)
+                    assert ended is not None and (ended.status, ended.failure_code) == ("failed", "http_error")
         finally:
             await _stop_poll_loop(worker, engine)
     reported = [entry for entry in logs if entry["event"] == "composer_operation.stored_row_set_aside"]
     unsettled = [entry for entry in logs if entry["event"] == "composer_operation.owner_unsettled"]
-    named = unsettled if damage == "claimable_body" else reported
+    unreadable = [entry for entry in logs if entry["event"] == "composer_operation.request_unreadable"]
+    named = unreadable if damage == "claimable_body" else reported
     if damage == "queued_identity":
         # The log names an identity only in the spelling every writer stores.
         stored = [(session_id, "not a canonical UUID") for session_id, _operation_id in stored]
     assert sorted((entry["session_id"], entry["operation_id"]) for entry in named) == sorted(stored)
-    assert len(reported) + len(unsettled) == len(stored)
-    assert all(entry["log_level"] == "error" for entry in reported)
+    assert unsettled == [] and len(reported) + len(unreadable) == len(stored)
+    assert all(entry["log_level"] == "error" for entry in named)
