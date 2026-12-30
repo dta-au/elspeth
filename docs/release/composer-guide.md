@@ -83,7 +83,7 @@ Composer treats authoring as part of the evidence chain.
   surface that interpretation for review instead of silently deciding it.
 - Pending interpretation cards ask for operator review before a subjective
   decision becomes part of the pipeline.
-  **Not yet met in 0.8.21:** with Auto-apply on, the change can be applied
+  **Not yet met in 0.8.22:** with Auto-apply on, the change can be applied
   before its card is answered. The pipeline does not run until it is.
 - Authoring operations retain durable request and failure evidence. Concurrent
   mutations are fenced so a stale response cannot overwrite newer work.

@@ -1687,7 +1687,7 @@ and [Collector Group Failures](execution-graph.md#collector-group-failures).
 
 Multiple triggers can be combined (first one to fire wins).
 
-**Not yet met in 0.8.21:** a `condition` can read `row['batch_count']` and `row['batch_age_seconds']` only, not the fields of the arriving row.
+**Not yet met in 0.8.22:** a `condition` can read `row['batch_count']` and `row['batch_age_seconds']` only, not the fields of the arriving row.
 
 #### How It Works (Engine-Level)
 

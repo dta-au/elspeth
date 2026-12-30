@@ -36,7 +36,7 @@ sinks:                     ┌─┴──┐ ┌┴──────┐
 1. **Deterministic execution** — Topological sort guarantees consistent processing order across runs and resumes. It places each producer before its consumers.
 2. **Pre-flight validation** — Schema compatibility, reachability, and routing completeness are checked before any rows flow.
 3. **Audit completeness** — Every routing path is an edge in the graph. If it is not in the graph, it cannot happen.
-   **Not yet met in 0.8.21:** a route to `discard` has no edge. The token outcome names it.
+   **Not yet met in 0.8.22:** a route to `discard` has no edge. The token outcome names it.
 4. **Checkpoint/resume** — Deterministic node IDs (hash-based) ensure resumed runs reconnect to the same graph structure.
 
 ---
@@ -782,7 +782,7 @@ The `node_states` table has a denormalized `run_id` column (schema comment: "Add
 6. **Declared or locked schemas** — A source's contract is inferred and locked on its first valid row and every later row is validated against it. A transform's output contract is DECLARED before the first row (operator type > plugin type > `any`, nullable) and enforced on every emitted value; its field set may evolve, its types never do. Where several producers' rows meet — the sink batch contract and display headers — the contract is an order-independent description (the J1 join: a field typed differently by two producers is `object`). See [ADR-050](../architecture/adr/050-transform-outputs-declare-sources-infer-and-lock.md).
 7. **Atomic fork/coalesce** — Parent outcome recorded atomically with children.
 8. **Audit completeness** — Every routing decision is traceable to an edge in the graph.
-   **Not yet met in 0.8.21:** a route to `discard` has no edge. The token outcome names it.
+   **Not yet met in 0.8.22:** a route to `discard` has no edge. The token outcome names it.
 9. **No silent drops** — Every row that enters the pipeline reaches a terminal state. Undecided tokens in a non-resumable failed or interrupted run are recorded as `abandoned`.
 10. **DIVERT edges are structural** — Error routing paths exist at construction time, not discovered at runtime.
 

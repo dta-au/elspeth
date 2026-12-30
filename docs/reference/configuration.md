@@ -4020,7 +4020,7 @@ telemetry:
 | `drop` | Evict the oldest queued event to admit the newest when full | No pipeline impact, lossy telemetry |
 | `slow` | Reserved | Refused at runtime |
 
-**Not yet met in 0.8.21:** `block` waits at most 30 seconds for queue space and then drops the incoming event.
+**Not yet met in 0.8.22:** `block` waits at most 30 seconds for queue space and then drops the incoming event.
 
 **Recommendation:** Use `block` for debugging sessions (complete data), `drop` for production (no pipeline impact).
 
