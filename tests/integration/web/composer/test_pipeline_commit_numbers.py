@@ -7,6 +7,7 @@ from uuid import UUID
 
 import pytest
 
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding, _validate_exact_canonical_json
 from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation
@@ -90,5 +91,7 @@ async def test_tool_integer_outside_the_safe_range_is_refused(tmp_path: Path, mo
 def test_dispatch_rejects_an_integer_that_would_round_to_the_threshold() -> None:
     original = canonical_json({"threshold": 1e17})
     damaged = original.replace("100000000000000000", "100000000000000001")
-    with pytest.raises(json.JSONDecodeError, match="not the canonical form of a double"):
+    with pytest.raises(AuditIntegrityError, match="cannot be read under the JSON resource bounds and canonical number rules") as caught:
         _validate_exact_canonical_json(damaged)
+    assert isinstance(caught.value.__cause__, json.JSONDecodeError)
+    assert "not the canonical form of a double" in str(caught.value.__cause__)
