@@ -2563,6 +2563,8 @@ class LandscapeDB:
         Returns:
             LandscapeDB instance
         """
+        from elspeth.core.landscape.unanswered import record_write_refusal
+
         if read_only and create_tables:
             raise ValueError("read_only=True requires create_tables=False")
         if read_only and dump_to_jsonl:
@@ -2586,6 +2588,7 @@ class LandscapeDB:
             engine = create_engine(parsed, echo=False, hide_parameters=LANDSCAPE_HIDE_BOUND_PARAMETERS, **engine_kwargs)
 
         try:
+            event.listen(engine, "handle_error", record_write_refusal)
             install_transaction_ownership(engine)
             report_refused_sessions(engine)
             keep_connections_alive(engine)

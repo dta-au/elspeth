@@ -8,7 +8,7 @@ RUNNING, and the caller provides a successor that continues it.
 That ending is taken only when all four hold:
 
 - the caller asked for it (``StoreUnansweredPolicy.LEAVE``);
-- the error is the database not answering, as
+- the error is the database not answering or refusing a write, as
   ``core.landscape.unanswered`` names it;
 - the heartbeat thread holds no other fatal error. What it found is raised
   after the ending is decided, so it is asked for here;
@@ -27,7 +27,7 @@ from collections.abc import Mapping
 
 from elspeth.contracts.coordination import StoreUnansweredPolicy
 from elspeth.core.landscape.source_lifecycle import incomplete_sources
-from elspeth.core.landscape.unanswered import store_unanswered_reason
+from elspeth.core.landscape.unanswered import store_deferral_reason
 
 logger = logging.getLogger(__name__)
 
@@ -49,11 +49,14 @@ def leaves_run_for_successor[SourceKey](
         return False
     if not lifecycle_by_source or incomplete_sources(lifecycle_by_source):
         return False
-    reason = store_unanswered_reason(error)
+    reason = store_deferral_reason(error)
     if reason is None:
         return False
-    if heartbeat_failure is not None and store_unanswered_reason(heartbeat_failure) is None:
+    if heartbeat_failure is not None and store_deferral_reason(heartbeat_failure) is None:
         return False
+    if reason == "write_refused":
+        # The worker reports this hold once per run, across successive leaders.
+        return True
     # The audit database is the thing that failed, so it cannot hold this. A
     # pool that had no free connection does not say whose it was, and a payload
     # step also waits for the payload folder, so the text names neither.

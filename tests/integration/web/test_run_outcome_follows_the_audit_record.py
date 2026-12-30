@@ -444,7 +444,12 @@ async def test_each_new_reason_that_ends_a_worker_of_one_run_early_is_told_once(
         async with _started_run_whose_input_is_read(tmp_path, monkeypatch) as run:
             await _leave_the_run_to_driven_passes(run, monkeypatch)
             left: list[str] = []
-            monkeypatch.setattr(run.app.state.execution_service, "_takeover_got_no_answer", left.append)
+
+            def left_open(run_id: str, write_refused: bool) -> None:
+                assert not write_refused
+                left.append(run_id)
+
+            monkeypatch.setattr(run.app.state.execution_service, "_takeover_got_no_answer", left_open)
             coordinator = _coordinator(run)
             with _worker_without_a_connection(storage_away=tmp_path / "no such folder" / "audit.db"):
                 for takeovers in (1, 2):
@@ -690,7 +695,8 @@ async def test_a_takeover_waits_for_a_held_audit_store_and_later_passes_leave_it
         coordinator = _coordinator(run)
         refused: list[str] = []
 
-        def refused_takeover(run_id: str) -> None:
+        def refused_takeover(run_id: str, write_refused: bool) -> None:
+            assert not write_refused
             refused.append(run_id)
             coordinator.takeover_got_no_answer(run_id)
 

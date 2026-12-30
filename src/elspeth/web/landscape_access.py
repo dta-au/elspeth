@@ -18,6 +18,7 @@ from elspeth.core.landscape.database import LandscapeDB, sqlite_storage_is_away
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.secret_use_repository import SecretUseRepository
+from elspeth.core.landscape.unanswered import driver_refused_write
 from elspeth.core.payload_ledger.arbitration import transient_reason
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
 from elspeth.web.schema_probe import postgres_engine_kwargs
@@ -107,6 +108,12 @@ def read_audit_run_status(settings: WebSettings, run_id: str) -> RunStatus | Non
         with record_of_run(run_id):
             run = run_lifecycle.get_run(run_id)
     return None if run is None else run.status
+
+
+def store_refuses_writes(failure: BaseException, engine: Engine) -> bool:
+    """A storage refusal, directly or behind the recorder's own wrapper."""
+    cause = failure.__cause__ if type(failure) is LandscapeRecordError else failure
+    return isinstance(cause, DBAPIError) and driver_refused_write(cause, engine)
 
 
 def audit_store_did_not_answer(failure: BaseException, engine: Engine) -> bool:

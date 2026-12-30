@@ -80,7 +80,7 @@ from elspeth.web.execution.settlement import (
     select_recovery_settlement,
     waits_for_a_secret,
 )
-from elspeth.web.landscape_access import audit_store_did_not_answer, record_of_run
+from elspeth.web.landscape_access import audit_store_did_not_answer, record_of_run, store_refuses_writes
 from elspeth.web.sessions.protocol import (
     SESSION_TERMINAL_RUN_STATUS_VALUES,
     DamagedRunRecordError,
@@ -132,6 +132,7 @@ class RecoveryObservation:
 # for each server restart, crash or lost session lease while it is in flight.
 # Twenty consecutive leaderships without progress end the run. A gap of at
 # least a day resets the count, even if earlier retries spanned several days.
+# A store that accepts leadership writes but refuses later writes intermittently can still reach this limit.
 RESUME_LEADER_EPOCH_CEILING = 20
 _RESUME_LEADERSHIP_GAP = timedelta(days=1)
 
@@ -778,6 +779,7 @@ class RunOnHold:
 _DEFERRAL_ACTIONS: Mapping[RecoveryDeferralCause, str] = MappingProxyType(
     {
         RecoveryDeferralCause.AUDIT_STORE_UNANSWERED: "none; the next recovery pass looks at this run again",
+        RecoveryDeferralCause.STORE_WRITE_REFUSED: "free space or make the store writable. Each recovery pass checks this run again",
         RecoveryDeferralCause.FILE_STORE_UNANSWERED: (
             "restore the file store if it stays away; each recovery pass looks at this run again"
         ),
@@ -975,6 +977,8 @@ class RunRecoveryCoordinator:
     def _leave_for_next_pass(self, run_id: str, failure: Exception) -> None:
         """Put a run that this pass could not finish on the list of runs on hold; log it when its cause is new."""
         cause = recovery_deferral_cause(failure)
+        if cause is None and self._audit_engine is not None and store_refuses_writes(failure, self._audit_engine):
+            cause = RecoveryDeferralCause.STORE_WRITE_REFUSED
         hold = RunOnHold(RecoveryDeferralCause.VISIT_FAILED, error_type=type(failure).__name__) if cause is None else RunOnHold(cause)
         if cause is not None or self._a_later_try_can_outlive(failure):
             self._undecided_now.add(run_id)
@@ -1041,8 +1045,11 @@ class RunRecoveryCoordinator:
     def _count_handover(self, run_id: str, observation: RecoveryObservation) -> None:
         self._handed_over[run_id] = (observation.leader_epoch, self._handovers_at(run_id, observation.leader_epoch) + 1)
         self._handed_over_since_periodic.add(run_id)
+        # A transfer alone cannot prove the worker can write again.
+        if run_id in self._on_hold and self._on_hold[run_id].cause is RecoveryDeferralCause.STORE_WRITE_REFUSED:
+            self._keeps_logged_state.add(run_id)
 
-    def takeover_got_no_answer(self, run_id: str) -> None:
+    def takeover_got_no_answer(self, run_id: str, write_refused: bool = False) -> None:
         """Take one hand-over out of the count: a store or the run's record kept the engine from the run.
 
         A store gave the worker no answer before it had the engine seat, the
@@ -1055,6 +1062,8 @@ class RunRecoveryCoordinator:
         if run_id in self._handed_over:
             at_epoch, count = self._handed_over[run_id]
             self._handed_over[run_id] = (at_epoch, max(0, count - 1))
+        if write_refused:
+            self._leave_for_next_pass(run_id, RunRecoveryDeferred(RecoveryDeferralCause.STORE_WRITE_REFUSED))
 
     async def _observe(self, run_id: str) -> RecoveryObservation:
         """Observe one run on its own connection; an audit store that gives no answer defers that run."""
@@ -1113,7 +1122,9 @@ class RunRecoveryCoordinator:
         )
 
     def _defer_if_unanswered(self, failure: DBAPIError | LandscapeRecordError) -> None:
-        """Raise the deferral when ``failure`` is the audit store giving no answer; return otherwise."""
+        """Defer an unanswered request or a write refusal, preserving the cause."""
+        if self._audit_engine is not None and store_refuses_writes(failure, self._audit_engine):
+            raise RunRecoveryDeferred(RecoveryDeferralCause.STORE_WRITE_REFUSED) from failure
         if self._audit_engine is not None and audit_store_did_not_answer(failure, self._audit_engine):
             raise RunRecoveryDeferred(RecoveryDeferralCause.AUDIT_STORE_UNANSWERED) from failure
 
