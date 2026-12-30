@@ -15,6 +15,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
 from threading import Event
+from types import MappingProxyType
 from typing import Any
 from uuid import UUID
 
@@ -79,6 +80,7 @@ class _SecretMarkedCrash(PassThrough):
     name = "secret_marked_crash"
     determinism = Determinism.DETERMINISTIC
     config_model = _SecretMarkedCrashConfig
+    discovery_secret_requirements = MappingProxyType({"api_key": (_API_KEY_REF,)})
     entered = Event()
     release = Event()
 
