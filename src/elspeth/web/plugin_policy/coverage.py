@@ -273,11 +273,15 @@ def _is_adjacent_passthrough(node: NodeSpec) -> bool:
 def _is_input_adjacent_passthrough(node: NodeSpec) -> bool:
     """The closed set allowed after a required control and before its model.
 
-    A coalesce is allowed because the walk follows every branch into it. A
-    transform belongs here only when it changes no value and adds no field:
-    a step that keeps its input but adds fields brings in unchecked content.
+    A union is allowed because the walk follows every branch into it and each
+    field keeps its name. A nested merge puts a whole branch row under a new
+    name, so fields the control did not name come along. A transform belongs
+    here only when it changes no value and adds no field.
     """
-    return node.node_type == "coalesce" or node.plugin in ("passthrough", "keyword_filter") or _is_adjacent_passthrough(node)
+    if node.node_type == "coalesce":
+        return node.merge == "union"
+    unchanged = node.node_type == "transform" and node.plugin in ("passthrough", "keyword_filter")
+    return unchanged or _is_adjacent_passthrough(node)
 
 
 def control_coverage_findings(state: CompositionState, capability: PluginCapability) -> tuple[ControlCoverageFinding, ...]:

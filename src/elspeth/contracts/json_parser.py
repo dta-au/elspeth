@@ -8,6 +8,8 @@ import sys
 from json import JSONDecodeError
 from typing import Any
 
+DUPLICATE_JSON_KEY = "Duplicate JSON key: "
+
 
 class DuplicateJSONKeyError(ValueError):
     """A JSON object contains duplicate keys at one nesting level."""
@@ -18,7 +20,7 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise DuplicateJSONKeyError(f"Duplicate JSON key: {key!r}")
+            raise DuplicateJSONKeyError(f"{DUPLICATE_JSON_KEY}{key!r}")
         result[key] = value
     return result
 

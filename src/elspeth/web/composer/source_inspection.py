@@ -448,6 +448,7 @@ def _redacted_identity(
     return redacted_identity
 
 
+NESTED_FIELD_WARNING: Final[str] = "contains nested structures; consider json_explode"
 _JSON_KIND_UNDECIDED: Final[str] = (
     f"json_or_jsonl_undecided: the {_MAX_BYTES} bytes inspected show no second line, so this is either one JSON document "
     "(format json) or one JSON object per line (format jsonl); read on with get_blob_content or, if it refuses the file, ask the user"
@@ -1081,7 +1082,7 @@ def _facts_from_objects(
                     continue
                 v = obj[h]
                 if isinstance(v, (list, dict)):
-                    warnings.append(f"field {h!r} contains nested structures; consider json_explode")
+                    warnings.append(f"field {h!r} {NESTED_FIELD_WARNING}")
                     break
             else:
                 continue
