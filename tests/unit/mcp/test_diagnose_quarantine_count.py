@@ -1,7 +1,8 @@
-"""ADR-019: diagnose() must count source quarantines by TerminalPath."""
+"""Source quarantine needs the terminal route and a failed source state."""
 
 from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.enums import RunStatus, TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import NodeStateStatus, RunStatus, TerminalOutcome, TerminalPath
+from elspeth.contracts.errors import ExecutionError
 from elspeth.mcp.analyzers.diagnostics import diagnose
 from tests.fixtures.audit_hashing import fake_error_hash
 from tests.fixtures.landscape import make_recorder_with_run
@@ -18,6 +19,11 @@ def test_diagnose_counts_quarantined_under_new_path() -> None:
             data={"col": f"bad-{row_index}"},
             source_row_index=row_index,
             ingest_sequence=row_index,
+        )
+        member = setup.coordination_token.membership
+        state = setup.execution.begin_node_state(token.token_id, setup.source_node_id, 0, {"col": f"bad-{row_index}"}, member_token=member)
+        setup.execution.complete_node_state(
+            state.state_id, NodeStateStatus.FAILED, duration_ms=1.0, error=ExecutionError("invalid", "ValueError"), member_token=member
         )
         setup.data_flow.record_token_outcome_leader(
             coordination_token=setup.coordination_token,

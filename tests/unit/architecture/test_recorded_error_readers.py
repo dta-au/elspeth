@@ -184,7 +184,7 @@ _REVIEWED = {
         "e.error_details_json",
         "read_transform_verdict(e.error_details_json)",
     ),
-    "mcp/analyzers/reports.py:get_error_analysis": (_TRANSFORM, "read_transform_verdict(r[0])"),
+    "mcp/analyzers/reports.py:get_error_analysis": ("deciding.c.error_details_json", "read_transform_verdict(r[0])"),
     "web/execution/failure_samples.py:load_top_failure_categories": (
         "deciding.c.error_details_json",
         "read_transform_verdict(error_details_json)",

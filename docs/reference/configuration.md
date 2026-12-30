@@ -3419,11 +3419,14 @@ compatibility record rather than relying on a structural probe alone.
 | `content_store.retention_days` | int | required | Retention period |
 | `content_store.durability` | string | required | `fsync` or `replicated` |
 
-`audit-export-v4` includes the decoded `rate_limit_policy` object on the run
-record. Both operation and state call records contain nullable `latency_ms`
+In `audit-export-v4`, the run record includes `run_mode` (`live`, `replay` or
+`verify`), `replay_from_run_id` (null for live runs) and the decoded
+`rate_limit_policy` object. Operation and state calls include `source_call_id`
+when linked to a source call and null otherwise. CSV uses empty cells for nulls.
+Record signatures cover these fields. Both kinds of call contain nullable `latency_ms`
 and `limiter_wait_ms` fields. Their meanings match the [Landscape
 columns](#landscape-schema-epoch-59). The `sink_effect_stream` record has no
-`role` field; the `sink_effect` and `sink_effect_member` records have it. These
+`role` field. The `sink_effect` and `sink_effect_member` records have it. These
 differences change record hashes.
 Use the earlier application to finish pending exports and verify archived
 bundles. This release refuses `audit-export-v3` settings, bundles and pending

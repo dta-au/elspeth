@@ -698,25 +698,8 @@ def _validate_completed_coalesce_lineage(
             )
         ):
             raise ValueError("completed union collision provenance must reference unique arrived branches")
-        collision_values = context.get("union_field_collision_values")
-        if collision_values is not None and (
-            not isinstance(collision_values, dict)
-            or not all(
-                isinstance(values, list)
-                and bool(values)
-                and all(
-                    isinstance(value, list)
-                    and len(value) == 2
-                    and isinstance(value[0], str)
-                    and value[0] in arrived_set
-                    and isinstance(value[1], dict)
-                    for value in values
-                )
-                and len({value[0] for value in values}) == len(values)
-                for values in collision_values.values()
-            )
-        ):
-            raise ValueError("completed union collision values must reference unique arrived branches")
+        if "union_field_collision_values" in context:
+            raise ValueError("completed union provenance cannot contain collision values")
 
 
 def _derive_projected_terminal_counts(projection: StableRunProjection | SemanticRuntimeProjection) -> tuple[int, int, int]:

@@ -334,7 +334,7 @@ files:
   src/elspeth/mcp/analyzers/diagnostics.py:
     dict[str, Any]: 2
   src/elspeth/mcp/analyzers/queries.py:
-    dict[str, Any]: 8
+    dict[str, Any]: 6
   src/elspeth/mcp/query_worker.py:
     mapping[str, JsonValue]: 2
   src/elspeth/mcp/server.py:
@@ -1169,8 +1169,8 @@ totals:
   PluginOptions: 19
   UnparsedObject: 10
   boundary: 68
-  dict[str, Any]: 777
+  dict[str, Any]: 775
   dict[str, object]: 381
   mapping[str, JsonValue]: 196
   mapping[str, wider Any]: 17
-  soft: 2131
+  soft: 2129

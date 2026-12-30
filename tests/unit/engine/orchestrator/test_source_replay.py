@@ -263,7 +263,6 @@ def test_replay_reconstructs_quarantined_row() -> None:
         SimpleNamespace(path=TerminalPath.QUARANTINED_AT_SOURCE, token_id="source-token", sink_name="quarantine")
     ]
     factory.data_flow.get_validation_errors_for_run.return_value = [_validation_record("bad")]
-    factory.data_flow.get_validation_errors_for_row.return_value = [_validation_record("bad")]
 
     plan = prepare_audited_sources(factory, "previous-run", {"primary": source})
 
@@ -285,7 +284,6 @@ def test_replay_reconstructs_original_json_quarantine_shape(original: object) ->
         SimpleNamespace(path=TerminalPath.QUARANTINED_AT_SOURCE, token_id="source-token", sink_name="quarantine")
     ]
     factory.data_flow.get_validation_errors_for_run.return_value = [_validation_record(original)]
-    factory.data_flow.get_validation_errors_for_row.return_value = [_validation_record(original)]
 
     item = prepare_audited_sources(factory, "previous-run", {"primary": source})["primary"].rows[0]
 
@@ -307,7 +305,6 @@ def test_replay_restores_complete_validation_ledger_with_new_error_ids(original:
     ]
     errors = [_validation_record({"value": "discard"}, destination="discard", error_id="discard-old"), _validation_record(original)]
     factory.data_flow.get_validation_errors_for_run.return_value = errors
-    factory.data_flow.get_validation_errors_for_row.return_value = [errors[1]]
     audited = prepare_audited_sources(factory, "previous-run", {"primary": source})["primary"]
     token = CoordinationToken(run_id="replay-run", worker_id="worker:replay-run:test", leader_epoch=1)
     ctx = PluginContext(run_id="replay-run", config={}, node_id="source-new", landscape=factory.data_flow, coordination_token=token)

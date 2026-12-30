@@ -622,7 +622,6 @@ allowed_dict_patterns:
   - "src/elspeth/mcp/analyzers/queries.py:get_calls:return (list)"
   # Submodule functions (mcp/analyzers/)
   - "src/elspeth/mcp/analyzers/queries.py:explain_token:return"
-  - "src/elspeth/mcp/analyzers/queries.py:get_errors:return"
   - "src/elspeth/mcp/analyzers/queries.py:query:params"
   - "src/elspeth/mcp/analyzers/queries.py:query:return (list)"
   # MCP server machinery

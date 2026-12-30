@@ -1771,6 +1771,7 @@ def explain(
     )
     from elspeth.core.landscape import explain as explain_lineage
     from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.core.landscape.lineage import DamagedAttemptError
     from elspeth.core.landscape.lineage_text import LineageTextFormatter
     from elspeth.core.landscape.serialization import dataclass_to_dict
 
@@ -1879,8 +1880,7 @@ def explain(
                     row_id=row,
                     sink=sink,
                 )
-            except ValueError as e:
-                # Ambiguous row (multiple tokens) or invalid args
+            except (ValueError, DamagedAttemptError) as e:
                 if json_output:
                     machine_document().write(json_module.dumps({"error": str(e)}))
                 else:

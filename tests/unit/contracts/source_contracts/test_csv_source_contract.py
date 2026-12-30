@@ -261,8 +261,9 @@ class TestCSVSourceQuarantineContract:
         assert q_row.quarantine_destination == "quarantine_sink"
 
         row_hash = stable_hash({"id": "not_an_int", "name": "Bob"})
-        errors = factory.data_flow.get_validation_errors_for_row(run_id, row_hash)
+        errors = factory.data_flow.get_validation_errors_for_run(run_id)
         assert len(errors) == 1
+        assert errors[0].row_hash == row_hash
         assert errors[0].schema_mode == "fixed"
         assert errors[0].destination == "quarantine_sink"
         assert ctx.pop_pending_quarantine_validation_error_id(q_row.row) == errors[0].error_id
@@ -318,8 +319,9 @@ class TestCSVSourceDiscardContract:
             assert not row.is_quarantined
 
         row_hash = stable_hash({"id": "not_an_int", "name": "Bob"})
-        errors = factory.data_flow.get_validation_errors_for_row(run_id, row_hash)
+        errors = factory.data_flow.get_validation_errors_for_run(run_id)
         assert len(errors) == 1
+        assert errors[0].row_hash == row_hash
         assert errors[0].schema_mode == "fixed"
         assert errors[0].destination == "discard"
 

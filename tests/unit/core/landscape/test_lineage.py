@@ -113,7 +113,6 @@ class _FakeDataFlow:
     def get_validation_errors_for_row(
         self,
         _run_id: str,
-        _source_data_hash: str,
         *,
         row_id: str,
     ) -> list[object]:
@@ -311,7 +310,7 @@ class TestExplainByTokenId:
         )
         factory = _make_factory(token=token, row_lineage=_make_row_lineage(), node_states=[state], transform_errors=[error])
         if corrupt is not None:
-            with pytest.raises(AuditIntegrityError):
+            with pytest.raises(AuditIntegrityError, match=r"run-1.*tok-1"):
                 explain(factory.query, factory.data_flow, "run-1", token_id=token.token_id)
             return
 

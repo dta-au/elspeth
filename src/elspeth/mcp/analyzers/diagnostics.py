@@ -15,9 +15,10 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json_loads
 from elspeth.core.landscape.data_flow.serialization import read_transform_verdict
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
 from elspeth.core.landscape.query_repository import standing_node_failure
-from elspeth.core.landscape.rejected_rows import refused_failed_rows
+from elspeth.core.landscape.rejected_rows import failed_at_own_source
 from elspeth.mcp.types import (
     DiagnosticReport,
     ErrorResult,
@@ -31,7 +32,7 @@ AnalyzerRepositories = LandscapeReadRepositories | RecorderFactory
 def diagnose(db: LandscapeDB, factory: AnalyzerRepositories) -> DiagnosticReport:
     """Emergency diagnostic: What's broken right now?
 
-    Scans for failed runs, high error rates, stuck runs, and recent problems.
+    Scans for failures, long runs, open operations and recent source quarantines.
     This is the first tool to use when something is wrong.
 
     Args:
@@ -45,19 +46,24 @@ def diagnose(db: LandscapeDB, factory: AnalyzerRepositories) -> DiagnosticReport
 
     from elspeth.core.landscape.schema import (
         operations_table,
+        rows_table,
+        run_coordination_table,
         runs_table,
         token_outcomes_table,
+        tokens_table,
         validation_errors_table,
     )
 
     problems: list[dict[str, Any]] = []
     recommendations: list[str] = []
-    stuck_cutoff = datetime.now(UTC) - timedelta(hours=1)
+    recent_limit = 10
 
     with db.connection() as conn:
+        now = read_landscape_decision_time(conn)
+        long_cutoff = now - timedelta(hours=1)
         # Find failed runs (most critical)
         failed_runs = conn.execute(
-            select(runs_table.c.run_id, runs_table.c.started_at, runs_table.c.completed_at)
+            select(runs_table.c.run_id, func.count().over().label("total"))
             .where(runs_table.c.status == "failed")
             .order_by(runs_table.c.started_at.desc())
             .limit(5)
@@ -68,79 +74,83 @@ def diagnose(db: LandscapeDB, factory: AnalyzerRepositories) -> DiagnosticReport
                 {
                     "severity": "CRITICAL",
                     "type": "failed_runs",
-                    "count": len(failed_runs),
+                    "count": failed_runs[0].total,
                     "run_ids": [r.run_id for r in failed_runs],
-                    "message": f"{len(failed_runs)} failed run(s) found",
+                    "message": "Failed runs. Sample of up to five recent IDs.",
                 }
             )
             recommendations.append("Use get_run_summary(run_id) on failed runs to see error counts")
 
-        # Find stuck runs (running for > 1 hour with no completion)
-        stuck_runs = conn.execute(
-            select(runs_table.c.run_id, runs_table.c.started_at)
-            .where(runs_table.c.status == "running")
-            .where(runs_table.c.completed_at.is_(None))
-            .where(runs_table.c.started_at < stuck_cutoff)
-            .order_by(runs_table.c.started_at)
-            .limit(5)
-        ).fetchall()
-
-        if stuck_runs:
+        running = select(runs_table.c.run_id, func.count().over().label("total")).where(
+            runs_table.c.status == "running", runs_table.c.completed_at.is_(None)
+        )
+        expiry = run_coordination_table.c.leader_heartbeat_expires_at
+        expired = conn.execute(running.join(run_coordination_table).where(expiry < now).order_by(expiry).limit(5)).fetchall()
+        if expired:
             problems.append(
                 {
                     "severity": "WARNING",
                     "type": "stuck_runs",
-                    "count": len(stuck_runs),
-                    "run_ids": [r.run_id for r in stuck_runs],
-                    "message": f"{len(stuck_runs)} run(s) still in 'running' status",
+                    "count": expired[0].total,
+                    "run_ids": [r.run_id for r in expired],
+                    "message": "Possible stall. Leader heartbeat expired. Sample of up to five runs.",
                 }
             )
-            recommendations.append("Check if process is still running; may need manual intervention")
 
-        # Find stuck operations (open for > 1 hour)
-        # These indicate source/sink I/O that never completed
-        stuck_ops = conn.execute(
+        long_runs = conn.execute(running.where(runs_table.c.started_at < long_cutoff).order_by(runs_table.c.started_at).limit(5)).fetchall()
+
+        if long_runs:
+            problems.append(
+                {
+                    "severity": "WARNING",
+                    "type": "long_running_runs",
+                    "count": long_runs[0].total,
+                    "run_ids": [r.run_id for r in long_runs],
+                    "message": "Running for over an hour. Sample of up to five oldest runs.",
+                }
+            )
+            recommendations.append("Check worker progress before diagnosing a stall.")
+
+        long_ops = conn.execute(
             select(
+                func.count().over().label("total"),
                 operations_table.c.operation_id,
                 operations_table.c.run_id,
                 operations_table.c.operation_type,
                 operations_table.c.started_at,
             )
             .where(operations_table.c.status == "open")
-            .where(operations_table.c.started_at < stuck_cutoff)
+            .where(operations_table.c.started_at < long_cutoff)
             .order_by(operations_table.c.started_at)
             .limit(5)
         ).fetchall()
 
-        if stuck_ops:
+        if long_ops:
             problems.append(
                 {
                     "severity": "WARNING",
-                    "type": "stuck_operations",
-                    "count": len(stuck_ops),
+                    "type": "long_running_operations",
+                    "count": long_ops[0].total,
                     "operations": [
                         {
-                            "operation_id": op.operation_id[:12] + "...",
-                            "run_id": op.run_id[:12] + "...",
+                            "operation_id": op.operation_id,
+                            "run_id": op.run_id,
                             "type": op.operation_type,
                             "started": op.started_at.isoformat() if op.started_at else None,
                         }
-                        for op in stuck_ops
+                        for op in long_ops
                     ],
-                    "message": f"{len(stuck_ops)} operation(s) stuck in 'open' status for > 1 hour",
+                    "message": "Open for over an hour. Sample of up to five oldest operations.",
                 }
             )
-            recommendations.append(
-                "Stuck operations may indicate: (1) streaming source still active, "
-                "(2) process crashed during I/O, (3) database connection issue"
-            )
-            recommendations.append("Use list_operations(run_id, status='open') to see all open operations")
+            recommendations.append("Use list_operations with a listed run ID and status='open' to inspect open operations.")
 
-        # Find runs with high error rates
+        # Find runs with high error counts
         error_rates = conn.execute(
             select(
                 runs_table.c.run_id,
                 func.count(validation_errors_table.c.error_id).label("val_errors"),
+                func.count().over().label("total"),
             )
             .outerjoin(validation_errors_table, runs_table.c.run_id == validation_errors_table.c.run_id)
             .where(runs_table.c.status.in_(("completed", "completed_with_failures")))
@@ -154,9 +164,10 @@ def diagnose(db: LandscapeDB, factory: AnalyzerRepositories) -> DiagnosticReport
             problems.append(
                 {
                     "severity": "WARNING",
-                    "type": "high_error_rates",
+                    "type": "high_error_counts",
+                    "count": error_rates[0].total,
                     "runs": [{"run_id": r.run_id, "errors": r.val_errors} for r in error_rates],
-                    "message": f"{len(error_rates)} run(s) with high error counts",
+                    "message": "Over ten validation errors. Sample of up to five runs with the highest counts.",
                 }
             )
             recommendations.append("Use get_error_analysis(run_id) to identify error patterns")
@@ -167,29 +178,28 @@ def diagnose(db: LandscapeDB, factory: AnalyzerRepositories) -> DiagnosticReport
                 runs_table.c.run_id,
                 runs_table.c.status,
                 runs_table.c.started_at,
-                runs_table.c.completed_at,
+                func.count().over().label("total"),
             )
             .order_by(runs_table.c.started_at.desc())
-            .limit(10)
+            .limit(recent_limit)
         ).fetchall()
 
-        # Count QUARANTINED outcomes scoped to runs from the last 24 hours.
-        # Without scoping, old quarantines accumulate and the count is
-        # permanently non-zero in databases with history.
-        recent_cutoff = datetime.now(UTC) - timedelta(hours=24)
-        recent_run_ids = conn.execute(select(runs_table.c.run_id).where(runs_table.c.started_at >= recent_cutoff)).scalars().all()
-
-        quarantined_count = 0
-        if recent_run_ids:
-            refused = refused_failed_rows(recent_run_ids).subquery()
-            quarantined_count = (
-                conn.execute(
-                    select(func.count(token_outcomes_table.c.outcome_id))
-                    .where(token_outcomes_table.c.path == TerminalPath.QUARANTINED_AT_SOURCE.value)
-                    .where(token_outcomes_table.c.run_id.in_(recent_run_ids))
-                ).scalar_one()
-                + conn.execute(select(func.count()).select_from(refused).where(refused.c.rejected_by_source)).scalar_one()
+        # A transform discard shares the quarantine path. Require a failed
+        # source state, including when the quarantine output refused the row.
+        quarantined_count = conn.execute(
+            select(func.count())
+            .select_from(token_outcomes_table)
+            .join(tokens_table, tokens_table.c.token_id == token_outcomes_table.c.token_id)
+            .join(rows_table, rows_table.c.row_id == tokens_table.c.row_id)
+            .join(runs_table, runs_table.c.run_id == token_outcomes_table.c.run_id)
+            .where(runs_table.c.started_at >= now - timedelta(hours=24))
+            .where(token_outcomes_table.c.completed == 1, failed_at_own_source())
+            .where(
+                token_outcomes_table.c.path.in_(
+                    (TerminalPath.QUARANTINED_AT_SOURCE, TerminalPath.SINK_FALLBACK_TO_FAILSINK, TerminalPath.SINK_DISCARDED)
+                )
             )
+        ).scalar_one()
 
         if quarantined_count > 0:
             problems.append(
@@ -200,11 +210,11 @@ def diagnose(db: LandscapeDB, factory: AnalyzerRepositories) -> DiagnosticReport
                     "message": f"{quarantined_count} row(s) quarantined in recent runs",
                 }
             )
-            recommendations.append("Quarantined rows indicate data quality issues at source")
+            recommendations.append("Inspect source rejections with get_errors and error_type='validation'.")
 
     recent_summary = [
         {
-            "run_id": r.run_id[:12] + "...",
+            "run_id": r.run_id,
             "status": r.status,
             "started": r.started_at.isoformat() if r.started_at else None,
         }
@@ -214,10 +224,12 @@ def diagnose(db: LandscapeDB, factory: AnalyzerRepositories) -> DiagnosticReport
     return {
         "status": "CRITICAL" if any(p["severity"] == "CRITICAL" for p in problems) else "OK" if not problems else "WARNING",
         "problems": problems,  # type: ignore[typeddict-item]  # structurally correct dict literals
+        "run_count": recent_runs[0].total if recent_runs else 0,
+        "recent_run_sample_limit": recent_limit,
         "recent_runs": recent_summary,  # type: ignore[typeddict-item]
         "recommendations": recommendations,
         "next_steps": [
-            "Use list_runs() to see all runs with their status",
+            "Use list_runs() to inspect run statuses",
             "Use get_run_summary(run_id) on a specific run for details",
             "Use get_error_analysis(run_id) to understand error patterns",
             "Use explain_token(run_id, token_id=...) to trace a specific failure",
@@ -240,7 +252,7 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
     Returns:
         Failure context with node states, errors, and recommendations
     """
-    from sqlalchemy import select
+    from sqlalchemy import func, select
 
     from elspeth.core.landscape.schema import (
         node_states_table,
@@ -257,6 +269,7 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
         # Get failed node states with node info using composite key
         failed_states = conn.execute(
             select(
+                func.count().over().label("total"),
                 node_states_table.c.state_id,
                 node_states_table.c.token_id,
                 node_states_table.c.node_id,
@@ -279,6 +292,7 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
         # Get transform errors with details
         transform_errors = conn.execute(
             select(
+                func.count().over().label("total"),
                 transform_errors_table.c.token_id,
                 transform_errors_table.c.transform_id,
                 transform_errors_table.c.error_details_json,
@@ -297,6 +311,7 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
         # Get validation errors
         validation_errors = conn.execute(
             select(
+                func.count().over().label("total"),
                 validation_errors_table.c.node_id,
                 validation_errors_table.c.row_hash,
                 validation_errors_table.c.row_data_json,
@@ -378,20 +393,20 @@ def get_failure_context(db: LandscapeDB, factory: AnalyzerRepositories, run_id: 
     return {
         "run_id": run_id,
         "run_status": run.status.value,
+        "sample_limit": limit,
         "failed_node_states": failed_state_list,  # type: ignore[typeddict-item]  # structurally correct dict literals
         "transform_errors": transform_error_list,  # type: ignore[typeddict-item]
         "validation_errors": validation_error_list,  # type: ignore[typeddict-item]
         "patterns": {
             "plugins_failing": plugins_with_failures,
             "has_retries": has_retries,
-            "failure_count": len(failed_state_list),
-            "transform_error_count": len(transform_error_list),
-            "validation_error_count": len(validation_error_list),
+            "failure_count": failed_states[0].total if failed_states else 0,
+            "transform_error_count": transform_errors[0].total if transform_errors else 0,
+            "validation_error_count": validation_errors[0].total if validation_errors else 0,
         },
         "next_steps": [
-            f"Use explain_token(run_id='{run_id}', token_id='...') to trace a specific failure",
-            "Check transform error details for exception messages",
-            "Look at validation errors for data quality issues at source",
+            "If a token ID is listed, pass it and this run ID to explain_token to trace its attempts.",
+            "Pass this run ID to get_error_analysis to check for terminal transform failures.",
         ],
     }
 

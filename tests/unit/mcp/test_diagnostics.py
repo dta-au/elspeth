@@ -5,15 +5,16 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from elspeth.contracts import NodeType, RunStatus, TerminalOutcome, TerminalPath
+from elspeth.contracts import NodeStateStatus, NodeType, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.errors import ExecutionError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import runs_table
+from elspeth.core.landscape.schema import operations_table, runs_table
 from elspeth.mcp.analyzers.diagnostics import diagnose
 from elspeth.mcp.types import DiagnosticProblem, DiagnosticReport
-from tests.fixtures.landscape import leader_coordination_token, make_factory, make_landscape_db
+from tests.fixtures.landscape import expire_leader_seat, leader_coordination_token, make_factory, make_landscape_db, make_recorder_with_run
 
 _DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 
@@ -58,6 +59,11 @@ def _create_completed_run_with_quarantine(
         source_row_index=0,
         ingest_sequence=0,
     )
+    member = leader_coordination_token(factory, run_id).membership
+    state = factory.execution.begin_node_state(token.token_id, f"source-{run_id}", 0, {"col": "bad-value"}, member_token=member)
+    factory.execution.complete_node_state(
+        state.state_id, NodeStateStatus.FAILED, duration_ms=1.0, error=ExecutionError("invalid", "ValueError"), member_token=member
+    )
     factory.data_flow.record_token_outcome_leader(
         coordination_token=leader_coordination_token(factory, run_id),
         ref=TokenRef(token_id=token.token_id, run_id=run_id),
@@ -78,19 +84,19 @@ def _get_problem(report: DiagnosticReport, problem_type: str) -> DiagnosticProbl
     return None
 
 
-def test_diagnose_does_not_flag_recent_running_run_as_stuck() -> None:
-    """A newly started run should not appear in stuck_runs."""
+def test_diagnose_does_not_flag_recent_running_run_as_long() -> None:
+    """A newly started run should not appear in long_running_runs."""
     db = make_landscape_db()
     factory = make_factory(db)
     _create_running_run(factory)
 
     report = diagnose(db, factory)
 
-    assert _get_problem(report, "stuck_runs") is None
+    assert _get_problem(report, "long_running_runs") is None
 
 
-def test_diagnose_flags_old_running_run_as_stuck() -> None:
-    """A running run older than one hour should appear in stuck_runs."""
+def test_diagnose_labels_a_long_run_without_claiming_a_stall() -> None:
+    """A running run older than one hour should appear in long_running_runs."""
     db = make_landscape_db()
     factory = make_factory(db)
     run_id = _create_running_run(factory)
@@ -98,14 +104,20 @@ def test_diagnose_flags_old_running_run_as_stuck() -> None:
     _set_run_started_at(db, run_id, datetime.now(UTC) - timedelta(hours=2))
     report = diagnose(db, factory)
 
-    stuck_runs = _get_problem(report, "stuck_runs")
-    assert stuck_runs is not None
-    assert stuck_runs["count"] == 1
-    assert stuck_runs["run_ids"] == [run_id]
+    assert _get_problem(report, "stuck_runs") is None
+    long_running_runs = _get_problem(report, "long_running_runs")
+    assert long_running_runs is not None
+    assert long_running_runs["count"] == 1
+    assert long_running_runs["run_ids"] == [run_id]
+
+    expire_leader_seat(db, run_id)
+    stalled = _get_problem(diagnose(db, factory), "stuck_runs")
+    assert stalled is not None and stalled["run_ids"] == [run_id]
+    assert "heartbeat" in stalled["message"]
 
 
 def test_diagnose_reports_only_old_runs_in_mixed_running_set() -> None:
-    """Only runs beyond the stuck threshold should be reported."""
+    """Only runs beyond the one-hour threshold should be reported."""
     db = make_landscape_db()
     factory = make_factory(db)
     recent_run_id = _create_running_run(factory)
@@ -114,11 +126,46 @@ def test_diagnose_reports_only_old_runs_in_mixed_running_set() -> None:
     _set_run_started_at(db, old_run_id, datetime.now(UTC) - timedelta(hours=2))
     report = diagnose(db, factory)
 
-    stuck_runs = _get_problem(report, "stuck_runs")
-    assert stuck_runs is not None
-    assert stuck_runs["count"] == 1
-    assert stuck_runs["run_ids"] == [old_run_id]
-    assert recent_run_id not in stuck_runs["run_ids"]
+    long_running_runs = _get_problem(report, "long_running_runs")
+    assert long_running_runs is not None
+    assert long_running_runs["count"] == 1
+    assert long_running_runs["run_ids"] == [old_run_id]
+    assert recent_run_id not in long_running_runs["run_ids"]
+
+
+def test_open_operation_age_is_not_proof_of_a_stall() -> None:
+    setup = make_recorder_with_run(run_id="run-with-an-open-operation")
+    op = setup.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+    assert _get_problem(diagnose(setup.db, setup.factory), "long_running_operations") is None
+    with setup.db.write_connection() as conn:
+        conn.execute(
+            operations_table.update()
+            .where(operations_table.c.operation_id == op.operation_id)
+            .values(started_at=datetime.now(UTC) - timedelta(hours=2))
+        )
+    report = diagnose(setup.db, setup.factory)
+    assert _get_problem(report, "stuck_operations") is None
+    problem = _get_problem(report, "long_running_operations")
+    assert problem is not None and problem["count"] == 1
+    (sample,) = problem["operations"]
+    assert (sample["run_id"], sample["operation_id"]) == (setup.run_id, op.operation_id)
+
+
+def test_failed_count_is_not_capped_by_the_sample() -> None:
+    db = make_landscape_db()
+    factory = make_factory(db)
+    for _ in range(6):
+        run_id = _create_running_run(factory)
+        factory.run_lifecycle.complete_run(RunStatus.FAILED, coordination_token=leader_coordination_token(factory, run_id))
+    for _ in range(5):
+        _create_running_run(factory)
+    report = diagnose(db, factory)
+    assert report["run_count"] == 11
+    assert len(report["recent_runs"]) == report["recent_run_sample_limit"] == 10
+    problem = _get_problem(report, "failed_runs")
+    assert problem is not None
+    assert problem["count"] == 6 and len(problem["run_ids"]) == 5
+    assert "sample" in problem["message"].lower()
 
 
 # --- T5: Quarantine count scoping ---
@@ -223,6 +270,6 @@ def test_diagnose_reports_high_error_completed_with_failures_runs() -> None:
 
     report = diagnose(db, factory)
 
-    high_errors = _get_problem(report, "high_error_rates")
+    high_errors = _get_problem(report, "high_error_counts")
     assert high_errors is not None
     assert {"run_id": run_id, "errors": 11} in high_errors["runs"]

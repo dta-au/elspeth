@@ -695,6 +695,8 @@ class LandscapeExporter:
         run_record: RunExportRecord = {
             "record_type": "run",
             "run_id": run.run_id,
+            "run_mode": run.run_mode.value,
+            "replay_from_run_id": run.replay_from_run_id,
             "status": run.status.value,
             "started_at": run.started_at.isoformat() if run.started_at else None,
             "completed_at": run.completed_at.isoformat() if run.completed_at else None,

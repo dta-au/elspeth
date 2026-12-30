@@ -376,38 +376,17 @@ class ErrorAuditRepository:
     def get_validation_errors_for_row(
         self,
         run_id: str,
-        row_hash: str | None = None,
         *,
-        row_id: str | None = None,
+        row_id: str,
     ) -> list[ValidationErrorRecord]:
-        """Get validation errors for a row by stable row linkage or legacy hash.
-
-        Args:
-            run_id: Run ID to query
-            row_hash: Legacy hash of the row data (used for historical/fallback lookup)
-            row_id: Persisted row identifier for quarantined rows when available
-
-        Returns:
-            List of ValidationErrorRecord models
-        """
-        if row_id is not None:
-            row_query = select(validation_errors_table).where(
-                validation_errors_table.c.run_id == run_id,
-                validation_errors_table.c.row_id == row_id,
-            )
-            row_rows = self._ops.execute_fetchall(row_query)
-            if row_rows or row_hash is None:
-                return [self._validation_error_loader.load(r) for r in row_rows]
-
-        if row_hash is None:
-            raise ValueError("get_validation_errors_for_row requires row_id or row_hash")
-
-        hash_query = select(validation_errors_table).where(
+        """Return only errors linked to this row in this run."""
+        if not row_id:
+            raise ValueError("A row_id is required to look up validation errors")
+        query = select(validation_errors_table).where(
             validation_errors_table.c.run_id == run_id,
-            validation_errors_table.c.row_hash == row_hash,
+            validation_errors_table.c.row_id == row_id,
         )
-        hash_rows = self._ops.execute_fetchall(hash_query)
-        return [self._validation_error_loader.load(r) for r in hash_rows]
+        return [self._validation_error_loader.load(r) for r in self._ops.execute_fetchall(query)]
 
     def get_validation_errors_for_run(self, run_id: str) -> list[ValidationErrorRecord]:
         """Get all validation errors for a run.

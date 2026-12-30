@@ -66,6 +66,8 @@ class AuthEventExportRecord(TypedDict):
 class RunExportRecord(TypedDict):
     record_type: Literal["run"]
     run_id: str
+    run_mode: str
+    replay_from_run_id: str | None
     status: str
     started_at: str | None
     completed_at: str | None
@@ -229,6 +231,7 @@ class CallExportRecord(TypedDict):
     record_type: Literal["call"]
     run_id: str
     call_id: str
+    source_call_id: str | None
     state_id: str | None
     operation_id: str | None
     call_index: int

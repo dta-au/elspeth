@@ -57,6 +57,7 @@ from elspeth.contracts.enums import (
     NodeType,
     ReproducibilityGrade,
     RoutingMode,
+    RunMode,
     RunStatus,
     TerminalOutcome,
     TerminalPath,
@@ -856,6 +857,8 @@ class TestConstructor:
             {
                 "record_type": "run",
                 "run_id": "run-1",
+                "run_mode": "live",
+                "replay_from_run_id": None,
                 "status": "completed",
                 "started_at": _DT.isoformat(),
                 "completed_at": _DT2.isoformat(),
@@ -961,6 +964,40 @@ class TestExportRunUnsigned:
         assert records[0]["record_type"] == "run"
         assert records[0]["run_id"] == "run-1"
         assert records[0]["status"] == "completed"
+
+    @pytest.mark.parametrize("mode", [RunMode.LIVE, RunMode.REPLAY, RunMode.VERIFY])
+    @pytest.mark.parametrize("signed", [False, True])
+    @pytest.mark.parametrize("export_format", ["json", "csv"])
+    def test_portable_run_and_call_origins(self, mode: RunMode, signed: bool, export_format: str) -> None:
+        import json
+
+        parent = None if mode is RunMode.LIVE else "source-run"
+        op_parent = "original-op" if parent else None
+        state_parent = "original-state" if mode is RunMode.REPLAY else None
+        exporter = _make_exporter(
+            signing_key=b"test-key" if signed else None,
+            run=replace(_RUN, run_mode=mode, replay_from_run_id=parent),
+            operations=[_OPERATION],
+            operation_calls=[replace(_OP_CALL, source_call_id=op_parent)],
+            rows=[_ROW],
+            tokens=[_TOKEN],
+            node_states=[_NODE_STATE_COMPLETED],
+            state_calls=[replace(_STATE_CALL, source_call_id=state_parent)],
+        )
+        config = replace(exporter.derive_run_bundle("run-1", sign=signed).config, export_format=export_format)
+        bundle = exporter.derive_run_bundle("run-1", sign=signed, derivation_config=config)
+        records = [json.loads(line) for chunk in bundle.chunk_bytes for line in chunk.splitlines()]
+        assert records[0]["run_mode"] == mode.value
+        assert records[0]["replay_from_run_id"] == parent
+        assert {r["call_id"]: r["source_call_id"] for r in records if r["record_type"] == "call"} == {
+            "call-op-1": op_parent,
+            "call-st-1": state_parent,
+        }
+        if signed:
+            for record in records:
+                if record["record_type"] in ("run", "call"):
+                    signature = record.pop("signature")
+                    assert signature == exporter._sign_record(record)
 
     def test_run_record_contains_settings(self) -> None:
         exporter = _make_exporter()

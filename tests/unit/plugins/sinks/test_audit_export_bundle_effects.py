@@ -256,6 +256,22 @@ def _target(plan) -> Path:
     return Path(str(plan.safe_evidence["target_path"]))
 
 
+def test_csv_projects_run_and_call_origins(tmp_path: Path) -> None:
+    snapshot, _ = _snapshot(
+        records=(
+            {"record_type": "run", "run_id": "run-1", "run_mode": "replay", "replay_from_run_id": "source"},
+            {"record_type": "call", "run_id": "run-1", "call_id": "new", "source_call_id": "original"},
+            {"record_type": "call", "run_id": "run-1", "call_id": "other", "source_call_id": None},
+        )
+    )
+    stage = _stage(_prepare(tmp_path / "audit", snapshot))
+    with (stage / "run.csv").open(newline="", encoding="utf-8") as stream:
+        (run,) = csv.DictReader(stream)
+        assert (run["run_mode"], run["replay_from_run_id"]) == ("replay", "source")
+    with (stage / "call.csv").open(newline="", encoding="utf-8") as stream:
+        assert [row["source_call_id"] for row in csv.DictReader(stream)] == ["original", ""]
+
+
 def test_verification_records_have_a_dedicated_csv_with_exact_difference_evidence(tmp_path: Path) -> None:
     records = tuple(
         {

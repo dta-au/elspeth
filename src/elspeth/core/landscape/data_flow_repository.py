@@ -685,12 +685,10 @@ class DataFlowRepository:
     def get_validation_errors_for_row(
         self,
         run_id: str,
-        row_hash: str | None = None,
         *,
-        row_id: str | None = None,
+        row_id: str,
     ) -> list[ValidationErrorRecord]:
-        """Get validation errors for a row by stable row linkage or legacy hash."""
-        return self.errors.get_validation_errors_for_row(run_id, row_hash, row_id=row_id)
+        return self.errors.get_validation_errors_for_row(run_id, row_id=row_id)
 
     def get_validation_errors_for_run(self, run_id: str) -> list[ValidationErrorRecord]:
         """Get all validation errors for a run."""
