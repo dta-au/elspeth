@@ -53,6 +53,14 @@ def test_current_epoch_missing_residual_column_is_refused(
     copied = copy_metadata_for_mutation(metadata)
     table = copied.tables[table_name]
     table._columns.remove(table.c[column_name])
+    if table_name == "calls":
+        settlement = next(c for c in table.constraints if c.name == "calls_settlement")
+        assert isinstance(settlement, CheckConstraint)
+        predicate = str(settlement.sqltext)
+        clause = f"AND {column_name} IS NULL "
+        assert predicate.count(clause) == 1
+        table.constraints.remove(settlement)
+        table.append_constraint(CheckConstraint(predicate.replace(clause, ""), name=settlement.name))
     for check_name in check_names:
         constraint = next(constraint for constraint in table.constraints if constraint.name == check_name)
         table.constraints.remove(constraint)

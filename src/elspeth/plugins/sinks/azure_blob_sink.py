@@ -25,6 +25,7 @@ from jinja2 import TemplateSyntaxError
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts import ArtifactDescriptor, CallType, Determinism, PluginSchema
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 from elspeth.contracts.contexts import SinkContext
 from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
@@ -60,11 +61,13 @@ from elspeth.plugins.infrastructure.display_headers import (
     apply_display_headers,
     get_effective_display_headers,
     init_display_headers,
+    missing_header_reason,
     set_resume_field_resolution,
 )
 from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.templates import TemplateError, create_sandboxed_environment
+from elspeth.plugins.sinks._csv_cells import CSVCellError, csv_cell
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._remote_object_effects import (
     RemoteObjectEffectError,
@@ -384,7 +387,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ddb0e1b214f156ff"
+    source_file_hash: str | None = "sha256:35886f3ca2b6b517"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -634,8 +637,11 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
             properties = self._get_container_client().get_blob_client(blob_path).get_blob_properties()
         except _azure_missing_exception_type():
             return RemoteObjectObservation(False, None, None, None)
-        except _azure_provider_exception_types():
-            raise RemoteObjectPreconditionError("Azure blob inspection failed before effect dispatch") from None
+        except _azure_provider_exception_types() as exc:
+            message = (
+                CONFIGURED_ADDRESS_ERROR if configured_address_response(exc) else "Azure blob inspection failed before effect dispatch"
+            )
+            raise RemoteObjectPreconditionError(message) from None
         return self._observation_from_properties(properties)
 
     def write_target(self) -> SinkWriteTarget | None:
@@ -678,16 +684,24 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
         diversion_attribution: list[DiversionAttribution] = []
         diverted_keys: set[tuple[str, str]] = set()
         for member in effect_input.members:
-            row = deep_thaw(member.row)
+            row = dict(member.row) if self._format == "csv" else deep_thaw(member.row)
+            if reason := missing_header_reason(self, row, self._schema_config):
+                self._divert_row(row, row_index=member.ordinal, reason=reason, kind=OutputRefusalKind.SCHEMA)
+                diverted.append(member.ordinal)
+                diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=reason))
+                diverted_keys.add((member.token_id, member.row_id))
+                continue
             output_row = apply_display_headers(self, [row])[0] if self._format in {"json", "jsonl"} else row
             try:
                 self._serialize_rows([output_row])
-            except AzureBlobRecordSerializationError as exc:
+            except (AzureBlobRecordSerializationError, CSVCellError) as exc:
                 reason = (
                     f"CSV encoding ({self._csv_options.encoding}) failed: {exc}"
                     if self._format == "csv"
                     else f"JSON serialization failed: {exc}"
                 )
+                if type(exc) is CSVCellError:
+                    reason = str(exc)
                 self._divert_row(row, row_index=member.ordinal, reason=reason, kind=exc.kind)
                 diverted.append(member.ordinal)
                 diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=reason))
@@ -695,7 +709,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
             else:
                 accepted.append(member.ordinal)
         rows = [
-            deep_thaw(member.row)
+            dict(member.row) if self._format == "csv" else deep_thaw(member.row)
             for member in effect_input.target_snapshot_members
             if (member.token_id, member.row_id) not in diverted_keys
         ]
@@ -824,8 +838,12 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
                     )
             except _azure_conditional_exception_types():
                 raise RemoteObjectPreconditionError("Azure conditional blob upload was rejected") from None
-            except _azure_provider_exception_types():
-                raise RemoteObjectEffectError("Azure blob upload outcome is unknown; reconciliation is required") from None
+            except _azure_provider_exception_types() as error:
+                raise RemoteObjectEffectError(
+                    CONFIGURED_ADDRESS_ERROR
+                    if configured_address_response(error)
+                    else "Azure blob upload outcome is unknown; reconciliation is required"
+                ) from None
         return remote_commit_result(plan, evidence)
 
     def reconcile_effect(
@@ -991,7 +1009,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
 
         for row in rows:
             try:
-                writer.writerow(row)
+                writer.writerow({key: csv_cell(value) for key, value in row.items()})
                 chunk = encoder.encode(output.getvalue())
                 output.seek(0)
                 output.truncate(0)

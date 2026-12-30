@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 from sqlalchemy import Connection, text
 
+from elspeth.core.landscape.database import REQUIRED_POSTGRES_TRIGGERS
 from elspeth.core.landscape.schema import POSTGRES_LANDSCAPE_TRIGGER_DDL, metadata
 from elspeth.mcp.sql_policy import AGGREGATES, SCALAR_FUNCTIONS, SCALAR_TYPES, SQLPolicyError, admit_stored_expression
 
@@ -269,37 +270,17 @@ _PARSED_SQL_WRAPPERS = {
     2549: ("interval_pl_timestamptz", "interval, timestamp with time zone", "timestamp with time zone", "s", "($2 + $1)"),
     2550: ("integer_pl_date", "integer, date", "date", "i", "($2 + $1)"),
 }
-_TRIGGER_ATTACHMENTS = {
-    "fn_audit_export_chunk_insert_validate": ("trg_audit_export_chunk_insert_validate:audit_export_snapshot_chunks:7",),
-    "fn_audit_export_snapshot_insert_seal": ("trg_audit_export_snapshot_insert_seal:audit_export_snapshots:7",),
-    "fn_audit_export_snapshot_immutable": (
-        "trg_audit_export_snapshot_immutable:audit_export_snapshots:19",
-        "trg_audit_export_snapshot_immutable_delete:audit_export_snapshots:11",
-    ),
-    "fn_audit_export_chunk_immutable": (
-        "trg_audit_export_chunk_immutable:audit_export_snapshot_chunks:19",
-        "trg_audit_export_chunk_immutable_delete:audit_export_snapshot_chunks:11",
-    ),
-    # tgtype 19 = ROW(1) | BEFORE(2) | UPDATE(16), as for the siblings above.
-    "elspeth_run_prompt_inputs_no_update": ("trg_run_prompt_inputs_no_update:run_prompt_inputs:19",),
-    "fn_run_payload_guard": ("trg_run_payload_update:runs:19",),
-    **{
-        f"fn_{table}_guard": (
-            f"trg_{table}_delete:{table}:11",
-            *(("trg_payload_uses_insert:payload_uses:7",) if table == "payload_uses" else ()),
-            f"trg_{table}_update:{table}:19",
-        )
-        for table in (
-            "payload_grants",
-            "payload_imports",
-            "payload_namespaces",
-            "payload_refusals",
-            "payload_uses",
-            "payload_store_identity",
-            "sidecar_journal_receipts",
-        )
-    },
-}
+
+
+def _trigger_attachments() -> dict[str, tuple[str, ...]]:
+    """Match the attachment text and ORDER BY t.tgname in _ROUTINES."""
+    grouped: dict[str, list[str]] = {}
+    for trigger, (table, function, bits) in sorted(REQUIRED_POSTGRES_TRIGGERS.items()):
+        grouped.setdefault(function, []).append(f"{trigger}:{table}:{bits}")
+    return {function: tuple(items) for function, items in grouped.items()}
+
+
+_TRIGGER_ATTACHMENTS = _trigger_attachments()
 
 
 def _trigger_body(name: str) -> str:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -22,9 +23,17 @@ from elspeth.contracts.call_data import HTTPCallRequest
 from elspeth.contracts.call_dispatch import CallAdmission, PendingCall
 from elspeth.contracts.enums import CallStatus, CallType
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.hashing import stable_hash
 from elspeth.core.landscape import LandscapeDB, run_coordination_repository
 from elspeth.core.landscape.execution.calls import CallAuditRepository
-from elspeth.core.landscape.schema import calls_table, runs_table, sink_effect_members_table, sink_effects_table, token_outcomes_table
+from elspeth.core.landscape.schema import (
+    calls_table,
+    node_states_table,
+    runs_table,
+    sink_effect_members_table,
+    sink_effects_table,
+    token_outcomes_table,
+)
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam
 from elspeth.plugins.sources.power_automate import PowerAutomateSource
 from tests.e2e.recovery.harness import spawn_database_process_with_pause
@@ -186,6 +195,94 @@ def test_partial_group_finalized_member_is_skipped_and_equal_rows_have_distinct_
     assert len(flow.requests("write")) == 2
     assert len(flow.requests("status")) == 3
     assert flow.requests("status")[-1]["delivery_id"] == before[1]["delivery_id"]
+
+
+@pytest.mark.parametrize("number", [1e-7, 1e-5])
+@pytest.mark.parametrize("over_by", [0, 1])
+def test_write_limit_uses_httpx_bytes_and_continues(tmp_path: Path, number: float, over_by: int) -> None:
+    rows = [{"record_id": "A", "result": number}, {"record_id": "B", "result": 0.0}]
+    # Engine delivery IDs always occupy 64 ASCII bytes.
+    body = {
+        "protocol": PROTOCOL,
+        "operation": "write",
+        "delivery_id": "a" * 64,
+        "payload_sha256": independent_payload_hash(rows[0]),
+        "data": rows[0],
+    }
+    size = len(httpx.Request("POST", WRITE_URL, json=body).content)
+    settings = pipeline_settings(tmp_path)
+    settings["sources"]["records"]["options"]["schema"]["fields"] = ["record_id: str", "result: float"]
+    options = settings["sinks"]["publish"]["options"]
+    options["schema"]["fields"] = ["record_id: str", "result: float"]
+    options["max_request_body_bytes"] = size - over_by
+    flow = DurablePowerAutomateFlow(tmp_path / "target.db", pages=[rows])
+    with flow.transport():
+        result = invoke(tmp_path, settings)
+    assert result.exit_code == (1 if over_by else 0), result.output
+    expected = rows[1:] if over_by else rows
+    assert [request["data"] for request in flow.requests("write")] == expected
+    assert [action["data"] for action in flow.actions()] == expected
+
+
+@pytest.mark.parametrize("lost_response", [None, 1, 2])
+def test_oversized_member_checks_status_but_never_writes_even_across_restart(tmp_path: Path, lost_response: int | None) -> None:
+    rows = [{"record_id": "A", "result": "ok"}, {"record_id": "B", "result": "x" * 1024}, {"record_id": "C", "result": "ok"}]
+    flow = DurablePowerAutomateFlow(tmp_path / "target.db", pages=[rows])
+    oversized_hash = independent_payload_hash(rows[1])
+    flow.absent_state = "not_applied"
+    flow.drop_write_response_at = lost_response
+    settings = pipeline_settings(tmp_path)
+    settings["sinks"]["publish"]["options"]["max_request_body_bytes"] = 512
+    with flow.transport():
+        result = invoke(tmp_path, settings)
+    if lost_response is not None:
+        assert result.exit_code != 0, result.output
+        assert len(flow.requests("write")) == lost_response
+        if lost_response == 1:
+            assert all(request["payload_sha256"] != oversized_hash for request in flow.requests("status"))
+        flow.drop_write_response_at = None
+        with flow.transport():
+            result = _resume(tmp_path, _run_id(tmp_path))
+    assert result.exit_code == 1, result.output
+    writes = flow.requests("write")
+    assert [request["data"] for request in writes] == [rows[0], rows[2]]
+    assert [action["data"] for action in flow.actions()] == [rows[0], rows[2]]
+    [status] = [request for request in flow.requests("status") if request["payload_sha256"] == oversized_hash]
+    assert "data" not in status
+    assert status["delivery_id"] not in {request["delivery_id"] for request in writes}
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db, db.engine.connect() as connection:
+        member = (
+            connection.execute(
+                select(sink_effect_members_table).where(sink_effect_members_table.c.member_effect_id == status["delivery_id"])
+            )
+            .mappings()
+            .one()
+        )
+        outcome = (
+            connection.execute(
+                select(token_outcomes_table).where(
+                    token_outcomes_table.c.token_id == member["token_id"], token_outcomes_table.c.completed == 1
+                )
+            )
+            .mappings()
+            .one()
+        )
+        error = json.loads(
+            connection.execute(
+                select(node_states_table.c.error_json).where(
+                    node_states_table.c.token_id == member["token_id"],
+                    node_states_table.c.node_id == member["sink_node_id"],
+                    node_states_table.c.status == "failed",
+                )
+            ).scalar_one()
+        )
+    reason = "Request for this row is larger than max_request_body_bytes."
+    digest = stable_hash({"diversion_reason": reason})
+    assert (member["member_state"], member["prepared_disposition"]) == ("finalized", "diverted")
+    assert member["reason_hash"] == error["context"]["diversion_reason_hash"] == digest
+    assert error["context"]["diversion_kind"] == "output_rejected"
+    assert error["exception"] == (f"effect-diversion:{digest}" if lost_response == 2 else reason)
+    assert (outcome["outcome"], outcome["path"], outcome["sink_name"]) == ("failure", "sink_discarded", "__discard__")
 
 
 def test_incomplete_streaming_source_refuses_resume_without_reloading(tmp_path: Path) -> None:

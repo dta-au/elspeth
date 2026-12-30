@@ -895,7 +895,7 @@ class CallAuditRepository:
             raise LandscapeRecordError("Call request materialization failed before dispatch") from exc
 
     @contextmanager
-    def _dispatch_transaction(self, call: Call, state: _StateCall | None, leader: CoordinationToken | None) -> Iterator[Connection]:
+    def _dispatch_transaction(self, op_id: str | None, state: _StateCall | None, leader: CoordinationToken | None) -> Iterator[Connection]:
         if state is not None:
             with fenced_item_transaction(
                 self._db.engine, member_token=state.member_token, work_item=state.work_item, verb="record_call"
@@ -904,11 +904,11 @@ class CallAuditRepository:
                     conn, state_id=state.state_id, run_id=state.member_token.run_id, token_id=state.work_item.token_id
                 )
                 yield conn
-        elif leader is not None and call.operation_id is not None:
+        elif leader is not None and op_id is not None:
             with fenced_leader_transaction(
                 self._db.engine, token=leader, window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, verb="record_operation_call"
             ) as conn:
-                self._verify_operation_parent(conn, operation_id=call.operation_id, run_id=leader.run_id)
+                self._verify_operation_parent(conn, operation_id=op_id, run_id=leader.run_id)
                 yield conn
         else:
             raise FrameworkBugError("Dispatch requires exactly one authorized parent")
@@ -986,7 +986,7 @@ class CallAuditRepository:
                 settled_at=None if refusal is None else timestamp,
             )
             owned = self._allocation_context(parent_id=parent, call_index=index, operation=operation)
-            with self._dispatch_transaction(opened, state, coordination_token) as conn:
+            with self._dispatch_transaction(operation_id, state, coordination_token) as conn:
                 values = self._insert_allocated_call(
                     conn,
                     {
@@ -1077,7 +1077,7 @@ class CallAuditRepository:
                 attached = _MaterializedCall(None, None, None)
             journal = self._prepare_journal_call(prepared, attached)
             result = replace(outcome, response_ref=attached.response_ref)
-            with self._dispatch_transaction(outcome, state, leader) as conn:
+            with self._dispatch_transaction(opened.operation_id, state, leader) as conn:
                 self._settle_on(conn, result, journal, attached.publication)
         except (RunLeadershipLostError, RunMembershipLostError, SchedulerLeaseLostError):
             # A former holder may finish just this attempt. Publishing further

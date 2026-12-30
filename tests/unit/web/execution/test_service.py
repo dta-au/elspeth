@@ -591,6 +591,34 @@ def _composition_state_record(
     )
 
 
+def _with_accepted_shield_review(
+    record: CompositionStateRecord, node_id: str, snapshot: PluginAvailabilitySnapshot
+) -> CompositionStateRecord:
+    """Resolve the server's shield card before testing a later launch gate."""
+    from dataclasses import replace
+
+    from elspeth.contracts.composer_interpretation import InterpretationKind
+    from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM, pending_execution_interpretation_sites, with_prompt_shield_reviews
+    from elspeth.web.sessions.converters import state_from_committed_record
+    from elspeth.web.sessions.pending_interpretation import StoredDraft, _resolve_pipeline_decision_review
+
+    pending = with_prompt_shield_reviews(state_from_committed_record(record), snapshot)
+    [site] = pending_execution_interpretation_sites(pending)
+    assert (site.component_id, site.user_term, site.kind) == (node_id, PROMPT_SHIELD_USER_TERM, InterpretationKind.PIPELINE_DECISION)
+    [node] = [node for node in pending.nodes if node.id == node_id]
+    [draft] = [row["draft"] for row in node.options[INTERPRETATION_REQUIREMENTS_KEY] if row["user_term"] == site.user_term]
+    assert isinstance(draft, str) and draft
+    _, nodes, _ = _resolve_pipeline_decision_review(
+        StoredDraft(replace(record, nodes=pending.to_dict()["nodes"])),
+        event_id=str(uuid4()),
+        affected_node_id=node_id,
+        user_term=site.user_term,
+        llm_draft=draft,
+        accepted_value=draft,
+    )
+    return replace(record, nodes=nodes)
+
+
 def _successful_core_validation_result() -> ValidationResult:
     """The real validator's successful core prefix, without advisories."""
     from elspeth.web.execution._validation_ledger import CORE_VALIDATION_CHECK_NAMES

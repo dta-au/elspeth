@@ -549,6 +549,7 @@ def cancellation_rows(policy_target: PolicyTarget) -> None:
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="Qualified Linux worker isolation")
 @pytest.mark.parametrize("ending", ["caller-cancel", "parent-deadline", "statement-timeout"])
+@pytest.mark.timing_sensitive
 async def test_native_cancellation_releases_owned_backend(
     policy_target: PolicyTarget,
     reader_url: str,

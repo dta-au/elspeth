@@ -452,6 +452,7 @@ class TestExecutionFlow:
                 }
             ],
         )
+        state_record = _service_tests._with_accepted_shield_review(state_record, "summarise", snapshot)
         mock_session_service.get_current_state.return_value = state_record
         service._yaml_generator = yaml_generator
         service._plugin_snapshot_factory = lambda _user_id: snapshot

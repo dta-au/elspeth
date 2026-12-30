@@ -64,6 +64,13 @@ SELECT cs.id
 """
 
 
+def _empty_draft() -> StatePayload:
+    return StatePayload(
+        data=CompositionStateData(sources={}, nodes=[], edges=[], outputs=[], metadata_={"name": "Audit", "description": ""}),
+        derived_from_state_id=None,
+    )
+
+
 @pytest.fixture
 def populated_audit_db(service):
     """Initialized audit DB with successful and rolled-back compose-turn writes."""
@@ -80,10 +87,7 @@ def populated_audit_db(service):
             RedactedToolRow(
                 "tc_populated_a",
                 '{"r": 1}',
-                StatePayload(
-                    data=CompositionStateData(),
-                    derived_from_state_id=None,
-                ),
+                _empty_draft(),
             ),
         ),
         parent_composition_state_id=None,
@@ -111,10 +115,7 @@ def populated_audit_db(service):
                 RedactedToolRow(
                     "tc_populated_a",
                     "{}",
-                    StatePayload(
-                        data=CompositionStateData(),
-                        derived_from_state_id=None,
-                    ),
+                    _empty_draft(),
                 ),
             ),
             parent_composition_state_id=None,
@@ -146,10 +147,7 @@ def test_backward_direction_holds_after_successful_persist(service):
                 '{"r": 1}',
                 # B1 (Phase 1 plan-review synthesis): no ``version=``;
                 # ``_insert_composition_state`` allocates under the lock.
-                StatePayload(
-                    data=CompositionStateData(),
-                    derived_from_state_id=None,
-                ),
+                _empty_draft(),
             ),
         ),
         parent_composition_state_id=None,
@@ -179,10 +177,7 @@ def test_backward_direction_holds_after_integrity_error_rollback(service):
                 "tc_x",
                 "{}",
                 # B1: no ``version=``; helper allocates under the lock.
-                StatePayload(
-                    data=CompositionStateData(),
-                    derived_from_state_id=None,
-                ),
+                _empty_draft(),
             ),
         ),
         parent_composition_state_id=None,
@@ -213,10 +208,7 @@ def test_backward_direction_holds_after_integrity_error_rollback(service):
                     "tc_x",
                     "{}",
                     # B1: no ``version=``.
-                    StatePayload(
-                        data=CompositionStateData(),
-                        derived_from_state_id=None,
-                    ),
+                    _empty_draft(),
                 ),
             ),
             parent_composition_state_id=None,
@@ -262,7 +254,7 @@ def test_turn_assistant_row_state_diverges_from_post_turn_settlement_state(servi
             RedactedToolRow(
                 "tc_d1",
                 '{"r": 1}',
-                StatePayload(data=CompositionStateData(), derived_from_state_id=None),
+                _empty_draft(),
             ),
         ),
         parent_composition_state_id=None,
@@ -283,7 +275,7 @@ def test_turn_assistant_row_state_diverges_from_post_turn_settlement_state(servi
             RedactedToolRow(
                 "tc_d2",
                 '{"r": 2}',
-                StatePayload(data=CompositionStateData(), derived_from_state_id=None),
+                _empty_draft(),
             ),
         ),
         parent_composition_state_id=pre_turn_state_id,
@@ -354,17 +346,17 @@ def test_get_messages_orders_assistant_before_tool_rows_within_one_turn(service)
             RedactedToolRow(
                 "tc_a",
                 "{}",
-                StatePayload(data=CompositionStateData(), derived_from_state_id=None),
+                _empty_draft(),
             ),
             RedactedToolRow(
                 "tc_b",
                 "{}",
-                StatePayload(data=CompositionStateData(), derived_from_state_id=None),
+                _empty_draft(),
             ),
             RedactedToolRow(
                 "tc_c",
                 "{}",
-                StatePayload(data=CompositionStateData(), derived_from_state_id=None),
+                _empty_draft(),
             ),
         ),
         parent_composition_state_id=None,

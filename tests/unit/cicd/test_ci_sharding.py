@@ -106,6 +106,86 @@ def test_shards_are_stable_disjoint_and_complete() -> None:
     assert [shard_index(nodeid, 4) for nodeid in reversed(nodeids)] == list(reversed([shard_index(nodeid, 4) for nodeid in nodeids]))
 
 
+def test_postgres_shards_schedule_whole_files_and_preserve_all_native_ids() -> None:
+    profile = load_duration_profile(REPO_ROOT)
+    heavy = "tests/testcontainer/web/test_run_settlement_postgres.py::test_one"
+    nodes = ["a.py::test_a", "b.py::test_b[1]", heavy, "c.py::test_c", "b.py::test_b[2]"]
+    groups = [select_long_run_nodeids(nodes, nodes, "testcontainer", None, 4, i, profile) for i in range(4)]
+    assert groups == [[heavy], [nodes[1], nodes[4]], [nodes[0]], [nodes[3]]]
+    assert sorted(node for group in groups for node in group) == sorted(nodes)
+    reverse = nodes[::-1]
+    assert [select_long_run_nodeids(reverse, reverse, "testcontainer", None, 4, i, profile) for i in range(4)] == [
+        group[::-1] for group in groups
+    ]
+    with pytest.raises(ValueError):
+        select_long_run_nodeids(nodes, nodes[:-1], "testcontainer", None, 4, 0, profile)
+    with pytest.raises(ValueError):
+        select_long_run_nodeids(nodes * 2, nodes * 2, "testcontainer", None, 4, 0, profile)
+
+
+def _postgres_attempt(artifacts: Path, monkeypatch: pytest.MonkeyPatch, index: int, attempt: int, status: int) -> Path:
+    nodes = [f"tests/{name}.py::test_case[{n}]" for name in "abcd" for n in range(2)]
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(attempt))
+    monkeypatch.setenv("GITHUB_JOB", "testcontainer-shard")
+    manifest = build_long_run_manifest(REPO_ROOT, nodes, nodes, "testcontainer", None, 4, index)
+    folder = artifacts / f"testcontainer-shard-{index}-attempt-{attempt}"
+    folder.mkdir()
+    _publish_manifest(folder / "shard-manifest.json", finalize_long_run_manifest(manifest, status, None))
+    monkeypatch.setenv("GITHUB_JOB", "testcontainer")
+    return folder
+
+
+@pytest.fixture
+def postgres_shards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    commit = evidence_identity(REPO_ROOT)["tested_commit"]
+    assert commit is not None
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_SHA", commit)
+    monkeypatch.setenv("GITHUB_RUN_ID", "1234")
+    for index in (0, 1, 3):
+        _postgres_attempt(tmp_path, monkeypatch, index, 1, 0)
+    return tmp_path
+
+
+def test_postgres_rerun_only_failed_shard_two(postgres_shards: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def validate() -> dict[str, str]:
+        return validate_long_run_shards(postgres_shards, 4, REPO_ROOT, LANE, testcontainer=True)
+
+    with pytest.raises(ValueError, match="Missing producer"):
+        validate()
+    _postgres_attempt(postgres_shards, monkeypatch, 2, 1, 1)
+    with pytest.raises(ValueError, match="Newest artifact"):
+        validate()
+    _postgres_attempt(postgres_shards, monkeypatch, 2, 2, 0)
+    assert validate() == {
+        f"testcontainer-shard-{i}": f"testcontainer-shard-{i}-attempt-{attempt}" for i, attempt in enumerate((1, 1, 2, 1))
+    }
+    _postgres_attempt(postgres_shards, monkeypatch, 2, 3, 1)
+    with pytest.raises(ValueError, match="Newest artifact"):
+        validate()
+
+
+@pytest.mark.parametrize("damage", ["duplicate", "omitted", "split", "collection_digest", "tested_commit", "github_run_id"])
+def test_postgres_refuses_invalid_evidence(postgres_shards: Path, monkeypatch: pytest.MonkeyPatch, damage: str) -> None:
+    report = _postgres_attempt(postgres_shards, monkeypatch, 2, 1, 0) / "shard-manifest.json"
+    validate_long_run_shards(postgres_shards, 4, REPO_ROOT, LANE, testcontainer=True)
+    manifest = json.loads(report.read_text())
+    other_report = postgres_shards / "testcontainer-shard-1-attempt-1" / report.name
+    other = json.loads(other_report.read_text())
+    if damage == "duplicate":
+        manifest["selected_nodeids"].append(other["selected_nodeids"][0])
+    elif damage == "omitted":
+        manifest["selected_nodeids"].pop()
+    elif damage == "split":
+        manifest["selected_nodeids"].append(other["selected_nodeids"].pop())
+        _publish_manifest(other_report, other)
+    else:
+        manifest[damage] = "9999"
+    _publish_manifest(report, manifest)
+    with pytest.raises(ValueError):
+        validate_long_run_shards(postgres_shards, 4, REPO_ROOT, LANE, testcontainer=True)
+
+
 def test_long_run_catalog_names_the_three_existing_cases() -> None:
     prefix = "tests/unit/architecture/test_web_landscape_mutation_fencing.py::"
     expected = {

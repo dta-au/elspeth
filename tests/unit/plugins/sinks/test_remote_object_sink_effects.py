@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import io
 import json
 import os
@@ -34,6 +35,7 @@ from elspeth.contracts.sink_effects import (
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.orchestrator.preflight import validate_sink_effect_capability
 from elspeth.plugins.sinks import _remote_object_effects as remote_effects
+from elspeth.plugins.sinks._csv_cells import CSVCellError
 from elspeth.plugins.sinks._remote_object_effects import RemoteObjectPreconditionError
 from elspeth.plugins.sinks.aws_s3_sink import AWSS3Sink, S3ConditionalWriteRejectedError
 from elspeth.plugins.sinks.azure_blob_sink import AzureBlobSink
@@ -261,11 +263,147 @@ def _expected_diversion_attribution(sink: AWSS3Sink | AzureBlobSink) -> tuple[di
     )
 
 
+_FLEXIBLE = {"mode": "flexible", "fields": ["id: str", "name: str"]}
+
+
+@pytest.mark.parametrize("factory", [_s3, _azure])
+@pytest.mark.parametrize("fmt", ["csv", "json", "jsonl"])
+@pytest.mark.parametrize("schema", [_SCHEMA, _FLEXIBLE])
+@pytest.mark.parametrize("bad", [(0,), (1,), (0, 1, 2)])
+def test_object_excludes_only_rows_missing_custom_headers(factory: Any, fmt: str, schema: dict[str, Any], bad: tuple[int, ...]) -> None:
+    store = _S3Store() if factory is _s3 else _AzureStore()
+    sink = factory(store, format=fmt, schema=schema, headers={"id": "ID", "name": "NAME"})
+    rows: list[dict[str, object]] = [{"id": str(i), "name": "Ada"} for i in range(3)]
+    for i in bad:
+        rows[i]["note"] = "private"
+    members = tuple(_member(i, row) for i, row in enumerate(rows))
+    plan = _prepare(sink, effect_id="4" * 64, current=members, target_snapshot=members)
+    accepted = tuple(i for i in range(3) if i not in bad)
+    assert plan.safe_evidence["accepted_ordinals"] == accepted
+    assert plan.safe_evidence["diverted_ordinals"] == bad
+    assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(sink)
+    assert tuple(d.row_index for d in sink._get_diversions()) == bad
+    for refusal in sink._get_diversions():
+        assert refusal.kind.value == "output_schema_mismatch"
+        assert refusal.reason == "Row has fields without a custom header: note. Add them to `headers`, or remove them before this output."
+    if not accepted:
+        assert plan.descriptor_mode is SinkEffectDescriptorMode.NO_PUBLICATION
+        assert store.value is None
+        return
+    sink.commit_effect(plan, _CTX)
+    assert store.value is not None
+    body = store.value.body.decode()
+    if fmt == "csv":
+        written = list(csv.DictReader(io.StringIO(body)))
+    else:
+        written = json.loads(body) if fmt == "json" else [json.loads(line) for line in body.splitlines()]
+    assert written == [{"ID": str(i), "NAME": "Ada"} for i in accepted]
+
+
+@pytest.mark.parametrize("factory", [_s3, _azure])
+@pytest.mark.parametrize("fmt", ["csv", "json", "jsonl"])
+def test_custom_headers_preserve_predecessor_when_next_batch_adds_a_field(factory: Any, fmt: str) -> None:
+    store = _S3Store() if factory is _s3 else _AzureStore()
+    headers = {"id": "ID"}
+    first = factory(store, format=fmt, headers=headers)
+    prior = _member(0, {"id": "1"})
+    plan = _prepare(first, effect_id="a" * 64, current=(prior,), target_snapshot=(prior,))
+    result = first.commit_effect(plan, _CTX)
+    sink = factory(store, format=fmt, headers=headers)
+    bad = _member(0, {"id": "2", "note": "private"}, identity=1)
+    good = _member(1, {"id": "3"}, identity=2)
+    successor = _prepare(
+        sink,
+        effect_id="b" * 64,
+        current=(bad, good),
+        predecessor=result.descriptor,
+        target_snapshot=(prior, replace(bad, ordinal=1), replace(good, ordinal=2)),
+    )
+    assert sink.commit_effect(successor, _CTX).diverted_ordinals == (0,)
+    assert store.value is not None
+    body = store.value.body.decode()
+    if fmt == "csv":
+        written = list(csv.DictReader(io.StringIO(body)))
+    else:
+        written = json.loads(body) if fmt == "json" else [json.loads(line) for line in body.splitlines()]
+    assert written == [{"ID": "1"}, {"ID": "3"}]
+
+
+@pytest.mark.parametrize("factory", [_s3, _azure])
+@pytest.mark.parametrize("fmt", ["csv", "json", "jsonl"])
+@pytest.mark.parametrize(
+    ("schema", "field"),
+    [
+        (_FLEXIBLE, "name"),
+        ({"mode": "observed", "required_fields": ["name"]}, "name"),
+        ({"mode": "flexible", "fields": ["id: str", "_1st: str"]}, "_1st"),
+        ({"mode": "flexible", "fields": ["id: str", "_1st: str?"]}, "_1st"),
+    ],
+)
+def test_object_missing_declared_header_stops_before_upload(factory: Any, fmt: str, schema: dict[str, Any], field: str) -> None:
+    store = _S3Store() if factory is _s3 else _AzureStore()
+    sink = factory(store, format=fmt, schema=schema, headers={"id": "ID"})
+    members = (_member(0, {"id": "1", field: "Ada"}),)
+    message = "must map every S3 output field" if factory is _s3 and fmt == "csv" else f"has no mapping for field '{field}'"
+    with pytest.raises(ValueError, match="CUSTOM header mode " + message):
+        _prepare(sink, effect_id="4" * 64, current=members, target_snapshot=members)
+    assert not sink._get_diversions()
+    assert store.value is None
+
+
+@pytest.mark.parametrize("factory", [_s3, _azure])
+@pytest.mark.parametrize("fmt", ["json", "jsonl"])
+@pytest.mark.parametrize("present", [False, True])
+def test_json_object_requires_only_present_optional_headers(factory: Any, fmt: str, present: bool) -> None:
+    store = _S3Store() if factory is _s3 else _AzureStore()
+    schema = {"mode": "flexible", "fields": ["id: str", "name: str?"]}
+    sink = factory(store, format=fmt, schema=schema, headers={"id": "ID"})
+    members = (_member(0, {"id": "1", "name": "Ada"} if present else {"id": "1"}),)
+    if present:
+        with pytest.raises(ValueError, match="CUSTOM header mode has no mapping for field 'name'"):
+            _prepare(sink, effect_id="4" * 64, current=members, target_snapshot=members)
+        assert store.value is None
+    else:
+        plan = _prepare(sink, effect_id="4" * 64, current=members, target_snapshot=members)
+        sink.commit_effect(plan, _CTX)
+        assert store.value is not None
+        assert json.loads(store.value.body) == ([{"ID": "1"}] if fmt == "json" else {"ID": "1"})
+    assert not sink._get_diversions()
+
+
 @pytest.mark.parametrize("factory", [_s3, _azure])
 def test_remote_sinks_declare_recoverable_pipeline_effects(factory: Any) -> None:
     store = _S3Store() if factory is _s3 else _AzureStore()
     sink = factory(store)
     validate_sink_effect_capability(sink, "write", SinkEffectInputKind.PIPELINE_MEMBERS)
+
+
+def test_azure_nested_csv_cells_restage_exactly() -> None:
+    fields = {"id": "ID", "payload": "Data", "__diversion_reason": "Why", "__diverted_from": "From", "__diversion_timestamp": "When"}
+    sink = _azure(_AzureStore(), format="csv", headers=fields, csv_options={"encoding": "ascii"})
+    values = [{"city": "Zürich", "items": [True, None]}, ["a,b", {"x": False}]]
+    fallback = {"id": 2, "payload": values[1], "__diversion_reason": "r", "__diverted_from": "out", "__diversion_timestamp": "t"}
+    members = (_member(0, {"id": 1, "payload": values[0]}), replace(_member(1, fallback), primary_effect_id="e" * 64))
+    plan = _prepare(sink, effect_id="af" * 32, current=members, target_snapshot=members)
+    path = Path(str(plan.safe_evidence["staging_path"]))
+    data = path.read_bytes()
+    assert sha256(data).hexdigest() == plan.payload_hash
+    rows = list(csv.DictReader(io.StringIO(data.decode("ascii"))))
+    assert list(rows[0]) == list(fields.values())
+    assert [r["Why"] for r in rows] == ["", "r"]
+    for cells, value in zip(rows, values, strict=True):
+        assert cells["Data"] == json.dumps(value, allow_nan=False)
+        assert json.loads(cells["Data"]) == value
+    path.unlink()
+    sink.restage_effect(plan, SinkEffectPipelineMembersInput(members, members, len(members)), _CTX)
+    assert path.read_bytes() == data
+
+
+@pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
+def test_azure_csv_rejects_nonfinite_nested_numbers(number: float) -> None:
+    sink = _azure(_AzureStore(), format="csv")
+    with pytest.raises(CSVCellError, match="finite numbers"):
+        sink._serialize_rows([{"payload": [{"value": number}]}])
 
 
 def test_azure_target_identifies_storage_account() -> None:

@@ -16,11 +16,10 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import select
 
-from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
+from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
 from elspeth.web.blobs import prompt_text_routes
 from elspeth.web.blobs.prompt_editor import PromptBinding
 from elspeth.web.blobs.service import content_hash
-from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
 from elspeth.web.composer.tools._common import _options_with_default_model_choice_review, _options_with_default_prompt_template_review
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.models import blobs_table, interpretation_events_table, prompt_file_approvals_table
@@ -42,12 +41,14 @@ from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.blobs.test_prompt_editor import (
     _admit,
     _approve_card,
+    _approve_shield_card,
     _live_prompt_setup,
     _raise_prompt_card,
     _review_state,
     _save,
     _save_editor_state,
     _save_side_effects,
+    _surface_missing_cards,
 )
 from tests.unit.web.blobs.test_routes import _create_session, _make_app, _upload_blob
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
@@ -594,24 +595,8 @@ def test_binding_set_changed_before_commit_is_refused_and_rolled_back(
 
 def _issue_owed_card(service: Any, blob_service: Any, session_id: str) -> UUID:
     """The validate route's repair pass over the current head; returns the one pending prompt card."""
-    record = asyncio.run(service.get_current_state(UUID(session_id)))
-    assert record is not None
     with fenced_operation_context(blob_service._engine, session_id) as operation:
-        asyncio.run(
-            surface_pending_interpretation_reviews_for_state(
-                state_from_record(record),
-                sessions_service=service,
-                session_id=session_id,
-                current_state_id=str(record.id),
-                surface_origin=InterpretationSurfaceOrigin.COMPOSER_LLM,
-                model_identifier="test-model",
-                model_version="test-model",
-                provider="test-provider",
-                composer_skill_hash="a" * 64,
-                only_missing_evidence=True,
-                session_operation_context=operation,
-            )
-        )
+        asyncio.run(_surface_missing_cards(service, session_id, operation))
     with blob_service._engine.connect() as conn:
         pending = conn.execute(
             select(interpretation_events_table.c.id).where(
@@ -684,6 +669,7 @@ def test_unreadable_recovery_after_reverting_past_an_editor_save_reattaching_the
     _agent_attaches(service, blob_service, session_id, tmp_path, "prompt_template", file_a)
     assert _review_state(service, session_id)[0]["first"] == "pending"
     _approve_card(service, blob_service, session_id, _issue_owed_card(service, blob_service, session_id))
+    _approve_shield_card(service, blob_service, session_id)
 
     saved = _save(client, session_id, file_a["id"], "file A again", current_hash)
     assert saved.status_code == 200, saved.text
@@ -698,6 +684,7 @@ def _reverted_behind_a_later_approval(tmp_path: Path) -> tuple[Any, Any, Any, st
     file_c = _upload_blob(client, session_id, b"file C before", "c.txt", "text/plain")
     _agent_attaches(service, blob_service, session_id, tmp_path, "system_prompt", file_c)
     _approve_card(service, blob_service, session_id, _issue_owed_card(service, blob_service, session_id))
+    _approve_shield_card(service, blob_service, session_id)
     later = _head_id(service, session_id)
     assert [snapshot.node_id for snapshot in _admit(service, blob_service, session_id)] == ["first"]
     _revert(client, session_id, earlier)
@@ -737,6 +724,7 @@ def test_out_of_date_approval_recovery_attaching_a_newly_uploaded_copy_works(tmp
     copy = _upload_blob(client, session_id, _A_BEFORE, "a-again.txt", "text/plain")
     _agent_attaches(service, blob_service, session_id, tmp_path, "prompt_template", copy)
     _approve_card(service, blob_service, session_id, _issue_owed_card(service, blob_service, session_id))
+    _approve_shield_card(service, blob_service, session_id)
 
     saved = _save(client, session_id, copy["id"], "file A after", copy["content_hash"])
     assert saved.status_code == 200, saved.text

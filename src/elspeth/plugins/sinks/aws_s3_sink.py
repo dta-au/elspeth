@@ -57,6 +57,7 @@ from elspeth.plugins.infrastructure.display_headers import (
     apply_display_headers,
     get_effective_display_headers,
     init_display_headers,
+    missing_header_reason,
     set_resume_field_resolution,
 )
 from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
@@ -737,7 +738,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
     name = "aws_s3"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:46edfab84611789a"
+    source_file_hash: str | None = "sha256:31ea0249d1bf4a59"
     config_model = AWSS3SinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -1005,6 +1006,12 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         diverted_keys: set[tuple[str, str]] = set()
         for member in effect_input.members:
             row = deep_thaw(member.row)
+            if reason := missing_header_reason(self, row, self._schema_config):
+                self._divert_row(row, row_index=member.ordinal, reason=reason, kind=OutputRefusalKind.SCHEMA)
+                diverted.append(member.ordinal)
+                diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=reason))
+                diverted_keys.add((member.token_id, member.row_id))
+                continue
             probe_fields = self._get_fieldnames_from_schema_or_rows([row])
             probe_rows = apply_display_headers(self, [row]) if self._format in {"json", "jsonl"} else [row]
             # The probe writes the same display header the final object
@@ -1049,17 +1056,16 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         effect_input: SinkEffectPipelineMembersInput,
     ) -> tuple[Any, tuple[int, ...], tuple[int, ...], tuple[Any, ...]]:
         rows, accepted, diverted, diversion_attribution = self._preflight_effect_members(effect_input)
-        data_fields = self._get_fieldnames_from_schema_or_rows(rows)
-        display_fields = self._display_fieldnames(data_fields)
+        data_fields = self._get_fieldnames_from_schema_or_rows(rows) if self._format == "csv" else []
         displayed_rows = apply_display_headers(self, rows) if self._format in {"json", "jsonl"} else rows
         serialized = _serialize_rows_to_spool(
             displayed_rows,
             format=self._format,
             csv_options=self._csv_options,
-            fieldnames=data_fields if self._format == "csv" else display_fields,
+            fieldnames=data_fields,
             max_object_bytes=self._max_object_bytes,
             max_record_chars=self._max_record_chars,
-            header_fields=display_fields if self._format == "csv" else None,
+            header_fields=self._display_fieldnames(data_fields) if self._format == "csv" else None,
         )
         return serialized, accepted, diverted, diversion_attribution
 

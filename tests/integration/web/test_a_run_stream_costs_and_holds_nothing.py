@@ -26,11 +26,13 @@ from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.plugins.transforms.passthrough import PassThrough
 from elspeth.web.execution import audit_waits, routes
 from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
+from elspeth.web.execution.schemas import CompletedData
 from elspeth.web.sessions.models import run_events_table
 from tests.helpers.recovered_run_app import pass_often
 from tests.helpers.sqlite_steps import sqlite_steps
 from tests.integration.web.test_a_stopping_server_leaves_its_runs import _next_server, _output_ids, _stored
 from tests.integration.web.test_execute_terminal_write_held import _bounded, _HeldRun, _run_with_a_held_write
+from tests.unit.web.execution.test_progress import _accounting
 
 # Well under the wait of every service manager before it kills.
 _SOON = 5.0
@@ -195,18 +197,27 @@ async def test_a_listener_that_began_with_the_newest_events_is_told_at_the_end_t
             newest = partial(reader.read_newest, identity_id="testuser", run_id=UUID(run.run_id))
             mine = run_events_table.c.run_id == run.run_id
 
-            def put(sequence: int, event_type: str) -> None:
-                values = {"id": str(uuid4()), "run_id": run.run_id, "timestamp": datetime.now(UTC), "data": {}}
+            def put_completed(sequence: int) -> None:
+                data = CompletedData(status="completed", accounting=_accounting(), landscape_run_id=run.run_id)
                 with run.session_engine.begin() as conn:
-                    conn.execute(insert(run_events_table).values(**values, sequence=sequence, event_type=event_type))
+                    conn.execute(
+                        insert(run_events_table).values(
+                            id=str(uuid4()),
+                            run_id=run.run_id,
+                            timestamp=datetime.now(UTC),
+                            sequence=sequence,
+                            event_type="completed",
+                            data=data.model_dump(mode="json"),
+                        )
+                    )
 
             _store_progress_up_to(run, 10)
-            put(11, "completed")
+            put_completed(11)
             assert [record.sequence for record in newest(after_sequence=0) or ()] == [10, 11]
             with run.session_engine.begin() as conn:
                 conn.execute(delete(run_events_table).where(mine, run_events_table.c.sequence.in_([5, 11])))
             assert [record.sequence for record in newest(after_sequence=0) or ()] == [9, 10]
-            put(11, "completed")
+            put_completed(11)
             for after in (0, 10):
                 with pytest.raises(AuditIntegrityError, match="noncontiguous"):
                     newest(after_sequence=after)

@@ -189,6 +189,7 @@ def test_environment_resolver_uses_only_the_exact_historical_signer_mapping(
             "log_level": "info",
             "occurrence_kind": "audit_export_verify",
             "outcome": "success",
+            "principal_id": None,
             "secret_name": "RETAINED_AUDIT_KEY",
         }
     ]
@@ -206,6 +207,7 @@ def test_environment_resolver_uses_only_the_exact_historical_signer_mapping(
             "log_level": "info",
             "occurrence_kind": "audit_export_verify",
             "outcome": "failure",
+            "principal_id": None,
             "secret_name": "RETAINED_AUDIT_KEY",
         }
     ]

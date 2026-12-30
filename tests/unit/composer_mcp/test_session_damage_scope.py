@@ -239,6 +239,7 @@ async def test_damaged_acknowledgement_found_by_preview_blocks_only_its_session(
                         "draft": card,
                         "accepted_value": card,
                         "accepted_artifact_hash": source_data_contract_artifact_hash(("a",)),
+                        "resolved_prompt_template_hash": None,
                         "settled_by_opt_out": False,
                         "event_id": "event",
                     }

@@ -3097,6 +3097,7 @@ _SCOPE_LINES = (
     "src/elspeth/contracts/prompt_guard",
     "src/elspeth/web/catalog/",
     "src/elspeth/web/composer/",
+    "src/elspeth/web/composer_metadata.py",
     "src/elspeth/web/execution/",
     "src/elspeth/web/interpretation_state",
     "src/elspeth/web/plugin_policy/",
@@ -3116,7 +3117,7 @@ def test_every_scope_line_holds_its_files(tmp_path: Path, ratchet_base: str, lin
     """A new open place under any line is red, and the line itself cannot be dropped."""
     _write_ratchet_policy(tmp_path, scope=list(_SCOPE_LINES))
     base = _ratchet_commit(tmp_path, "fixture base with the tracked scope", ratchet_base)
-    inside = f"{line}inside.py" if line.endswith("/") else f"{line}.py"
+    inside = f"{line}inside.py" if line.endswith("/") else Path(line).with_suffix(".py").as_posix()
     _write_ratchet_probe(tmp_path, "from typing import Any\ndef added(value: Any) -> None: ...\n", inside)
     head = _repin_ratchet_head(tmp_path, base)
     red = _ratchet_cli(tmp_path, "--census-base", base)

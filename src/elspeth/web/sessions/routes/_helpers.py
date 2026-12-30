@@ -800,7 +800,7 @@ def _litellm_error_detail(
 ) -> ProviderErrorDetail:
     """Build the HTTP error payload for LiteLLM failures.
 
-    ``detail`` remains class-name-only for the stable redaction contract. When
+    ``detail`` is a class name or one fixed operator sentence. When
     staging/debug mode is explicitly enabled, ``provider_detail`` carries a
     bounded, scrubbed provider message for operator triage.
 
@@ -812,9 +812,9 @@ def _litellm_error_detail(
     """
     detail: ProviderErrorDetail = {
         "error_type": error_type,
-        "detail": public_provider_error_class(exc),
+        "detail": (public_detail := public_provider_error_class(exc)),
     }
-    if not expose_provider_error or isinstance(exc, PROVIDER_REQUEST_FAILURES):
+    if not expose_provider_error or isinstance(exc, PROVIDER_REQUEST_FAILURES) or public_detail != type(exc).__name__:
         return detail
 
     # Exact-type dispatch on our own ``_BadRequestLLMError`` carrier (raised

@@ -1,4 +1,4 @@
-"""Replay the ELSPETH 0.8.20 PDF API walkthrough using Python and curl."""
+"""Replay the PDF walkthrough against the current ELSPETH API using Python and curl."""
 
 import argparse
 import getpass
@@ -120,11 +120,24 @@ def compose(api, session, state_id):
 
 
 def review_prompt(api, session):
-    events = api.request("GET", session + "/interpretations?status=pending")["events"]
-    require(
-        len(events) == 1 and events[0]["kind"] == "llm_prompt_template", "Expected one prompt review; inspect additional decisions manually"
-    )
-    route = session + "/interpretations/" + events[0]["id"]
+    reviews = session + "/interpretations"
+    unexpected = "Unexpected review cards; inspect pending decisions manually"
+    events = api.request("GET", reviews + "?status=pending")["events"]
+    if len(events) == 2:
+        cards = {event["kind"]: event for event in events}
+        require(set(cards) == {"llm_prompt_template", "pipeline_decision"}, unexpected)
+        require(all(event["affected_node_id"] == "read_page" for event in events), unexpected)
+        risk = cards["pipeline_decision"]
+        require(risk["user_term"] == "prompt_injection_shield_recommendation", unexpected)
+        decision = risk["decision"]
+        require(decision is not None and decision["shown_by_value"] is True, unexpected)
+        require(any(fact["name"] == "shield_risk" and fact["value"] for fact in decision["facts"]), unexpected)
+        display("Prompt shield review for read_page\n" + json.dumps({"facts": decision["facts"], "draft": risk["llm_draft"]}, indent=2))
+        confirm("Accept the displayed risk for read_page?")
+        api.request("POST", reviews + "/" + risk["id"] + "/resolve", body={"choice": "accepted_as_drafted"})
+        events = api.request("GET", reviews + "?status=pending")["events"]
+    require(len(events) == 1 and events[0]["kind"] == "llm_prompt_template", unexpected)
+    route = reviews + "/" + events[0]["id"]
     snapshot = api.request("GET", route + "/prompt")
     display("Review this prompt before running the model:\n" + json.dumps(snapshot["authored_surface"], indent=2))
     require(snapshot["is_live_review"] and snapshot["node_id"] == "read_page", "Unexpected prompt card")

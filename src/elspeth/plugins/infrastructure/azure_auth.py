@@ -208,7 +208,7 @@ class AzureAuthConfig(BaseModel):
         if self._is_set(self.connection_string):
             # _is_set guarantees non-None non-whitespace
             connection_string = cast(str, self.connection_string)
-            return BlobServiceClient.from_connection_string(connection_string)
+            return BlobServiceClient.from_connection_string(connection_string, permit_redirects=False)
 
         elif self._is_set(self.sas_token):
             # SAS token auth: append token to account URL

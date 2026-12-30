@@ -238,6 +238,7 @@ operator-owned `credential_ref`. A server-scoped profile resolves only through
 the server store; a user-scoped profile resolves only through that principal's
 store. Web-authored pipeline state stores the opaque profile alias, not the
 provider, model, endpoint, or credential binding.
+Model requests go to the configured provider address only.
 
 An operator may set `pool_size` to an integer of at least 1 in an `llm_profiles`
 entry. It bounds concurrent provider calls within each profile-bound LLM
@@ -706,7 +707,7 @@ secrets:
 Web deployments authorize Composer secret destinations with `secret_wiring_allowlist`. Azure Blob SAS and service-principal rules
 name the secret, destination and exact HTTPS origin; managed-identity rules name `use_managed_identity` and the origin but omit
 `secret`. Host case, port 443, a DNS trailing dot and one trailing slash normalize; other ports are preserved. User information,
-wildcards, longer paths, queries and fragments are refused. The client disables redirects for these three methods.
+wildcards, longer paths, queries and fragments are refused. Azure Blob requests go to the configured address only for all four sign-in methods.
 Omit `origin` for every other option, including `connection_string`.
 
 ### Source Options
@@ -1181,6 +1182,12 @@ objects. The audit export always needs its own path. One output can still receiv
 The `chroma_sink` sink was removed in 0.8.18; settings that name it are refused
 as an unknown plugin.
 
+The local `csv` sink writes each object or list as single-line JSON in one cell, for example `{"tags": ["a", "b"]}`.
+Read the CSV record first, then parse that cell as JSON.
+
+With `format: csv`, the `azure_blob` sink also writes objects and lists as single-line JSON in one cell, for example `[true, null]`.
+Read the CSV record first, then parse that cell as JSON.
+
 ### Text sink contract
 
 The `text` sink requires `path`, `schema`, and `field`. The named field must be
@@ -1231,7 +1238,7 @@ sinks:
 | `csv_options.delimiter` | string | No | `,` | Single-character field delimiter (`format: csv`) |
 | `csv_options.encoding` | string | No | `utf-8` | Output encoding (`format: csv`) |
 | `csv_options.include_header` | bool | No | `true` | Write the CSV header record (`format: csv`) |
-| `headers` | string or mapping | No | (normalized) | Output header names: normalized (default), `original`, or an explicit mapping |
+| `headers` | string or mapping | No | (normalized) | Use normalized names (default), `original`, or an explicit mapping. If a row adds an undeclared field without a mapping, the output follows `on_write_failure` for that row. |
 | `region_name` | string | No | (AWS default resolution) | Signing-region override |
 | `endpoint_url` | string | No | (AWS default) | S3-compatible HTTP endpoint. **CLI and batch runs only** — see below |
 | `max_object_bytes` | int | No | `268435456` (256 MiB) | Cap on the serialized object; the ceiling is 1 GiB |
@@ -1623,7 +1630,7 @@ Bedrock uses the AWS default credential chain unless you supply
 | `model` | string | **Yes** | — | Model identifier such as `anthropic/claude-sonnet-4.6`; must appear in the OpenRouter catalog while `base_url` is the canonical endpoint |
 | `api_key` | string | **Yes** | — | OpenRouter API key |
 | `base_url` | string | No | `https://openrouter.ai/api/v1` | API base URL; HTTPS is required except for loopback hosts |
-| `timeout_seconds` | float | No | `60.0` | Positive wall-clock limit in seconds for the provider HTTP request only, including DNS, connect, TLS, send, headers, body, and redirects. Configure limiter waits under `rate_limit`. |
+| `timeout_seconds` | float | No | `60.0` | Positive wall-clock limit in seconds for the provider HTTP request only, including DNS, connect, TLS, send, headers and body; a redirect ends the request. Configure limiter waits under `rate_limit`. |
 | `tracing` | mapping | No | (none) | Optional plugin-internal tracing (`langfuse` only; `azure_ai` is not supported for OpenRouter) |
 
 ```yaml

@@ -17,11 +17,13 @@ from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import CompletionCheck
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.http_header_values import require_bearer_token, require_http_header_value, require_provider_headers
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.contracts.value_source import ValueSource
+from elspeth.core.litellm_policy import configure_litellm_clients
 from elspeth.core.provider_environment import ProviderCredentialConflictError, require_provider_namespace
 from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
@@ -333,7 +335,9 @@ def _redacted_bedrock_error(error: LLMClientError) -> LLMClientError:
     if isinstance(error, (EmptyCompletionError, FilteredCompletionError, MalformedGenerationError)):
         return error
     redacted: LLMClientError
-    if isinstance(error, RateLimitError):
+    if str(error) == CONFIGURED_ADDRESS_ERROR:
+        redacted = LLMClientError(CONFIGURED_ADDRESS_ERROR, retryable=False)
+    elif isinstance(error, RateLimitError):
         redacted = RateLimitError(_STATIC_BEDROCK_ERROR)
     elif isinstance(error, ContentPolicyError):
         redacted = ContentPolicyError(_STATIC_BEDROCK_ERROR)
@@ -509,6 +513,7 @@ class BedrockLLMProvider:
     def _get_underlying_client(self) -> _LiteLLMSDKAdapter:
         with self._underlying_client_lock:
             if self._underlying_client is None:
+                configure_litellm_clients()
                 self._underlying_client = _LiteLLMSDKAdapter(region_name=self._region_name, credentials=self._credentials)
             return self._underlying_client
 

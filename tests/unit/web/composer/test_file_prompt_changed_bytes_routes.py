@@ -462,7 +462,7 @@ def test_composer_turn_runtime_preflight_reports_the_damaged_file_as_a_violation
 def test_recovery_after_damage_bind_a_fresh_upload_approve_it_and_validate(
     clients: tuple[SyncASGITestClient, SyncASGITestClient],
 ) -> None:
-    """What the user can do afterwards: upload the same text as a NEW file, rebind, approve the new card, run is admitted."""
+    """Upload the same text as a new file, rebind it and approve both reviews to admit the run."""
     client, _raising = clients
     session_id, blob = _approved_intact(client)
     _tamper(client, blob)
@@ -527,14 +527,14 @@ def test_recovery_after_damage_bind_a_fresh_upload_approve_it_and_validate(
         )
     )
 
-    # 3. /validate opens the new file's card; it is refused until approved.
+    # 3. /validate opens the prompt and risk cards.
     pending = _observe(client.post(f"/api/sessions/{session_id}/validate"))
     print(f"recovery 3 validate before approval: status={pending['status']} errors={[e['error_code'] for e in pending['body']['errors']]}")
     assert pending["status"] == 200 and pending["body"]["is_valid"] is False
-    assert [error["error_code"] for error in pending["body"]["errors"]] == ["interpretation_review_pending"]
+    assert [error["error_code"] for error in pending["body"]["errors"]] == ["interpretation_review_pending"] * 2
 
-    # 4. The new card is approved through the resolve route.
-    _approve(client, session_id, {InterpretationKind.LLM_PROMPT_TEMPLATE})
+    # 4. Resolve both through the same route the cards use.
+    _approve(client, session_id, {InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.PIPELINE_DECISION})
 
     # 5. Valid and ready to run.
     recovered = _observe(client.post(f"/api/sessions/{session_id}/validate"))

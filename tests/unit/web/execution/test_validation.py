@@ -897,12 +897,6 @@ def test_canonical_web_validation_binds_real_profiled_s3_bundle_from_authored_st
                 "key": "records/input.csv",
                 "format": "csv",
                 "schema": {"mode": "observed"},
-                SOURCE_AUTHORING_KEY: {
-                    "modality": "verbatim",
-                    "content_hash": "a" * 64,
-                    "review_event_id": None,
-                    "resolved_kind": None,
-                },
             },
             on_validation_failure="discard",
         ),

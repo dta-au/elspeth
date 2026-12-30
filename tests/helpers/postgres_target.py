@@ -15,7 +15,7 @@ Two branches, chosen by :data:`PROVISIONED_POSTGRES_URL_ENV`:
 * unset — a ``PostgresContainer`` exactly as the suites constructed it
   before this seam existed (same image, same driver, the caller's own
   container arguments), yielding the container's connection URL. CI's
-  required testcontainer job and a developer's ``pytest tests/ -m
+  PostgreSQL shards and a developer's ``pytest tests/ -m
   testcontainer -n 0`` run this branch.
 * set — the provisioned server. The value is an admin-capable SQLAlchemy
   PostgreSQL URL (the suites ``CREATE DATABASE`` / ``CREATE ROLE`` and

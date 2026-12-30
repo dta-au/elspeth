@@ -43,7 +43,12 @@ from elspeth.web.composer.tools.sessions import _assert_affected_component
 from elspeth.web.composer.yaml_generator import generate_public_yaml, public_export_redaction, public_export_redaction_header
 from elspeth.web.composer.yaml_importer import MAX_RUNTIME_YAML_IMPORT_CHARS, composition_state_from_runtime_yaml
 from elspeth.web.config import WebSettings
-from elspeth.web.interpretation_state import InterpretationReviewPending, interpretation_sites, materialize_state_for_execution
+from elspeth.web.interpretation_state import (
+    PROMPT_SHIELD_USER_TERM,
+    InterpretationReviewPending,
+    interpretation_sites,
+    materialize_state_for_execution,
+)
 from elspeth.web.paths import managed_blob_directory
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
@@ -55,6 +60,10 @@ from elspeth.web.sessions.protocol import CompositionStateData, InterpretationPl
 from elspeth.web.sessions.telemetry import _FakeCounter
 
 NODE = "rate"
+PROMPT_AND_SHIELD = (
+    (NODE, f"llm_prompt_template:{NODE}", InterpretationKind.LLM_PROMPT_TEMPLATE),
+    (NODE, PROMPT_SHIELD_USER_TERM, InterpretationKind.PIPELINE_DECISION),
+)
 SINKS = {"main": {"path": {"folder": "outputs", "relative_path": "out.json"}}}
 COMMON = "    prompt_template: \"COMMON {{ row['review'] }}\"\n"
 # A marker with no list identifies only the step.
@@ -137,6 +146,12 @@ def _error_codes(response: Any) -> list[str]:
     return [entry["error_code"] for entry in response.json()["validation_errors"]]
 
 
+async def _assert_prompt_and_shield_pending(env: _Env, session_id: uuid.UUID, response: Any) -> None:
+    assert _error_codes(response) == ["interpretation_review_pending", "interpretation_review_pending"]
+    cards = await env.pending(session_id)
+    assert sorted((card.affected_node_id, card.user_term, card.kind) for card in cards) == sorted(PROMPT_AND_SHIELD)
+
+
 def _slot(selector: str) -> str:
     return f"node:{NODE}.options.queries.{selector}.template"
 
@@ -191,7 +206,7 @@ async def test_import_long_prompt_using_the_named_file_binding(tmp_path: Path, l
     blob = await env.upload(session_id, "prompt.txt", text.encode(), "text/plain")
     result = await _import(env, session_id, _yaml(corrected, marker=""), inline_blob_bindings={slot: {"blob_id": str(blob.id)}})
     assert result.status_code == 200, result.text
-    assert _error_codes(result) == ["interpretation_review_pending"]
+    await _assert_prompt_and_shield_pending(env, session_id, result)
 
 
 @pytest.mark.asyncio
@@ -290,7 +305,7 @@ async def test_import_without_the_files_saves_a_draft_that_names_each_query(
     assert record is not None
     gate = materialize_state_for_execution(state_from_record(record))
     assert isinstance(gate, InterpretationReviewPending)
-    assert [(site.component_id, site.kind) for site in gate.sites] == [(NODE, InterpretationKind.LLM_PROMPT_TEMPLATE)]
+    assert tuple((site.component_id, site.user_term, site.kind) for site in gate.sites) == PROMPT_AND_SHIELD
 
 
 @pytest.mark.asyncio
@@ -354,7 +369,7 @@ async def test_the_one_card_appears_when_the_last_prompt_is_attached(tmp_path: P
     whole = await _import(env, session_id, _yaml(queries), inline_blob_bindings={_slot(first): one, _slot(second): two})
 
     assert whole.status_code == 200, whole.text
-    assert _error_codes(whole) == ["interpretation_review_pending"]
+    await _assert_prompt_and_shield_pending(env, session_id, whole)
     snapshot = await env.approve_prompt_card(session_id)
     assert {binding["field_path"]: binding["text"] for binding in snapshot["bindings"]} == {
         f"queries.{first}.template": "Q01 {{ row['review'] }}\n",
@@ -808,7 +823,7 @@ async def test_an_import_with_every_listed_row_answered_is_ready(tmp_path: Path)
     )
 
     assert response.status_code == 200, response.text
-    assert _error_codes(response) == ["interpretation_review_pending"]
+    await _assert_prompt_and_shield_pending(env, session_id, response)
     assert len((await env.approve_prompt_card(session_id))["bindings"]) == 2
 
 

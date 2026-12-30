@@ -27,6 +27,7 @@ from pydantic import SecretBytes
 from typer.main import get_command
 
 from elspeth.cli import ElspethCommand, _MachineOutput, app
+from elspeth.cli_output import machine_document
 from elspeth.core.logging import route_elspeth_logs_to_stderr
 from tests.unit.web.test_app import _settings
 
@@ -649,6 +650,27 @@ def _json_modes(command: click.Command, path: str) -> Iterator[tuple[str, _Machi
         yield option, mode, command.callback
 
 
+# ElspethCommand.invoke routes logs before any callback runs. These are the
+# exact setup calls before the callback repeats the routing for direct calls.
+_REFUSE_DEFERRED = "refuse_deferred_secret_validation_in_run()"
+_CALLBACK_SETUP = {
+    "elspeth run": [_REFUSE_DEFERRED, "_record_secret_accesses('run', settings)"],
+    "elspeth explain": ["_record_secret_accesses('explain', settings, database=database, run_id=None if run_id == 'latest' else run_id)"],
+    "elspeth resume": [
+        _REFUSE_DEFERRED,
+        "_record_secret_accesses('resume', settings_file or 'settings.yaml', database=database, run_id=run_id)",
+    ],
+    "elspeth export-resume": [
+        "_record_secret_accesses('export_resume', settings_file or 'settings.yaml', database=database, run_id=run_id)"
+    ],
+    "elspeth abandon": ["_record_secret_accesses('abandon', settings_file or 'settings.yaml', database=database, run_id=run_id)"],
+    "elspeth join": [
+        _REFUSE_DEFERRED,
+        "_record_secret_accesses('join', settings_file or 'settings.yaml', database=database, run_id=run_id)",
+    ],
+}
+
+
 def _assert_json_log_routing_first(path: str, mode: _MachineOutput, callback: Callable[..., object]) -> None:
     definition = ast.parse(dedent(inspect.getsource(inspect.unwrap(callback)))).body[0]
     assert isinstance(definition, ast.FunctionDef)
@@ -657,6 +679,9 @@ def _assert_json_log_routing_first(path: str, mode: _MachineOutput, callback: Ca
     expected_condition = ast.parse(condition, mode="eval").body
     expected_call = ast.parse("route_elspeth_logs_to_stderr()", mode="eval").body
     message = f"{path} must route logs to stderr first when {condition}"
+    setup = _CALLBACK_SETUP.get(path, [])
+    assert [ast.unparse(statement) for statement in body[: len(setup)]] == setup, message
+    body = body[len(setup) :]
     assert body and isinstance(body[0], ast.If), message
     guard = body[0]
     assert ast.dump(guard.test) == ast.dump(expected_condition), message
@@ -666,17 +691,39 @@ def _assert_json_log_routing_first(path: str, mode: _MachineOutput, callback: Ca
 
 def _registered_json_cases() -> list[ParameterSet]:
     cases = [
-        pytest.param(path, mode, callback, id=f"{path} {option}")
+        pytest.param(path, mode, command, id=f"{path} {option}")
         for path, command in _command_leaves(get_command(app), "elspeth")
-        for option, mode, callback in _json_modes(command, path)
+        for option, mode, _callback in _json_modes(command, path)
     ]
     assert cases, "Typer command discovery found no JSON options"
     return cases
 
 
-@pytest.mark.parametrize(("path", "mode", "callback"), _registered_json_cases())
-def test_registered_json_mode_routes_logs_to_stderr_first(path: str, mode: _MachineOutput, callback: Callable[..., object]) -> None:
-    _assert_json_log_routing_first(path, mode, callback)
+@pytest.mark.parametrize(("path", "mode", "command"), _registered_json_cases())
+def test_registered_json_mode_routes_logs_to_stderr_first(
+    path: str, mode: _MachineOutput, command: click.Command, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    leaf = _assert_elspeth_command(path, command)
+    assert leaf.callback is not None
+    _assert_json_log_routing_first(path, mode, leaf.callback)
+    stdout = sys.stdout
+    routed: list[bool] = []
+
+    def record_route(*, json_lines: bool) -> None:
+        routed.append(json_lines)
+
+    def enter_leaf(ctx: click.Context) -> click.Context:
+        assert routed == [mode.value == "json"]
+        assert sys.stdout is sys.stderr
+        assert machine_document().stream is stdout
+        return ctx
+
+    monkeypatch.setattr("elspeth.cli.route_elspeth_logs_to_stderr", record_route)
+    monkeypatch.setattr(leaf, "_invoke_leaf", enter_leaf)
+    with click.Context(leaf) as ctx:
+        ctx.params[mode.parameter] = mode.value
+        assert leaf.invoke(ctx) is ctx
+    assert sys.stdout is stdout
 
 
 def test_json_log_routing_checker_rejects_missing_and_late_calls() -> None:

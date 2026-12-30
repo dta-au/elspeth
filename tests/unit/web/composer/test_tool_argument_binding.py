@@ -838,9 +838,12 @@ def test_bound_effects_reach_interpretation_gate(monkeypatch: pytest.MonkeyPatch
     gate = _dispatch._enforce_composition_interpretation_gate
     observed = []
 
-    def observe(result, *, tool_name, effects, prior_state):
+    def observe(result, *, tool_name, effects, prior_state, catalog):
+        assert tool_name == "set_metadata"
+        assert prior_state is state
+        assert catalog is context.catalog
         observed.append(effects)
-        return gate(result, tool_name=tool_name, effects=effects, prior_state=prior_state)
+        return gate(result, tool_name=tool_name, effects=effects, prior_state=prior_state, catalog=catalog)
 
     monkeypatch.setattr(_dispatch, "_enforce_composition_interpretation_gate", observe)
     result = tool_calls.execute_tool("set_metadata", {"patch": {}}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)

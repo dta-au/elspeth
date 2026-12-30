@@ -354,6 +354,7 @@ def test_the_acceptance_fixture_imports_validates_and_passes_its_reviews(tmp_pat
     assert summary["valid"] is True
     assert summary["reviews_left"] == []
     assert len(summary["prompt_reviews_approved"]) == 12
+    assert summary["risk_cards_accepted"] == summary["prompt_reviews_approved"]
     assert summary["nodes"] == 27
     state = client.get_json(f"/api/sessions/{session}/state")
     assert state["is_valid"] is True and state["validation_errors"] in (None, [])
@@ -364,45 +365,46 @@ def test_the_acceptance_fixture_imports_validates_and_passes_its_reviews(tmp_pat
     assert (counts["llm_nodes"], counts["sinks"]) == (12, 3)
     for position in positions:
         assert cycle.verify_state(state, state, [position.anchor], position) == []
-    assert [event for event, _ in events.seen] == ["fixture_files_uploaded", "fixture_setup"]
+    assert [event for event, _ in events.seen] == ["fixture_files_uploaded", *(["fixture_risk_accepted"] * 12), "fixture_setup"]
+    assert sorted(fields["node_id"] for _, fields in events.seen[1:-1]) == summary["risk_cards_accepted"]
 
 
 def test_the_single_node_fixture_imports_and_validates_at_its_default_size(tmp_path: Path) -> None:
     client, session, _, summary = _set_up(tmp_path, lgf.preset_spec("single-node"))
     assert type(summary) is dict, summary
     assert summary["valid"] is True and summary["prompt_reviews_approved"] == ["capacity_probe"]
+    assert summary["risk_cards_accepted"] == ["capacity_probe"]
     state = client.get_json(f"/api/sessions/{session}/state")
     # The query text is held in files: the graph document carries only their markers.
     assert graph_document_bytes(state) < 32 * 15_600 // 10
     assert cycle.check_fixture(state, positions=[cycle.Position("source", "capacity_probe", "results", True)])["prompt_queries"] == 32
 
 
-def test_inline_queries_on_both_sides_of_the_scan_limit_import(tmp_path: Path) -> None:
+def test_308_and_309_inline_queries_import_on_either_side_of_the_stored_scan_bound(tmp_path: Path) -> None:
     server = _server(tmp_path / "server")
     client = _client(server)
     session = client.post_json("/api/sessions", {"title": "under"})["id"]
     under = _written(
         tmp_path,
-        lgf.preset_spec("single-node", queries_per_llm_step=309, total_prompt_bytes=4_000 + 400 * 309, query_templates="inline"),
+        lgf.preset_spec("single-node", queries_per_llm_step=308, total_prompt_bytes=4_000 + 400 * 308, query_templates="inline"),
         "under",
     )
     summary = setup_fixture(client, session, under, emit=Events())
     assert summary["valid"] is True
-    assert summary["measures"]["state_scan_values_at_import"] == 4085
-    # The state as the server stores it, the bound system prompt included, measured with the same scan.
-    record = asyncio.run(server.app.state.session_service.get_current_state(UUID(session)))
-    stored = lgf.scan_values_of_state(state_from_record(record))
-    assert 4085 <= stored <= SCAN_LIMIT, stored
+    assert summary["measures"]["state_scan_values_at_import"] == 4072
+    # The stored state includes the bound system prompt and the step's reviews.
+    assert lgf.scan_values_of_state(_stored_state(server, session)) == 4091 <= SCAN_LIMIT
     other = client.post_json("/api/sessions", {"title": "over"})["id"]
     over = _written(
         tmp_path,
-        lgf.preset_spec("single-node", queries_per_llm_step=310, total_prompt_bytes=4_000 + 400 * 310, query_templates="inline"),
+        lgf.preset_spec("single-node", queries_per_llm_step=309, total_prompt_bytes=4_000 + 400 * 309, query_templates="inline"),
         "over",
     )
     # Past the scan limit the scan stops (best effort); the size is not refused as a credential.
     over_summary = setup_fixture(client, other, over, emit=Events())
     assert over_summary["valid"] is True
-    assert over_summary["measures"]["state_scan_values_at_import"] == 4098
+    assert over_summary["measures"]["state_scan_values_at_import"] == 4085
+    assert lgf.scan_values_of_state(_stored_state(server, other)) == 4104 > SCAN_LIMIT
     assert client.get_json(f"/api/sessions/{other}/state") is not None
 
 
@@ -448,26 +450,28 @@ def _file_held_queries(tmp_path: Path, queries: int) -> tuple[SyncASGITestClient
     return server, client, session, _written(tmp_path, spec)
 
 
-def test_251_file_held_queries_keep_the_stored_state_within_the_scan_bound(tmp_path: Path) -> None:
-    server, client, session, loaded = _file_held_queries(tmp_path, 251)
+def test_250_file_held_queries_keep_the_stored_state_within_the_scan_bound(tmp_path: Path) -> None:
+    server, client, session, loaded = _file_held_queries(tmp_path, 250)
     summary = setup_fixture(client, session, loaded, emit=Events())
     assert summary["valid"] is True
+    assert summary["measures"]["state_scan_values_at_import"] == 3068
     state = _stored_state(server, session)
+    assert lgf.scan_values_of_state(state) == 4087 <= SCAN_LIMIT
     assert find_credential_material(state.to_dict()) is None
     require_no_credential_material_in_state(state, surface="composer_yaml_import")
 
 
-def test_252_file_held_queries_import_and_the_saved_graph_opens(tmp_path: Path) -> None:
+def test_251_file_held_queries_import_and_the_saved_graph_opens(tmp_path: Path) -> None:
     """The YAML alone is under the scan bound; the state with its file markers bound is over it.
 
     The scan stops at the bound (best effort), so the import is not refused as
     a credential: the graph is saved and opens.
     """
-    server, client, session, loaded = _file_held_queries(tmp_path, 252)
-    assert loaded.manifest["measures"]["state_scan_values_at_import"] <= SCAN_LIMIT
+    server, client, session, loaded = _file_held_queries(tmp_path, 251)
+    assert loaded.manifest["measures"]["state_scan_values_at_import"] == 3080 <= SCAN_LIMIT
     summary = setup_fixture(client, session, loaded, emit=Events())
     assert summary["valid"] is True
-    assert lgf.scan_values_of_state(_stored_state(server, session)) > SCAN_LIMIT
+    assert lgf.scan_values_of_state(_stored_state(server, session)) == 4103 > SCAN_LIMIT
     assert client.get_json(f"/api/sessions/{session}/state") is not None
 
 
@@ -477,6 +481,33 @@ def test_setup_refuses_a_session_that_already_has_a_graph(tmp_path: Path) -> Non
     again = lgf.load_fixture(tmp_path / "fixture")
     with pytest.raises(OperationFailed, match="graph is empty"):
         setup_fixture(client, session, again, emit=Events())
+
+
+@pytest.mark.parametrize("change", ["outside_manifest", "other_decision"])
+def test_setup_leaves_an_unverified_decision_pending(tmp_path: Path, change: str) -> None:
+    def change_card(path: str, body: bytes) -> bytes:
+        if change != "other_decision" or not path.endswith("/interpretations?status=pending"):
+            return body
+        page = json.loads(body)
+        for card in page["events"]:
+            if card["kind"] == "pipeline_decision":
+                card["user_term"] = "gate_condition_authored"
+        return json.dumps(page).encode()
+
+    server = _server(tmp_path / "server")
+    client = _client(server, shown=change_card)
+    session = client.post_json("/api/sessions", {"title": "fixture"})["id"]
+    loaded = _written(tmp_path, lgf.preset_spec("single-node", queries_per_llm_step=1, total_prompt_bytes=5000))
+    if change == "outside_manifest":
+        loaded.manifest["llm_steps"] = ["another_step"]
+    events = Events()
+    with pytest.raises(OperationFailed, match="pipeline_decision:capacity_probe"):
+        setup_fixture(client, session, loaded, emit=events)
+    summary = events.seen[-1][1]
+    assert "pipeline_decision:capacity_probe" in summary["reviews_left"]
+    assert summary["risk_cards_accepted"] == []
+    pending = _client(server).get_json(f"/api/sessions/{session}/interpretations?status=pending")["events"]
+    assert [card["affected_node_id"] for card in pending if card["kind"] == "pipeline_decision"] == ["capacity_probe"]
 
 
 def test_setup_never_approves_a_card_whose_text_is_not_the_fixture_s(tmp_path: Path) -> None:
@@ -493,7 +524,11 @@ def test_setup_never_approves_a_card_whose_text_is_not_the_fixture_s(tmp_path: P
     assert isinstance(outcome, OperationFailed)
     assert "the prompt review for feedback_letter does not show exactly the fixture's files" in str(outcome)
     pending = client.get_json(f"/api/sessions/{session}/interpretations?status=pending")["events"]
-    assert [event["affected_node_id"] for event in pending] == ["feedback_letter"]
+    steps = lgf.load_fixture(tmp_path / "fixture").manifest["llm_steps"]
+    assert [(event["kind"], event["affected_node_id"]) for event in pending] == [
+        ("llm_prompt_template", "feedback_letter"),
+        *(("pipeline_decision", step) for step in steps),
+    ]
 
 
 # ── the battery's command line ─────────────────────────────────────────────

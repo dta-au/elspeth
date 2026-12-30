@@ -14,7 +14,7 @@ from sqlalchemy import Engine, event, select, update
 from typer.testing import CliRunner
 
 from elspeth.cli import app
-from elspeth.contracts.checkpoint import ResumeCheck, ResumePoint
+from elspeth.contracts.checkpoint import RESUME_NOTICE, ResumeCheck, ResumePoint
 from elspeth.contracts.coordination import RegisteredWorker
 from elspeth.contracts.errors import WriteLockHeldError
 from elspeth.core.landscape import database
@@ -45,12 +45,16 @@ def _waiting(window: int) -> str:
     return f"A Landscape write is waiting for the SQLite write lock. It asks again for up to {window} s."
 
 
-def _assert_json_roster(result: Result, run_id: str, workers: tuple[RegisteredWorker, ...], waited: int | None = None) -> None:
+def _assert_json_roster(
+    result: Result, run_id: str, workers: tuple[RegisteredWorker, ...], waited: int | None = None, *, resuming: bool = False
+) -> None:
     assert result.exit_code == 1, result.output
     assert result.stderr, repr(result.exception)
     # Parse every line of stderr: duplicate events and traceback noise fail.
     # A log record carries a level and an event of the command does not.
     lines = [json.loads(line) for line in result.stderr.splitlines()]
+    if resuming:
+        assert lines.pop(0) == {"event": "resume_notice", "resume_notice": RESUME_NOTICE}
     records = [(line["level"], line["event"]) for line in lines if "level" in line]
     assert records == ([] if waited is None else [("warning", _waiting(waited))])
     (payload,) = [line for line in lines if "level" not in line]
@@ -118,7 +122,7 @@ def test_execution_boundary_delivers_exact_roster(
         ):
             result = runner.invoke(app, ["resume", "run-injected", "-s", str(settings), "--execute", "--format", output_format])
     if output_format == "json":
-        _assert_json_roster(result, "run-injected", workers)
+        _assert_json_roster(result, "run-injected", workers, resuming=command == "resume")
     else:
         _assert_console_roster(result, workers)
     assert "private-cause-marker" not in result.output

@@ -151,7 +151,10 @@ async def test_refused_tool_history_keeps_pipeline_export_and_run_evidence_reada
 
     for query in ("", "?include_tool_rows=true&include_llm_audit=true&include_rejection_reasons=true&include_raw_content=true"):
         listing = await client.get(f"{session_url}/messages{query}", headers=alice)
-        _assert_damaged_history(listing.status_code, listing.json())
+        # These are audit-only invocations. Both views count the unreadable
+        # results without exposing the private evidence or inventing chat rows.
+        assert _ok(listing) == []
+        assert listing.headers["X-Elspeth-Tool-Results-Unavailable"] == str(len(MISSING_VARIANT_CASES))
 
     export = _ok(await client.get(f"{session_url}/state/yaml", headers=alice))
     pipeline = yaml.safe_load(export["yaml"])

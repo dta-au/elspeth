@@ -249,6 +249,9 @@ def test_tool_outcomes_agree_with_the_server_projection() -> None:
     session_id, parent = uuid4(), uuid4()
     displays = {"failed": failed_content, "cancelled": cancelled_content, "env_applied": applied_content}
     for tool, call in zip(rows[1:], rows[0]["tool_calls"], strict=True):
+        call.update(strict_sent=None, wire_conformant=None)
+        if call["outcome"] is None:
+            del call["outcome"]
         call_id = tool["tool_call_id"]
         if call_id in displays:
             tool["content"] = displays[call_id]

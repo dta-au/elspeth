@@ -6179,7 +6179,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "load_secrets_from_config",
         "<sessions-write-connection>",
         "write_connection",
-        "0f59b4a5748f3d96",
+        "df526d5c15df1bdd",
         1,
         None,
     ),
@@ -7995,13 +7995,14 @@ class _ProductionWriterCollector(ast.NodeVisitor):
         if self._landscape_payload_context(expression, use=use, depth=depth):
             return True
         # Both dispatch arms yield self._db.engine under the matching item or leader fence.
+        # An operation call passes its operation id, which selects the leader fence.
         # Bind the two openers, their callers, imports and the generator together.
         if self.path == "src/elspeth/core/landscape/execution/calls.py" and ast.unparse(expression) in {
-            "self._dispatch_transaction(opened, state, coordination_token)",
-            "self._dispatch_transaction(outcome, state, leader)",
+            "self._dispatch_transaction(operation_id, state, coordination_token)",
+            "self._dispatch_transaction(opened.operation_id, state, leader)",
         }:
             return hashlib.sha256(stable_ast_dump(self.tree).encode()).hexdigest() == (
-                "92377ded2af295904f246ab1ee13333242ca30e2c0b378dc564a5be09c638244"
+                "b0149f21cde38437ff0897ab2326b052415b847db6322d2fbc93cb17212660bc"
             )
         if self._enclosing_declared_engine_type(use) is not None:
             return True

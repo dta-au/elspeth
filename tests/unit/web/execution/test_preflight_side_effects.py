@@ -487,7 +487,9 @@ def test_profiled_textract_runtime_uses_private_binding_only_for_aws_calls(tmp_p
     import yaml
 
     from elspeth.contracts import NodeType
+    from elspeth.contracts.audit import Call
     from elspeth.contracts.call_data import RawCallPayload
+    from elspeth.contracts.call_dispatch import PendingCall
     from elspeth.contracts.coordination import WorkerMembershipToken
     from elspeth.contracts.freeze import deep_thaw
     from elspeth.contracts.scheduler import TokenWorkItem
@@ -653,9 +655,20 @@ def test_profiled_textract_runtime_uses_private_binding_only_for_aws_calls(tmp_p
             assert work_item == item
             return len(self.calls)
 
-        def record_call(self, **kwargs: object) -> SimpleNamespace:
+        def begin_call(self, **kwargs: Any) -> PendingCall:
+            assert kwargs["state_id"] == "state-1"
+            assert kwargs["member_token"] == member
+            assert kwargs["work_item"] == item
+            assert kwargs["call_index"] == len(self.calls)
+            pending = setup.execution.begin_call(**kwargs)
             self.calls.append(kwargs)
-            return SimpleNamespace(id=f"call-{len(self.calls)}")
+
+            def settle(**outcome: Any) -> Call:
+                call = pending.settle(**outcome)
+                kwargs["outcome"] = outcome
+                return call
+
+            return PendingCall(settle)
 
     setup = make_recorder_with_run(run_id="run-1", source_node_id="source")
     request.addfinalizer(setup.db.close)
@@ -706,6 +719,7 @@ def test_profiled_textract_runtime_uses_private_binding_only_for_aws_calls(tmp_p
     executable_key = f"{private_prefix}/invoice.pdf"
     assert result.status == "success"
     assert head_bucket_sdk.calls == [{"Bucket": private_bucket}]
+    assert recorder.calls and all("outcome" in call for call in recorder.calls)
     assert textract_sdk.start_calls[0]["DocumentLocation"] == {"S3Object": {"Bucket": private_bucket, "Name": executable_key}}
 
     graph_configs = [runtime.graph.get_node_info(node_id).config for node_id in runtime.graph.topological_order()]

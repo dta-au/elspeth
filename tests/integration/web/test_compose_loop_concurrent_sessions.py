@@ -72,6 +72,11 @@ def service(pg_engine, tmp_path):
 import traceback  # noqa: E402  # plan body deliberately places this import after the fixtures (see plan §Task 16 Step 3 line 208); preserved verbatim
 
 
+def _draft() -> CompositionStateData:
+    """An empty draft as the server stores it, always with its metadata."""
+    return CompositionStateData(metadata_={"name": "Untitled Pipeline", "description": ""})
+
+
 def _worker(
     service,
     session_id: str,
@@ -409,7 +414,7 @@ def test_cross_allocator_save_state_serialises_with_persist_turn(service):
                     redacted_assistant_tool_calls=({"id": tool_call_id, "function": {"name": "f"}},),
                     redacted_tool_rows=(
                         # B1: no ``version=``; helper allocates under lock.
-                        RedactedToolRow(tool_call_id, "{}", StatePayload(data=CompositionStateData(), derived_from_state_id=None)),
+                        RedactedToolRow(tool_call_id, "{}", StatePayload(data=_draft(), derived_from_state_id=None)),
                     ),
                     parent_composition_state_id=None,
                     expected_current_state_id=expected_current_state_id,
@@ -433,7 +438,7 @@ def test_cross_allocator_save_state_serialises_with_persist_turn(service):
                 asyncio.run(
                     service.save_composition_state(
                         session_uuid,  # ``save_composition_state`` takes UUID
-                        CompositionStateData(),
+                        _draft(),
                         provenance="session_seed",
                         session_operation_context=session_operation_context,
                     )
@@ -527,7 +532,7 @@ def test_concurrent_persist_compose_turn_same_state_stale_rejects_without_integr
                         tool_call_id,
                         "{}",
                         StatePayload(
-                            data=CompositionStateData(),
+                            data=_draft(),
                             derived_from_state_id=None,
                         ),
                     ),

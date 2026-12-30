@@ -1619,9 +1619,8 @@ describe("AcknowledgementCard — slot status from the interpretation events", (
   });
 
   // At surfacing the server freezes event_id: null for a slot whose vague
-  // term has not resolved yet (the usual case). The status is then found by
-  // the card's node and the slot's user_term, and only from EXACTLY one
-  // vague_term event; anything else is "status not shown here".
+  // term has not resolved yet (the usual case). A single open review on
+  // this node for this term takes precedence over its resolved history.
   const UNLINKED_SURFACE = {
     ...SLOTTED_SURFACE,
     interpretation_requirements: [
@@ -1657,13 +1656,21 @@ describe("AcknowledgementCard — slot status from the interpretation events", (
     expect(region).not.toHaveTextContent("LIVE VALUE");
   });
 
-  it("does not show an unlinked slot as accepted when two vague reviews on the node share its term", async () => {
+  it("shows an unlinked slot as pending when the same term has an older accepted review", async () => {
     setSlotEvents(
       [vagueEvent("evt-tone-2", "punchy")],
       [vagueEvent("evt-tone-1", "punchy", { choice: "accepted_as_drafted" })],
     );
     const region = await openUnlinkedCard();
+    expect(visibleSlotTexts(region)[1]).toBe("[“punchy”, reviewed in its own card: pending]");
+    expect(region).not.toHaveTextContent("DRAFT FOR");
+  });
+
+  it("withholds an unlinked slot's status when two reviews of the same term are open on the node", async () => {
+    setSlotEvents([vagueEvent("evt-tone-1", "punchy"), vagueEvent("evt-tone-2", "punchy")], []);
+    const region = await openUnlinkedCard();
     expect(visibleSlotTexts(region)[1]).toBe("[“punchy”, reviewed in its own card: status not shown here]");
+    expect(region).not.toHaveTextContent("DRAFT FOR");
   });
 
   it("does not match an unlinked slot to another node's review of the same term", async () => {

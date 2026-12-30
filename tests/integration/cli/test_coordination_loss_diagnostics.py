@@ -11,7 +11,7 @@ from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.contracts.audit import Checkpoint
-from elspeth.contracts.checkpoint import ResumeCheck, ResumePoint
+from elspeth.contracts.checkpoint import RESUME_NOTICE, ResumeCheck, ResumePoint
 from elspeth.contracts.coordination import CoordinationSnapshot, WorkerMembershipLost, WorkerMembershipToken
 from elspeth.contracts.errors import RunWorkerEvictedError
 from elspeth.core.landscape import LandscapeDB
@@ -137,7 +137,13 @@ def test_command_preserves_observed_loss(
     assert result.exit_code == 3, (result.output, result.exception)
     assert "Traceback" not in result.stderr
     if output_format == "json":
-        payload = json.loads(result.stderr)
+        if command == "resume":
+            assert result.stdout == ""
+            notice, eviction = result.stderr.splitlines()
+            assert json.loads(notice) == {"event": "resume_notice", "resume_notice": RESUME_NOTICE}
+            payload = json.loads(eviction)
+        else:
+            payload = json.loads(result.stderr)
         assert payload["event"] == "evicted"
         assert payload["run_id"] == _RUN_ID
         assert payload["worker_id"] == _WORKER_ID

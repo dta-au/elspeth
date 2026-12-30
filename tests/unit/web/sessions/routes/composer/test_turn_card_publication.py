@@ -24,8 +24,9 @@ from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draf
     _open_cards,
 )
 from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import NODE, _accept, _call, _only_pending_proposal
+from tests.unit.web.sessions.routes.composer.test_term_cards_and_proposal_lines import _accept_shield_review
 
-from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM
+from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM, PROMPT_SHIELD_USER_TERM
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import PendingInterpretationCreationResult
 
@@ -106,7 +107,9 @@ async def test_automatic_decisions_retire_the_old_cards_only_at_publication(tmp_
             session_operation_context=context,
         )
     original = await _open_cards(harness)
-    assert {"vague_term", "source_data_contract"} <= {card["kind"] for card in original}
+    assert sorted(card["kind"] for card in original) == ["llm_prompt_template", "pipeline_decision", "source_data_contract", "vague_term"]
+    [shield] = [card for card in original if card["kind"] == "pipeline_decision"]
+    assert (shield["affected_node_id"], shield["user_term"]) == (NODE, PROMPT_SHIELD_USER_TERM)
     await _stop_asking(harness)
     failed = await _message(harness, RuntimeError("provider unavailable"))
     assert failed.status_code != 200
@@ -114,6 +117,9 @@ async def test_automatic_decisions_retire_the_old_cards_only_at_publication(tmp_
     before = harness.provider.calls
     good = await _message(harness)
     assert good.status_code == 200, good.text
-    assert await _open_cards(harness) == []
+    [remaining] = await _open_cards(harness)
+    assert remaining["id"] == shield["id"]
     assert harness.provider.calls == before + 1
     assert "interpretation_review_orphaned" not in good.text
+    await _accept_shield_review(harness)
+    assert await _open_cards(harness) == []

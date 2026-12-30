@@ -340,7 +340,7 @@ no-effect proof and cannot divert the row as a business rejection.
 | `page_size` | Strict integer 1–1000; default 100 |
 | `max_pages`, `max_rows` | Positive strict integers; defaults 1000 and 100000 |
 | `fields` on sink | Ordered nonempty unique names, required by its input schema; exports only these fields |
-| `max_request_body_bytes` | Positive strict integer; default 1 MiB |
+| `max_request_body_bytes` | Positive strict integer; default 1 MiB. A row whose write request is larger is not sent and follows `on_write_failure` |
 | `max_response_body_bytes` | Source default 4 MiB; sink default 1 MiB; bounded decoded bytes |
 | `timeout_seconds` | Finite 0 < value <= 110; default 90 seconds |
 | Identifiers | Snapshot/receipt/flow-run <= 256 UTF-8 bytes; cursor <= 4096 |

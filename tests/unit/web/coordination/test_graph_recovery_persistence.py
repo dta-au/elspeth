@@ -11,6 +11,7 @@ from tests.fixtures import composer_operation_store
 from tests.fixtures.resource_identity import PARK_UUID_SPELLINGS, case_bearing_uuid, park_uuid_spelling
 from tests.unit.web.coordination.test_composer_operation_authority import response, start
 
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
 from elspeth.web.composer.state import CompositionRestoreError, NodeSpec, PipelineMetadata
 from elspeth.web.interpretation_state import (
@@ -482,9 +483,10 @@ async def test_safe_checkpoint_skips_unreadable_draft_without_rewriting_it(opera
     with engine.begin() as conn:
         conn.execute(update(table).where(table.c.id == str(bad.id)).values(**corruption))
         original_row = conn.execute(raw_checkpoint).one()
-        with pytest.raises(CompositionRestoreError) as exc:
+        with pytest.raises(AuditIntegrityError, match=r"^Saved composition state cannot be restored$") as exc:
             read_editable_checkpoint(conn, sid, bad.id)
-        assert str(exc.value) == restore_error
+        assert isinstance(exc.value.__cause__, CompositionRestoreError)
+        assert str(exc.value.__cause__) == restore_error
     settlement = await service.prepare_graph_recovery(
         sid,
         context=admission.context,
@@ -521,8 +523,6 @@ async def test_malformed_gate_metadata_stops_admission_without_rewriting_the_che
 @pytest.mark.asyncio
 async def test_corrupt_park_identity_cannot_enter_model_context(operation_store):
     from sqlalchemy import insert
-
-    from elspeth.contracts.errors import AuditIntegrityError
 
     engine, _repo, _authority, service, sid = operation_store
     running, saved = await _begin_at_published_checkpoint(operation_store)

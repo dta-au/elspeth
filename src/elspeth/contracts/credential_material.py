@@ -320,7 +320,7 @@ CREDENTIAL_PATTERNS: Final[tuple[CredentialPattern, ...]] = (
     ),
     _pattern(
         "authorization_bearer",
-        r"""(?:\\*["']?(?:Proxy-)?Authorization\\*["']?\s*:\s*\\*["']?)Bearer\s+[A-Za-z0-9._~+/=-]{20,}""",
+        r"""(?:(?:Proxy-)?Authorization\\*["']?\s*:\s*\\*["']?)Bearer\s+[A-Za-z0-9._~+/=-]{20,}""",
         "Authorization: Bearer",
         "Authorization bearer credential",
         "containing",
@@ -341,6 +341,9 @@ _HTTP_URL_CANDIDATE_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
 # Userinfo in http(s) text the URL parser rejects: the parsed path's
 # ``username is not None`` rule, applied to the raw text.
 _UNPARSED_URL_USERINFO_RE = re.compile(r"https?://[^\s/?#@]*@", re.IGNORECASE)
+# A rejected address such as host:[port]/path@version cannot be told apart from
+# a login and is hidden in stored text, the safe side.
+_UNPARSED_URL_LOGIN_RE = re.compile(r"https?://[^\s/?#@:\[\]]*:[^\s@]*@", re.IGNORECASE)
 # A database address with a password before the host. The scheme may name its
 # driver ("postgresql+psycopg"); a Redis address needs no user. Neither part
 # runs over a double quote, which an address writes as %22: in JSON text the
@@ -783,7 +786,7 @@ def redact_credential_urls(value: str) -> str:
 
     def substitute(match: re.Match[str]) -> str:
         address = match.group(0)
-        if _classify_http_url(address) is None:
+        if _classify_http_url(address) is None and not (_parse_url(address) == _URL_PARSE_ERROR and _UNPARSED_URL_LOGIN_RE.match(address)):
             return address
         marker = "<redacted-sensitive:credential_url>"
         # Preserve every escape layer surrounding an address in nested JSON.
@@ -795,7 +798,9 @@ def redact_credential_urls(value: str) -> str:
 
 
 def _scrubs_text(value: str) -> bool:
-    return _classify_string(value) is not None
+    return _classify_string(value) is not None or any(
+        _parse_url(url) == _URL_PARSE_ERROR and _UNPARSED_URL_LOGIN_RE.match(url) for url in _http_url_candidates(value)
+    )
 
 
 def scrub_credential_material(value: Any, *, parent_key: str | None = None) -> Any:

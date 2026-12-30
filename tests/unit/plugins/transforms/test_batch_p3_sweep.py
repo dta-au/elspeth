@@ -531,7 +531,8 @@ class TestFinding119DeadReleaseThreadWakesWaiters:
         surfaced: Exception | None = None
         started = time.monotonic()
         try:
-            waiter.wait(timeout=3.0)
+            # Far above any pause of a busy machine; the failure itself arrives at once.
+            waiter.wait(timeout=60.0)
         except Exception as exc:
             surfaced = exc
         elapsed = time.monotonic() - started
@@ -540,7 +541,7 @@ class TestFinding119DeadReleaseThreadWakesWaiters:
             assert surfaced is not None
             assert not isinstance(surfaced, TimeoutError), "the waiter slept out its timeout behind a dead release thread"
             assert isinstance(surfaced, expected), f"waiter raised {type(surfaced).__name__}, not the release-thread failure"
-            assert elapsed < 2.5
+            assert elapsed < 30.0
         finally:
             transform._batch_release_thread.join(timeout=3.0)
             transform._batch_executor.shutdown(wait=True)

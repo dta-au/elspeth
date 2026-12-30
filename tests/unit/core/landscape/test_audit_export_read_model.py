@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import event, select
+from sqlalchemy.engine import Connection
 
 from elspeth.contracts import NodeType
 from elspeth.contracts.audit_export import AUDIT_EXPORT_SERIALIZATION_VERSION, AuditExportDerivationConfig
@@ -29,6 +30,33 @@ from elspeth.core.landscape.schema import (
 from tests.fixtures.landscape import leader_coordination_token, make_factory, register_test_node
 
 COMPLETED_AT = datetime(2026, 7, 16, 2, 3, 4, 567890, tzinfo=UTC)
+
+
+def _settled_access(writer: Connection, *, resolution_id: str, occurrence_id: str, run_id: str, env_var_name: str) -> None:
+    table = secret_resolutions_table
+    writer.execute(
+        table.insert().values(
+            resolution_id=resolution_id,
+            occurrence_id=occurrence_id,
+            occurrence_kind="run",
+            run_id=run_id,
+            timestamp=1234.5,
+            env_var_name=env_var_name,
+            source="env",
+            outcome="pending",
+        )
+    )
+    result = writer.execute(
+        table.update()
+        .where(table.c.resolution_id == resolution_id)
+        .values(
+            outcome="success",
+            settled_at=1234.6,
+            fingerprint="f" * 64,
+            resolution_latency_ms=0.1,
+        )
+    )
+    assert result.rowcount == 1
 
 
 def _insert_run(db: LandscapeDB, *, run_id: str, status: str, completed_at: datetime | None) -> None:
@@ -136,20 +164,12 @@ def test_public_signed_export_uses_one_snapshot_for_terminal_witness_and_records
 
         with db.engine.begin() as writer:
             writer.execute(runs_table.update().where(runs_table.c.run_id == "completed").values(settings_json='{"version": 2}'))
-            writer.execute(
-                secret_resolutions_table.insert().values(
-                    resolution_id="later-secret",
-                    occurrence_id="later-occurrence",
-                    occurrence_kind="run",
-                    run_id="completed",
-                    timestamp=1234.5,
-                    settled_at=1234.6,
-                    env_var_name="LATER_SECRET",
-                    source="env",
-                    outcome="success",
-                    fingerprint="f" * 64,
-                    resolution_latency_ms=0.1,
-                )
+            _settled_access(
+                writer,
+                resolution_id="later-secret",
+                occurrence_id="later-occurrence",
+                run_id="completed",
+                env_var_name="LATER_SECRET",
             )
 
         remaining = list(records)
@@ -169,20 +189,12 @@ def test_public_unsigned_record_iterator_uses_one_snapshot(tmp_path: Path) -> No
         assert next(records)["record_type"] == "run"
 
         with db.engine.begin() as writer:
-            writer.execute(
-                secret_resolutions_table.insert().values(
-                    resolution_id="later-secret",
-                    occurrence_id="later-occurrence",
-                    occurrence_kind="run",
-                    run_id="completed",
-                    timestamp=1234.5,
-                    settled_at=1234.6,
-                    env_var_name="LATER_SECRET",
-                    source="env",
-                    outcome="success",
-                    fingerprint="f" * 64,
-                    resolution_latency_ms=0.1,
-                )
+            _settled_access(
+                writer,
+                resolution_id="later-secret",
+                occurrence_id="later-occurrence",
+                run_id="completed",
+                env_var_name="LATER_SECRET",
             )
 
         remaining = list(records)
@@ -264,20 +276,12 @@ def test_export_enumerations_break_timestamp_ties_by_primary_key() -> None:
                 )
             )
             for suffix in ("b", "a"):  # descending primary keys, identical timestamps
-                writer.execute(
-                    secret_resolutions_table.insert().values(
-                        resolution_id=f"res-{suffix}",
-                        occurrence_id=f"occ-{suffix}",
-                        occurrence_kind="run",
-                        run_id=run.run_id,
-                        timestamp=1234.5,
-                        settled_at=1234.6,
-                        env_var_name="TIE_VAR",
-                        source="env",
-                        outcome="success",
-                        fingerprint="f" * 64,
-                        resolution_latency_ms=0.1,
-                    )
+                _settled_access(
+                    writer,
+                    resolution_id=f"res-{suffix}",
+                    occurrence_id=f"occ-{suffix}",
+                    run_id=run.run_id,
+                    env_var_name="TIE_VAR",
                 )
                 writer.execute(
                     operations_table.insert().values(

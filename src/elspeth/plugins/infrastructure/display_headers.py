@@ -22,6 +22,7 @@ State attributes set by init_display_headers():
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Any
 
 from elspeth.contracts.header_modes import HeaderMode, merge_original_header_contracts, resolve_headers
@@ -29,6 +30,7 @@ from elspeth.contracts.plugin_protocols import DisplayHeaderHost
 
 if TYPE_CHECKING:
     from elspeth.contracts.contexts import SinkContext
+    from elspeth.contracts.schema import SchemaConfig
     from elspeth.contracts.schema_contract import SchemaContract
 
 
@@ -239,12 +241,34 @@ def resolve_display_headers_if_needed(sink: DisplayHeaderHost, ctx: SinkContext)
     sink._display_headers_resolved = True
 
 
-def apply_display_headers(sink: DisplayHeaderHost, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def missing_header_reason(sink: DisplayHeaderHost, fields: Iterable[str], schema: SchemaConfig) -> str | None:
+    """Only refuse extras. Leave declared fields to the strict row or column mapper."""
+    if sink._headers_mode is not HeaderMode.CUSTOM:
+        return None
+    mapping = sink._headers_custom_mapping
+    if mapping is None:
+        raise ValueError("CUSTOM header mode requires an explicit headers_custom_mapping dict.")
+    missing = sorted(field for field in fields if field not in mapping)
+    if not missing:
+        return None
+    declared = frozenset(field.name for field in schema.fields) if schema.fields else schema.get_effective_required_fields()
+    if not declared.isdisjoint(missing):
+        return None
+    return f"Row has fields without a custom header: {', '.join(missing)}. Add them to `headers`, or remove them before this output."
+
+
+def fallback_column_name(field: str, display_map: Mapping[str, str]) -> str:
+    """Keep the field's own name unless a configured header already uses it."""
+    return f"{field}__fallback" if field in display_map.values() else field
+
+
+def apply_display_headers(sink: DisplayHeaderHost, rows: list[dict[str, Any]], *, fallback: bool = False) -> list[dict[str, Any]]:
     """Apply display header mapping to row keys.
 
     Args:
         sink: Sink instance with display header state.
         rows: List of row dicts with normalized field names.
+        fallback: Keep extra fields carried by a diverted row.
 
     Returns:
         List of row dicts with display names as keys. If no display headers
@@ -260,8 +284,7 @@ def apply_display_headers(sink: DisplayHeaderHost, rows: list[dict[str, Any]]) -
     # Transform each row's keys to display names
     # In ORIGINAL mode, fields not in the mapping keep their original names
     # (transform-added fields that weren't in the source contract).
-    # In CUSTOM mode, ALL fields must be explicitly mapped — unmapped fields
-    # are a configuration error per the header contract.
+    # Fallback rows carry additional fields from the refusing output.
     is_custom = sink._headers_mode == HeaderMode.CUSTOM
     result_rows = []
     for row in rows:
@@ -269,6 +292,8 @@ def apply_display_headers(sink: DisplayHeaderHost, rows: list[dict[str, Any]]) -
         for k, v in row.items():
             if k in display_map:
                 display_key = display_map[k]
+            elif is_custom and fallback:
+                display_key = fallback_column_name(k, display_map)
             elif is_custom:
                 raise ValueError(
                     f"CUSTOM header mode has no mapping for field '{k}'. "

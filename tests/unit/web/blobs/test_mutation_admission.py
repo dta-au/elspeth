@@ -949,7 +949,14 @@ async def test_admission_preserves_pending_proposal_retention_without_invented_e
     from elspeth.web.composer.redaction import redact_tool_call_arguments
     from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 
-    arguments = {"source": {"blob_id": str(record.id)}} if proposal_tool == "set_pipeline" else {"blob_id": str(record.id)}
+    arguments = {"blob_id": str(record.id)}
+    if proposal_tool == "set_pipeline":
+        arguments = {
+            "source": {"plugin": "csv", "blob_id": str(record.id), "options": {}, "on_success": "main", "on_validation_failure": "discard"},
+            "nodes": [],
+            "edges": [],
+            "outputs": [{"sink_name": "main", "plugin": "json", "options": {}, "on_write_failure": "discard"}],
+        }
     if proposal_tool == "update_blob":
         arguments["content"] = "replacement"
     if proposal_tool == "set_source_from_blob":
@@ -962,9 +969,7 @@ async def test_admission_preserves_pending_proposal_retention_without_invented_e
         rationale="review",
         affects=("blob",),
         arguments_json=arguments,
-        arguments_redacted_json=arguments
-        if proposal_tool == "set_pipeline"
-        else redact_tool_call_arguments(proposal_tool, arguments, telemetry=NoopRedactionTelemetry()),
+        arguments_redacted_json=redact_tool_call_arguments(proposal_tool, arguments, telemetry=NoopRedactionTelemetry()),
         base_state_id=None,
         actor="composer-web:user:test-user",
         session_operation_context=compose_context,

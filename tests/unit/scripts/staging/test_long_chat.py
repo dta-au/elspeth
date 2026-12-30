@@ -21,8 +21,7 @@ from scripts.staging import large_graph_fixture as lgf
 from scripts.staging.fixture_setup import setup_fixture
 
 from elspeth.web.config import WebSettings
-from elspeth.web.interpretation_state import PROMPT_SHIELD_WARNING_DRAFT
-from tests.unit.scripts.staging.guide_following_planner import FIRST_SECRET, SECOND_SECRET, SHIELD_DECISION, Answer, JsonObject
+from tests.unit.scripts.staging.guide_following_planner import FIRST_SECRET, SECOND_SECRET, Answer, JsonObject
 from tests.unit.scripts.staging.test_gold_plan_real_server import (
     PLUGINS,
     ScriptedBattery,
@@ -171,10 +170,19 @@ def before_failure(chat: Chat, surface: str) -> list[Answer]:
         return [[("get_pipeline_state", {})], [("list_sources", {})]]
     if surface == "reply":
         node = next(n["id"] for n in chat.run.state()["nodes"] if n["plugin"] == "llm")
-        patch = {"interpretation_requirements": [{**SHIELD_DECISION, "draft": PROMPT_SHIELD_WARNING_DRAFT}]}
+        # Setup has resolved the shield decision. A new term in the prompt needs its own review.
+        term = {"kind": "vague_term", "user_term": "brief"}
+        patch = {
+            "prompt_template": "Summarise {{ row.cs1_findings }} in two sentences.",
+            "prompt_template_parts": [
+                {"kind": "text", "text": "Summarise {{ row.cs1_findings }} in "},
+                {"kind": "interpretation_ref", "requirement_id": f"brief:{node}"},
+            ],
+            "interpretation_requirements": [{**term, "draft": "two sentences."}],
+        }
         return [
             [("patch_node_options", {"node_id": node, "patch": patch})],
-            [("request_interpretation_review", {"affected_node_id": node, **SHIELD_DECISION})],
+            [("request_interpretation_review", {"affected_node_id": node, **term})],
         ]
     return []
 

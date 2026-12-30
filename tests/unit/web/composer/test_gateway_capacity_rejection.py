@@ -13,10 +13,13 @@ from copy import deepcopy
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import pytest
 from litellm.exceptions import BadRequestError, ContextWindowExceededError
+from openai import APIStatusError
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.protocol import ComposerConvergenceError, ComposerHistoryMessage
 from elspeth.web.composer.provider_errors import classify_provider_failure
@@ -269,3 +272,12 @@ def test_control_the_operator_flag_still_governs_other_provider_failures() -> No
     detail = _litellm_error_detail("llm_unavailable", exc, expose_provider_error=False)
 
     assert "provider_detail" not in detail
+
+
+def test_configured_address_failure_never_exposes_the_answer_detail() -> None:
+    response = httpx.Response(307, request=httpx.Request("POST", "https://configured.example/v1"))
+    failure = APIStatusError("external-answer-detail", response=response, body=None)
+
+    detail = _litellm_error_detail("llm_unavailable", failure, expose_provider_error=True)
+
+    assert detail == {"error_type": "llm_unavailable", "detail": CONFIGURED_ADDRESS_ERROR}

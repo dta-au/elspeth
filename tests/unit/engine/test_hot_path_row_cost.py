@@ -107,16 +107,21 @@ def _bucket_pins(raw: str) -> dict[str, tuple[int, int]]:
 
 # The fixed part holds one read of run_sources at the end of a run: which sources
 # were not read to their end.
+# Prepare, reconcile and commit each open a call and UPDATE its outcome.
+# Each uses the attempt ID, saving one stable_hash and its canonical_json.
+# For reconcile and commit, record_attempt_result checks the in-flight lease
+# with read_landscape_decision_time (SELECT <expression>) and lease_is_live
+# (SELECT sink_effects). All seven extra statements are fixed per run.
 _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (816, 95),
+                "statements": (823, 95),
                 "commits": (97, 11),
                 "core.canonical.canonical_json": (23, 17),
                 "core.canonical.stable_hash": (15, 14),
-                "contracts.hashing.canonical_json": (130, 112),
-                "contracts.hashing.stable_hash": (40, 64),
+                "contracts.hashing.canonical_json": (127, 112),
+                "contracts.hashing.stable_hash": (37, 64),
             },
             "sql_buckets": _bucket_pins("""
 BEGIN <expression> 109 11
@@ -152,7 +157,7 @@ PRAGMA query_only 106 8
 PRAGMA synchronous 12 3
 RELEASE <expression> 3 2
 SAVEPOINT <expression> 3 2
-SELECT <expression> 134 6
+SELECT <expression> 136 6
 SELECT artifacts 1 0
 SELECT calls 3 0
 SELECT checkpoints 2 0
@@ -178,13 +183,14 @@ SELECT scheduler_events 2 2
 SELECT sink_effect_attempts 22 0
 SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
-SELECT sink_effects 57 0
+SELECT sink_effects 59 0
 SELECT token_lineage_frames 2 0
 SELECT token_outcomes 5 0
 SELECT token_parents 1 0
 SELECT token_work_items 5 8
 SELECT tokens 5 1
 SELECT validation_errors 1 0
+UPDATE calls 3 0
 UPDATE node_states 1 2
 UPDATE nodes 1 0
 UPDATE operations 2 0
@@ -203,12 +209,12 @@ WITH <expression> 1 0
         },
         "fork": {
             "counters": {
-                "statements": (877, 451),
+                "statements": (884, 451),
                 "commits": (106, 55),
                 "core.canonical.canonical_json": (27, 57),
                 "core.canonical.stable_hash": (19, 23),
-                "contracts.hashing.canonical_json": (138, 339),
-                "contracts.hashing.stable_hash": (44, 218),
+                "contracts.hashing.canonical_json": (135, 339),
+                "contracts.hashing.stable_hash": (41, 218),
             },
             "sql_buckets": _bucket_pins("""
 BEGIN <expression> 124 63
@@ -249,7 +255,7 @@ PRAGMA query_only 118 70
 PRAGMA synchronous 12 10
 RELEASE <expression> 3 4
 SAVEPOINT <expression> 3 4
-SELECT <expression> 143 35
+SELECT <expression> 145 35
 SELECT artifacts 1 0
 SELECT calls 3 0
 SELECT checkpoints 2 0
@@ -278,13 +284,14 @@ SELECT scheduler_events 2 19
 SELECT sink_effect_attempts 22 0
 SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
-SELECT sink_effects 57 0
+SELECT sink_effects 59 0
 SELECT token_lineage_frames 7 14
 SELECT token_outcomes 5 2
 SELECT token_parents 4 1
 SELECT token_work_items 8 32
 SELECT tokens 7 13
 SELECT validation_errors 1 0
+UPDATE calls 3 0
 UPDATE coalesce_effects 0 1
 UPDATE node_states 1 3
 UPDATE nodes 1 0
@@ -306,12 +313,12 @@ WITH <expression> 1 0
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (674, 80),
+                "statements": (681, 80),
                 "commits": (97, 11),
                 "core.canonical.canonical_json": (23, 17),
                 "core.canonical.stable_hash": (15, 14),
-                "contracts.hashing.canonical_json": (130, 112),
-                "contracts.hashing.stable_hash": (40, 64),
+                "contracts.hashing.canonical_json": (127, 112),
+                "contracts.hashing.stable_hash": (37, 64),
             },
             "sql_buckets": {
                 "DELETE checkpoints": (1, 0),
@@ -342,7 +349,7 @@ WITH <expression> 1 0
                 "INSERT tokens": (0, 1),
                 "RELEASE <expression>": (0, 1),
                 "SAVEPOINT <expression>": (0, 1),
-                "SELECT <expression>": (171, 12),
+                "SELECT <expression>": (173, 12),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
                 "SELECT checkpoints": (2, 0),
@@ -369,7 +376,7 @@ WITH <expression> 1 0
                 "SELECT sink_effect_attempts": (22, 0),
                 "SELECT sink_effect_members": (18, 0),
                 "SELECT sink_effect_streams": (11, 0),
-                "SELECT sink_effects": (57, 0),
+                "SELECT sink_effects": (59, 0),
                 "SELECT token_lineage_frames": (2, 0),
                 "SELECT token_outcomes": (5, 0),
                 "SELECT token_parents": (1, 0),
@@ -377,6 +384,7 @@ WITH <expression> 1 0
                 "SELECT tokens": (6, 1),
                 "SELECT validation_errors": (1, 0),
                 "SET <expression>": (58, 4),
+                "UPDATE calls": (3, 0),
                 "UPDATE node_states": (1, 2),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
@@ -395,12 +403,12 @@ WITH <expression> 1 0
         },
         "fork": {
             "counters": {
-                "statements": (714, 355),
+                "statements": (721, 355),
                 "commits": (106, 55),
                 "core.canonical.canonical_json": (27, 57),
                 "core.canonical.stable_hash": (19, 23),
-                "contracts.hashing.canonical_json": (138, 339),
-                "contracts.hashing.stable_hash": (44, 218),
+                "contracts.hashing.canonical_json": (135, 339),
+                "contracts.hashing.stable_hash": (41, 218),
             },
             "sql_buckets": {
                 "DELETE checkpoints": (1, 0),
@@ -436,7 +444,7 @@ WITH <expression> 1 0
                 "INSERT tokens": (0, 3),
                 "RELEASE <expression>": (0, 1),
                 "SAVEPOINT <expression>": (0, 1),
-                "SELECT <expression>": (180, 51),
+                "SELECT <expression>": (182, 51),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
                 "SELECT checkpoints": (2, 0),
@@ -466,7 +474,7 @@ WITH <expression> 1 0
                 "SELECT sink_effect_attempts": (22, 0),
                 "SELECT sink_effect_members": (18, 0),
                 "SELECT sink_effect_streams": (11, 0),
-                "SELECT sink_effects": (57, 0),
+                "SELECT sink_effects": (59, 0),
                 "SELECT token_lineage_frames": (7, 14),
                 "SELECT token_outcomes": (5, 2),
                 "SELECT token_parents": (4, 1),
@@ -474,6 +482,7 @@ WITH <expression> 1 0
                 "SELECT tokens": (8, 16),
                 "SELECT validation_errors": (1, 0),
                 "SET <expression>": (64, 35),
+                "UPDATE calls": (3, 0),
                 "UPDATE coalesce_effects": (0, 1),
                 "UPDATE node_states": (1, 3),
                 "UPDATE nodes": (1, 0),

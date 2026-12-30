@@ -23,6 +23,7 @@ from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
+    FALLBACK_ROW_FIELDS,
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
     ReplanningSinkEffectCapability,
@@ -51,6 +52,7 @@ from elspeth.plugins.infrastructure.display_headers import (
     display_name_for,
     get_effective_display_headers,
     init_display_headers,
+    missing_header_reason,
     set_resume_field_resolution,
 )
 from elspeth.plugins.infrastructure.output_paths import (
@@ -143,7 +145,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:fd0a9801775d8dbc"
+    source_file_hash: str | None = "sha256:2377b0bd99dfd3d5"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -337,14 +339,16 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         missing = required - existing_set
 
         if self._schema_config.mode == "fixed":
-            # JSON objects may omit optional declared keys. Fixed schemas also forbid extras.
-            if missing or existing_set - expected_set:
+            # A fallback row also carries the fields of the output that refused it.
+            extra = existing_set - expected_set
+            fallback_fields = {display_name_for(display_map, field) for field in FALLBACK_ROW_FIELDS}
+            if missing or (extra and not fallback_fields <= extra):
                 return OutputValidationResult.failure(
                     message="JSONL record fields do not match schema (fixed mode)",
                     target_fields=existing,
                     schema_fields=expected,
                     missing_fields=sorted(missing),
-                    extra_fields=sorted(existing_set - expected_set),
+                    extra_fields=sorted(extra),
                 )
         else:  # mode == "flexible"
             # Flexible: schema fields must exist (extras allowed)
@@ -467,13 +471,19 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         diversion_attribution: list[DiversionAttribution] = []
 
         def serialized_rows() -> Iterator[tuple[int, str]]:
-            source_rows = [deep_thaw(member.row) for member in emitted_members]
-            output_rows = apply_display_headers(self, source_rows)
-            for snapshot_member, original, output in zip(emitted_members, source_rows, output_rows, strict=True):
+            for snapshot_member in emitted_members:
                 # A predecessor snapshot member is not in this effect's members:
                 # it re-emits but has no ordinal here to accept or divert.
                 member_effect_id = snapshot_member.member_effect_id
                 current_member = current_by_effect_id[member_effect_id] if member_effect_id in current_by_effect_id else None
+                original = deep_thaw(snapshot_member.row)
+                fallback = snapshot_member.primary_effect_id is not None
+                if current_member is not None and not fallback and (reason := missing_header_reason(self, original, self._schema_config)):
+                    self._divert_row(original, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.SCHEMA)
+                    diverted.append(current_member.ordinal)
+                    diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
+                    continue
+                output = apply_display_headers(self, [original], fallback=fallback)[0]
                 try:
                     serialized = json.dumps(output, indent=self._indent if self._format == "json" else None, allow_nan=False)
                     serialized.encode(self._encoding)

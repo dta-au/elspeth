@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import Event
 from typing import Any
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, create_autospec, patch
 
 import httpx
 import pytest
@@ -174,16 +174,18 @@ def test_call_at_dispatch(route: str, effects: list[str], dispatch: _Dispatch, m
 
 @pytest.mark.parametrize("route", ["header", "limiter", "serialization", "sdk", "paired"])
 def test_refusal_settled_locally(route: str, dispatch: _Dispatch, monkeypatch: pytest.MonkeyPatch) -> None:
-    send = Mock(side_effect=AssertionError("locally refused request reached the provider"))
+    send = create_autospec(
+        AuditedHTTPClient._request_with_optional_body_cap, side_effect=AssertionError("locally refused request reached the provider")
+    )
     monkeypatch.setattr(AuditedHTTPClient, "_request_with_optional_body_cap", send)
     invalid = {"value": float("nan")}
     if route == "sdk":
-        sdk = FakeOpenAIClient()
-        monkeypatch.setattr(sdk.chat.completions, "create", send)
+        sdk = FakeOpenAIClient(exception=AssertionError("locally refused request reached the SDK"))
         with pytest.raises(LLMClientError) as exc:
             AuditedLLMClient(**dispatch.options, underlying_client=sdk).chat_completion(
                 model="gpt-4", messages=[ChatMessage(role="user", content="Hello")], response_format=invalid
             )
+        assert not sdk.create_calls
         assert exc.value.call_id is not None and not exc.value.retryable
     elif route == "paired":
         with pytest.raises(LLMClientError) as exc:
@@ -274,8 +276,12 @@ def test_governed_sdk_checks_final_headers_before_publishing(dispatch: _Dispatch
         if admitted:
             raise InvalidHTTPHeaderValue()
 
-    settled = Mock()
-    governance = LLMCallGovernance(before_call=admit, after_call=settled)
+    settled: list[tuple[str, str]] = []
+
+    def settle(attempt_id: str, call_id: str) -> None:
+        settled.append((attempt_id, call_id))
+
+    governance = LLMCallGovernance(before_call=admit, after_call=settle)
     sdk = FakeOpenAIClient(exception=InvalidHTTPHeaderValue())
     llm = AuditedLLMClient(**dispatch.options, underlying_client=sdk, provider_header_check=check, llm_call_governance=governance)
     with (
@@ -286,7 +292,7 @@ def test_governed_sdk_checks_final_headers_before_publishing(dispatch: _Dispatch
     assert not sdk.create_calls
     [call] = dispatch.calls
     assert call.status is CallStatus.ERROR and call.call_id == "attempt"
-    settled.assert_called_once_with("attempt", "attempt")
+    assert settled == [("attempt", "attempt")]
 
 
 @pytest.mark.parametrize("redirect", [False, True])

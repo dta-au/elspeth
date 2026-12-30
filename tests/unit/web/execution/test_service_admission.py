@@ -74,6 +74,7 @@ from tests.unit.web.execution.test_service import (
     _successful_core_validation_result,
     _text_source,
     _WebSettingsStub,
+    _with_accepted_shield_review,
     _YamlGeneratorStub,
 )
 
@@ -1308,7 +1309,7 @@ class TestExecutionFanoutGuard:
         source_path = blob_dir / "input.txt"
         source_path.write_text("alpha\nbeta\n", encoding="utf-8")
         mock_settings.data_dir = data_dir
-        mock_session_service.get_current_state.return_value = _composition_state_record(
+        record = _composition_state_record(
             session_id=session_id,
             source_path=source_path,
             output_path=output_dir / "out.jsonl",
@@ -1338,6 +1339,9 @@ class TestExecutionFanoutGuard:
             ],
         )
 
+        mock_session_service.get_current_state.return_value = _with_accepted_shield_review(
+            record, "classify_line", service._plugin_snapshot_for_user(None, operation="fanout test")
+        )
         with (
             patch.object(service, "_run_pipeline"),
             patch("elspeth.web.execution.service.validate_semantic_contracts", return_value=((), (), ())),
@@ -1385,7 +1389,7 @@ class TestExecutionFanoutGuard:
         source_path.write_text("alpha\nbeta\n", encoding="utf-8")
         session_id = uuid4()
         mock_settings.data_dir = data_dir
-        mock_session_service.get_current_state.return_value = _composition_state_record(
+        record = _composition_state_record(
             session_id=session_id,
             source_path=source_path,
             output_path=output_dir / "out.jsonl",
@@ -1415,6 +1419,9 @@ class TestExecutionFanoutGuard:
             ],
         )
 
+        mock_session_service.get_current_state.return_value = _with_accepted_shield_review(
+            record, "classify_line", service._plugin_snapshot_for_user(None, operation="fanout test")
+        )
         with (
             patch.object(service, "_run_pipeline"),
             patch("elspeth.web.execution.service.validate_semantic_contracts", return_value=((), (), ())),
@@ -1492,7 +1499,7 @@ class TestExecutionFanoutGuard:
         source_path.write_text("alpha\nbeta\n", encoding="utf-8")
         session_id = uuid4()
         mock_settings.data_dir = data_dir
-        mock_session_service.get_current_state.return_value = _composition_state_record(
+        record = _composition_state_record(
             session_id=session_id,
             source_path=source_path,
             output_path=output_dir / "out.jsonl",
@@ -1513,6 +1520,9 @@ class TestExecutionFanoutGuard:
             ],
         )
 
+        mock_session_service.get_current_state.return_value = _with_accepted_shield_review(
+            record, "classify_row", service._plugin_snapshot_for_user(None, operation="fanout test")
+        )
         authority = execution_fixture.observe_authority(session_id)
         with (
             patch.object(service, "_run_pipeline"),
@@ -1567,7 +1577,7 @@ class TestExecutionFanoutGuard:
         orders_path.write_text("one\n", encoding="utf-8")
         refunds_path.write_text("\n".join(f"refund-{i}" for i in range(101)) + "\n", encoding="utf-8")
         mock_settings.data_dir = data_dir
-        mock_session_service.get_current_state.return_value = _composition_state_record(
+        record = _composition_state_record(
             session_id=session_id,
             source_path=orders_path,
             output_path=output_dir / "out.jsonl",
@@ -1602,6 +1612,9 @@ class TestExecutionFanoutGuard:
             ],
         )
 
+        mock_session_service.get_current_state.return_value = _with_accepted_shield_review(
+            record, "classify_refund", service._plugin_snapshot_for_user(None, operation="fanout test")
+        )
         with (
             patch.object(service, "_run_pipeline"),
             patch("elspeth.web.execution.service.validate_semantic_contracts", return_value=((), (), ())),

@@ -150,9 +150,9 @@ gate that catches it lives in a test file you did not run.
 - The default selection deselects the `testcontainer` marker. If you touched
   schema, SQL, session or Landscape persistence, or a lock, also run
   `pytest tests/ -m testcontainer -n 0` (Docker required; serial because the
-  web acceptance fixture shares one PostgreSQL container). CI runs that
-  selection in the required `Testcontainer (PostgreSQL contention proofs)`
-  job; a PostgreSQL-only defect is invisible to everything else.
+  web acceptance fixture shares one PostgreSQL container). CI runs four
+  whole-file shards one at a time. All four must pass the required
+  `Testcontainer (PostgreSQL contention proofs)` check.
 - The default selection also deselects `timing_sensitive`; a green
   `pytest tests/` does NOT cover those tests. Run
   `pytest tests/ -m timing_sensitive -n 0` serially. The required

@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import pytest
 from pydantic import ValidationError
 
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.sink_effects import (
     SinkEffectCommitResult,
     SinkEffectInspectionRequest,
@@ -101,11 +104,102 @@ class _File:
         return rows
 
 
+def test_fallback_keeps_declared_field_without_a_custom_header(tmp_path: Path) -> None:
+    output = _File(tmp_path / "out.csv", schema=_FLEXIBLE, headers={"id": "ID"})
+    assert output.write(_fallback(id="1", name="Ada")) == []
+    assert output.rows() == [{"ID": "1", "name": "Ada", **_WHY}]
+
+
+def test_append_first_mapped_direct_row_after_fallback_sets_columns(tmp_path: Path) -> None:
+    output = _File(tmp_path / "out.csv", mode="append", headers={"id": "ID", "name": "NAME"})
+    assert output.write(_fallback(id="0")) == []
+    assert output.write({"id": "1", "note": "private"}, {"id": "2", "name": "Ada"}) == [0]
+    assert [(row["ID"], row["NAME"]) for row in output.rows()] == [("0", ""), ("2", "Ada")]
+
+
+@pytest.mark.parametrize("schema", [_OBSERVED, _FLEXIBLE, _FIXED])
+@pytest.mark.parametrize("mode", ["write", "append"])
+def test_a_refused_first_row_leaves_the_columns_and_the_nested_cells(tmp_path: Path, mode: str, schema: dict[str, Any]) -> None:
+    file = _File(tmp_path / "out.csv", mode=mode, schema=schema, headers={"id": "ID", "name": "NAME"})
+    nested = {"city": "Z", "items": [1, None]}
+    refused = {"id": "2", "name": "b", "note": {"private": True}}
+    assert file.write(refused, {"id": "1", "name": nested}) == [0]
+    assert file.write({**refused, "id": "4"}, _fallback(id="3", name="c", note=nested), {"id": "5", "name": [nested]}) == [0]
+    rows = [(row["ID"], row["NAME"], row["note"]) for row in file.rows()]
+    assert rows == [("1", json.dumps(nested), ""), ("3", "c", json.dumps(nested)), ("5", json.dumps([nested]), "")]
+    # A later row may not use the column that a refusal elsewhere added.
+    assert file.write({**refused, "id": "6"}, {"id": "7", "name": "d"}) == [0]
+    assert [row["ID"] for row in file.rows()] == ["1", "3", "5", "7"]
+
+
 def _full(**fields: str) -> dict[str, str]:
     return {"id": "", "name": "", **dict.fromkeys(_WHY, ""), **fields}
 
 
 _WHY_TEXT = {name: str(value) for name, value in _WHY.items()}
+
+
+@pytest.mark.parametrize("mode", ["write", "append"])
+@pytest.mark.parametrize("guard", [False, True])
+def test_nested_csv_cells_survive_direct_and_fallback_publication(tmp_path: Path, mode: str, guard: bool) -> None:
+    file = _File(
+        tmp_path / "nested.csv",
+        mode=mode,
+        encoding="ascii",
+        neutralize_formulas=guard,
+        headers={"id": "ID", "payload": "Data", "flag": "Flag", "empty": "Empty"},
+    )
+    values = [{"city": "Zürich", "items": [False, None, 2]}, ['a,"b"\n', {"x": True}]]
+    for index, value in enumerate(values):
+        row = {"id": "=1", "payload": value, "flag": True, "empty": None}
+        assert file.write(_fallback(**row) if index else row) == []
+    assert file._last is not None
+    assert file._last.descriptor.content_hash == sha256(file.path.read_bytes()).hexdigest()
+    for cells, value in zip(file.rows(encoding="ascii"), values, strict=True):
+        assert list(cells)[:4] == ["ID", "Data", "Flag", "Empty"]
+        assert (cells["ID"], cells["Flag"], cells["Empty"]) == ("'=1" if guard else "=1", "True", "")
+        assert cells["Data"] == json.dumps(value, allow_nan=False)
+        assert json.loads(cells["Data"]) == value
+
+
+def test_csv_encoding_refusal_keeps_structured_row(tmp_path: Path) -> None:
+    file = _File(tmp_path / "out.csv", encoding="ascii")
+    bad = {"id": "é", "payload": {"a": [1]}}
+    sink, plan, _ = file.plan(bad, {"id": "ok", "payload": []})
+    assert plan.safe_evidence["diverted_ordinals"] == (0,)
+    assert deep_thaw(sink._get_diversions()[0].row_data) == bad
+
+
+@pytest.mark.parametrize("azure", [False, True])
+def test_csv_json_refusal_keeps_the_other_row(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, azure: bool) -> None:
+    from tests.unit.plugins.sinks.test_remote_object_sink_effects import _azure, _AzureStore
+
+    bad = {"id": 1, "payload": {"x": "private"}}
+    good = {"id": 2, "payload": ["ok"]}
+    encode = json.JSONEncoder.encode
+
+    def fail_one(encoder: json.JSONEncoder, value: object) -> str:
+        if value == bad["payload"]:
+            raise ValueError("private")
+        return encode(encoder, value)
+
+    monkeypatch.setattr(json.JSONEncoder, "encode", fail_one)
+    if azure:
+        cloud = _azure(_AzureStore(), format="csv")
+        members = (_member(0, bad), _member(1, good))
+        rows, accepted, diverted, _ = cloud._preflight_effect_members(SinkEffectPipelineMembersInput(members, members, 2))
+        assert accepted == (1,) and diverted == (0,)
+        data = cloud._serialize_rows(rows)
+        rejected = cloud._get_diversions()
+    else:
+        sink, plan, _ = _File(tmp_path / "out.csv").plan(bad, good)
+        assert plan.safe_evidence["diverted_ordinals"] == (0,)
+        data = Path(plan.safe_evidence["staging_path"]).read_bytes()
+        rejected = sink._get_diversions()
+    assert list(csv.DictReader(io.StringIO(data.decode()))) == [{"id": "2", "payload": '["ok"]'}]
+    assert len(rejected) == 1
+    assert deep_thaw(rejected[0].row_data) == bad
+    assert rejected[0].reason == "CSV cell cannot be written as JSON. Use a JSON object or list with finite numbers and string keys."
 
 
 @pytest.mark.parametrize("reserved", ["other__fallback", "__diversion_reason", "__diverted_from", "__diversion_timestamp"])
@@ -188,9 +282,8 @@ def test_unmapped_first_direct_extra(tmp_path: Path, header_exists: bool) -> Non
     file = _File(tmp_path / "out.csv", mode="append", schema=_FLEXIBLE, headers={"id": "ID", "name": "Name"})
     rows = [{"id": "2", "name": "b", "extra": "e"}, {"id": "3", "name": "c"}]
     if not header_exists:
-        with pytest.raises(ValueError, match="no mapping for field 'extra'"):
-            file.write(*rows)
-        assert not file.path.exists()
+        assert file.write(*rows) == [0]
+        assert file.rows() == [{"ID": "3", "Name": "c"}]
         return
     assert file.write(_fallback(id="1", other="x")) == []
     assert file.write(*rows) == [0]

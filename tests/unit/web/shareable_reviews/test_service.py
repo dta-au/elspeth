@@ -878,6 +878,7 @@ async def test_share_snapshot_uses_one_recursive_public_projection(
         "20b944e3-fd46-434f-b9a2-4fb508db30f0",
         "30b944e3-fd46-434f-b9a2-4fb508db30f0",
     }
+    authored_hash = hashlib.sha256(b"authored source canary").hexdigest()
     canary_record = replace(
         state_record,
         sources={
@@ -888,6 +889,14 @@ async def test_share_snapshot_uses_one_recursive_public_projection(
                     "path": "/srv/elspeth/blobs/alice/blob-backed.csv",
                     "blob_ref": "98b1357d-5aab-4fb3-85b4-5ad643912e84",
                     "mode": "bind_source",
+                    SOURCE_AUTHORING_KEY: {
+                        "modality": "llm_generated",
+                        "content_hash": authored_hash,
+                        "review_event_id": None,
+                        "resolved_kind": None,
+                        "path": "/srv/elspeth/blobs/alice/nested-authoring.csv",
+                        "blob_ref": "20b944e3-fd46-434f-b9a2-4fb508db30f0",
+                    },
                     "schema": {"mode": "observed"},
                 },
                 "on_validation_failure": "discard",
@@ -907,10 +916,6 @@ async def test_share_snapshot_uses_one_recursive_public_projection(
                 "on_success": "main",
                 "options": {
                     "file": "/srv/elspeth/blobs/alice/path-only.csv",
-                    SOURCE_AUTHORING_KEY: {
-                        "path": "/srv/elspeth/blobs/alice/nested-authoring.csv",
-                        "blob_ref": "20b944e3-fd46-434f-b9a2-4fb508db30f0",
-                    },
                     "custody": {
                         "persist_directory": "/srv/elspeth/indexes/alice/source-index",
                         "blob_id": "30b944e3-fd46-434f-b9a2-4fb508db30f0",
@@ -998,6 +1003,7 @@ async def test_share_snapshot_uses_one_recursive_public_projection(
         assert "blob_ref" not in serialized
         assert "blob_id" not in serialized
         assert SOURCE_AUTHORING_KEY not in serialized
+        assert authored_hash not in serialized
         assert "secret(s) in your inventory" not in serialized
 
     public_sources = stored["composition_snapshot"]["sources"]

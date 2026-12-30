@@ -9,7 +9,7 @@ from uuid import uuid4
 
 import pytest
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
-from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import NODE, Seed, _harness
+from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import NODE, PROMPT_SITE, Seed, _harness
 from tests.unit.web.sessions.routes.composer.test_prompt_review_covers_query_fields import (
     FIRST,
     QUERIES,
@@ -20,6 +20,7 @@ from tests.unit.web.sessions.routes.composer.test_prompt_review_covers_query_fie
     _run_is_open,
     _with_declared_fields,
 )
+from tests.unit.web.sessions.routes.composer.test_term_cards_and_proposal_lines import _accept_shield_review
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.state import CompositionState
@@ -72,6 +73,7 @@ async def test_what_is_sent_beside_the_text_opens_the_prompt_card(
 
     await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": patch}, "edit-1")
 
+    await _accept_shield_review(harness, PROMPT_SITE)
     [card] = await _prompt_cards(harness)
     assert card.llm_draft.endswith(f"\n\nBeside the prompt text:\n{line}")
     assert not await _run_is_open(harness)
@@ -97,6 +99,7 @@ async def test_other_lookup_data_under_the_same_name_opens_the_prompt_card(
 
     await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": {"lookup": {"rate": after}}}, "edit-1")
 
+    await _accept_shield_review(harness, PROMPT_SITE)
     [card] = await _prompt_cards(harness)
     assert not await _run_is_open(harness)
     shown = await _approve(harness, card)
@@ -112,6 +115,7 @@ async def test_another_readable_field_of_a_whole_row_opens_the_prompt_card(tmp_p
 
     await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": {"required_input_fields": ["note", "text"]}}, "edit-1")
 
+    await _accept_shield_review(harness, PROMPT_SITE)
     [card] = await _prompt_cards(harness)
     assert 'Row fields the prompt can read beside those it names: "note", "text".' in card.llm_draft
     assert not await _run_is_open(harness)
@@ -138,6 +142,7 @@ async def test_ordered_card_names_the_query_supplying_the_same_field(tmp_path: P
     assert 'Query "third" reads "result_score" from query "first"' in str(prompt_review_draft_from_options(before))
     await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": {"queries": after}}, "edit-1")
 
+    await _accept_shield_review(harness, PROMPT_SITE)
     [card] = await _prompt_cards(harness)
     assert not await _run_is_open(harness)
     line = 'Query "third" reads "result_score" from query "second"'
@@ -190,6 +195,7 @@ async def test_another_form_of_the_answer_opens_the_prompt_card(
 
     await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": patch}, "edit-1")
 
+    await _accept_shield_review(harness, PROMPT_SITE)
     [card] = await _prompt_cards(harness)
     assert line in card.llm_draft.splitlines()
     if line.startswith("Answer fields"):
@@ -208,6 +214,7 @@ async def test_a_setting_that_sends_nothing_else_opens_no_card(
 
     await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": patch}, "edit-1")
 
+    await _accept_shield_review(harness)
     assert await _prompt_cards(harness) == []
     assert await _run_is_open(harness)
 
