@@ -1465,7 +1465,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:af753b89d7bf9b07"
+    source_file_hash: str | None = "sha256:6940725f96a13117"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -2586,7 +2586,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
                         frozenset({"list_transforms"}),
                     ),
                     ComposerHint(
-                        "Respect an optional shield refusal or removal. Without coverage or with images, stage one pipeline_decision with user_term prompt_injection_shield_recommendation on the LLM. Say who could steer the model, why and how the answer is used. A person must acknowledge the risk before running.",
+                        "Respect an optional shield refusal or removal. Without coverage or with images, stage one pipeline_decision with user_term prompt_injection_shield_recommendation on the LLM. Say who could steer it, why and how the answer is used. A person must acknowledge the risk before running.",
                         frozenset(),
                     ),
                     ComposerHint(

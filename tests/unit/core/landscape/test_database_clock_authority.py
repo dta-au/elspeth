@@ -3531,8 +3531,9 @@ def test_call_created_at_admission_withdraws_when_reviewed_audit_seam_changes(mu
 @pytest.mark.parametrize(
     ("file", "before", "after"),
     [
-        ("execution/calls", 'verb="record_call"', "verb=str(call.created_at)"),
-        ("execution/calls", "self._dispatch_transaction(outcome, state, leader)", "self._dispatch_transaction(outcome, state, settled_at)"),
+        ("execution/calls", 'verb="record_call"', "verb=str(now())"),
+        ("execution/calls", "opened.operation_id, state, leader", "opened.operation_id, state, settled_at"),
+        ("execution/calls", "operation_id, state, coordination_token", "created_at, state, coordination_token"),
         ("execution_repository", "self.calls.begin_call(**admission)", "self.calls.begin_call(**unknown)"),
         ("plugin_audit_writer", "self._execution.begin_call(**admission)", "self._execution.begin_call(**unknown)"),
         ("execution/sink_effect_lifecycle", "settled_at=timestamp,", "heartbeat_expires_at=timestamp,"),
@@ -3550,13 +3551,17 @@ def test_dispatch_clock_review_withdraws_on_changed_transfer(file: str, before: 
     paths = {name: f"src/elspeth/core/landscape/{name}.py" for name in names}
     sources = {path: (_ROOT / path).read_text(encoding="utf-8") for path in paths.values()}
     reviewed = _reviewed_dispatch_transfers(sources)
-    assert len(reviewed) == 8
+    assert len(reviewed) == 6
+    assert all(v.detail != "_dispatch_transaction" for v in reviewed)
     assert reviewed.isdisjoint(_scan_sources(sources))
     path = paths[file]
     assert before in sources[path]
     sources[path] = sources[path].replace(before, after)
     assert _reviewed_dispatch_transfers(sources) == set()
-    assert reviewed.intersection(_scan_sources(sources))
+    violations = _scan_sources(sources)
+    assert reviewed.intersection(violations)
+    if ", state," in after:
+        assert any(v.kind == "caller-clock-positional-forwarding" and v.detail == "_dispatch_transaction" for v in violations)
 
 
 def test_every_clock_sensitive_decision_uses_landscape_database_time() -> None:

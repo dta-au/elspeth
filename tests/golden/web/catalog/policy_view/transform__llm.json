@@ -45,7 +45,7 @@
     "The LLM transform preserves upstream row fields while adding response_field; it does not remove raw scrape fields. If a web_scrape-to-LLM workflow must save results without raw HTML or fingerprints, put a field_mapper cleanup node between the LLM and the sink.",
     "Whenever you add or feed an LLM, put the selected prompt shield directly before it without asking, even for uploads.",
     "Use azure_prompt_shield only when discovery lists it.",
-    "Respect an optional shield refusal or removal. Without coverage or with images, stage one pipeline_decision with user_term prompt_injection_shield_recommendation on the LLM. Say who could steer the model, why and how the answer is used. A person must acknowledge the risk before running.",
+    "Respect an optional shield refusal or removal. Without coverage or with images, stage one pipeline_decision with user_term prompt_injection_shield_recommendation on the LLM. Say who could steer it, why and how the answer is used. A person must acknowledge the risk before running.",
     "LLM-node reviews stack: an authored web-content scoring prompt can need llm_prompt_template (the server stages llm_prompt_template), vague_term, and prompt_injection_shield_recommendation requirements on the same LLM node.",
     "Interpretation reviews are not transform stages. Do not create passthrough, review, recommendation, or placeholder nodes for LLM reviews; put caller-owned review objects in this LLM node's interpretation_requirements list.",
     "For prompt-injection shielding recommendations, do not add passthrough, placeholder, no-op, or renamed utility nodes to imply protection; recommendation prose is not a graph step.",

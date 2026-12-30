@@ -166,7 +166,7 @@ def test_cli_advisory_reports_old_version_as_not_resumable(tmp_path: Path, comma
     result = CliRunner().invoke(app, [command, run_id, "-s", str(settings), "--format", "json"])
     if command == "resume":
         assert result.exit_code == 1, result.output
-        payload = json.loads(result.stderr)
+        payload = _resume_refusal(result.stderr)
         assert payload["event"] == "not_resumable"
         assert payload["reason"] == "canonical_version_changed"
     else:
@@ -194,7 +194,7 @@ def test_cli_resume_reports_restart_for_unversioned_manifest(tmp_path: Path) -> 
 
     result = CliRunner().invoke(app, ["resume", run_id, "-s", str(settings), "--format", "json"])
     assert result.exit_code == 1, result.output
-    payload = json.loads(result.stderr)
+    payload = _resume_refusal(result.stderr)
     assert payload["event"] == "not_resumable"
     assert payload["reason"] == "engine_version_changed"
     assert "an earlier release" in payload["message"]

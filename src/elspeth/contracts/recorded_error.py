@@ -19,6 +19,7 @@ from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT, scru
 from elspeth.contracts.errors import AuditIntegrityError, RecordedReason, TransformErrorCategory
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.hashing import _parse_canonical_integer_literal, canonical_json, canonical_json_loads
+from elspeth.contracts.json_parser import check_json_recursion_limit
 from elspeth.contracts.secret_scrub import scrub_payload_for_audit
 
 _MAX_MARKER_PATH_LENGTH = 1024
@@ -171,6 +172,7 @@ def _decode_recorded_json(value: object, *, transform_verdict: bool, success: bo
     refusal = AuditIntegrityError
     if type(value) is str:
         try:
+            check_json_recursion_limit(value)
             if transform_verdict or success:
                 # Check the spelling of numeric tokens before rounding loses
                 # evidence. The fallback envelope has its own JSON layout.

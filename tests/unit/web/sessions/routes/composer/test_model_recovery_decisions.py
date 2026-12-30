@@ -592,6 +592,34 @@ async def test_reset_restores_shield_decision(tmp_path: Path, monkeypatch: pytes
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["yaml/missing-files", "e2e-seed"])
+async def test_short_review_refused_before_protection_validation(tmp_path: Path, route: str) -> None:
+    from tests.unit.web._sync_asgi_client import SyncASGITestClient
+    from tests.unit.web.sessions.test_e2e_state_seed_route import _make_app
+
+    from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
+
+    app, service = _make_app(tmp_path, e2e_state_seed_enabled=True)
+    session = await service.create_session("alice", "Review", "local")
+    document = yaml.safe_load(_YAML)
+    document["sources"]["source"]["on_success"] = "source_out"
+    step = _model_step()
+    step["options"]["interpretation_requirements"] = [SHORT_ROW]
+    document["transforms"] = [{"name": NODE, **{k: v for k, v in step.items() if k not in ("id", "node_type")}}]
+    text = yaml.safe_dump(document)
+    body = {"yaml": text} if route == "yaml/missing-files" else {"state": composition_state_from_runtime_yaml(text).to_dict()}
+    response = SyncASGITestClient(app).post(f"/api/sessions/{session.id}/state/{route}", json=body)
+    assert response.status_code == 400, response.text
+    assert response.json()["detail"] == (
+        f"Node '{NODE}' carries a malformed interpretation_requirements entry. "
+        "Remove the hand-written interpretation_requirements block and re-import; "
+        "the importer stages review requirements itself."
+    )
+    assert await service.get_current_state(session.id) is None
+    assert await service.list_interpretation_events(session.id) == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["set_pipeline", "patch_node_options", "yaml"])
 async def test_short_shield_review(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str) -> None:
     harness, blob = await _new_draft(tmp_path, monkeypatch, imported=route == "yaml", check_advice=route == "yaml")

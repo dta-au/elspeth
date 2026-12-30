@@ -3559,9 +3559,9 @@ def _reviewed_source_row_transfers(sources: dict[str, str]) -> set[ClockViolatio
 def _reviewed_dispatch_transfers(sources: dict[str, str]) -> set[ClockViolation]:
     """The two facades pass CallAdmission unchanged to the explicit begin_call signature.
 
-    Dispatch uses only parent identity and tokens for the database-time fence.
-    The opened and settled calls carry audit timestamps. The sink's identically
-    named settlement method writes timing evidence on an already held connection.
+    Dispatch has no clock allowance. Pin its body to keep the fence independent
+    of process time. The sink's identically named settlement method writes
+    timing evidence on an already held connection.
     Review both ends of each transfer again if any of those bodies change.
     """
     owners = {
@@ -3571,9 +3571,9 @@ def _reviewed_dispatch_transfers(sources: dict[str, str]) -> set[ClockViolation]
         "SinkEffectLifecycle": "src/elspeth/core/landscape/execution/sink_effect_lifecycle.py",
     }
     reviewed = {
-        "CallAuditRepository._dispatch_transaction": "317d69394c317fd93ca78eabfc8a62f0b190f643eadd5d49e2251bfa5d90c881",
-        "CallAuditRepository.begin_call": "e45a2192902cb597fe8c95aac89c5c0966dfb847de69e965879bdfa294defe69",
-        "CallAuditRepository._settle_call": "b43b030923dbb1898ba5024b8b5979a79e8f17be9655eaeaccf50ab3b6498015",
+        "CallAuditRepository._dispatch_transaction": "c28630eacb3559af68a4134504d3c6b63c15c52cbd2254870925c090eba047e7",
+        "CallAuditRepository.begin_call": "e3a4a92c2d6c3e5087145b47e2e30a52ff4cf1c0a8d38aff71483e198b384067",
+        "CallAuditRepository._settle_call": "37ca819f5cde4894e667cd8e9a8b8848bb64592b22bb42f0c44ba321fe8472de",
         "CallAuditRepository._settle_on": "76b580f1e87ddc0045ba8282a333bf42aea130b9ba47f29e94bf9304770463fd",
         "SinkEffectLifecycle.record_attempt_result": "6de2d47cd302dbb728308a86763a610a6f5e8566f8ea02bba7dfc5ab9e2efc9a",
         "SinkEffectLifecycle.mark_response_lost": "bfb4a8ac20bb3080faf4246e86c472650aec04fed534488559995b00047f1569",
@@ -3599,8 +3599,6 @@ def _reviewed_dispatch_transfers(sources: dict[str, str]) -> set[ClockViolation]
             if name == "begin_call" and method == "begin_call":
                 [argument] = call.keywords
                 transfers.add(ClockViolation(record.path, record.symbol, argument.value.lineno, "dynamic-authority-kwargs", name))
-            elif name == "_dispatch_transaction" and owner == "CallAuditRepository":
-                transfers.add(ClockViolation(record.path, record.symbol, call.args[0].lineno, "caller-clock-positional-forwarding", name))
             elif name == "_settle_call" and owner == "SinkEffectLifecycle":
                 for keyword in call.keywords:
                     if keyword.arg == "timestamp" or (keyword.arg == "latency_ms" and method == "mark_response_lost"):

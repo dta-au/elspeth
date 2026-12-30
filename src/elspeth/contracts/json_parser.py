@@ -28,8 +28,8 @@ def _reject_non_finite(constant: str) -> None:
     raise ValueError(f"JSON contains non-finite value: {constant}")
 
 
-def parse_json_strict(text: str) -> tuple[Any, str | None]:
-    """Parse JSON with unique keys and finite constants; retain parse errors.
+def check_json_recursion_limit(text: str) -> None:
+    """Keep decoded JSON within reach of Python tree walkers.
 
     Nesting is bounded by the interpreter recursion limit. Before Python 3.14
     the C decoder counted its recursion against that limit and raised
@@ -41,11 +41,13 @@ def parse_json_strict(text: str) -> tuple[Any, str | None]:
     # Counting openers is C-speed; only a text with enough of them to exceed
     # the bound pays for the character scan.
     if text.count("[") + text.count("{") > max_depth:
-        try:
-            check_json_depth(text, max_depth=max_depth)
-        except ValueError as error:
-            return None, str(error)
+        check_json_depth(text, max_depth=max_depth)
+
+
+def parse_json_strict(text: str) -> tuple[Any, str | None]:
+    """Parse JSON with unique keys and finite constants; retain parse errors."""
     try:
+        check_json_recursion_limit(text)
         parsed = json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=_reject_non_finite)
     except (JSONDecodeError, DuplicateJSONKeyError, ValueError, RecursionError) as error:
         return None, str(error)
