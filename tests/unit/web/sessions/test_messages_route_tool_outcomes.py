@@ -724,15 +724,30 @@ def stored_tool_history_client(tmp_path: Path, request: pytest.FixtureRequest):
 def _assert_isolated_listing(listing: Response, visible: bool) -> None:
     assert listing.status_code == 200
     assert [row["role"] for row in listing.json()] == (["user", "assistant", "user"] if visible else ["user", "user"])
-    if visible:
-        assert listing.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
-    else:
-        assert "X-Elspeth-Tool-Results-Unavailable" not in listing.headers
+    assert listing.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
     assert [row["content"] for row in listing.json() if row["role"] == "user"] == ["Build it", "Continue"]
     for row in listing.json():
         if row["role"] == "assistant":
             assert row["tool_calls"][0]["result_unavailable"] is True
             assert "outcome" not in row["tool_calls"][0]
+
+
+@pytest.mark.parametrize("stored_tool_history_client", ["audit-only", "corrupt-audit", "hash-mismatched-audit"], indirect=True)
+@pytest.mark.parametrize("include_tool_rows", [False, True])
+@pytest.mark.parametrize("include_llm_audit", [False, True])
+def test_unlisted_tool_damage_counts_only_on_first_page(
+    stored_tool_history_client, include_tool_rows: bool, include_llm_audit: bool
+) -> None:
+    client, _, _, session_id, _, first_user_id, last_user_id, _ = stored_tool_history_client
+    url = f"/api/sessions/{session_id}/messages"
+    params = {"include_tool_rows": include_tool_rows, "include_llm_audit": include_llm_audit, "limit": 1}
+    first = client.get(url, params=params)
+    second = client.get(url, params={**params, "offset": 1})
+    assert first.status_code == second.status_code == 200
+    assert [row["id"] for row in first.json()] == [str(first_user_id)]
+    assert [row["id"] for row in second.json()] == [str(last_user_id)]
+    assert first.headers["X-Elspeth-Tool-Results-Unavailable"] == "1"
+    assert "X-Elspeth-Tool-Results-Unavailable" not in second.headers
 
 
 def _assert_damaged_tool_history_refusal(post: Response, listing: Response, visible: bool) -> None:
@@ -1070,12 +1085,18 @@ def test_listing_keeps_the_neighbouring_audit_receipt(monkeypatch: pytest.Monkey
         return admit(records)
 
     monkeypatch.setattr(messages, "require_readable_stored_tool_invocations", track)
-    for page, expected in (([good], 0), ([broken], 1), ([], 0)):
+    for page, first_view, expected in (([good], rows, 0), ([good], None, 0), ([broken], None, 1), ([], None, 0)):
         checked.clear()
-        visible, count = _project_listing(rows, page, state_versions_by_id={}, include_raw_content=True, rejections=None)
+        visible, count = _project_listing(
+            rows, page, first_page_view=first_view, state_versions_by_id={}, include_raw_content=True, rejections=None
+        )
         assert count == expected
         assert checked == [row.id for row in page]
         assert visible == [row for row in listing if row.id in {str(item.id) for item in page}]
+
+    checked.clear()
+    assert _project_listing(rows, [], first_page_view=[], state_versions_by_id={}, include_raw_content=True, rejections=None) == ([], 1)
+    assert checked == [good.id, broken.id]
 
 
 @pytest.mark.parametrize("damage", ["bare", "paired", "detached", "missing"])

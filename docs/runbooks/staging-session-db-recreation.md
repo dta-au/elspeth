@@ -250,11 +250,6 @@ composer authority hashes (draft, content, private-argument and dispatch
 bindings) and the advisor sign-off fingerprint. Every stored composition
 content hash moves, so epoch-66 session databases cannot be re-verified and are
 recreated too, whatever pipelines they hold.
-Session epoch 68 adds `compose_checkpoint` and `ordinary_proposal_checkpoint`
-to the closed reason vocabulary of persisted `proposal.rebased` events. They
-keep pending proposals bound to the composition head across checkpoints.
-Earlier readers reject these reasons, so recreate epoch-67 session stores too;
-session epoch 68 does not change the Landscape schema.
 Session epoch 69 adds immutable `message_ingress_receipts`: each accepted
 freeform client request UUID binds to one user message and the original nullable
 requested state. Recreate epoch-68 session stores before starting this schema;

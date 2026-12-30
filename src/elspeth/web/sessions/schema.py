@@ -37,9 +37,6 @@ _UPGRADE_NOTES_POINTER = " See the upgrade notes for this release."
 
 # Coupled cut: sparse proposal display, structured stored validation errors,
 # timestamp-leading quota scan indexes, and durable fork failure diagnostics.
-# Epoch 68 admits compose_checkpoint and ordinary_proposal_checkpoint reasons
-# in persisted proposal.rebased events. Earlier readers reject these closed
-# vocabulary additions, so this semantic JSON cut requires a new store.
 # Epoch 69 adds immutable freeform message ingress receipts and their same-session
 # bindings. Existing session stores cannot satisfy the new admission contract.
 # Epoch 70 replaces the persisted tutorial Build stage's old label with build.

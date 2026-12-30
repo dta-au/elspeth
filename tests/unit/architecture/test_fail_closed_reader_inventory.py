@@ -394,15 +394,15 @@ _REVIEWED_REPLACEMENTS: dict[tuple[str, str], str] = {
 _REVIEWED_TEST_VALUE_ERRORS: dict[tuple[str, str], str] = {
     (
         "tests/unit/web/sessions/test_service.py",
-        "tests.unit.web.sessions.test_service.TestAdr019LegacyCounterReadCompatibility.test_completed_requires_landscape_run_id",
+        "tests.unit.web.sessions.test_service.TestStoredRunCounters.test_completed_requires_landscape_run_id",
     ): "An existing run cannot complete without its Landscape id.",
     (
         "tests/unit/web/sessions/test_service.py",
-        "tests.unit.web.sessions.test_service.TestAdr019LegacyCounterReadCompatibility.test_operator_completion_status_requires_landscape_run_id",
+        "tests.unit.web.sessions.test_service.TestStoredRunCounters.test_operator_completion_status_requires_landscape_run_id",
     ): "The completion status requires a Landscape id on the existing run.",
     (
         "tests/unit/web/sessions/test_service.py",
-        "tests.unit.web.sessions.test_service.TestAdr019LegacyCounterReadCompatibility.test_failed_requires_error",
+        "tests.unit.web.sessions.test_service.TestStoredRunCounters.test_failed_requires_error",
     ): "The failed status requires an error message on the existing run.",
     (
         "tests/unit/web/sessions/test_service.py",

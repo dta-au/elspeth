@@ -1351,7 +1351,7 @@ def _shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> _ShieldWalk:
 
 
 def _llm_has_authorized_shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> bool:
-    """State A uses the same adjacent prompt-shield proof as REQUIRED mode."""
+    """Check whether the proposed graph satisfies the adjacent prompt-shield proof used in REQUIRED mode."""
     if node.plugin == "azure_content_understanding":
         return not _document_model(node)
     return node_has_capability(node, PluginCapability.LLM) and not llm_sends_images(node) and prompt_shield_input_gap(node, graph) is None

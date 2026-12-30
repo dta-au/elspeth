@@ -1073,7 +1073,7 @@ def test_queued_settlement_rechecks_priority_under_owned_claim_lock(operation_st
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("commit_window", ("before_driver_commit", "after_driver_commit"))
+@pytest.mark.parametrize("commit_window", ("before_driver_commit", "after_driver_commit", "failed_before_readback"))
 @pytest.mark.parametrize("omitted", [[], ["unreadable-a", "unreadable-b"]])
 async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_store, monkeypatch, commit_window, omitted):
     from elspeth.web.sessions.models import chat_messages_table
@@ -1114,6 +1114,19 @@ async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_s
         builds.append(message.id)
         return response(message, proposals, current)
 
+    failed_before_readback = commit_window == "failed_before_readback"
+    if failed_before_readback:
+        # The completion rolled back after counting omissions. A failure won
+        # the race to settle the operation before the writer read it back.
+        read = type(authority).get_with_database_now
+
+        def settle_failure_then_read(self, **kwargs):
+            with engine.begin() as conn:
+                composer_operation_authority.settle_composer_operation_on_connection(conn, running, outcome=failed())
+            return read(self, **kwargs)
+
+        monkeypatch.setattr(type(authority), "get_with_database_now", settle_failure_then_read)
+
     monkeypatch.setattr(engine.dialect, "do_commit", fault_at_driver)
     monkeypatch.setattr(service, "_list_composition_proposals_on_connection", listing)
     operation = service.complete_composer_async_operation(
@@ -1127,15 +1140,14 @@ async def test_driver_commit_fault_reconciles_one_immutable_terminal(operation_s
     with capture_logs() as logs:
         terminal = await operation
     expected = {"event": warning, "log_level": "warning", "session_id": str(sid), "count": len(omitted)}
-    assert [entry for entry in logs if entry["event"] == warning] == ([expected] if omitted else [])
-    assert terminal.status == "completed" and len(builds) == 1
-    assert len(commits) == (2 if commit_window == "before_driver_commit" else 1)
+    assert [entry for entry in logs if entry["event"] == warning] == ([expected] if omitted and not failed_before_readback else [])
+    assert terminal.status == ("failed" if failed_before_readback else "completed")
+    assert len(builds) == 1
+    assert len(commits) == (1 if commit_window == "after_driver_commit" else 2)
     assert authority.get(session_id=sid, operation_id=record.operation_id) == terminal
     with engine.connect() as conn:
-        assert list(conn.execute(select(chat_messages_table.c.role).where(chat_messages_table.c.session_id == str(sid))).scalars()) == [
-            "user",
-            "assistant",
-        ]
+        roles = list(conn.execute(select(chat_messages_table.c.role).where(chat_messages_table.c.session_id == str(sid))).scalars())
+        assert roles == (["user"] if failed_before_readback else ["user", "assistant"])
 
 
 async def _assert_operation_rows_absent(engine, sid):
