@@ -224,7 +224,6 @@ def json_rebind_fit(config: JSONSourceConfig, sample: FileSample) -> RebindFit:
             mime_type=sample.mime_type,
             config=read_config,
             total_size_bytes=sample.size_bytes,
-            leading_records=True,
         )
 
     def rows(inspection: ConfiguredJsonInspection) -> tuple[frozenset[str], ...]:
