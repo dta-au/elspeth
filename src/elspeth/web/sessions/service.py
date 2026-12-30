@@ -26,7 +26,23 @@ from uuid import UUID
 import structlog
 from opentelemetry import metrics
 from pydantic import ValidationError
-from sqlalchemy import ColumnElement, Connection, Engine, and_, case, delete, desc, exists, func, insert, or_, select, update
+from sqlalchemy import (
+    ColumnElement,
+    Connection,
+    Engine,
+    String,
+    and_,
+    case,
+    delete,
+    desc,
+    exists,
+    func,
+    insert,
+    or_,
+    select,
+    type_coerce,
+    update,
+)
 from sqlalchemy.engine import Row, RowMapping
 from sqlalchemy.exc import IntegrityError, OperationalError, SQLAlchemyError
 
@@ -241,7 +257,7 @@ from elspeth.web.sessions.graph_recovery import (
     require_revert_completion_gates,
 )
 from elspeth.web.sessions.inline_blob_preflight import InlinePreflightState, SessionInlineBlobSnapshot, prepare_session_inline_blob_snapshot
-from elspeth.web.sessions.interpretation_rows import interpretation_event_record_from_row
+from elspeth.web.sessions.interpretation_rows import PublishedInterpretations, interpretation_event_record_from_row
 from elspeth.web.sessions.interpretation_validation import (
     SessionInterpretationValidationInputs,
     build_interpretation_validation_inputs,
@@ -6182,12 +6198,8 @@ class SessionServiceImpl:
     ) -> list[InterpretationEventRecord]:
         """Read-back of interpretation events for the session.
 
-        Used by the audit-readiness panel (counts), by the frontend on
-        reload (rehydrate pending review affordances), and by the
-        opt-out audit-summary surface (``sources`` filter — F-22).
-
-        Telemetry: NONE — composition-time user decisions are audit-primary;
-        no ephemeral operational signal required.
+        Only published display lists can report gaps. Pending cards and
+        internal reads used to make decisions always require intact evidence.
         """
         sid = str(session_id)
         cs_id = str(composition_state_id) if composition_state_id is not None else None
@@ -6229,8 +6241,25 @@ class SessionServiceImpl:
                 interpretation_events_table.c.id,
             )
             with self._engine.connect() as conn:
-                rows = conn.execute(stmt).fetchall()
-                return [interpretation_event_record_from_row(row) for row in rows]
+                if not published_only:
+                    return [interpretation_event_record_from_row(row) for row in conn.execute(stmt)]
+                # SQLite normally parses dates while fetching the row, outside the per-event check.
+                sqlite_text = conn.dialect.name == "sqlite"
+                if sqlite_text:
+                    stmt = stmt.with_only_columns(
+                        *(
+                            type_coerce(c, String).label(c.name) if c.name in ("created_at", "resolved_at") else c
+                            for c in interpretation_events_table.c
+                        )
+                    )
+                display = PublishedInterpretations()
+                for row in conn.execute(stmt):
+                    try:
+                        display.append(interpretation_event_record_from_row(row, sqlite_text=sqlite_text))
+                    except ValueError:
+                        # Pending damage raises AuditIntegrityError in the decoder.
+                        display.omitted_ids.append(row.id)
+                return display
 
         return cast(list[InterpretationEventRecord], await self._run_sync(_sync))
 

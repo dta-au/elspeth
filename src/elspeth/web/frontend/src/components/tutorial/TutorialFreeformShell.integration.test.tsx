@@ -11,6 +11,7 @@ import { resetStore } from "@/test/store-helpers";
 import type { ChatMessage } from "@/types/index";
 import { TutorialFreeformShell } from "./TutorialFreeformShell";
 
+vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistoryDouble"));
 vi.mock("@/api/client");
 // The real step header (Build's title, instruction and Continue) around the
 // authoring content; the store-bound workspace panes stay out of scope.

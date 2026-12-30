@@ -56,6 +56,7 @@ vi.mock("@/components/execution/InlineRunResults", () => ({
 // Spy-style mock of the blob-fetch surface so the inline-source-projection
 // effect can be driven from the test. The actual module is preserved
 // (`...actual`) so we don't accidentally stub other exports the file uses.
+vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistoryDouble"));
 vi.mock("@/api/client", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@/api/client")>();
   return {

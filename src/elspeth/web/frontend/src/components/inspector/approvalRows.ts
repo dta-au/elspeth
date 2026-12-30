@@ -67,17 +67,17 @@ export interface ApprovalRow {
  *  both callers sit inside an ErrorBoundary. */
 export function approvalRows(
   events: ReadonlyArray<InterpretationEvent>,
-  state: CompositionState,
+  state: CompositionState | null,
 ): ApprovalRow[] {
   return events.map((event) => {
     if (event.user_term === null || event.accepted_value === null || event.resolved_at === null) {
       throw new Error("approved interpretation is missing its name, value, or approval time");
     }
     const approvedAt = new Date(event.resolved_at);
-    const source = Object.entries(state.sources).find(([name]) => sourceComponentId(name) === event.affected_node_id);
+    const source = state && Object.entries(state.sources).find(([name]) => sourceComponentId(name) === event.affected_node_id);
     const component = source?.[1]
-      ?? state.nodes.find((node) => node.id === event.affected_node_id)
-      ?? state.outputs.find((output) => output.name === event.affected_node_id);
+      ?? state?.nodes.find((node) => node.id === event.affected_node_id)
+      ?? state?.outputs.find((output) => output.name === event.affected_node_id);
     const authoredName = authoredApprovalName(event, component?.options);
     const fallbackName = fallbackApprovalName(event);
     const name = authoredName === null

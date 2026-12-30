@@ -429,7 +429,7 @@ async function fulfillWorkspaceRoute(
   }
   if (pathname === `/api/sessions/${sessionId}/interpretations` && method === "GET") {
     if (scenario !== "pending-acknowledgement") {
-      const response = { events: [] } satisfies ListInterpretationEventsResponse;
+      const response = { events: [], omitted_ids: [] } satisfies ListInterpretationEventsResponse;
       await route.fulfill({ json: response });
       return true;
     }
@@ -440,6 +440,7 @@ async function fulfillWorkspaceRoute(
     if (typeof stateId !== "string") throw new Error("seeded state id missing");
     const response = {
       events: [pendingInterpretation(sessionId, stateId)],
+      omitted_ids: [],
     } satisfies ListInterpretationEventsResponse;
     await route.fulfill({ json: response });
     return true;

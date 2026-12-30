@@ -14,6 +14,7 @@ import { authenticateComposerCustody, findComposerOperationCustody, purgeCompose
 import type { ComposerOperationSnapshot, SubmittedCustody } from "@/types/composerOperations";
 import type { CompositionState } from "@/types/api";
 
+vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistoryDouble"));
 vi.mock("@/api/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/api/client")>(),
   submitComposerOperation: vi.fn(), fetchComposerOperation: vi.fn(),

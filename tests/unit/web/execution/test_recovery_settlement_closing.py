@@ -1869,6 +1869,66 @@ async def test_engine_refusal_cancel_arm_finalizes_only_a_running_run(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("number", [17, 1e17, None], ids=["ordinary", "integral-double", "damaged"])
+async def test_prepared_cancel_checks_the_original_settings_hash(
+    world_factory, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, number: float | None
+) -> None:
+    from elspeth.contracts.hashing import canonical_json, stable_hash
+    from elspeth.contracts.run_start import RunStartPermitBinding
+    from elspeth.core.landscape.schema import runs_table as headers
+    from elspeth.core.payload_ledger.permit import stage_for_permit
+    from elspeth.web.config import WebSettings
+    from elspeth.web.coordination.contracts import StartPermitState
+    from elspeth.web.execution import service as service_module
+    from elspeth.web.sessions.protocol import RunStartPermitRecord
+    from tests.fixtures.landscape import make_factory
+
+    world = await world_factory(status="running", finalize_fails=False)
+    world.set_row(cancel_requested_at=datetime.now(UTC), cancellation_source="user", saga_state="cancel_pending")
+    run_id = str(world.run_id)
+    binding = RunStartPermitBinding(run_id, "permit-1", 1, "f" * 64)
+    root = tmp_path / "payloads"
+    with LandscapeDB.from_url(world.landscape_url, create_tables=True) as db:
+        owner = promoted(stage_for_permit(db, root=root, permit=binding, policy=WEB_POLICY), permit=binding)
+        make_factory(db).run_coordination.release_seat(token=owner)
+        config = {"number": number}
+        with db.engine.begin() as conn:
+            conn.execute(
+                update(headers)
+                .where(headers.c.run_id == run_id)
+                .values(settings_json=canonical_json(config) if number is not None else "{", config_hash=stable_hash(config))
+            )
+
+    execution = execution_service_double()
+    execution._settings = Mock(spec=WebSettings)
+    execution._settings.get_payload_store_path.return_value = root
+    execution._session_service = Mock(spec=SessionServiceImpl)
+    execution._session_service.get_run_execution_input = AsyncMock(return_value=Mock(spec=RunExecutionInput))
+    execution._session_service.observe_run_start_permit_for_cleanup = AsyncMock(
+        return_value=RunStartPermitRecord(
+            run_id, StartPermitState.START_PERMITTED, binding.permit_id, binding.permit_epoch, binding.subject_hash, datetime.now(UTC), None
+        )
+    )
+    envelope = SimpleNamespace(
+        user_id="user-1",
+        auth_provider_type="local",
+        openrouter_catalog_sha256="0" * 64,
+        openrouter_catalog_source="bundled",
+        web_plugin_policy_evidence=None,
+    )
+    monkeypatch.setattr(service_module, "read_cancelled_execution_envelope", lambda _: envelope)
+    monkeypatch.setattr(service_module, "_web_payload_policy", lambda _: WEB_POLICY)
+    monkeypatch.setattr(service_module, "open_landscape_db", lambda _: LandscapeDB.from_url(world.landscape_url, create_tables=False))
+    with pytest.raises(ValueError) if number is None else nullcontext():
+        await ExecutionServiceImpl._materialize_durable_cancellation(
+            execution, await world.sessions.get_run(world.run_id), world.lease, effects_may_have_begun=False
+        )
+    with LandscapeDB.from_url(world.landscape_url, create_tables=False) as db:
+        run = make_factory(db).run_lifecycle.get_run(run_id)
+        assert run is not None and run.status is (RunStatus.RUNNING if number is None else RunStatus.INTERRUPTED)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("owner_outcome", [None, RunStatus.FAILED], ids=["still-running", "owner-failed"])
 async def test_pre_start_cancel_fails_closed_on_an_executing_admission(
     world_factory, monkeypatch: pytest.MonkeyPatch, owner_outcome: RunStatus | None, tmp_path: Path

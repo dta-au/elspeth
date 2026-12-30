@@ -20920,7 +20920,7 @@ async def _materialize_durable_cancellation(self, run: RunRecord, lease: Session
                     repositories.run_coordination.release_seat(token=token)
                 return
             existing = repositories.run_lifecycle.get_run(str(run.id))
-            config = json.loads(existing.settings_json) if existing is not None else deep_thaw(cancellation.audit_safe_config)
+            config = canonical_json_loads(existing.settings_json) if existing is not None else deep_thaw(cancellation.audit_safe_config)
             repositories.run_lifecycle.materialize_cancelled_permit(binding, config, hashing.CANONICAL_VERSION, payload_admission=cancellation_for_permit(db, root=self._settings.get_payload_store_path(), permit=binding, policy=_web_payload_policy(self._settings)), openrouter_catalog_sha256=cancellation.openrouter_catalog_sha256, openrouter_catalog_source=cancellation.openrouter_catalog_source, initiated_by_user_id=cancellation.user_id, auth_provider_type=cancellation.auth_provider_type, web_plugin_policy_evidence=replace(cancellation.web_plugin_policy_evidence, admission_decision=permit.admission_decision) if cancellation.web_plugin_policy_evidence is not None else None, pre_effect_guard=lease.guard_external_effect)
     await run_sync_in_worker(materialize)
 """
@@ -20958,6 +20958,7 @@ def _cancelled_caller_payload_is_proven(unit: SourceUnit, outer: ast.AsyncFuncti
     dependencies = {
         "require_ready_payload_root": "elspeth.core.payload_ledger.provisioning.require_ready_payload_root",
         "cancellation_for_permit": "elspeth.core.payload_ledger.permit.cancellation_for_permit",
+        "canonical_json_loads": "elspeth.contracts.hashing.canonical_json_loads",
         "resolve_deployment_state_mode": "elspeth.web.deployment_contract.resolve_deployment_state_mode",
         "RunPayloadPolicy": "elspeth.contracts.payload_policy.RunPayloadPolicy",
         "hashing": "elspeth.contracts.hashing",
@@ -22148,6 +22149,22 @@ def test_cancelled_permit_caller_requires_current_hashing_module():
     mutated_proof = _AuthorityProof(mutated_units)
     for call in _web_permit_calls(mutated).values():
         assert not _cancelled_permit_caller_is_proven(mutated, call, mutated_proof)
+
+
+def test_prepared_cancellation_requires_the_canonical_settings_reader():
+    path = "src/elspeth/web/execution/service.py"
+    source = (_repo_root() / path).read_text()
+
+    def proven(candidate):
+        unit = _parse_source(path, candidate)
+        outer = _function_index((unit,))[path, "ExecutionServiceImpl._materialize_durable_cancellation"]
+        return _cancelled_caller_payload_is_proven(unit, outer)
+
+    assert proven(source)
+    assert not proven(source.replace("canonical_json_loads(existing.settings_json)", "json.loads(existing.settings_json)"))
+    assert not proven(
+        source.replace("from elspeth.contracts.hashing import canonical_json_loads", "from other import canonical_json_loads")
+    )
 
 
 def test_failed_web_stage_requires_exact_disposition_and_confirmed_pre_handoff_failure():

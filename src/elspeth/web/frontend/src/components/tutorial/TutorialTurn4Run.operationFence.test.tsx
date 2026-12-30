@@ -45,7 +45,7 @@ function reviewEvent(choice: InterpretationEvent["choice"]): InterpretationEvent
     affected_node_id: "node-1",
     tool_call_id: "tool-1",
     user_term: "cool",
-    kind: null,
+    kind: "vague_term",
     llm_draft: "interesting and engaging",
     accepted_value: choice === "pending" ? null : "interesting and engaging",
     choice,

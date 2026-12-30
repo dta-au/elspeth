@@ -230,8 +230,8 @@ describe("interpretation protocol types", () => {
     // Both envelopes wrap events: InterpretationEvent[].  Same shape on the
     // wire; different routes; type-distinct so downstream code can't
     // accidentally consume the wrong envelope.
-    const list: ListInterpretationEventsResponse = { events: [] };
-    const summary: OptOutSummaryResponse = { events: [] };
+    const list: ListInterpretationEventsResponse = { events: [], omitted_ids: [] };
+    const summary: OptOutSummaryResponse = { events: [], omitted_ids: [] };
     expect(list.events).toEqual([]);
     expect(summary.events).toEqual([]);
   });

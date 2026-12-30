@@ -34,7 +34,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import structlog
-from sqlalchemy import Connection, insert, select, update
+from sqlalchemy import Connection, insert, literal, select, update
 from sqlalchemy import event as engine_event
 from sqlalchemy.pool import StaticPool
 
@@ -79,7 +79,7 @@ from elspeth.web.sessions import pending_interpretation
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.inline_blob_preflight import SessionInlineBlobSnapshot
-from elspeth.web.sessions.interpretation_rows import interpretation_event_record_from_row
+from elspeth.web.sessions.interpretation_rows import PublishedInterpretations, interpretation_event_record_from_row
 from elspeth.web.sessions.models import (
     blobs_table,
     composition_states_table,
@@ -3305,6 +3305,39 @@ async def test_09_list_status_all_returns_all_rows(service) -> None:
 
     rows = await service.list_interpretation_events(session_id, status="all")
     assert {e.id for e in rows} == {e1.id, e2.id}
+
+
+@pytest.mark.asyncio
+async def test_display_keeps_approvals_on_both_sides_of_damaged_evidence(service: SessionServiceImpl) -> None:
+    session_id = uuid4()
+    state = await _seed_state_with_llm_node(service, session_id=session_id)
+    rows = [
+        _interpretation_row(
+            session_id=str(session_id), composition_state_id=str(state.id), tool_call_id=f"call-{i}", approved_prompt_artifact_hash=None
+        )
+        for i in range(4)
+    ]
+    rows[1].resolved_at = literal("invalid")
+    rows[2].id = "invalid-uuid"
+    with service._engine.begin() as conn:
+        for row in rows:
+            conn.execute(insert(interpretation_events_table).values(**vars(row)))
+    with pytest.raises(ValueError):
+        await service.list_interpretation_events(session_id, status="all")
+    display = await service.list_interpretation_events(session_id, published_only=True)
+    assert isinstance(display, PublishedInterpretations)
+    assert set(display.omitted_ids) == {rows[1].id, rows[2].id}
+    assert {str(event.id) for event in display} == {rows[0].id, rows[3].id}
+
+
+@pytest.mark.asyncio
+async def test_display_requires_intact_pending_card(service: SessionServiceImpl) -> None:
+    session_id = uuid4()
+    card = await _create_term_card(service, await _seed_state_with_llm_node(service, session_id=session_id))
+    with service._engine.begin() as conn:
+        conn.exec_driver_sql("UPDATE interpretation_events SET created_at='invalid' WHERE id=?", (str(card.id),))
+    with pytest.raises(AuditIntegrityError):
+        await service.list_interpretation_events(session_id, published_only=True)
 
 
 # --------------------------------------------------------------------------- #

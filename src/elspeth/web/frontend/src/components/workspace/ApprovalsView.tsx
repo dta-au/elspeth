@@ -1,8 +1,10 @@
-import { type JSX, useMemo } from "react";
+import { type JSX, useEffect, useMemo, useRef } from "react";
 import { ErrorBoundary } from "@/components/common/ErrorBoundary";
 import { approvalRows } from "@/components/inspector/approvalRows";
 import { ApprovalsTable } from "@/components/inspector/GraphApprovals";
-import { selectApprovedInterpretations, useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
+import { AutomaticDefinitions } from "@/components/audit/AutomaticDefinitions";
+import { Button } from "@/components/ui";
+import { interpretationHistory, useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import type { CompositionState } from "@/types";
 import type { InterpretationEvent } from "@/types/interpretation";
@@ -13,7 +15,7 @@ function ApprovalsList({
   state,
 }: {
   events: ReadonlyArray<InterpretationEvent>;
-  state: CompositionState;
+  state: CompositionState | null;
 }): JSX.Element {
   return (
     <div className="graph-detail-table approvals-view-table">
@@ -24,12 +26,19 @@ function ApprovalsList({
 
 export function ApprovalsView(): JSX.Element {
   const compositionState = useSessionStore((s) => s.compositionState);
-  const activeSessionId = useSessionStore((s) => s.activeSessionId);
-  const resolvedBySession = useInterpretationEventsStore((s) => s.resolvedBySession);
-  const events = useMemo(
-    () => selectApprovedInterpretations(activeSessionId === null ? [] : resolvedBySession[activeSessionId] ?? []),
-    [activeSessionId, resolvedBySession],
-  );
+  const id = useSessionStore((s) => s.activeSessionId);
+  const history = useInterpretationEventsStore(s => id ? s.resolvedBySession[id] : undefined);
+  const result = useInterpretationEventsStore(s => id ? s.refreshOrderBySession[id]?.history?.result : undefined);
+  const retry = useInterpretationEventsStore(s => s.refreshInBackground);
+  const status = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    // A newly created session can reach this tab before its first history request.
+    if (id && history === undefined && result === undefined &&
+        !useInterpretationEventsStore.getState().refreshOrderBySession[id]?.history) retry(id);
+  }, [id, history, result, retry]);
+  const { approved, automatic, damaged } = useMemo(() => interpretationHistory(history ?? []), [history]);
+  const omitted = damaged + (typeof result === "number" ? result : 0);
+  const loading = id !== null && history === undefined;
 
   return (
     <div className="checks-view">
@@ -37,18 +46,24 @@ export function ApprovalsView(): JSX.Element {
         <header className="audit-readiness-header">
           <div>
             <h2 className="audit-readiness-title">Approvals</h2>
-            <p className="audit-readiness-freshness">
-              {events.length === 0
-                ? "Nothing has been approved for this pipeline yet. Choices the composer makes for you appear here once you approve them."
-                : `${events.length} approved ${events.length === 1 ? "choice" : "choices"} recorded for this pipeline. Each value is what you approved; "Now" is the step's configuration today.`}
+            <p ref={status} tabIndex={-1} role={result === "failed" ? "alert" : "status"} className="audit-readiness-freshness">
+              {result === "failed" ? "Could not load approval history. Any entries shown may be out of date."
+                : loading ? "Loading approval history…"
+                : omitted ? `Incomplete history. Omitted ${omitted} unreadable ${omitted === 1 ? "record" : "records"}.`
+                : !approved.length && !automatic.length ? "Nothing has been approved for this pipeline yet."
+                : `${approved.length} approved, ${automatic.length} automatic.` + (approved.length && compositionState ? " “Now” shows the current configuration." : "")}
             </p>
+            {id && result === "failed" && (
+              <Button onClick={() => { retry(id); status.current?.focus(); }}>Retry loading approvals</Button>
+            )}
           </div>
         </header>
-        {compositionState && events.length > 0 && (
+        {approved.length > 0 && (
           <ErrorBoundary label="Approvals">
-            <ApprovalsList events={events} state={compositionState} />
+            <ApprovalsList events={approved} state={compositionState} />
           </ErrorBoundary>
         )}
+        {automatic.length > 0 && <><h3>Automatic decisions</h3><AutomaticDefinitions events={automatic} /></>}
       </section>
     </div>
   );

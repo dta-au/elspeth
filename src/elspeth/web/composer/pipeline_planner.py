@@ -1434,6 +1434,7 @@ _PLANNER_SERVER_REJECTION_CODES: Final[frozenset[str]] = frozenset(
         "argument_error",
         "canonical_schema",
         "deferred_intent_claim",
+        "terminal_call_not_alone",
         "validation_error",
         *TOOL_ARGUMENT_ERROR_CODES,
         # The attempt reader also admits the closed audit vocabulary.
@@ -5138,18 +5139,22 @@ async def _plan_pipeline_inner(
             # rejecting tool result, so the protocol stays complete, and the
             # turn is charged to the repair budget like a rejected candidate,
             # reaching the escape hatch once that budget is spent.
+            feedback = _terminal_call_not_alone_feedback()
+            last_rejection_codes = (feedback["error_code"],)
             if is_hatch_turn:
                 trail.finish_attempt(
                     ComposerPlannerAttemptPhase.HATCH,
                     ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE,
+                    codes=last_rejection_codes,
                     planner_code=ComposerPlannerCode.MALFORMED_RESPONSE,
                     led_to=ComposerPlannerAttemptLedTo.TERMINAL,
                     tool_calls=len(calls),
                 )
                 assert hatch_error is not None
+                hatch_error.detail_codes = last_rejection_codes
                 raise hatch_error from None
             messages.append(_assistant_tool_calls_message(message, calls, thinking_blocks=audited_call.thinking_blocks))
-            not_alone_feedback = canonical_json(_terminal_call_not_alone_feedback())
+            not_alone_feedback = canonical_json(feedback)
             for rejected_call in calls:
                 messages.append(
                     ToolResultMessage(
@@ -5172,6 +5177,7 @@ async def _plan_pipeline_inner(
                     trail.finish_attempt(
                         attempt_phase,
                         ComposerPlannerAttemptOutcome.GUARD_FIRED,
+                        codes=last_rejection_codes,
                         planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
                         led_to=ComposerPlannerAttemptLedTo.HATCH,
                         tool_calls=len(calls),
@@ -5181,13 +5187,18 @@ async def _plan_pipeline_inner(
                 trail.finish_attempt(
                     attempt_phase,
                     ComposerPlannerAttemptOutcome.GUARD_FIRED,
+                    codes=last_rejection_codes,
                     planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
                     led_to=ComposerPlannerAttemptLedTo.TERMINAL,
                     tool_calls=len(calls),
                 )
                 raise _rejection_exhausted() from None
             trail.finish_attempt(
-                attempt_phase, ComposerPlannerAttemptOutcome.GUARD_FIRED, led_to=ComposerPlannerAttemptLedTo.REPAIR, tool_calls=len(calls)
+                attempt_phase,
+                ComposerPlannerAttemptOutcome.GUARD_FIRED,
+                codes=last_rejection_codes,
+                led_to=ComposerPlannerAttemptLedTo.REPAIR,
+                tool_calls=len(calls),
             )
             continue
         if len(calls) > model_config.max_tool_calls_per_turn:
