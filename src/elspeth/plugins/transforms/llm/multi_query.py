@@ -15,6 +15,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
+from elspeth.contracts.hashing import CANONICAL_SAFE_INTEGER_MAX
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.templates import (
@@ -287,6 +288,7 @@ class QueryDefinition(BaseModel):
 
     max_tokens: int | None = Field(
         default=None,
+        le=CANONICAL_SAFE_INTEGER_MAX,
         description="Per-query max_tokens override (None = use the config-level max_tokens).",
     )
 

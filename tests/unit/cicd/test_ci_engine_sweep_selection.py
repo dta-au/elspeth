@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 from scripts.ci_test_shards import load_duration_profile
+from tests.helpers.child_environment import child_environment
 
 ROOT = Path(__file__).resolve().parents[3]
 NESTED_FILE = "tests/integration/pipeline/test_nested_loss_stop_and_crash.py"
@@ -27,8 +28,7 @@ EXCLUSION = ("-p", "scripts.ci_test_shards", "--ci-exclude-engine-long-run")
 
 
 def _run_pytest(root: Path, *extra: str) -> subprocess.CompletedProcess[str]:
-    env = {**os.environ, "PYTHONPATH": os.pathsep.join((str(ROOT), str(ROOT / "src"), str(ROOT / "elspeth-lints/src")))}
-    env.pop("PYTEST_ADDOPTS", None)
+    env = child_environment(PYTHONPATH=os.pathsep.join((str(ROOT), str(ROOT / "src"), str(ROOT / "elspeth-lints/src"))))
     return subprocess.run(
         [
             sys.executable,

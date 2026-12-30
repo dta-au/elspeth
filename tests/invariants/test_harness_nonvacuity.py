@@ -9,6 +9,7 @@ import pytest
 
 from elspeth.contracts import TransformResult
 from elspeth.plugins.transforms.passthrough import PassThrough
+from tests.helpers.child_environment import child_environment
 from tests.invariants import test_pass_through_invariants as harness
 
 
@@ -56,7 +57,7 @@ def test_registry_guard_checks_after_fixture_restoration(tmp_path: Path, mutatio
         "    manager = get_shared_plugin_manager()\n"
         f"    {bodies[mutation]}\n"
     )
-    env = os.environ | {"PYTHONPATH": os.pathsep.join([str(root), str(root / "src"), str(root / "elspeth-lints/src")])}
+    env = child_environment(PYTHONPATH=os.pathsep.join([str(root), str(root / "src"), str(root / "elspeth-lints/src")]))
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-n", "0", "-o", "addopts=", str(tmp_path)],
         cwd=tmp_path,

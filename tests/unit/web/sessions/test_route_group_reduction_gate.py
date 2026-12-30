@@ -27,6 +27,7 @@ from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.http_group_reduction import CALL_PLACES, PUBLIC_REFUSALS
 from tests.fixtures.operator_telemetry import owned_test_telemetry
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
+from tests.helpers.child_environment import child_environment
 from tests.helpers.tree_gate import iter_gate_files
 from tests.unit.web.test_app import _settings
 
@@ -576,6 +577,7 @@ def test_call_place_resolves_and_test_node_collects(route_sources: dict[str, ast
     result = subprocess.run(
         [sys.executable, "-m", "pytest", "--collect-only", "-q", "-n", "0", "-p", "no:cacheprovider", *targets],
         cwd=_ROOT,
+        env=child_environment(),
         capture_output=True,
         text=True,
         check=False,

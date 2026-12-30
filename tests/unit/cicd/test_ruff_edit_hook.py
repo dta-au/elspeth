@@ -7,12 +7,12 @@ so every edit passed through unchecked and nothing said so.
 from __future__ import annotations
 
 import json
-import os
 import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+from tests.helpers.child_environment import child_environment
 
 REPO = Path(__file__).resolve().parents[3]
 SETTINGS = REPO / ".claude" / "settings.json"
@@ -35,7 +35,7 @@ def _ruff_hook_command() -> str:
 def _run(file_path: Path, project_dir: Path) -> subprocess.CompletedProcess[str]:
     payload = json.dumps({"tool_input": {"file_path": str(file_path)}})
     # A PATH without the venv: the hook must not depend on a ruff found on PATH.
-    env = {**os.environ, "CLAUDE_PROJECT_DIR": str(project_dir), "PATH": "/usr/bin:/bin"}
+    env = child_environment(CLAUDE_PROJECT_DIR=str(project_dir), PATH="/usr/bin:/bin")
     return subprocess.run(
         ["bash", "-c", _ruff_hook_command()], input=payload, capture_output=True, text=True, env=env, check=False, timeout=60
     )

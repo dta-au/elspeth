@@ -227,7 +227,9 @@ Collector = Callable[[Path, str, Sequence[str]], list[str]]
 
 def _collect_pytest_node_ids(repository_root: Path, marker_expression: str, node_ids: Sequence[str]) -> list[str]:
     """Collect exact pytest nodes without executing them."""
-    environment = os.environ.copy()
+    environment = {name: value for name, value in os.environ.items() if not name.startswith(("PYTEST_XDIST_", "XDIST_"))}
+    for name in ("PYTEST_ADDOPTS", "PYTEST_PLUGINS", "PYTEST_DISABLE_PLUGIN_AUTOLOAD", "PYTEST_WORKERS"):
+        environment.pop(name, None)
     source_path = str(repository_root / "src")
     prior_pythonpath = environment.get("PYTHONPATH")
     environment["PYTHONPATH"] = source_path if prior_pythonpath is None else f"{source_path}{os.pathsep}{prior_pythonpath}"

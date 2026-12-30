@@ -15,6 +15,7 @@ from jinja2 import TemplateSyntaxError
 from pydantic import Field, ValidationError, field_validator, model_validator
 
 from elspeth.contracts.emitted_option import EmittedToOutput
+from elspeth.contracts.hashing import CANONICAL_SAFE_INTEGER_MAX
 from elspeth.contracts.schema_contract import declared_type_name_admits
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
 from elspeth.core.templates import (
@@ -298,6 +299,7 @@ class LLMConfig(TransformDataConfig):
     max_tokens: int | None = Field(
         None,
         gt=0,
+        le=CANONICAL_SAFE_INTEGER_MAX,
         description="Maximum tokens in response",
         json_schema_extra={"composer_tier": "advanced"},
     )
