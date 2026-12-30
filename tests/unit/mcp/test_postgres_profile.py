@@ -159,6 +159,15 @@ def test_canonical_attached_writer_trigger_is_admitted() -> None:
         {"security_definer": True},
         {"configured": True},
         {"attachments": []},
+        {"attachments": ["trg_audit_export_chunk_insert_validate:runs:7"]},
+        {"attachments": ["trg_audit_export_chunk_insert_validate:audit_export_snapshot_chunks:19"]},
+        {
+            "attachments": [
+                "trg_audit_export_chunk_insert_validate:audit_export_snapshot_chunks:7",
+                "trg_extra:audit_export_snapshot_chunks:7",
+            ],
+            "attachment_count": 2,
+        },
         {"attachment_count": 2},
     ],
 )
