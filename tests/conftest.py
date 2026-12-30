@@ -871,7 +871,7 @@ def _is_timing_sensitive(item: pytest.Item) -> bool:
 @pytest.hookimpl(tryfirst=True)
 def pytest_runtest_protocol(item: pytest.Item) -> None:
     stash = item.session.stash
-    if os.environ.get("ELSPETH_TEST_DISABLE_PERIODIC_GC") == "1" or any(mark.name in _SEPARATE_SELECTIONS for mark in item.iter_markers()):
+    if any(mark.name in _SEPARATE_SELECTIONS for mark in item.iter_markers()):
         if _ORDINARY_TESTS in stash:
             gc.unfreeze()
             del stash[_ORDINARY_TESTS]
