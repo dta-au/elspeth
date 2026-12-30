@@ -33,11 +33,13 @@ _SENDERS = {
 _REVIEWED = {
     "plugins/infrastructure/clients/llm.py:AuditedLLMClient.chat_completion": (
         "_header_audited_request",
-        "_provider_header_check",
+        "_provider_headers_admissible",
+        "_provider_headers_admissible",
         "chat.completions.create",
     ),
     "plugins/infrastructure/clients/llm.py:AuditedLLMClient._header_audited_request": ("_header_options_admissible",),
     "plugins/infrastructure/clients/llm.py:AuditedLLMClient._header_options_admissible": ("require_provider_headers",),
+    "plugins/infrastructure/clients/llm.py:AuditedLLMClient._provider_headers_admissible": ("_provider_header_check",),
     "plugins/transforms/llm/providers/azure.py:AzureLLMProvider.__init__": ("require_http_header_value",),
     "plugins/transforms/llm/providers/azure.py:AzureLLMProvider._get_underlying_client": ("deadline_bound_client", "openai.AzureOpenAI"),
     "plugins/transforms/llm/providers/bedrock.py:BedrockCredentials.check_environment": ("require_provider_namespace",),

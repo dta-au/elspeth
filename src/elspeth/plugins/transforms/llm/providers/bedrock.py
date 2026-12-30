@@ -312,7 +312,6 @@ class _LiteLLMSDKAdapter:
         # in case they changed while the admission attempt was recorded.
         self._credentials.check_environment()
         try:
-            configure_litellm_clients()
             response = litellm.completion(**kwargs, logger_fn=reply)
         except (BadRequestError, APIConnectionError):
             if reply.received:
@@ -514,6 +513,7 @@ class BedrockLLMProvider:
     def _get_underlying_client(self) -> _LiteLLMSDKAdapter:
         with self._underlying_client_lock:
             if self._underlying_client is None:
+                configure_litellm_clients()
                 self._underlying_client = _LiteLLMSDKAdapter(region_name=self._region_name, credentials=self._credentials)
             return self._underlying_client
 

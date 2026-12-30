@@ -49,7 +49,10 @@ from elspeth.plugins.infrastructure.clients.llm import (
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.llm.provider import FinishReason, LLMAuditParent, LLMProvider, UnrecognizedFinishReason
 from elspeth.plugins.transforms.llm.providers.bedrock import BedrockConfig, BedrockCredentials, BedrockLLMProvider
+from elspeth.plugins.transforms.llm.transform import LLMTransform
+from elspeth.testing import make_pipeline_row
 from tests.fixtures.call_dispatch import begin_recording
+from tests.fixtures.factories import make_context
 
 
 def test_replay_client_does_not_construct_bedrock_sdk(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -729,6 +732,21 @@ class TestBedrockAdapter:
 
 
 class TestBedrockProvider:
+    def test_litellm_setup_failure_escapes_the_transform_process(self) -> None:
+        failure = RuntimeError("LiteLLM client construction changed; update ELSPETH before starting.")
+        transform = LLMTransform(_config())
+        transform._provider = _provider()
+
+        with (
+            patch("elspeth.plugins.transforms.llm.providers.bedrock.configure_litellm_clients", side_effect=failure),
+            patch("litellm.completion") as completion,
+            pytest.raises(RuntimeError) as caught,
+        ):
+            transform._process_row(make_pipeline_row({"text": "hello"}), make_context())
+
+        assert caught.value is failure
+        completion.assert_not_called()
+
     def test_limiter_refusal_is_preserved_before_bedrock_dispatch(self) -> None:
         recorder = FakeAuditRecorder()
         limiter = Mock(spec=LimiterProtocol)

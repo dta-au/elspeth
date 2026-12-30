@@ -94,7 +94,6 @@ def require_provider_environment(model: str, *, api_base: str | None = None, exp
     """Admit configured provider namespaces. Empty values are valid header values."""
     provider = infer_provider_from_model_name(model) or infer_provider_from_unprefixed_model_name(model)
     if provider is None or provider not in PROVIDER_REQUIRED_ENV_KEYS:
-        configure_litellm_clients()
         return
     _require_provider_route(provider, model, api_base)
     require_provider_namespace(provider, has_explicit_key=explicit_key_role is not None)

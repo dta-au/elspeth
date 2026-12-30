@@ -1287,31 +1287,6 @@ def test_litellm_existing_cached_clients_use_the_configured_address_policy(monke
         owned_sync.close()
 
 
-def test_require_provider_environment_installs_policy_for_provider_outside_table(monkeypatch: pytest.MonkeyPatch) -> None:
-    from litellm.llms.custom_httpx.http_handler import AsyncHTTPHandler
-
-    from elspeth.web.composer.provider_config import require_provider_environment
-
-    clients: list[httpx.AsyncClient] = []
-
-    def create_client(*_args: object, **_kwargs: object) -> httpx.AsyncClient:
-        client = httpx.AsyncClient(follow_redirects=True)
-        clients.append(client)
-        return client
-
-    monkeypatch.setattr(AsyncHTTPHandler, "create_client", create_client)
-    try:
-        require_provider_environment("hosted_vllm/test-model", api_base="https://configured.example/v1")
-        handler = AsyncHTTPHandler()
-        assert not handler.client.follow_redirects
-    finally:
-
-        async def close_clients() -> None:
-            await asyncio.gather(*(client.aclose() for client in clients))
-
-        asyncio.run(close_clients())
-
-
 def test_litellm_client_contract_change_fails_startup(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.llms.custom_httpx.http_handler import HTTPHandler
 
