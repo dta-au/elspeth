@@ -2578,7 +2578,7 @@ transforms:
       resolved_prompt_template_hash: null
 """,
                 "Imported YAML contains pending interpretation review site(s) that cannot be surfaced: score:llm_prompt_template. "
-                "Every prompt of such a step must be text, and a hand-written interpretation_requirements entry must fit its step. "
+                "Each listed step cannot be imported as written. Every prompt of such a step must be text, and a hand-written interpretation_requirements entry must fit its step. "
                 "Repair the step and import again.",
                 id="malformed-prompt-template",
             ),

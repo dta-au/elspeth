@@ -2058,12 +2058,16 @@ async def seed_state_from_runtime_yaml(
                 site_labels = ", ".join(f"{site.component_id}:{site.kind.value}" for site in unsurfaceable_sites)
                 if any(site.kind is InterpretationKind.VAGUE_TERM for site in unsurfaceable_sites):
                     advice = "Replace {{interpretation:<term>}} with the words you mean, then import again."
+                    if any(site.kind is not InterpretationKind.VAGUE_TERM for site in unsurfaceable_sites):
+                        advice += (
+                            " Each other listed review marks a step that cannot be imported as written; repair or remove that step first."
+                        )
                     raise HTTPException(status_code=400, detail=f"Reviews cannot be surfaced for {site_labels}. {advice}")
                 raise HTTPException(
                     status_code=400,
                     detail=(
                         "Imported YAML contains pending interpretation review site(s) that cannot be surfaced: "
-                        f"{site_labels}. Every prompt of such a step must be text, and a hand-written "
+                        f"{site_labels}. Each listed step cannot be imported as written. Every prompt of such a step must be text, and a hand-written "
                         "interpretation_requirements entry must fit its step. Repair the step and import again."
                     ),
                 )

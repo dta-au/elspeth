@@ -8581,8 +8581,6 @@ def _check_schema_contracts(
 
         The builder's non-DIVERT edges; a source registers only its ``on_success``.
         """
-        if connection in sink_names:
-            return not entry.is_divert
         if is_source_producer_id(entry.producer_id):
             return True
         node = node_by_id[entry.producer_id]

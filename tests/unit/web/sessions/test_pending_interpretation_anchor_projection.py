@@ -1265,7 +1265,9 @@ async def test_fork_head_surfacing_opens_a_pending_card_for_every_open_prompt_re
         assert inline_blob_refs(InlinePreflightState.from_stored_state(child_head)), "precondition: the fork head's prompt is file-held"
         open_sites = {node.id for node in child_state.nodes if prompt_review_draft_from_options(node.options) is not None}
         assert open_sites == {"classify", "label"}, "precondition: both steps carry an open prompt review on the fork head"
-        assert _session_event_rows(engine, child_sid) == [], "precondition: a fork copies no interpretation events"
+        opened = _session_event_rows(engine, child_sid)
+        assert _pending_sites(opened) == _expected_sites(*open_sites), "the fork itself opens each card once"
+        assert not {row["id"] for row in opened} & {row["id"] for row in parent_events}, "a fork copies no interpretation events"
 
         if child_graph_review:
             await _app_commit_graph_review(app, child_sid, child_head)

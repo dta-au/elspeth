@@ -44,6 +44,9 @@ from elspeth.plugins.infrastructure.templates import (
 from elspeth.plugins.llm.config_validation import GATEWAY_MAX_TOKENS_LIMIT, MaxTokens
 from elspeth.plugins.transforms.llm.templates import PromptTemplate
 
+# An open term as the Composer reads it: spaces around the word are allowed.
+OPEN_TERM_RE = re.compile(r"\{\{\s*interpretation\s*:")
+
 
 class OutputFieldType(StrEnum):
     """Supported types for structured output fields."""
@@ -275,7 +278,7 @@ class QueryDefinition(BaseModel):
         """
         if v is None:
             return v
-        if "{{interpretation:" in v:
+        if OPEN_TERM_RE.search(v):
             raise ValueError(
                 "queries.*.template cannot carry {{interpretation:...}} tokens: "
                 "interpretation review resolution rewrites only the node-level "

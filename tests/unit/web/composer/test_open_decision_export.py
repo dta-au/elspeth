@@ -236,3 +236,54 @@ async def test_bare_term_refusal_explains_replacement(tmp_path: Path) -> None:
     refused = env.import_yaml(sid, {"yaml": doc, "source_blob_ids": {"source": str(blob.id)}, "sink_path_bindings": SINK_BINDING})
     assert refused.status_code == 400
     assert "replace {{interpretation:<term>}}" in refused.json()["detail"].lower()
+
+
+@pytest.mark.asyncio
+async def test_mixed_open_review_refusal_explains_each_repair(tmp_path: Path) -> None:
+    from tests.unit.web.sessions.test_import_source_binding_prompt_file import CSV, SINK_BINDING, _Env
+
+    env = _Env(tmp_path)
+    sid = await env.session()
+    blob = await env.upload(sid, "reviews.csv", CSV, "text/csv")
+    doc = yaml.safe_load(_yaml(node_extra="    prompt_template: 'Rate {{interpretation:cool}} for {{ row.review }}'\n"))
+    doc["sources"]["source"]["on_success"] = "raw"
+    doc["transforms"] = [
+        {
+            "name": "fetch",
+            "plugin": "web_scrape",
+            "input": "raw",
+            "on_success": "fetched",
+            "on_error": "discard",
+            "options": {
+                "schema": {"mode": "observed"},
+                "url_field": "review",
+                "content_field": "html",
+                "fingerprint_field": "fingerprint",
+                "format": "raw",
+                "http": {"abuse_contact": "operator@example.org", "scraping_reason": "test"},
+            },
+        },
+        {
+            "name": "drop",
+            "plugin": "field_mapper",
+            "input": "fetched",
+            "on_success": "reviews",
+            "on_error": "discard",
+            "options": {"schema": {"mode": "observed"}, "mapping": {"review": "review"}, "select_only": True},
+        },
+        *doc["transforms"],
+    ]
+    bindings = {"source_blob_ids": {"source": str(blob.id)}, "sink_path_bindings": SINK_BINDING}
+    text = yaml.safe_dump(doc)
+    refused = env.import_yaml(sid, {"yaml": text, **bindings})
+
+    assert refused.status_code == 400
+    detail = refused.json()["detail"]
+    assert "rate_step:vague_term" in detail and "drop:pipeline_decision" in detail
+    assert "Replace {{interpretation:<term>}}" in detail
+    assert "cannot be imported as written" in detail
+
+    replaced = env.import_yaml(sid, {"yaml": text.replace("{{interpretation:cool}}", "visually appealing"), **bindings})
+    assert replaced.status_code == 400
+    assert "drop:pipeline_decision" in replaced.json()["detail"]
+    assert "cannot be imported as written" in replaced.json()["detail"]

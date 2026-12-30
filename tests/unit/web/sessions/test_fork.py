@@ -1421,6 +1421,40 @@ class TestForkEndpoint:
     """Route-level tests for POST /api/sessions/{id}/fork."""
 
     @pytest.mark.asyncio
+    async def test_fork_review_surfacing_propagates_audit_integrity_error(self, tmp_path) -> None:
+        app, service, _blob_service = _make_fork_app(tmp_path)
+        session = await service.create_session("alice", "Original", "local")
+        state = await service.save_composition_state(
+            session.id,
+            CompositionStateData(metadata_={"name": "Draft", "description": ""}, is_valid=True),
+            provenance="session_seed",
+        )
+        message = await service.add_message(
+            session.id,
+            "user",
+            "Continue",
+            composition_state_id=state.id,
+            writer_principal="route_user_message",
+        )
+        failure = AuditIntegrityError("review evidence integrity")
+        with (
+            patch(
+                "elspeth.web.sessions.routes.composer.state._surface_reverted_interpretation_reviews",
+                side_effect=failure,
+            ),
+            pytest.raises(AuditIntegrityError) as caught,
+        ):
+            TestClient(app).post(
+                f"/api/sessions/{session.id}/fork",
+                json={
+                    "operation_id": str(uuid.uuid4()),
+                    "from_message_id": str(message.id),
+                    "new_message_content": "Continue with this copy",
+                },
+            )
+        assert caught.value is failure
+
+    @pytest.mark.asyncio
     async def test_missing_reservation_records_the_fence_reason_without_request_identity(self, tmp_path) -> None:
         """The fork's local 404 mapping must retain the same operator diagnostic."""
         from structlog.testing import capture_logs

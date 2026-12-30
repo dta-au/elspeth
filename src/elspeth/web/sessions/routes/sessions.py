@@ -1509,6 +1509,8 @@ def register_session_routes(router: APIRouter) -> None:
                                     method=request.method,
                                     route=http_route_template(request),
                                 )
+                        except contract_errors.TIER_1_ERRORS:
+                            raise
                         except Exception as surfacing_error:
                             slog.warning(
                                 "session.fork_review_surfacing_failed",

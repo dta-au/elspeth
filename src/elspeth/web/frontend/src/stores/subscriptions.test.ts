@@ -2085,6 +2085,17 @@ describe("validation after replacing a draft with equal content", () => {
     await expectRestoredVerdict();
   });
 
+  it("does not queue another import check while the first is in flight", async () => {
+    const pending = deferred<typeof ready>();
+    validate.mockReturnValueOnce(pending.promise);
+    await useSessionStore.getState().selectSession(SESSION_A);
+    requestValidateAfterImport(SESSION_A);
+    expect(validate.mock.calls).toEqual([[SESSION_A, "restored"]]);
+    pending.resolve(ready);
+    await flushMicrotasks();
+    expect(validate.mock.calls).toEqual([[SESSION_A, "restored"]]);
+  });
+
   it("does not repeat a failed validation when the import refetch settles", async () => {
     validate.mockRejectedValueOnce({ status: 500 });
     await useSessionStore.getState().selectSession(SESSION_A);
