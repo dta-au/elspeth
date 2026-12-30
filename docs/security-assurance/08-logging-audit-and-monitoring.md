@@ -311,6 +311,12 @@ enforced by `calls_has_parent`. In `replay` and `verify` run modes,
 `call_verifications` records whether each live response matched the recorded
 one [EV-310].
 
+When an answer to a request of `AuditedHTTPClient` repeats, byte for byte, the
+whole credential of 16 bytes or more in a header of that request, the marker
+`<redacted-secret>` takes its place in the answer's status text, headers and
+body before the answer is recorded or used. The same holds for the signature in
+the address of a Power Automate flow. The row goes on.
+
 ### 1.7 Operational logs
 
 Logs are written with structlog to stdout/stderr, as JSON when

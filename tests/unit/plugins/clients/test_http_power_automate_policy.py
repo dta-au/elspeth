@@ -6,6 +6,7 @@ import logging
 import traceback
 from collections.abc import Iterator
 from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx
@@ -14,6 +15,7 @@ import respx
 
 from elspeth.contracts import limiter_wait
 from elspeth.contracts.call_data import HTTPCallError, HTTPCallResponse, HTTPDecodedBodyEvidence
+from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
 from elspeth.contracts.http_policy import HTTPAuditPolicy
@@ -62,6 +64,20 @@ def request():
         port=443,
         path="/flow?sig=fake-SAS-secret",
     )
+
+
+@pytest.mark.parametrize("form", ["ab%2Fcd%2Bef0123456789", "ab/cd+ef0123456789"], ids=["as-sent", "as-read"])
+@respx.mock
+def test_an_answer_that_repeats_the_signature_of_the_address_holds_the_marker(form: str) -> None:
+    instance, execution, _ = client()
+    target = "/flow?api-version=1&sig=ab%2Fcd%2Bef0123456789"
+    signed = replace(request(), original_url=f"https://example.com{target}", path=target)
+    respx.get(signed.connection_url).respond(400, json={"error": f"refused for {form}"}, headers={"x-echo": f"/flow?sig={form}"})
+    response, _, _ = instance.request_ssrf_safe("GET", signed, response_classifier=accept_http_response)
+    assert response.json() == {"error": f"refused for {REDACTED_CREDENTIAL_TEXT}"}
+    assert response.headers["x-echo"] == f"/flow?sig={REDACTED_CREDENTIAL_TEXT}"
+    assert form not in repr(execution.record_call.call_args)
+    assert form.encode() not in base64.b64decode(captured(execution)["decoded_body"]["body_b64"])
 
 
 @respx.mock
@@ -307,18 +323,22 @@ def test_slow_trickle_obeys_total_deadline(monkeypatch, step, fails):
 @respx.mock
 def test_invalid_encoding_and_partial_read_keep_safe_evidence():
     instance, execution, _ = client()
+    credential = b"partial-key-123456"
 
     class Broken(httpx.SyncByteStream):
         def __iter__(self):
-            yield b"prefix"
+            yield credential
             raise httpx.ReadError("fake-non-url-cursor-secret")
 
     respx.get(request().connection_url).mock(return_value=httpx.Response(200, stream=Broken()))
     with pytest.raises(HTTPPolicyError, match="transport_failed") as raised:
-        instance.request_ssrf_safe("GET", request(), response_classifier=accept_http_response)
+        instance.request_ssrf_safe(
+            "GET", request(), headers={"Authorization": credential.decode()}, response_classifier=accept_http_response
+        )
     assert raised.value.__context__ is None
     evidence = captured(execution)["decoded_body"]
-    assert base64.b64decode(evidence["body_b64"]) == b"prefix"
+    assert base64.b64decode(evidence["body_b64"]) == REDACTED_CREDENTIAL_TEXT.encode()
+    assert credential not in repr(execution.record_call.call_args).encode()
     assert evidence["complete"] is False
 
 
