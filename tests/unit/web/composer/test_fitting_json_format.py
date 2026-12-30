@@ -150,8 +150,10 @@ def _list_of(count: int, *, end: str = "\n]\n") -> str:
         pytest.param(_list_of(5).replace('"id": 3', '"id": NaN'), "holds NaN or Infinity, which JSON does not allow", id="nan"),
         pytest.param(_list_of(5).replace("row 3", "row \u00e9"), "holds bytes that are not text in its encoding", id="wrong-encoding"),
         pytest.param(_list_of(5) + "\0", "has a mistake at line 8, column 1", id="something-behind-the-list"),
+        # Python stops at the end of the C stack, whose size the machine decides.
+        # 100,000 levels need about 8 MB and fit into the stack of a hosted runner.
         pytest.param(
-            _list_of(5).replace('"row 3"', "[" * 100_000), "is nested too deeply or holds too long a number", id="nested-too-deeply"
+            _list_of(5).replace('"row 3"', "[" * 1_000_000), "is nested too deeply or holds too long a number", id="nested-too-deeply"
         ),
     ],
 )
