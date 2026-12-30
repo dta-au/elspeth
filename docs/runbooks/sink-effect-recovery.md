@@ -64,7 +64,8 @@ whole write together. Later writes in the same output chain wait for the
 open write. Independent outputs go ahead. The run ends as failed and
 resumable with one report of the uncertain writes. Web recovery leaves a
 failed run alone. A resume checks the open writes again and can finish them
-when the target proves exact application.
+when the target proves exact application. If a planned pipeline write never
+began, a fresh check that proves `NOT_APPLIED` also lets it finish.
 
 A target that could not be asked gives no verdict. Restore
 access and resume. This covers a refused connection, a timeout, refused access,
@@ -110,7 +111,7 @@ is not written again.
 
 | Observed condition | Safe action |
 |---|---|
-| `RESERVED` | Resume normally. The adapter reuses a durable returned inspection or performs inspection, then persists the plan. |
+| `RESERVED` | Resume normally. Before the first commit attempt, a pipeline output inspects the target again when it claims preparation. |
 | `PREPARED`, no live lease | Resume normally. The coordinator acquires the lease and reconciles before any commit. |
 | `IN_FLIGHT`, lease live | Leave it alone. A second worker must not steal a live generation. |
 | `IN_FLIGHT`, lease expired | Resume through the coordinator. Only the run's leader may take over the lease (ADR-030 D2). Takeover checks expiry on the Landscape database clock and increments the generation. |
@@ -142,15 +143,20 @@ lease to expire. Let it wait.
    `elspeth resume <run_id> --settings <settings.yaml> --execute`. A resume
    checks again without repeating confirmed writes. For Dataverse, follow
    the [record check](#dataverse) below.
-3. Without proof, resuming cannot finish this write. This also applies when
-   the contradiction came before the first attempt to write. Restoring the
-   earlier append file alone cannot prove the new rows arrived.
+3. Without proof, resuming cannot finish this write. After a commit attempt,
+   restoring the earlier file or recreating an empty ledger is no proof.
+   Two cases can finish. If a CSV append refused an unfinished quoted cell,
+   close the quoted cell in the file and resume the same run with unchanged
+   settings. If a planned pipeline write never began, a fresh check that
+   proves `NOT_APPLIED` lets the run use that plan.
 4. For a separate repair run, include only the rows you verified are missing.
    Exclude rows already present and outputs that already received them.
    Keep the original run and its evidence. Use a separate destination or
    append safely so the repair preserves completed rows. Account separately
    for waiting rows in their original order. If you cannot tell whether a
    row arrived, leave it out until its owner can resolve it.
+   After a separate repair run, do not resume the original run. It can
+   still send these rows.
 
 Row numbers count from one across sources in ingestion order. For more than
 64 separate ranges, give the reference to the operator. It is the effect ID
@@ -225,12 +231,11 @@ This adapter reconciles durable member sub-effects. Recovery is per member;
 one uncertain member must not cause already proven members to be submitted
 again.
 
-`elspeth resume` can finish a run that writes to Dataverse. A row with a recorded
-result is not sent again. A row without one is looked up first: an exact record
-means it was stored, and no record means it is sent, also when Dataverse
-refused it before, unless a lookup already returned `UNKNOWN`. Before such
-a contradiction, for a record that differs from the row, the record of the
-earlier writes decides:
+`elspeth resume` can finish a run that writes to Dataverse. It skips rows
+with a confirmed result and looks up the others. An exact match confirms the
+row. Before any `UNKNOWN` answer, a missing record lets the run send the row
+even if Dataverse previously refused it. For a differing record, the decision
+depends on the earlier writes in the table below.
 
 | What the audit trail holds for this row's writes | A differing record |
 |---|---|
@@ -258,11 +263,13 @@ refuses changed settings. Two records for one key, and after a write that may
 have arrived a differing record or such an answer, are recorded as `UNKNOWN` and
 kept.
 
-After `UNKNOWN`, verify the changes with the record owner and leave exactly
-one record with the planned key and values. With the owner's agreement,
-enter the mapped values in Dataverse by hand if necessary. Removing both
-matches or leaving one different record cannot finish this write. Resume
-the same run. An exact match finishes the row without another update.
+After `UNKNOWN`, verify the changes with the record owner. If the run never
+attempted the write and a fresh lookup finds no record, resuming the same
+run sends the row. Two matches or one different record still block it.
+After a write attempt, leave exactly one record with the planned key and
+values. With the owner's agreement, enter the mapped values in Dataverse
+by hand if necessary. Resume the same run. An exact match finishes the row
+without another update.
 
 A row whose alternate key is missing, empty or not text, that lacks a mapped
 field, or whose lookup value is not a record reference is refused before any

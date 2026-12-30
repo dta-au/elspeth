@@ -26,7 +26,7 @@ factory + fresh sink instance against the same live stores:
   ``death-after-preparation-claim-before-plan`` (same-leader reclaim bumps the
   generation; the interrupted claim is never reused silently).
 - ``after_inspection`` — PB-06 ``inspect-or-typed-no-inspection``, PB-07
-  ``after-inspection`` (the returned inspect attempt is reused, not repeated).
+  ``after-inspection`` (the new preparation claim inspects again).
 - ``after_plan_cas`` — PB-06 ``prepare-immutable-plan``, PB-07
   ``after-plan-cas`` (recovery restages the spool-lost body from durable
   members and commits once — PB-06 ``reconcile-not-applied-commit-once``).
@@ -270,6 +270,7 @@ _FINAL_ATTEMPTS: dict[SinkEffectExecutionSeam, tuple[_Attempt, ...]] = {
     ),
     SinkEffectExecutionSeam.AFTER_INSPECTION: (
         (_INSPECT, _RETURNED, 1),
+        (_INSPECT, _RETURNED, 2),
         (_RECONCILE, _RETURNED, 3),
         (_COMMIT, _RETURNED, 3),
     ),

@@ -1171,6 +1171,10 @@ for the comparison. Two `aws_s3` or `azure_blob` outputs always need different
 objects. The audit export always needs its own path. One output can still receive rows from several steps and serve as the
 `on_write_failure` destination of others.
 
+**Not yet met in 0.8.22.** When two outputs take turns appending to one file,
+the run can stop after some rows have been written. Use numbered files
+(`auto_increment`) for both outputs or give each a separate path.
+
 ### Available Sink Plugins
 
 | Plugin | Purpose |

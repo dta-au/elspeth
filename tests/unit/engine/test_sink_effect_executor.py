@@ -1758,7 +1758,7 @@ def test_non_open_latest_state_refuses_before_sink_io(terminal_status: NodeState
         db.close()
 
 
-def test_retry_reuses_durable_returned_inspection_without_second_provider_call() -> None:
+def test_retry_inspects_again_after_preparation_fails_before_delivery() -> None:
     db = make_landscape_db()
     try:
         factory = make_factory(db)
@@ -1776,8 +1776,9 @@ def test_retry_reuses_durable_returned_inspection_without_second_provider_call()
         )
 
         assert result.effect.state.value == "finalized"
-        assert sink.inspect_calls == 1
+        assert sink.inspect_calls == 2
         assert sink.prepare_calls == 2
+        assert sink.commit_calls == 1
     finally:
         db.close()
 

@@ -492,6 +492,8 @@ Add or replace a pipeline output (sink).
 
 Two outputs may name one file only if each uses `append_or_create` or `auto_increment`. Validation refuses any other pair with the code `outputs_share_write_target` and names both outputs, the path and the repairs.
 
+**Not yet met in 0.8.22.** When two outputs take turns appending to one file, the run can stop after some rows have been written. Use numbered files (`auto_increment`) for both outputs or give each a separate path.
+
 ---
 
 ### `remove_output`

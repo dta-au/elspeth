@@ -251,6 +251,10 @@ LLM plugins include built-in rate limiting:
 - Already-processed rows not reprocessed
 - Aggregation state restored
 
+**Not yet met in 0.8.22.** If the web server freezes or its host sleeps,
+the session lease expires 30 seconds after its last renewal by default.
+If a source is still loading, recovery can then end the run.
+
 ### 5.2 Idempotent Sinks
 
 **Promise:** Sinks can be safely re-run.
