@@ -1,0 +1,194 @@
+"""Inspect stored JSON through the Composer tools, including the byte and record boundaries."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+
+import pytest
+import pytest_asyncio
+
+from elspeth.contracts.composer_effect_receipts import UserRequest
+from elspeth.web.blobs.service import BlobServiceImpl, LockedBlobContent
+from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.session_fences import fenced_operation_context
+from tests.unit.web.composer.conftest import build_test_sessions_service
+from tests.unit.web.composer.test_source_rebind_keeps_description import _empty_state, _execute
+
+pytestmark = pytest.mark.asyncio
+_BEGINNING = "Only the beginning of the file was inspected."
+_EMPTY = "The sample may end before or inside the first record."
+_WRAPPED = "If this is one JSON document, set data_key to the name of the array of records."
+
+
+@pytest_asyncio.fixture
+async def env(tmp_path: Path) -> AsyncIterator[dict[str, Any]]:
+    sessions = build_test_sessions_service(data_dir=tmp_path)
+    engine = sessions._engine
+    try:
+        with engine.begin() as connection:
+            ensure_test_identity(connection, identity_id="reader")
+        session = await sessions.create_session("reader", "Inspect an export", "local")
+        with fenced_operation_context(engine, str(session.id)) as operation:
+            yield {
+                "engine": engine,
+                "data_dir": str(tmp_path),
+                "session_id": str(session.id),
+                "operation": operation,
+                "authority": sessions.session_operation_authority,
+            }
+    finally:
+        engine.dispose()
+
+
+async def _inspect(env: dict[str, Any], body: bytes, *, lines: bool = False) -> dict[str, Any]:
+    blob = await BlobServiceImpl(env["engine"], Path(env["data_dir"])).create_blob(
+        UUID(env["session_id"]),
+        "orders.jsonl" if lines else "orders.json",
+        body,
+        "application/x-jsonlines" if lines else "application/json",
+        session_operation_context=env["operation"],
+        origin=UserRequest(),
+    )
+    result = _execute("inspect_source", {"blob_id": str(blob.id)}, _empty_state(), env)
+    assert result.success, result.validation.errors
+    data = result.to_dict()["data"]
+    assert data["byte_range_inspected"] == [0, min(8192, len(body))]
+    assert data["redacted_identity"]["byte_size"] == str(len(body))
+    return data
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig", "utf-16-le", "utf-16-be"])
+async def test_cut_inside_a_character_keeps_only_complete_objects(env: dict[str, Any], encoding: str) -> None:
+    mark = "\ufeff" if encoding.startswith("utf-16") else ""
+    head = (mark + '[{"id":1,"name":"Éloïse"},{"id":2,"paid":true},{"later":"').encode(encoding)
+    unit = 2 if mark else 1
+    tail = ("x" * ((8192 - len(head)) // unit - 1) + '😀"}]').encode("utf-8" if encoding == "utf-8-sig" else encoding)
+    data = await _inspect(env, head + tail)
+    assert data["sample_row_count"] == 2
+    assert data["observed_headers"] == ["id", "name", "paid"]
+    assert data["inferred_types"] == {"id": "int", "name": "str", "paid": "bool"}
+    assert data["warnings"] == [_BEGINNING]
+    assert "Éloïse" not in json.dumps(data, ensure_ascii=False)
+
+
+async def test_large_export_is_verified_once_and_only_the_prefix_is_kept(env: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+    reads = []
+    original = LockedBlobContent.read_verified
+
+    def measure(content: LockedBlobContent, *, prefix_bytes: int | None) -> tuple[bytes, str, int]:
+        prefix, digest, size = original(content, prefix_bytes=prefix_bytes)
+        reads.append((prefix_bytes, len(prefix), size))
+        return prefix, digest, size
+
+    monkeypatch.setattr(LockedBlobContent, "read_verified", measure)
+    body = b'[{"id":1},{"comment":"' + b"x" * 25_000_000 + b'"}]'
+    data = await _inspect(env, body)
+    assert reads == [(8192, 8192, len(body))]
+    assert data["sample_row_count"] == 1
+    assert data["inferred_types"] == {"id": "int"}
+    assert data["warnings"] == [_BEGINNING]
+    refused = _execute("get_blob_content", {"blob_id": data["redacted_identity"]["blob_id"]}, _empty_state(), env)
+    assert not refused.success and refused.validation.errors[0].error_code == "blob_content_size_limit"
+
+
+@pytest.mark.parametrize("prefix", ["", '{\n"rows":', '{"meta":{"nested":[{"wrong":1}]},"ids":[1],"empty":[],"rows":'])
+async def test_stop_at_record_100_and_bind_the_selected_array(env: dict[str, Any], prefix: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    rows = [{"id": n} for n in range(100)] + [{"later": 2}] * 4900
+    body = (prefix + json.dumps(rows) + ("}" if prefix else "")).encode()
+    # Counting the returned rows alone would miss decoding record 101 and then slicing.
+    sample = body[:8192].decode()
+    decoded = []
+    original = json.JSONDecoder.raw_decode
+
+    def measure(decoder: json.JSONDecoder, s: str, idx: int = 0) -> tuple[Any, int]:
+        value, end = original(decoder, s, idx)
+        if s == sample and isinstance(value, dict) and ("id" in value or "later" in value):
+            decoded.append(value)
+        return value, end
+
+    with monkeypatch.context() as probe:
+        probe.setattr(json.JSONDecoder, "raw_decode", measure)
+        data = await _inspect(env, body)
+    assert decoded == rows[:100]
+    assert data["sample_row_count"] == 100
+    assert data["observed_headers"] == ["id"]
+    assert data["inferred_types"] == {"id": "int"}
+    assert _BEGINNING in data["warnings"]
+    if prefix:
+        assert _WRAPPED in data["warnings"]
+        if "\n" not in prefix:
+            assert data["source_kind"] == "unknown"
+            assert any(w.startswith("json_or_jsonl_undecided") for w in data["warnings"])
+        file = {"blob_id": data["redacted_identity"]["blob_id"]}
+        page = _execute("get_blob_content", file, _empty_state(), env)
+        assert page.success and '"rows":' in page.data["content"]
+        options = {"schema": {"mode": "observed"}, "data_key": "rows"}
+        bound = _execute(
+            "set_source_from_blob",
+            {**file, "options": options, "on_success": "rows", "on_validation_failure": "discard"},
+            _empty_state(),
+            env,
+        )
+        assert bound.success and bound.updated_state.sources["source"].options["data_key"] == "rows"
+
+
+@pytest.mark.parametrize("head", ['[{"notes":"', '{\n"description":"'])
+async def test_sample_ends_before_first_whole_record(env: dict[str, Any], head: str) -> None:
+    tail = '"}]' if head.startswith("[") else '","rows":[{"later":1}]}'
+    data = await _inspect(env, (head + "x" * 9000 + tail).encode())
+    assert data["sample_row_count"] == 0
+    assert data["observed_headers"] is data["inferred_types"] is None
+    assert data["warnings"] == [_BEGINNING, _EMPTY]
+
+
+@pytest.mark.parametrize("entry", [1, [{"nested": 1}]])
+async def test_non_object_entries_never_supply_fields(env: dict[str, Any], entry: object) -> None:
+    data = await _inspect(env, json.dumps([entry] * 5000).encode())
+    assert data["sample_row_count"] == 0
+    assert data["observed_headers"] is data["inferred_types"] is None
+    assert data["warnings"] == [_BEGINNING, "No sampled entries are objects."]
+
+
+@pytest.mark.parametrize("broken", [b',{"bad":!}', b" X", b",oops"])
+async def test_bad_text_after_three_records(env: dict[str, Any], broken: bytes) -> None:
+    body = b'[{"id":1},{"id":2},{"id":3}' + broken + b',{"later":4}]' + b" " * 8192
+    data = await _inspect(env, body)
+    assert data["sample_row_count"] == 3
+    assert data["inferred_types"] == {"id": "int"}
+    assert data["warnings"] == [_BEGINNING, "The text after record 3 could not be read. The JSON is malformed."]
+
+
+@pytest.mark.parametrize(("prefix", "suffix"), [(b'{"paid":tru', b"e}]"), (rb'{"name":"\u1234', b'"}]'), (b'{"price":1e-', b"3}]")])
+async def test_uncertain_tail_is_not_called_malformed(env: dict[str, Any], prefix: bytes, suffix: bytes) -> None:
+    body = b'[{"id":1},' + prefix.rjust(8182) + suffix
+    assert len(json.loads(body)) == 2
+    data = await _inspect(env, body)
+    assert data["sample_row_count"] == 1
+    assert data["warnings"] == [_BEGINNING, "The text after record 1 could not be read. The sample may be cut off or malformed."]
+
+
+async def test_cut_file_does_not_add_url_values_from_decoded_strings(env: dict[str, Any]) -> None:
+    body = rb'[{"link":"https:\/\/example.com\/item"},{"notes":"' + b"x" * 9000 + b'"}]'
+    data = await _inspect(env, body)
+    assert data["observed_headers"] == ["link"]
+    assert data["url_candidates"] == []
+
+
+async def test_complete_documents_and_json_lines_keep_their_texts(env: dict[str, Any]) -> None:
+    full = await _inspect(env, b'[{"id":1}]'.ljust(8192))
+    assert full["inferred_types"] == {"id": "int"} and full["warnings"] == []
+    wrapped = await _inspect(env, b'{"rows":[{"id":1}]}')
+    assert wrapped["warnings"] == ["json appears to be a wrapped object — set data_key on the source plugin"]
+    bad = await _inspect(env, b'[{"id":1},')
+    assert bad["sample_row_count"] == 0
+    assert bad["warnings"] == [
+        "json parse error (full content sampled, document is malformed): Expecting value: line 1 column 11 (char 10)"
+    ]
+    lines = await _inspect(env, b'{"id":1}\n2\n{"id":2}\n{"later":"' + b"x" * 9000 + b'"}', lines=True)
+    assert lines["source_kind"] == "jsonl" and lines["sample_row_count"] == 2
+    assert lines["inferred_types"] == {"id": "int"}
+    assert lines["warnings"] == ["1 jsonl line(s) failed to parse as objects"]

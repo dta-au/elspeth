@@ -28,7 +28,7 @@ import json
 import re
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Final, Literal, NotRequired, TypedDict, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
@@ -161,6 +161,10 @@ def inspect_blob_content(
         return _inspect_jsonl(inspected, redacted_identity, byte_range, truncated=truncated)
     if kind == "json":
         return _inspect_json(inspected, redacted_identity, byte_range, truncated=truncated)
+    if kind == "unknown" and _is_named_json(filename, mime_type):
+        candidate = _inspect_json(inspected, redacted_identity, byte_range, truncated=truncated)
+        if candidate.sample_row_count:
+            return replace(candidate, source_kind=kind, warnings=(*candidate.warnings, _JSON_KIND_UNDECIDED))
     if kind == "text":
         return _inspect_text(inspected, redacted_identity, byte_range, truncated=truncated)
 
@@ -264,18 +268,18 @@ def decode_leading_text(sample: bytes, encoding: str, *, complete: bool, errors:
 
 
 _JSON_SPACE: Final[re.Pattern[str]] = re.compile(r"[ \t\n\r]*")
+_JSON_DOCUMENT_PARSE_FAILED: Final = "configured_json_document_parse_failed: bounded sample cannot establish the selected array"
 
 
 def _reject_nonfinite(constant: str) -> None:
     raise ValueError("non-finite JSON number")
 
 
-def _leading_json_records(text: str, data_key: str | None) -> list[Any]:
+def _leading_json_records(text: str, data_key: str | None, *, discovery: list[str] | None = None) -> list[Any]:
     """The complete records at the start of a JSON array, when the text may end before the array does.
 
     The array is the document itself or, with ``data_key``, that member of the
-    top-level object. Reading stops at the first value that is not whole, so an
-    empty list means that no record could be read, for whatever reason.
+    top-level object. Only discovery looks for the first array starting with an object.
     """
     decoder = json.JSONDecoder(parse_constant=_reject_nonfinite)
     records: list[Any] = []
@@ -290,7 +294,7 @@ def _leading_json_records(text: str, data_key: str | None) -> list[Any]:
 
     position = skip(0)
     try:
-        if data_key:
+        if data_key or (discovery is not None and text.startswith("{", position)):
             if text[position : position + 1] != "{":
                 return []
             while True:
@@ -299,6 +303,11 @@ def _leading_json_records(text: str, data_key: str | None) -> list[Any]:
                     return []
                 if name == data_key:
                     position = skip(position + 1)
+                    break
+                start = skip(position + 1)
+                if discovery is not None and text.startswith("[", start) and text.startswith("{", skip(start + 1)):
+                    discovery.append("If this is one JSON document, set data_key to the name of the array of records.")
+                    position = start
                     break
                 _skipped, position = value(position + 1)
                 if text[position : position + 1] != ",":
@@ -311,11 +320,19 @@ def _leading_json_records(text: str, data_key: str | None) -> list[Any]:
             if not separator and type(record) not in (dict, list):
                 break  # the sample may have cut this value short
             records.append(record)
+            if discovery is not None and separator not in ("", ",", "]"):
+                raise json.JSONDecodeError("Invalid array separator", text, position)
             if separator != ",":
                 break
-    except (ValueError, RecursionError):
-        # The next value is cut off or malformed. The records before it stand.
-        return records
+    except (ValueError, RecursionError) as exc:
+        if discovery is not None and records:
+            reason = "The sample may be cut off or malformed."
+            if type(exc) is json.JSONDecodeError:
+                if exc.pos == len(text) or exc.msg.startswith("Unterminated string"):
+                    return records
+                if len(text) - exc.pos > 5:
+                    reason = "The JSON is malformed."
+            discovery.append(f"The text after record {len(records)} could not be read. {reason}")
     return records
 
 
@@ -327,12 +344,10 @@ def inspect_json_source_content(
     config: JSONSourceConfig,
     total_size_bytes: int,
     content_hash: str | None = None,
-    leading_records: bool = False,
 ) -> ConfiguredJsonInspection:
     """Inspect the configured JSON selection and the runtime's stateful key resolution.
 
-    With ``leading_records``, a JSON array that the sample cuts off reports the
-    complete records before the cut. It is never ``all_rows_inspected``.
+    A cut array reports complete leading records and never ``all_rows_inspected``.
 
     Completeness requires both the entire artifact and every selected record to
     fit the bounds. A malformed record is represented separately from object
@@ -377,8 +392,10 @@ def inspect_json_source_content(
             except (ValueError, RecursionError):
                 records.append(None)
                 warnings.append("configured_json_record_parse_failed: a sampled record is invalid")
-    elif text and leading_records and not complete:
+    elif total_size_bytes > len(sample):
         records = _leading_json_records(text, config.data_key)
+        if not records:
+            warnings.append(_JSON_DOCUMENT_PARSE_FAILED)
     elif text:
         try:
             selected = parse_record(text)
@@ -392,7 +409,7 @@ def inspect_json_source_content(
                 warnings.append("configured_json_selection_failed: source requires a selected array")
         except (ValueError, RecursionError):
             complete = False
-            warnings.append("configured_json_document_parse_failed: bounded sample cannot establish the selected array")
+            warnings.append(_JSON_DOCUMENT_PARSE_FAILED)
 
     # Let the source publish names only after schema and contract admission.
     # Read the sampled records directly, without opening the configured path.
@@ -961,19 +978,15 @@ def _inspect_json(
             f"binary_or_non_utf8_content: {decode_replacements} replacement char(s) introduced while decoding sample bytes — declare encoding explicitly or treat as binary"
         )
     objects: list[dict[str, Any]] = []
-    loaded, parse_error = _parse_inspection_json(text)
-    if parse_error is not None:
-        # Two distinct cases: (a) the sample was truncated mid-document at
-        # the 8 KiB peek boundary on a larger file — incomplete sample is
-        # the expected failure mode; (b) the document is complete but
-        # malformed — there is nothing more to read and the parse failure
-        # is real. Conflating them in the message hides the second case
-        # from the operator/LLM.
-        if truncated:
-            warnings.append(f"json parse error (sample truncated at {_MAX_BYTES} bytes; full document may be larger): {parse_error}")
-        else:
+    if not truncated:
+        loaded, parse_error = _parse_inspection_json(text)
+        if parse_error is not None:
             warnings.append(f"json parse error (full content sampled, document is malformed): {parse_error}")
-        loaded = None
+    else:
+        warnings.append("Only the beginning of the file was inspected.")
+        loaded = _leading_json_records(text, None, discovery=warnings)
+        if not any(isinstance(item, dict) for item in loaded):
+            warnings.append("No sampled entries are objects." if loaded else "The sample may end before or inside the first record.")
 
     if isinstance(loaded, list):
         for item in loaded[:_MAX_ROWS]:
@@ -1001,7 +1014,7 @@ def _inspect_json(
             )
             objects.append(loaded)
 
-    return _facts_from_objects(
+    facts = _facts_from_objects(
         objects=objects,
         kind="json",
         redacted_identity=redacted_identity,
@@ -1009,6 +1022,7 @@ def _inspect_json(
         extra_warnings=warnings,
         sample_text=text,
     )
+    return replace(facts, url_candidates=_url_candidates_from_text(text)) if truncated else facts
 
 
 def _parse_inspection_json(text: str) -> tuple[Any, str | None]:

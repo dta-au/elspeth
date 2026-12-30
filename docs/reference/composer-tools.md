@@ -782,6 +782,8 @@ Get structural facts about a blob that is to become a source.
 
 **Not yet met in 0.8.22:** the sample stops at 100 rows, but inspection can parse more.
 
+For a JSON document longer than 8 KiB, inspection reports fields and types from complete objects at the start of the array. In a wrapped document it uses the first top-level array that starts with an object. Check `warnings` before using these fields. A single visible line can leave `source_kind` unknown, and zero sampled rows can mean the first record extends beyond the sample.
+
 **When to use:** Before fixing a schema. Use `runtime_headers` for headered CSV before mapping. Null is normal outside CSV/TSV. Inferred types are lexical observations that tell you what numeric coercion is needed before any gate or value_transform numeric op. They convert nothing.
 
 **Not yet met in 0.8.22:** numbers and numeric strings can look alike. Check actual types before converting.
