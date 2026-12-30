@@ -176,7 +176,7 @@ def test_custom_header_refusal_is_per_row(tmp_path: Path, fmt: str, schema, bad:
     ],
 )
 def test_missing_declared_header_still_stops_preparation(tmp_path: Path, fmt: str, schema, field: str) -> None:
-    if fmt == "csv" and schema["mode"] != "observed":
+    if fmt == "csv":
         with pytest.raises(PluginConfigError, match="Map every declared CSV field in headers or use headers: normalized"):
             _custom_sink(tmp_path / "out.csv", fmt, schema, headers={"id": "ID"})
         assert not (tmp_path / "out.csv").exists()
