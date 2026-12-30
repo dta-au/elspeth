@@ -153,6 +153,8 @@ def _launch(directory: Path, files: list[str]) -> subprocess.Popen[bytes]:
         sys.executable,
         "-m",
         "pytest",
+        "-p",
+        "no:dotenv",
         "-n",
         "0",
         "-vv" if files else "-q",

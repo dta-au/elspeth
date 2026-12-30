@@ -10,12 +10,13 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts import CommittedCollect
-from elspeth.contracts.enums import FrameKind
+from elspeth.contracts.enums import FrameKind, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.schema import (
+    group_records_table,
     token_lineage_frames_table,
     token_outcomes_table,
     token_parents_table,
@@ -78,6 +79,45 @@ def test_collector_verdict_replay_checks_original_child_order(tmp_path: Path, mo
     monkeypatch.setattr(DataFlowRepository, "collect_tokens", replay)
     try:
         with pytest.raises(nested._ProcessFault, match="checked recorder replay"):
+            _run(env, threading.Event())
+    finally:
+        env["db"].close()
+
+
+@pytest.mark.parametrize(
+    ("damage", "match"),
+    [("wrong_hash", "prior collector terminal disagrees"), ("missing", "missing collector quarantine terminal")],
+)
+def test_collector_replay_requires_the_committed_quarantine(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str, match: str
+) -> None:
+    shape = _quarantine_pipeline(monkeypatch)
+    env = nested._build(tmp_path, shape, docs=[dict(nested._DOCS[0], items=[1, 0, 2])])
+    collect = DataFlowRepository.collect_tokens
+
+    def replay(repo: DataFlowRepository, **kwargs: Any) -> CommittedCollect:
+        original = collect(repo, **kwargs)
+        assert len(original.children) == 3
+        assert collect(repo, **kwargs) == original
+        outcomes = token_outcomes_table.c
+        quarantine = outcomes.path == TerminalPath.QUARANTINED_AT_SOURCE
+        with env["db"].engine.begin() as conn:
+            if damage == "missing":
+                assert conn.execute(token_outcomes_table.delete().where(quarantine)).rowcount == 1
+            else:
+                assert conn.execute(token_outcomes_table.update().where(quarantine).values(error_hash="0" * 16)).rowcount == 1
+        with pytest.raises(AuditIntegrityError, match=match):
+            collect(repo, **kwargs)
+        groups = group_records_table.c
+        with env["db"].connection() as conn:
+            releases = select(groups.group_id).where(groups.closes_group_id.is_not(None))
+            assert conn.execute(releases).scalar_one() == original.release_group_id
+            assert set(conn.execute(_release_tokens()).scalars()) == {child.token_id for child in original.children}
+        raise nested._ProcessFault("checked quarantine replay")
+
+    monkeypatch.setattr(DataFlowRepository, "collect_tokens", replay)
+    try:
+        with pytest.raises(nested._ProcessFault, match="checked quarantine replay"):
             _run(env, threading.Event())
     finally:
         env["db"].close()
