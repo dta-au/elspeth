@@ -311,10 +311,11 @@ enforced by `calls_has_parent`. In `replay` and `verify` run modes,
 `call_verifications` records whether each live response matched the recorded
 one [EV-310].
 
-When an answer to ELSPETH's own HTTP client repeats a credential of 16 bytes or
-more that its request sent, the marker `<redacted-secret>` takes the place of
-the whole credential before the answer is checked, recorded or used, and the
-row goes on. Parts of a credential are not looked for.
+When an answer to a request of `AuditedHTTPClient` repeats, byte for byte, the
+whole credential of 16 bytes or more in a header of that request, the marker
+`<redacted-secret>` takes its place in the answer's status text, headers and
+body before the answer is recorded or used. The same holds for the signature in
+the address of a Power Automate flow. The row goes on.
 
 ### 1.7 Operational logs
 

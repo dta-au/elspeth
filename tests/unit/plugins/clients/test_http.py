@@ -13,6 +13,7 @@ import gzip
 import json
 from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -341,6 +342,49 @@ def test_response_replaces_sent_credentials_before_status_policy_or_audit(
     retained = repr((response.content, response.headers, mock_execution.record_call.call_args, mock_telemetry_emit.call_args))
     assert response.status_code == status and response.headers["retry-after"] == "7"
     assert REDACTED_CREDENTIAL_TEXT in retained and credential not in retained
+
+
+@pytest.mark.parametrize(
+    ("header", "sent", "answered", "kept"),
+    [
+        ("Authorization", "Bearer 123456789", "Bearer 123456789", "<redacted-secret>"),
+        ("Authorization", "Shared-Key 1234567890123456", "1234567890123456", "<redacted-secret>"),
+        ("X-API-Key", "correct horse battery staple", "horse battery staple", "horse battery staple"),
+        ("X-API-Key", "correct horse battery staple", "a correct horse battery staple", "a <redacted-secret>"),
+        ("X-API-Key", "short", "a short answer", "a short answer"),
+    ],
+    ids=["short-bearer", "named-scheme", "part-of-a-key", "whole-key", "short-key"],
+)
+@pytest.mark.parametrize("answer", ["text", "no-content", "refused-coding"])
+@respx.mock
+def test_only_a_whole_sent_credential_is_replaced_in_each_kind_of_answer(
+    header: str, sent: str, answered: str, kept: str, answer: str, http_client, mock_execution, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "whole-credential-test-key")
+    respx.get("https://api.example.com/whole").mock(
+        return_value=httpx.Response(
+            204 if answer == "no-content" else 400,
+            headers={"x-echo": answered} | ({"content-encoding": "unknown"} if answer == "refused-coding" else {}),
+            stream=httpx.ByteStream(b"" if answer == "no-content" else answered.encode()),
+            extensions={"reason_phrase": answered.encode()},
+        )
+    )
+    request = partial(http_client.get, "https://api.example.com/whole", headers={header: sent}, response_classifier=accept_http_response)
+    if answer == "refused-coding":
+        with pytest.raises(HTTPResponseBodyRefused):
+            request()
+    else:
+        response = request()
+        assert (response.headers["x-echo"], response.reason_phrase) == (kept, kept)
+        assert response.text == ("" if answer == "no-content" else kept)
+    assert mock_execution.record_call.call_args.kwargs["response_data"].to_dict()["headers"]["x-echo"] == kept
+
+
+@respx.mock
+def test_an_address_field_of_an_ordinary_request_stays_ordinary_text(http_client) -> None:
+    respx.get("https://api.example.com/read?sig=an-ordinary-search-word").respond(200, text="found an-ordinary-search-word")
+    response = http_client.get("https://api.example.com/read?sig=an-ordinary-search-word", response_classifier=accept_http_response)
+    assert response.text == "found an-ordinary-search-word"
 
 
 @pytest.mark.parametrize("pinned", [False, True], ids=["ordinary", "pinned"])

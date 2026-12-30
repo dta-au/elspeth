@@ -447,18 +447,29 @@ class _ResponseBodyReader:
     def evidence(self, failure: HTTPFailureCode | None = None) -> HTTPDecodedBodyEvidence:
         return HTTPDecodedBodyEvidence(base64.b64encode(self.captured).decode("ascii"), len(self.captured), failure is None, failure)
 
+    def _sent_credentials(self) -> Iterator[bytes]:
+        """The whole credentials of this request, without the scheme word of an authorization header."""
+        request = self.response.request
+        for name, value in request.headers.raw:
+            if _is_sensitive_header_fn(name.decode("ascii")):
+                bare = value.partition(b" ")[2] if name.lower() in (b"authorization", b"proxy-authorization") else b""
+                yield bare if len(bare) >= 16 else value
+        if self.policy is HTTPAuditPolicy.POWER_AUTOMATE_V1 and "sig" in request.url.params:
+            # The signature in the address of a flow is its credential, as sent and as read.
+            yield request.url.params["sig"].encode()
+            yield from (field[4:] for field in request.url.query.split(b"&") if field.startswith(b"sig="))
+
     def _redact_sent_credentials(self) -> None:
         """Put the marker in place of a whole credential that this request sent."""
         marker = REDACTED_CREDENTIAL_TEXT.encode()
-        for name, value in self.response.request.headers.raw:
-            if not _is_sensitive_header_fn(name.decode("ascii")):
-                continue
-            scheme, _, bare = value.partition(b" ")
-            credential = bare if scheme.isalpha() and len(bare) >= 16 else value
+        extensions = self.response.extensions
+        for credential in self._sent_credentials():
             if len(credential) < 16:
                 continue
             if credential in self.captured:
                 self.captured = self.captured.replace(credential, marker)
+            if "reason_phrase" in extensions:
+                extensions["reason_phrase"] = extensions["reason_phrase"].replace(credential, marker)
             headers = self.response.headers.raw
             if any(credential in answer for _, answer in headers):
                 self.response.headers = httpx.Headers([(key, answer.replace(credential, marker)) for key, answer in headers])
