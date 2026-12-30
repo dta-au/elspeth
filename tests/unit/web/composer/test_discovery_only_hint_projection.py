@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from collections import UserDict
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError, replace
@@ -622,6 +623,32 @@ def test_corrupt_attributed_discovery_result_stops_turn() -> None:
     row = _message("get_plugin_schema", {"unexpected": "row"})
     with pytest.raises(CorruptDiscoveryResultError, match="outcome"):
         project_request_messages([row], frozenset())
+
+
+@pytest.mark.parametrize("display", [False, True], ids=["selected", "display"])
+@pytest.mark.parametrize(
+    "value",
+    ['{"key":1,"key":2}', "NaN", "[" * sys.getrecursionlimit() + "]" * sys.getrecursionlimit()],
+    ids=["duplicate", "nonfinite", "too-deep"],
+)
+def test_discovery_result_requires_strict_json(display: bool, value: str) -> None:
+    body = json.dumps(_completed(success=False))[:-1] + ',"extra":' + value + "}"
+    with pytest.raises(CorruptDiscoveryResultError, match="contains invalid JSON"):
+        hint_projection._project_offered_result(
+            body, "get_plugin_schema", ToolResultVariant.COMPLETED, frozenset(), "result", display=display
+        )
+
+
+@pytest.mark.parametrize("value", ['{"key":1,"key":2}', "NaN"], ids=["duplicate", "nonfinite"])
+def test_damaged_result_of_another_tool_is_refused_and_not_passed_on_as_text(value: str) -> None:
+    body = json.dumps(_completed(success=True))[:-1] + ',"extra":' + value + "}"
+    with pytest.raises(CorruptDiscoveryResultError, match="contains invalid JSON"):
+        hint_projection._project_offered_result(body, "get_pipeline_state", ToolResultVariant.COMPLETED, frozenset(), "result")
+
+
+def test_selected_substitution_and_opaque_non_discovery_text_are_unchanged() -> None:
+    for tool, variant in (("get_plugin_schema", ToolResultVariant.SUBSTITUTION), ("get_pipeline_state", ToolResultVariant.COMPLETED)):
+        assert hint_projection._project_offered_result("plain text", tool, variant, frozenset(), "result") is None
 
 
 def test_completed_refusal_argument_error_and_substitution_are_admitted() -> None:

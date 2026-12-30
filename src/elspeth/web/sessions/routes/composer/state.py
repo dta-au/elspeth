@@ -1842,7 +1842,7 @@ async def list_files_missing_from_import(
     except RuntimeYamlImportError as exc:
         raise _runtime_yaml_import_error(exc) from exc
     _reject_imported_plugin_policy(state, catalog, plugin_snapshot)
-    _reject_malformed_interpretation_requirements(state)
+    _check_pasted_yaml_reviews(state)
     _reject_imported_protection_route(state, catalog)
     state = await run_sync_in_worker(require_draft_that_can_be_opened, state, dialect=request.app.state.session_engine.dialect)
     return await run_sync_in_worker(
@@ -1947,7 +1947,7 @@ async def seed_state_from_runtime_yaml(
                 env_ref_names=env_ref_names,
             )
             _reject_imported_plugin_policy(imported_state, catalog, plugin_snapshot)
-            _reject_malformed_interpretation_requirements(imported_state)
+            _check_pasted_yaml_reviews(imported_state)
             _reject_imported_protection_route(imported_state, catalog)
             marked, damaged = await run_sync_in_worker(_checked_marker_options, imported_state, body.yaml)
             await _check_pasted_inline_prompt_files(
@@ -2017,8 +2017,6 @@ async def seed_state_from_runtime_yaml(
                 user_id=str(user.user_id),
             )
             _reject_file_inject_content_not_uploaded(imported_state)
-            _reject_unusable_interpretation_requirements(imported_state)
-            _reject_resolved_interpretation_requirements(imported_state)
             imported_state = await run_sync_in_worker(with_prompt_shield_reviews, imported_state, plugin_snapshot)
             # Import must be atomic with respect to review recoverability. Reuse
             # the generic Composer surfacer's own pure site-to-writer mapping so a
@@ -2310,6 +2308,12 @@ def _reject_file_inject_content_not_uploaded(state: CompositionState) -> None:
             f"{refusal.problem}. In the composer, file_inject content must be a file the user uploaded. {action}"
         ),
     )
+
+
+def _check_pasted_yaml_reviews(state: CompositionState) -> None:
+    _reject_malformed_interpretation_requirements(state)
+    _reject_unusable_interpretation_requirements(state)
+    _reject_resolved_interpretation_requirements(state)
 
 
 def _reject_malformed_interpretation_requirements(state: CompositionState) -> None:

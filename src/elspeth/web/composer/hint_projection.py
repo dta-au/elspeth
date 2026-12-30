@@ -198,6 +198,14 @@ def _project_post_call_hints(result: dict[str, JsonValue], select_hints: _Select
         del result["post_call_hints"]
 
 
+def _loose_json_object(content: str) -> bool:
+    """Whether text the strict reader refuses is still a JSON object, so a damaged result and not plain text."""
+    try:
+        return type(json.loads(content)) is dict
+    except (ValueError, RecursionError):
+        return False
+
+
 def _project_result(
     content: str,
     tool_name: str,
@@ -213,20 +221,14 @@ def _project_result(
     A display must match its writer. The selected text is already bound by
     the event and may have been redacted as text. Read it only for rendering.
     """
-    if display:
-        result, error = parse_json_strict(content)
-        if error is not None:
-            raise CorruptDiscoveryResultError(f"{record} contains invalid JSON")
-    else:
-        if variant is ToolResultVariant.SUBSTITUTION:
-            return None
-        try:
-            result = json.loads(content)
-        except json.JSONDecodeError:
-            if not _card_tool(tool_name):
-                return None
-            raise CorruptDiscoveryResultError(f"{record} contains invalid JSON") from None
+    if not display and variant is ToolResultVariant.SUBSTITUTION:
+        return None
     card = _card_tool(tool_name)
+    result, error = parse_json_strict(content)
+    if error is not None:
+        if not display and not card and not _loose_json_object(content):
+            return None
+        raise CorruptDiscoveryResultError(f"{record} contains invalid JSON")
     if type(result) is not dict:
         if not display and not card:
             return None

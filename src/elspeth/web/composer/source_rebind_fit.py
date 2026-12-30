@@ -92,7 +92,17 @@ def encoding_fit(encoding: str, sample: FileSample) -> RebindFit:
         return RebindFit(checked=True, misfits=("encoding",))
     if contains_escaped_bytes(text):
         return RebindFit(checked=True, misfits=("encoding",))
+    if "\0" in text:  # wider characters read as single bytes
+        return _UNCHECKED
     return _FITS if text.isascii() or codecs.lookup(encoding).name in ("utf-8", "utf-8-sig") else _UNCHECKED
+
+
+def shown_encoding(sample: FileSample) -> str | None:
+    """The encoding the bytes themselves show: a UTF-16 mark, or text that only UTF-8 reads like this."""
+    content = sample.content
+    if content.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) and not content.startswith(codecs.BOM_UTF32_LE):
+        return "utf-16"
+    return "utf-8" if encoding_fit("utf-8", sample) == _FITS else None
 
 
 def _only_the_header_splits(config: CSVSourceConfig, sample: FileSample, delimiter: str) -> bool:
@@ -116,7 +126,7 @@ def csv_rebind_fit(config: CSVSourceConfig, sample: FileSample) -> RebindFit:
         utf8 = config.model_copy(update={"encoding": "utf-8"})
         if encoding_fit("utf-8", sample) == _FITS and _csv_layout_fit(utf8, sample) == _FITS:
             return RebindFit(checked=True, misfits=("encoding",))
-    if "delimiter" in layout.misfits and encoding.misfits:
+    if layout.misfits and encoding.misfits:
         return RebindFit(checked=True, misfits=(*layout.misfits, "encoding"))
     return encoding if layout == _FITS or (layout == _UNCHECKED and encoding.misfits) else layout
 

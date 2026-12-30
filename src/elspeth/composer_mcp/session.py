@@ -33,6 +33,7 @@ else:
 from elspeth.contracts.hashing import declared_json, declared_json_loads
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError, refuse_unregistered_stored_decision_reviews
 
 # Tier-3 boundary: session_id arrives as an LLM-controlled MCP argument.
 # The valid shape is the output of ``new_session`` — ``uuid.uuid4().hex[:12]``
@@ -325,6 +326,11 @@ class SessionManager:
         try:
             with self._locked_session(session_id):
                 state, raw = self._read_session_snapshot(path, session_id)
+                try:
+                    refuse_unregistered_stored_decision_reviews(state)
+                except (ValueError, UnregisteredStoredDecisionReviewError) as exc:
+                    self.mark_damaged(session_id)
+                    raise DamagedSessionError(session_id, self._damaged[session_id]) from exc
                 return SessionCheckout(
                     session_id=session_id,
                     state=state,
