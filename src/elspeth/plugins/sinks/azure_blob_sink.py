@@ -61,6 +61,7 @@ from elspeth.plugins.infrastructure.display_headers import (
     apply_display_headers,
     get_effective_display_headers,
     init_display_headers,
+    missing_header_reason,
     set_resume_field_resolution,
 )
 from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
@@ -386,7 +387,7 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
     name = "azure_blob"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d114333b86660315"
+    source_file_hash: str | None = "sha256:35886f3ca2b6b517"
     config_model = AzureBlobSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -684,6 +685,12 @@ class AzureBlobSink(BaseSink, RestagingSinkEffectCapability):
         diverted_keys: set[tuple[str, str]] = set()
         for member in effect_input.members:
             row = dict(member.row) if self._format == "csv" else deep_thaw(member.row)
+            if reason := missing_header_reason(self, row, self._schema_config):
+                self._divert_row(row, row_index=member.ordinal, reason=reason, kind=OutputRefusalKind.SCHEMA)
+                diverted.append(member.ordinal)
+                diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=reason))
+                diverted_keys.add((member.token_id, member.row_id))
+                continue
             output_row = apply_display_headers(self, [row])[0] if self._format in {"json", "jsonl"} else row
             try:
                 self._serialize_rows([output_row])

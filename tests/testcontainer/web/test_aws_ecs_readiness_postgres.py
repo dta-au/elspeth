@@ -315,6 +315,7 @@ def test_postgres_app_registers_membership_under_its_own_fencing_identity(tmp_pa
         landscape_owner.dispose()
 
 
+@pytest.mark.timing_sensitive
 def test_ready_returns_bounded_redacted_503_after_connect_revocation(
     tmp_path: Path,
     runtime_databases: _RuntimeDatabases,

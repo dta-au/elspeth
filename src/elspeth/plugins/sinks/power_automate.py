@@ -69,6 +69,10 @@ if TYPE_CHECKING:
 type _MemberMaterial = tuple[ArtifactDescriptor, str, str, tuple[dict[str, object], ...]]
 
 
+class _WriteTooLarge(ValueError):
+    """The selected row makes the write exceed the request limit."""
+
+
 class _ResponseTooLarge(ResponseRefusedError, RuntimeError):
     """The configured response limit refuses the flow's reply; the caller still sees a RuntimeError."""
 
@@ -78,7 +82,7 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
 
     name = "power_automate"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:0e2d1187e5ef3b5b"
+    source_file_hash: str | None = "sha256:1b983977a55dcabb"
     determinism = Determinism.EXTERNAL_CALL
     config_model = PowerAutomateSinkConfig
     idempotent = True
@@ -212,7 +216,7 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
                     requires_tools=frozenset(),
                 ),
                 ComposerHint(
-                    "Only a sticky validated row rejection diverts; uncertain responses abort for reconciliation.",
+                    "Oversized writes and confirmed row rejections divert. Uncertain responses stop for reconciliation.",
                     requires_tools=frozenset(),
                 ),
             ),
@@ -331,6 +335,8 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
         payload: dict[str, object],
         ctx: RestrictedSinkEffectContext,
     ) -> tuple[PowerAutomateEffectResponse, SinkEffectHTTPPostResponse]:
+        from elspeth.plugins.infrastructure.clients.power_automate import request_body_bytes
+
         if ctx.http_post is None:
             raise FrameworkBugError("power_automate_attempt_http_missing")
         if member.member_effect_id is None:
@@ -347,15 +353,18 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
         }
         if operation == "write":
             body["data"] = payload
-        if len(canonical_json(body).encode("utf-8")) > self._cfg.max_request_body_bytes:
-            raise ValueError("power_automate_request_too_large")
 
         def admit_effect(data: bytes) -> PowerAutomateEffectResponse:
             if len(data) > self._cfg.max_response_body_bytes:
                 raise _ResponseTooLarge("power_automate_response_too_large", reason=ResponseRefusedReason.SIZE_LIMIT)
             return parse_effect_response(data, expected_delivery_id=delivery_id, expected_payload_sha256=payload_hash, operation=operation)
 
-        response = ctx.http_post.post_json(SinkEffectHTTPPostRequest(body, parse_response=admit_effect))
+        request = SinkEffectHTTPPostRequest(body, parse_response=admit_effect)
+        if len(request_body_bytes(request)) > self._cfg.max_request_body_bytes:
+            if operation == "write":
+                raise _WriteTooLarge("power_automate_request_too_large")
+            raise ValueError("power_automate_request_too_large")
+        response = ctx.http_post.post_json(request)
         result = response.parsed
         if not isinstance(result, PowerAutomateEffectResponse):
             raise FrameworkBugError("Power Automate write did not return an admitted effect")
@@ -396,7 +405,13 @@ class PowerAutomateSink(BaseSink, MemberSinkEffectCapability, HTTPSinkEffectCapa
         self, plan: SinkEffectPlan, member: SinkEffectMember, effect_input: SinkEffectPipelineMembersInput, ctx: RestrictedSinkEffectContext
     ) -> SinkEffectCommitResult:
         payload, descriptor = self._validate_member(plan, member, effect_input)
-        result, response = self._post(operation="write", plan=plan, member=member, payload=payload, ctx=ctx)
+        try:
+            result, response = self._post(operation="write", plan=plan, member=member, payload=payload, ctx=ctx)
+        except _WriteTooLarge:
+            reason = "Request for this row is larger than max_request_body_bytes."
+            self._divert_row(deep_thaw(member.row), row_index=member.ordinal, reason=reason, kind=OutputRefusalKind.REJECTED)
+            attribution = build_diversion_attribution(ordinal=member.ordinal, reason=reason)
+            return SinkEffectCommitResult(descriptor, {"diversion_attribution": [attribution.as_mapping()]}, (), (member.ordinal,))
         evidence = self._evidence(plan, result, response)
         if isinstance(result, PowerAutomateApplied):
             # One record is stored per row, so it names only its own row. The

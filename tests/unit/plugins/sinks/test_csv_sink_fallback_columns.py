@@ -104,6 +104,34 @@ class _File:
         return rows
 
 
+def test_fallback_keeps_declared_field_without_a_custom_header(tmp_path: Path) -> None:
+    output = _File(tmp_path / "out.csv", schema=_FLEXIBLE, headers={"id": "ID"})
+    assert output.write(_fallback(id="1", name="Ada")) == []
+    assert output.rows() == [{"ID": "1", "name": "Ada", **_WHY}]
+
+
+def test_append_first_mapped_direct_row_after_fallback_sets_columns(tmp_path: Path) -> None:
+    output = _File(tmp_path / "out.csv", mode="append", headers={"id": "ID", "name": "NAME"})
+    assert output.write(_fallback(id="0")) == []
+    assert output.write({"id": "1", "note": "private"}, {"id": "2", "name": "Ada"}) == [0]
+    assert [(row["ID"], row["NAME"]) for row in output.rows()] == [("0", ""), ("2", "Ada")]
+
+
+@pytest.mark.parametrize("schema", [_OBSERVED, _FLEXIBLE, _FIXED])
+@pytest.mark.parametrize("mode", ["write", "append"])
+def test_a_refused_first_row_leaves_the_columns_and_the_nested_cells(tmp_path: Path, mode: str, schema: dict[str, Any]) -> None:
+    file = _File(tmp_path / "out.csv", mode=mode, schema=schema, headers={"id": "ID", "name": "NAME"})
+    nested = {"city": "Z", "items": [1, None]}
+    refused = {"id": "2", "name": "b", "note": {"private": True}}
+    assert file.write(refused, {"id": "1", "name": nested}) == [0]
+    assert file.write({**refused, "id": "4"}, _fallback(id="3", name="c", note=nested), {"id": "5", "name": [nested]}) == [0]
+    rows = [(row["ID"], row["NAME"], row["note"]) for row in file.rows()]
+    assert rows == [("1", json.dumps(nested), ""), ("3", "c", json.dumps(nested)), ("5", json.dumps([nested]), "")]
+    # A later row may not use the column that a refusal elsewhere added.
+    assert file.write({**refused, "id": "6"}, {"id": "7", "name": "d"}) == [0]
+    assert [row["ID"] for row in file.rows()] == ["1", "3", "5", "7"]
+
+
 def _full(**fields: str) -> dict[str, str]:
     return {"id": "", "name": "", **dict.fromkeys(_WHY, ""), **fields}
 
@@ -254,9 +282,8 @@ def test_unmapped_first_direct_extra(tmp_path: Path, header_exists: bool) -> Non
     file = _File(tmp_path / "out.csv", mode="append", schema=_FLEXIBLE, headers={"id": "ID", "name": "Name"})
     rows = [{"id": "2", "name": "b", "extra": "e"}, {"id": "3", "name": "c"}]
     if not header_exists:
-        with pytest.raises(ValueError, match="no mapping for field 'extra'"):
-            file.write(*rows)
-        assert not file.path.exists()
+        assert file.write(*rows) == [0]
+        assert file.rows() == [{"ID": "3", "Name": "c"}]
         return
     assert file.write(_fallback(id="1", other="x")) == []
     assert file.write(*rows) == [0]

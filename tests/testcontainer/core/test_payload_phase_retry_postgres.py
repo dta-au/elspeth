@@ -258,6 +258,7 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
             register(store, b"next", deadline=OperationDeadline(monotonic() + 0.5))
         assert allowed[0] == "300ms"
 
+    @pytest.mark.timing_sensitive
     def test_a_stop_ends_the_repeats_when_the_running_statement_ends(self, ledger_db: LandscapeDB, tmp_path: Path, counts: Counts) -> None:
         store = _with_limits(ledger_db, tmp_path, replace(limits(), statement_timeout_ms=300))
         stop = Event()

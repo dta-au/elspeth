@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Generator, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -113,6 +114,17 @@ def ordinary_assignment(nodeids: list[str], count: int, profile: DurationProfile
     return assignment
 
 
+def postgres_assignment(nodeids: list[str], count: int, profile: DurationProfile) -> dict[str, int]:
+    """Schedule whole modules to keep their PostgreSQL fixtures together."""
+    files = {node: node.partition("::")[0] for node in nodeids}
+    if len(files) != len(nodeids):
+        raise ValueError("PostgreSQL assignment requires unique node IDs")
+    # Serial JUnit totals for files over five minutes, otherwise 2.25 seconds per test.
+    weights = {path: profile.weights_ms.get(path, size * 2250) for path, size in Counter(files.values()).items()}
+    assignment = ordinary_assignment(list(weights), count, DurationProfile(profile.default_weight_ms, weights, profile.sha256))
+    return {node: assignment[path] for node, path in files.items()}
+
+
 def select_long_run_nodeids(
     nodeids: list[str],
     marked_nodeids: list[str],
@@ -122,13 +134,19 @@ def select_long_run_nodeids(
     index: int,
     profile: DurationProfile | None = None,
 ) -> list[str]:
-    """Select ordinary buckets or one of the three exact long-run cases.
+    """Select PostgreSQL files, ordinary buckets or one of the three exact long-run cases.
 
     The caller retains collection_digest(nodeids) over the full normal collection.
-    All catalog cases must occur and be marked exactly once before partitioning.
+    Ordinary/proof selection requires every catalog case marked exactly once.
     """
     if type(count) is not int or type(index) is not int or count < 1 or not 0 <= index < count:
         raise ValueError("Supply integer shard count/index in range")
+    if partition == "testcontainer":
+        if case is not None or not nodeids or marked_nodeids != nodeids:
+            raise ValueError("PostgreSQL shards require a nonempty testcontainer selection without a proof case")
+        profile = profile or load_duration_profile(Path(__file__).resolve().parents[1])
+        assignment = postgres_assignment(nodeids, count, profile)
+        return [node for node in nodeids if assignment[node] == index]
     if partition not in {"ordinary", "proof"}:
         raise ValueError("Long-run selection requires an ordinary or proof partition")
     if (partition == "ordinary" and case is not None) or (partition == "proof" and case not in LONG_RUN_CASES):
@@ -179,7 +197,8 @@ def build_long_run_manifest(
     selected = select_long_run_nodeids(nodeids, marked_nodeids, partition, case, count, index, profile)
     identity = evidence_identity(checkout)
     producer = os.environ.get("GITHUB_JOB") if identity["github_run_id"] is not None else None
-    if identity["github_run_id"] is not None and producer != ("test" if partition == "ordinary" else "proof"):
+    expected_job = {"ordinary": "test", "proof": "proof", "testcontainer": "testcontainer-shard"}[partition]
+    if identity["github_run_id"] is not None and producer != expected_job:
         raise ValueError("Long-run evidence requires the exact native producer role")
     return {
         "schema_version": 4,
@@ -265,9 +284,9 @@ def finalize_long_run_manifest(
         raise ValueError("Finalize only unfinalized schema-4 collection evidence")
     partition = manifest["partition"]
     case = manifest["proof_case"]
-    if partition in {"ordinary", "timing"}:
+    if partition in {"ordinary", "timing", "testcontainer"}:
         if case is not None or proof_call_passed is not None:
-            raise ValueError("Ordinary/timing evidence cannot carry a proof case/call result")
+            raise ValueError("Only proof evidence can carry a proof case/call result")
         if partition == "timing" and (
             not manifest["selected_nodeids"] or manifest["timing_marked_nodeids"] != manifest["selected_nodeids"]
         ):
@@ -276,7 +295,7 @@ def finalize_long_run_manifest(
         if not isinstance(case, str) or case not in LONG_RUN_CASES or manifest["selected_nodeids"] != [LONG_RUN_CASES[case]]:
             raise ValueError("Proof evidence requires its exact catalog singleton")
     else:
-        raise ValueError("Terminal evidence requires an ordinary, proof, or timing partition")
+        raise ValueError("Unknown terminal evidence partition")
     if partition != "timing" and timing_call_outcomes is not None:
         raise ValueError("Only timing evidence can carry timing call outcomes")
     terminal = {**manifest, "exit_status": exit_status}
@@ -305,7 +324,7 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption("--ci-shard-count", type=int)
     group.addoption("--ci-shard-index", type=int)
     group.addoption("--ci-shard-report", type=Path)
-    group.addoption("--ci-partition", choices=("all", "ordinary", "proof", "timing"), default="all")
+    group.addoption("--ci-partition", choices=("all", "ordinary", "proof", "timing", "testcontainer"), default="all")
     group.addoption("--ci-proof-case", choices=tuple(LONG_RUN_CASES))
     group.addoption(
         "--ci-exclude-engine-long-run",
@@ -332,6 +351,8 @@ def pytest_configure(config: pytest.Config) -> None:
         raise pytest.UsageError("Supply a positive --ci-shard-count, an index in range, and --ci-shard-report")
     if partition in {"proof", "timing"} and (count != 1 or index != 0 or config.getoption("numprocesses", default=None) not in (None, 0)):
         raise pytest.UsageError(f"The {partition} partition requires one shard at index zero and serial pytest execution")
+    if partition == "testcontainer" and config.getoption("numprocesses", default=None) not in (None, 0):
+        raise pytest.UsageError("PostgreSQL shards require serial pytest execution")
 
 
 def pytest_sessionstart(session: pytest.Session) -> None:
@@ -409,10 +430,11 @@ def pytest_collection_modifyitems(session: pytest.Session, config: pytest.Config
             )
             selected = items.copy()
         else:
+            marker = "testcontainer" if partition == "testcontainer" else PROOF_MARKER
             manifest = build_long_run_manifest(
                 Path.cwd(),
                 [item.nodeid for item in items],
-                [item.nodeid for item in items if list(item.iter_markers(name=PROOF_MARKER))],
+                [item.nodeid for item in items if list(item.iter_markers(name=marker))],
                 partition,
                 config.getoption("ci_proof_case"),
                 count,
@@ -565,8 +587,10 @@ def _combine_coverage(databases: list[str], checkout: Path) -> None:
     cov.save()
 
 
-def validate_long_run_shards(artifact_dir: Path, count: int, checkout: Path, python_version: str) -> dict[str, str]:
-    """Validate ordinary/proof and disjoint timing evidence, combining coverage on the coverage lane.
+def validate_long_run_shards(
+    artifact_dir: Path, count: int, checkout: Path, python_version: str, *, testcontainer: bool = False
+) -> dict[str, str]:
+    """Validate PostgreSQL shards or ordinary/proof and disjoint timing coverage evidence.
 
     Each artifact name binds a producer and attempt. Select the highest observed
     attempt before reading its content; superseded content is irrelevant. Never
@@ -584,13 +608,18 @@ def validate_long_run_shards(artifact_dir: Path, count: int, checkout: Path, pyt
         raise ValueError("Partitioned artifact resolution requires a native Actions run identity")
     current_attempt = identity["github_run_attempt"]
     assert current_attempt is not None
+    combine = not testcontainer and python_version == COVERAGE_PYTHON_VERSION
     cases = LONG_RUN_CASES
-    producers: dict[str, tuple[str, int, int, str, str | None]] = {
-        f"ordinary-shard-{python_version}-{index}": ("ordinary", index, count, "test", None) for index in range(count)
-    }
-    for proof_case in cases:
-        producers[f"landscape-proof-{proof_case}-{python_version}"] = ("proof", 0, 1, "proof", proof_case)
-    producers[f"timing-shard-{python_version}"] = ("timing", 0, 1, "timing-sensitive", None)
+    producers: dict[str, tuple[str, int, int, str, str | None]] = {}
+    if testcontainer:
+        for index in range(count):
+            producers[f"testcontainer-shard-{index}"] = ("testcontainer", index, count, "testcontainer-shard", None)
+    else:
+        for index in range(count):
+            producers[f"ordinary-shard-{python_version}-{index}"] = ("ordinary", index, count, "test", None)
+        for proof_case in cases:
+            producers[f"landscape-proof-{proof_case}-{python_version}"] = ("proof", 0, 1, "proof", proof_case)
+        producers[f"timing-shard-{python_version}"] = ("timing", 0, 1, "timing-sensitive", None)
     candidates: dict[str, dict[int, Path]] = {producer: {} for producer in producers}
     for folder in sorted(artifact_dir.iterdir()):
         producer, separator, raw_attempt = folder.name.rpartition("-attempt-")
@@ -612,7 +641,7 @@ def validate_long_run_shards(artifact_dir: Path, count: int, checkout: Path, pyt
     digests: set[str] = set()
     databases: list[str] = []
     resolved: dict[str, str] = {}
-    ordinary_groups: dict[int, list[str]] = {}
+    shard_groups: dict[int, list[str]] = {}
     timing_selected: list[str] = []
     for producer, attempts in candidates.items():
         if not attempts:
@@ -674,9 +703,9 @@ def validate_long_run_shards(artifact_dir: Path, count: int, checkout: Path, pyt
                 raise ValueError(f"Artifact {folder.name} lacks complete timing call outcomes with at least one pass")
             timing_selected = nodeids
         else:
-            if any(nodeid in cases.values() for nodeid in nodeids):
+            if partition == "ordinary" and any(nodeid in cases.values() for nodeid in nodeids):
                 raise ValueError(f"Artifact {folder.name} contains a proof overlap or misassigned ordinary test")
-            ordinary_groups[index] = nodeids
+            shard_groups[index] = nodeids
         digest = manifest.get("collection_digest")
         if not isinstance(digest, str):
             raise ValueError(f"Artifact {folder.name} lacks a collection digest")
@@ -684,16 +713,17 @@ def validate_long_run_shards(artifact_dir: Path, count: int, checkout: Path, pyt
             digests.add(digest)
             selected.extend(nodeids)
         resolved[producer] = folder.name
-        if python_version == COVERAGE_PYTHON_VERSION:
+        if combine:
             databases.append(_coverage_database(folder, manifest))
     if len(selected) != len(set(selected)) or digests != {collection_digest(selected)}:
-        raise ValueError("Ordinary and proof collections overlap, differ, or omit selected tests")
+        raise ValueError("Shard collections overlap, differ, or omit selected tests")
     if set(timing_selected) & set(selected):
         raise ValueError("Timing collection overlaps ordinary or proof tests")
-    assignment = ordinary_assignment([node for group in ordinary_groups.values() for node in group], count, profile)
-    if any(assignment[node] != index for index, group in ordinary_groups.items() for node in group):
-        raise ValueError("Artifact union contains a misassigned ordinary test")
-    if python_version == COVERAGE_PYTHON_VERSION:
+    assign = postgres_assignment if testcontainer else ordinary_assignment
+    assignment = assign([node for group in shard_groups.values() for node in group], count, profile)
+    if any(assignment[node] != index for index, group in shard_groups.items() for node in group):
+        raise ValueError("Artifact union contains a misassigned test")
+    if combine:
         _combine_coverage(databases, checkout)
     return resolved
 
@@ -703,17 +733,21 @@ def main() -> None:
     parser.add_argument("--artifact-dir", type=Path, required=True)
     parser.add_argument("--shard-count", type=int, required=True)
     parser.add_argument("--checkout", type=Path, default=Path.cwd())
-    parser.add_argument("--partitioned", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--partitioned", action="store_true")
+    mode.add_argument("--testcontainer", action="store_true")
     parser.add_argument("--python-version", choices=sorted(SUPPORTED_PYTHON_VERSIONS))
     args = parser.parse_args()
-    if args.partitioned:
+    if args.partitioned or args.testcontainer:
         if args.python_version is None:
-            parser.error("--partitioned requires --python-version")
-        resolved = validate_long_run_shards(args.artifact_dir, args.shard_count, args.checkout, args.python_version)
+            parser.error("Partitioned validation requires --python-version")
+        resolved = validate_long_run_shards(
+            args.artifact_dir, args.shard_count, args.checkout, args.python_version, testcontainer=args.testcontainer
+        )
         print(json.dumps({"selected_artifacts": resolved}, sort_keys=True))
     else:
         if args.python_version is not None:
-            parser.error("--python-version requires --partitioned")
+            parser.error("--python-version requires --partitioned or --testcontainer")
         combine_shards(args.artifact_dir, args.shard_count, args.checkout)
 
 
