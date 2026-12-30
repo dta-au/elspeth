@@ -76,6 +76,18 @@ def test_reviewed_slots_teaching_requires_all_queries_to_render_node_template() 
     assert "{{ lookup.<key> }}" in rendered
 
 
+def test_required_control_text_distinguishes_input_and_output_adjacency() -> None:
+    root = Path(__file__).resolve().parents[4]
+    skill = " ".join((root / "src/elspeth/web/composer/skills/pipeline_composer.md").read_text(encoding="utf-8").split())
+    reference = " ".join((root / "docs/reference/configuration.md").read_text(encoding="utf-8").split())
+    input_rule = "coalesces, `passthrough`, `keyword_filter` and pass-through checks may intervene"
+    output_rule = "after it, only gates, queues, row unions and pass-through checks may intervene"
+
+    assert input_rule in skill and output_rule in skill
+    assert input_rule in reference
+    assert "After a model, only gates, queues, row unions and pass-through checks may intervene" in reference
+
+
 def _trained_view() -> tuple[PolicyCatalogView, PluginAvailabilitySnapshot]:
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)

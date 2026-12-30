@@ -589,8 +589,10 @@ refusal names first, or in the same edit as the LLM step. A step that already
 lacked a control does not block other edits unless the edit widens that gap;
 its `required_control_coverage` finding names the step, and the run is refused
 until you fix it. Put a required prompt shield directly before its model and a
-required content-safety check directly after it. Only gates, queues, row unions
-and pass-through check steps may stand between the model and its control.
+required content-safety check directly after it. Before the model, gates, queues,
+row unions, coalesces with `merge: union`, `passthrough`, `keyword_filter` and
+pass-through checks may intervene only when every arm is covered and no step adds fields or changes values;
+after it, only gates, queues, row unions and pass-through checks may intervene.
 
 <!-- taught:begin failure-data * data.repair.post_hoc_form.tool_sequence -->
 Under a credential failure's `repair` → `post_hoc_form`, `tool_sequence` is
