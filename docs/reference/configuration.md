@@ -1400,9 +1400,15 @@ Options common to all providers:
 **When the model service gives no answer**, the row waits in this step and asks
 again. Other rows stay where they are, and the run goes on afterwards.
 
+- A row waits up to `max_capacity_retry_seconds` when the service refuses
+  the key (401 or the gateway codes `inbound_authentication_failed` and
+  `upstream_unauthorized`) or reports no credit (402). The step also reports
+  no credit for a direct provider's 429 when the code is
+  `insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`,
+  `project_spend_limit_exceeded`, `api_key_spend_limit_exceeded` or `organization_usage_limit_exceeded`.
 - When the service is busy or away (429, 502, 503, 521, 522, 523, 529, or it
   cannot be reached), the row waits up to `max_capacity_retry_seconds`.
-  With Azure OpenAI or Bedrock, a 429 that says “request too large” sends
+  With Azure OpenAI or Bedrock, a 429 without a credit code that says “request too large” sends
   the row to `on_error` immediately.
 - For a gateway response without a gateway error code, the step retries
   only the statuses above plus 504 and 524. It treats 408, 500, 507 and 520
@@ -1414,16 +1420,30 @@ again. Other rows stay where they are, and the run goes on afterwards.
 - With `pool_size: 1` the pauses grow from one second to 30 seconds.
 
 A row that is still without an answer goes to `on_error` with the reason
-`retry_timeout`. `retry.max_attempts` does not limit these tries. It counts
+`retry_timeout`. The next row gets its own wait, even if the service still
+refuses the key or reports no credit. `retry.max_attempts` does not limit these tries. It counts
 answers that the step cannot use, such as text where JSON was asked for.
 For a single question, a malformed answer after a wait gives the next attempt
 a fresh wait, so three attempts with the default settings can hold the step
 for about three hours on one row.
 Stopping the run ends the wait at once.
 
-When a run continues after an interruption, it repeats its start-up check
-while the service failure is retryable, with pauses from five seconds to five
-minutes. You can stop the run at any time.
+A new run stops immediately if a model step's start-up check reports a
+refused key or no credit. When a run continues after an interruption, it
+repeats its start-up checks for either refusal or a retryable service failure.
+Pauses grow from five seconds to five minutes. The checks do not count
+against any row's time limit. You can stop the run at any time. Replay and verify use the
+last complete round of checks.
+
+**Not yet met in 0.8.22** — A model used as a source can still end the run
+on a refused key or missing credit, even after another source has supplied
+rows. A refused key stops the source immediately. For missing credit the
+source gets only the configured retry attempts.
+
+**Not yet met in 0.8.22** — The gateway does not pass on a report of missing
+credit from the service behind it. The step follows the gateway's code.
+`upstream_rate_limited` makes the row wait for a busy service and
+`upstream_request_rejected` ends the row immediately.
 
 The web server runs one pipeline at a time per process, so a run waiting for
 its service holds up the runs behind it until it finishes or you stop it.

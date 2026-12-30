@@ -65,8 +65,8 @@ async def test_only_the_serving_process_with_a_wait_speaks(monkeypatch: pytest.M
         assert await _say_whether_it_waits(ws, "run", said) == said
         (frame,) = socket.sent_json
         assert frame == {"run_id": "run", "event_type": "model_wait", "wait": frame["wait"]}
-        assert set(frame["wait"]) == {"kind", "since", "until", "step", "key_entry"}
-        assert frame["wait"]["step"] is frame["wait"]["key_entry"] is None
+        assert set(frame["wait"]) == {"kind", "since", "until", "step"}
+        assert frame["wait"]["step"] is None
         assert frame["wait"]["kind"] == "service_away"
         assert datetime.fromisoformat(frame["wait"]["until"]) > datetime.fromisoformat(frame["wait"]["since"])
     assert await _say_whether_it_waits(ws, "run", said) == (None, None)
@@ -74,7 +74,9 @@ async def test_only_the_serving_process_with_a_wait_speaks(monkeypatch: pytest.M
 
 
 @pytest.mark.asyncio
-async def test_wait_frame_names_only_the_steps_admitted_entry() -> None:
+async def test_wait_keeps_the_entry_on_the_server_and_sends_only_changes(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = datetime(2026, 3, 4, 14, 3, 0, 123000, tzinfo=UTC)
+    monkeypatch.setattr(service_waits, "datetime", SimpleNamespace(now=lambda zone: now))
     transform, _ = _make_transform_with_mock_provider(_make_config(api_key="private-runtime-material"))
     settings = TransformSettings(name="score", plugin="llm", input="in", on_success="out", on_error="discard", options={})
     sites = AdmittedSecretSites(
@@ -86,9 +88,17 @@ async def test_wait_frame_names_only_the_steps_admitted_entry() -> None:
     socket = FakeWebSocket(_create_ws_test_app())
     bind_model_wait_entries([WiredTransform(transform, settings)], sites)
     with closing(transform), closing(ModelWait("run", step="score", key_entry=transform.key_entry)) as wait:
+        wait.retry(away=True, remaining=3060)
+        now += timedelta(minutes=50)
         wait.retry(away=True, remaining=60, refusal="key_refused")
-        await _say_whether_it_waits(cast(WebSocket, socket), "run", (None, None))
+        deadline = now.replace(microsecond=0) + timedelta(minutes=1)
+        assert model_wait_of_run("run") == ModelWaitNotice("key_refused", now, deadline, "score", "MODEL")
+        said = await _say_whether_it_waits(cast(WebSocket, socket), "run", (None, None))
+        now += timedelta(seconds=1, microseconds=20)
+        wait.retry(away=True, remaining=59, refusal="key_refused")
+        assert await _say_whether_it_waits(cast(WebSocket, socket), "run", said) == said
     (frame,) = socket.sent_json
     notice = frame["wait"]
-    assert notice == {"kind": "key_refused", "step": "score", "key_entry": "MODEL", "since": notice["since"], "until": notice["until"]}
-    assert datetime.fromisoformat(notice["until"]) - datetime.fromisoformat(notice["since"]) == timedelta(minutes=1)
+    assert notice == {"kind": "key_refused", "step": "score", "since": notice["since"], "until": notice["until"]}
+    assert datetime.fromisoformat(notice["until"]) == deadline
+    assert datetime.fromisoformat(notice["since"]) == deadline - timedelta(minutes=1) + timedelta(microseconds=123000)

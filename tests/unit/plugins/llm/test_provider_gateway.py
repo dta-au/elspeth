@@ -28,7 +28,7 @@ from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, RuntimePreflightFailedError
-from elspeth.contracts.generation import ModelKeyRefused
+from elspeth.contracts.generation import ModelCheckRefused
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.engine.orchestrator.runtime_preflight import _runtime_preflight_is_retryable
 from elspeth.engine.retry import RetryManager
@@ -1266,8 +1266,15 @@ class TestRuntimePreflight:
         ctx.operation_id = "op-1"
         with pytest.raises(RuntimePreflightFailedError) as caught:
             transform.runtime_preflight(ctx)
-        assert isinstance(caught.value.cause, ModelKeyRefused) is (status != 403)
+        assert isinstance(caught.value.cause, ModelCheckRefused) is (status != 403)
         assert str(caught.value.cause) == ("Gateway LLM request failed" if status == 403 else "The model service refused the key.")
+
+    @respx.mock
+    def test_readiness_uses_only_status_even_with_a_completion_code(self, provider: GatewayLLMProvider) -> None:
+        respx.get(f"{_READYZ_ROOT}/readyz").mock(return_value=_gateway_response(_error_body("internal_error"), status_code=401))
+        with pytest.raises(LLMClientError) as caught:
+            provider.runtime_preflight(coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="standard")
+        assert caught.value.refusal == "key_refused"
 
     @respx.mock
     @pytest.mark.parametrize("status", _BY_STATUS)

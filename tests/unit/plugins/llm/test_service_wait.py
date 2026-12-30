@@ -107,7 +107,8 @@ def test_refusal_on_third_row_recovers_in_place(way: str, status: int, reason: s
     else:
         request.getfixturevalue("clock")
     transform, provider = _make_transform_with_mock_provider(_make_config(**options))
-    transform.node_id = "score"
+    transform.node_id = "transform_score_1"
+    transform.step_name = "score"
     transform.key_entry = "MODEL"
     seen: list[ModelWaitNotice | None] = []
     asked: list[str] = []

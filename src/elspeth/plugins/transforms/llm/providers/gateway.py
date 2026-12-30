@@ -870,7 +870,7 @@ class GatewayLLMProvider:
                 raise NetworkError(_STATIC_GATEWAY_ERROR, service_away=is_unreachable(e)) from e
 
             if not response.is_success:
-                failure = _classify_gateway_http_error(response, self._contract_major, CompletionParser())
+                failure = _failure_without_gateway_code(response.status_code)
                 if failure.wait_for_service:
                     raise failure
                 raise LLMClientError("Gateway reports not ready")

@@ -222,15 +222,13 @@ def instantiate_plugins_from_config(
                 )
             transform = transform_cls(dict(plugin_config.options))
             if plugin_config.plugin == "llm":
-                from elspeth.core.llm_profiles import require_lowered_llm_profile_alias
                 from elspeth.plugins.transforms.llm.transform import LLMTransform
 
                 candidate: object = transform
                 if isinstance(candidate, LLMTransform):
                     candidate.step_name = plugin_config.name
-                    alias = require_lowered_llm_profile_alias(plugin_config.options)
-                    if alias is not None:
-                        candidate.key_entry = config.llm_profiles[alias].credential_ref
+                    if candidate.profile_alias is not None:
+                        candidate.key_entry = config.llm_profiles[candidate.profile_alias].credential_ref
             transform.on_success = plugin_config.on_success
             transform.on_error = plugin_config.on_error
             transforms.append(WiredTransform(plugin=transform, settings=plugin_config))

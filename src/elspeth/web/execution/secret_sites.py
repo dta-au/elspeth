@@ -65,15 +65,12 @@ def bind_model_wait_entries(transforms: Sequence[WiredTransform], admitted: Admi
     """Bind only the admitted credential name, once per step before execution."""
     from elspeth.plugins.transforms.llm.transform import LLMTransform
 
-    entries: dict[str, str] = {}
-    for site in admitted.sites:
-        match site.document_path:
-            case ("transforms", NamedListEntry(name=name), "options", "api_key" | "aws_secret_access_key"):
-                entries[name] = site.secret_name
+    entries = {site.document_path: site.secret_name for site in admitted.sites}
     for wired in transforms:
         plugin: object = wired.plugin
         if isinstance(plugin, LLMTransform):
-            plugin.key_entry = entries.get(wired.settings.name)
+            path = ("transforms", NamedListEntry(wired.settings.name), "options")
+            plugin.key_entry = entries.get((*path, "api_key")) or entries.get((*path, "aws_secret_access_key"))
 
 
 @dataclass(frozen=True, slots=True)

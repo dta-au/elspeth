@@ -28,7 +28,7 @@ class ModelWaitNotice:
     key_entry: str | None = None
 
 
-# The codes of a 429 that ends with money, not with fewer requests.
+# Provider codes for credit and spending limits on HTTP 429.
 EXHAUSTED_CREDIT_CODES = frozenset(
     {
         "credit_balance_exhausted",
@@ -66,23 +66,17 @@ class LLMClientError(PluginRetryableError):
 
     def __init__(self, message: str, *, retryable: bool = False, refusal: ModelRefusal | None = None) -> None:
         super().__init__(message, retryable=retryable)
-        if refusal is not None:
-            self.category = refusal
-
-    @property
-    def refusal(self) -> ModelRefusal | None:
-        """A final call refusal that can clear during the run."""
-        return refusal_category(self.category)
-
-    @property
-    def wait_for_service(self) -> bool:
-        return self.retryable or self.refusal is not None
+        self.refusal = refusal
+        self.category = refusal or self.category
+        self.wait_for_service = retryable or refusal is not None
 
 
-# TIER-2: The provider refused authentication for this request.
-class ModelKeyRefused(LLMClientError):
-    def __init__(self) -> None:
-        super().__init__("The model service refused the key.", refusal="key_refused")
+# TIER-2: Only the fixed diagnosis is shown to the caller.
+class ModelCheckRefused(LLMClientError):
+    def __init__(self, refusal: ModelRefusal, step: str | None, key_entry: str | None) -> None:
+        self.step, self.key_entry = step, key_entry
+        message = "The model service refused the key." if refusal == "key_refused" else "The model service reports no credit."
+        super().__init__(message, refusal=refusal)
 
 
 # TIER-2: Another generation can satisfy the same request.

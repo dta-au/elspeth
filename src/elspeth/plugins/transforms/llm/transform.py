@@ -39,7 +39,7 @@ from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, Rej
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.evidence_excerpt import excerpt_text
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.generation import GenerationReason, ModelKeyRefused
+from elspeth.contracts.generation import GenerationReason, ModelCheckRefused
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance, PluginAssistanceExample
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ContentTrust, PluginCapability, WebConfigAuthority
 from elspeth.contracts.schema import FieldDefinition
@@ -1467,7 +1467,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     key_entry: str | None = None
     step_name: str | None = None
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d5fda17b643d9020"
+    source_file_hash: str | None = "sha256:2ba36a2f1e3e1a11"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -1672,7 +1672,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             probe_provider.close()
 
     def __init__(self, config: dict[str, Any]) -> None:
-        profile_alias = require_lowered_llm_profile_alias(config)
+        self.profile_alias = profile_alias = require_lowered_llm_profile_alias(config)
         if profile_alias is None:
             base_config = config
         else:
@@ -2151,7 +2151,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             raise RuntimePreflightFailedError(
                 plugin_name=self.name,
                 provider=self._config.provider,
-                cause=ModelKeyRefused() if exc.refusal == "key_refused" else exc,
+                cause=ModelCheckRefused(reason, self.step_name or self.node_id, self.key_entry) if (reason := exc.refusal) else exc,
             ) from exc
 
     def _create_provider(self, *, llm_call_governance: LLMCallGovernance | None = None) -> LLMProvider:

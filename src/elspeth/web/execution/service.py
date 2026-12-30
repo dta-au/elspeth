@@ -65,7 +65,7 @@ from elspeth.contracts.errors import (
     RunWorkerEvictedError,
 )
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.generation import ModelKeyRefused
+from elspeth.contracts.generation import ModelCheckRefused
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding, PayloadLedgerError, PayloadRunMode
 from elspeth.contracts.payload_policy import RunPayloadPolicy
@@ -1138,7 +1138,7 @@ def _sanitize_error_for_client(exc: BaseException) -> str:
         return "One or more secret references could not be resolved. Check the Secrets panel."
     if isinstance(exc, InvalidDatabaseURL):
         return f"Pipeline execution failed (InvalidDatabaseURL: {exc.reason.value})"
-    if isinstance(exc, RuntimePreflightFailedError) and isinstance(exc.cause, ModelKeyRefused):
+    if isinstance(exc, RuntimePreflightFailedError) and isinstance(exc.cause, ModelCheckRefused):
         return str(exc.cause)
     return f"Pipeline execution failed ({type(exc).__name__})"
 

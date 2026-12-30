@@ -645,7 +645,23 @@ class _RoundClock(threading.Event):
 
 
 @pytest.mark.parametrize(
-    "case", ["returns", "fresh", "fresh-refused", "refused", "moderated", "cancel", "long", "audit", "gateway", "gateway-refused"]
+    "case",
+    [
+        "returns",
+        "fresh",
+        "fresh-refused",
+        "fresh-credit",
+        "refused",
+        "credit",
+        "moderated",
+        "cancel",
+        "cancel-refused",
+        "long",
+        "audit",
+        "gateway",
+        "gateway-refused",
+        "gateway-credit",
+    ],
 )
 def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     """Only the last complete check is needed to replay or verify the resumed rows."""
@@ -660,7 +676,8 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     pipeline.settings["sources"]["primary"]["options"]["snapshot_for_resume"] = True
     for sink in pipeline.settings["sinks"].values():
         sink["options"]["format"] = "jsonl"
-    clock = _RoundClock(cancel=case == "cancel")
+    refusal = 401 if case.endswith("refused") else 402 if case.endswith("credit") else None
+    clock = _RoundClock(cancel=case.startswith("cancel"))
     starting = not case.startswith("fresh")
     failures = 0
 
@@ -671,14 +688,11 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     def answer(request: httpx.Request) -> httpx.Response:
         nonlocal failures
         check = request.url.path == "/readyz" if gateway else _is_check(request)
-        if not starting and case.endswith("refused") and not check and failures == 1:
-            failures += 1
-            return httpx.Response(401)
-        if not starting and check and failures < {"long": 122, "gateway": 3}.get(case, 4):
+        if not starting and check and failures < {"long": 122, "gateway": 3}.get(case, 2 if refusal else 4):
             failures += 1
             if case == "moderated":
                 return httpx.Response(403, json={"error": {"message": "Input flagged by moderation"}})
-            return httpx.Response(401 if case.endswith("refused") else 503)
+            return httpx.Response(refusal or 503)
         if gateway:
             return _gateway_response(_readyz_body() if check else _completion_body(content="7"))
         return _answer(request)
@@ -693,12 +707,12 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         run_id = pipeline.last_run()
         if case.startswith("fresh"):
             assert initial.exit_code != 0, initial.output
-            assert failures == (1 if case.endswith("refused") else 2) and clock.pauses == []
-            if case.endswith("refused"):
-                assert "model service refused the key" in initial.output
+            assert failures == (1 if refusal else 2) and clock.pauses == []
+            if refusal:
+                assert ("model service refused the key" if refusal == 401 else "model service reports no credit") in initial.output
                 with pipeline.database() as db, db.connection() as conn:
                     refused = conn.execute(select(calls_table.c.error_json).where(calls_table.c.call_type == "llm")).scalar_one()
-                assert json.loads(refused)["category"] == "key_refused"
+                assert json.loads(refused)["category"] == ("key_refused" if refusal == 401 else "no_credit")
             assert _checks(pipeline, run_id) == ["failed"]
             return
         assert initial.exit_code == 3, initial.output
@@ -715,29 +729,11 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                 fault.setattr(ExecutionRepository, "complete_operation", fail_close)
             resumed = _resume(tmp_path, run_id)
         checks = _checks(pipeline, run_id)[1:]
-        if case.endswith("refused"):
+        if refusal and not clock.cancel:
             _completed(resumed)
-            assert failures == 2 and checks == ["completed"] and clock.pauses == []
-            assert "The model service refuses the key" in resumed.output
-            with pipeline.database() as db, db.connection() as conn:
-                ref = (
-                    conn.execute(
-                        select(operations_table.c.output_data_ref)
-                        .where(operations_table.c.operation_type == "runtime_preflight")
-                        .order_by(operations_table.c.occurrence_index.desc())
-                    )
-                    .scalars()
-                    .first()
-                )
-            assert ref is not None
-            decision = json.loads(FilesystemPayloadStore(tmp_path / "payloads").retrieve(ref))
-            assert decision["deferred_to_rows"] == "key_refused" and decision["attempt_count"] == 1
-            assert pipeline.attempts(run_id) == [(0, 0, "completed", 2), (1, 0, "completed", 4), (2, 0, "completed", 2)]
-            assert [json.loads(line)["n"] for line in pipeline.artifacts[0].read_text().splitlines()] == [0, 1, 2]
-            pipeline.settings["replay_from"] = run_id
-            _completed(pipeline.replay())
-            return
-        if case in ("returns", "gateway", "long"):
+            assert failures == 2 and checks == ["failed", "failed", "completed"] and clock.pauses == [5, 10]
+            assert ("The model service refuses the key" if refusal == 401 else "The model service reports no credit") in resumed.output
+        elif case in ("returns", "gateway", "long"):
             _completed(resumed)
             rounds = {"returns": 2, "gateway": 1, "long": 61}[case]
             assert checks == ["failed"] * rounds + ["completed"]
@@ -757,27 +753,27 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             assert [json.loads(payloads.retrieve(ref))["attempt_count"] for ref in refs] == [1] + [2] * rounds + [2 if gateway else 1]
         else:
             assert resumed.exit_code != 0, resumed.output
-            assert failures == (1 if case == "moderated" else 2)
+            assert failures == (1 if case == "moderated" or refusal else 2)
             assert checks == ["open" if case == "audit" else "failed"]
-            assert clock.pauses == ([5] if case == "cancel" else [])
+            assert clock.pauses == ([5] if clock.cancel else [])
             if case == "moderated":
                 assert "HTTP 403 | provider error body redacted" in resumed.output
                 assert "refused the key" not in resumed.output
-            if case == "cancel":
+            if clock.cancel:
                 assert resumed.exit_code == 3 and "model service did not answer" in resumed.output
             with pipeline.database() as db, db.connection() as conn:
                 status = conn.execute(select(runs_table.c.status)).scalar_one()
-            assert status == (RunStatus.INTERRUPTED if case == "cancel" else RunStatus.FAILED).value
+            assert status == (RunStatus.INTERRUPTED if clock.cancel else RunStatus.FAILED).value
             return
         assert pipeline.attempts(run_id) == [(row, 0, "completed", 2) for row in range(3)]
         assert [json.loads(line)["n"] for line in pipeline.artifacts[0].read_text().splitlines()] == [0, 1, 2]
         pipeline.settings["replay_from"] = run_id
         _completed(pipeline.replay())
         assert _checks(pipeline, pipeline.last_run()) == ["completed"]
-        if gateway:
+        if case == "gateway":
             # Verify must see the same final round: one 503, then readiness and a smoke completion.
             failures = 2
         _completed(pipeline.verify({**_NAMES}))
         assert _checks(pipeline, pipeline.last_run()) == ["completed"]
-        if gateway:
+        if case == "gateway":
             assert failures == 3

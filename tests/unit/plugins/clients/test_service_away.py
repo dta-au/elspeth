@@ -16,7 +16,7 @@ from openai import AzureOpenAI
 
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.errors import RuntimePreflightFailedError
-from elspeth.contracts.generation import ModelKeyRefused
+from elspeth.contracts.generation import ModelCheckRefused
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
@@ -153,10 +153,13 @@ def test_refusal_survives_startup_and_row_dispatch(make: Callable[[httpx.MockTra
     ctx.operation_id = "check"
     with pytest.raises(RuntimePreflightFailedError) as caught:
         transform.runtime_preflight(ctx)
-    assert isinstance(caught.value.cause, ModelKeyRefused) is (status == 401)
+    assert isinstance(caught.value.cause, ModelCheckRefused) is (status in (401, 402))
     assert not caught.value.retryable
     assert row.refusal == check.refusal == {401: "key_refused", 402: "no_credit", 403: None}[status]
-    assert str(caught.value.cause) == ("The model service refused the key." if status == 401 else reason)
+    assert (
+        str(caught.value.cause)
+        == {401: "The model service refused the key.", 402: "The model service reports no credit.", 403: reason}[status]
+    )
 
 
 @pytest.mark.parametrize(("message", "category"), [("prompt is too long", "context_length"), ("content policy", "content_policy")])

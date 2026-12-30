@@ -5,7 +5,7 @@ import time
 import pytest
 
 from elspeth.contracts.errors import MaxRetriesExceeded, PluginRetryableError, RuntimePreflightFailedError
-from elspeth.contracts.generation import LLMClientError, ModelWaitNotice
+from elspeth.contracts.generation import LLMClientError, ModelCheckRefused, ModelWaitNotice
 from elspeth.core.service_waits import model_wait_of_run
 from elspeth.engine.admission import CallerLatch
 from elspeth.engine.orchestrator.resume import _repeat_checks
@@ -34,6 +34,26 @@ def test_repeated_model_check_is_visible_until_it_finishes(monkeypatch: pytest.M
     assert seen[0].kind == "startup" and seen[0].until is None
     assert all(wait == seen[0] for wait in seen)
     assert model_wait_of_run("run") is None
+
+
+def test_startup_names_the_refused_step_without_a_row_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    reasons = [ModelCheckRefused("key_refused", "score", "MODEL"), ModelCheckRefused("no_credit", "rank", "SECOND")]
+    pauses: list[float] = []
+
+    def check() -> None:
+        if len(pauses) < len(reasons):
+            raise RuntimePreflightFailedError(plugin_name="llm", provider="test", cause=reasons[len(pauses)])
+
+    def pause(seconds: float) -> None:
+        cause = reasons[len(pauses)]
+        wait = model_wait_of_run("run")
+        assert wait is not None
+        assert (wait.kind, wait.step, wait.key_entry, wait.until) == (cause.refusal, cause.step, cause.key_entry, None)
+        pauses.append(seconds)
+
+    monkeypatch.setattr(time, "sleep", pause)
+    _repeat_checks("run", check, None, None)
+    assert pauses == [5, 10] and model_wait_of_run("run") is None
 
 
 def test_repeated_check_stops_on_lease_loss_during_pause(monkeypatch: pytest.MonkeyPatch) -> None:
