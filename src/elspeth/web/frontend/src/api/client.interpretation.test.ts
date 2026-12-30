@@ -4,7 +4,6 @@ import {
   listInterpretationEvents,
   resolveInterpretation,
   optOutOfInterpretations,
-  getInterpretationOptOutSummary,
   validatePipeline,
 } from "./client";
 import type {
@@ -17,6 +16,7 @@ import type {
 import type { CompositionState } from "@/types/api";
 import { compositionStateAuthorityFields } from "@/test/composerFixtures";
 import { advanceAuthGeneration } from "./authSession";
+import { fetchInterpretationHistory } from "./interpretationHistory";
 
 // ── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -78,8 +78,19 @@ describe("api/client interpretation functions", () => {
   });
 
   describe("listInterpretationEvents", () => {
+    it("refuses a malformed omissions list even if there are no readable events", async () => {
+      fetchSpy.mockResolvedValueOnce(Response.json({ events: [], omitted_ids: [null] }));
+      await expect(fetchInterpretationHistory("sess-1")).rejects.toThrow("Invalid interpretation history");
+    });
+    it.each(["?status=all", "/opt_out_summary"] as const)("keeps omissions from %s", async (suffix) => {
+      const body = { events: [], omitted_ids: ["missing"] };
+      fetchSpy.mockResolvedValueOnce(Response.json(body));
+      expect(await fetchInterpretationHistory("sess-1", suffix)).toEqual(body);
+      expect(fetchSpy.mock.calls[0][0]).toBe(`/api/sessions/sess-1/interpretations${suffix}`);
+    });
     it("calls GET /api/sessions/:id/interpretations with status=all by default", async () => {
       const body: ListInterpretationEventsResponse = {
+        omitted_ids: [],
         events: [makePendingEvent()],
       };
       fetchSpy.mockResolvedValue({
@@ -99,7 +110,7 @@ describe("api/client interpretation functions", () => {
     });
 
     it("calls GET /api/sessions/:id/interpretations with status=pending when requested", async () => {
-      const body: ListInterpretationEventsResponse = { events: [] };
+      const body: ListInterpretationEventsResponse = { events: [], omitted_ids: [] };
       fetchSpy.mockResolvedValue({
         ok: true,
         status: 200,
@@ -486,7 +497,7 @@ describe("api/client interpretation functions", () => {
     });
   });
 
-  describe("getInterpretationOptOutSummary", () => {
+  describe("fetchInterpretationHistory for automatic decisions", () => {
     it("calls GET /api/sessions/:id/interpretations/opt_out_summary", async () => {
       const optOutEvent = makePendingEvent({
         id: "evt-opt-1",
@@ -504,21 +515,20 @@ describe("api/client interpretation functions", () => {
         provider: null,
         composer_skill_hash: null,
       });
-      const body: OptOutSummaryResponse = { events: [optOutEvent] };
+      const body: OptOutSummaryResponse = { events: [optOutEvent], omitted_ids: [] };
       fetchSpy.mockResolvedValue({
         ok: true,
         status: 200,
         json: async () => body,
       } as Response);
 
-      const result = await getInterpretationOptOutSummary("sess-1");
+      const result = await fetchInterpretationHistory("sess-1", "/opt_out_summary");
 
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
       expect(url).toBe("/api/sessions/sess-1/interpretations/opt_out_summary");
       expect(init.method).toBe("GET");
-      // Unwraps the envelope.
-      expect(result).toEqual([optOutEvent]);
+      expect(result).toEqual(body);
     });
 
     it("propagates AbortSignal to fetch", async () => {
@@ -526,7 +536,7 @@ describe("api/client interpretation functions", () => {
       fetchSpy.mockRejectedValue(new DOMException("Aborted", "AbortError"));
 
       await expect(
-        getInterpretationOptOutSummary("sess-abort", controller.signal),
+        fetchInterpretationHistory("sess-abort", "/opt_out_summary", controller.signal),
       ).rejects.toThrow("Aborted");
 
       const [, init] = fetchSpy.mock.calls[0] as [string, RequestInit];

@@ -17,11 +17,11 @@ import { compositionStateAuthorityFields } from "@/test/composerFixtures";
 
 expect.extend(toHaveNoViolations);
 
+vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistoryDouble"));
 vi.mock("@/api/client", () => ({
   listInterpretationEvents: vi.fn(),
   resolveInterpretation: vi.fn(),
   optOutOfInterpretations: vi.fn(),
-  getInterpretationOptOutSummary: vi.fn(),
   // Each prompt card loads its stored review snapshot; default to one whose
   // template is the card's own preview text.
   getPromptReviewSnapshot: vi.fn((sessionId: string, eventId: string) => Promise.resolve({

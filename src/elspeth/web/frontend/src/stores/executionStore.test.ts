@@ -26,6 +26,7 @@ import type {
 import type { InterpretationEvent } from "@/types/interpretation";
 
 // Mock the API client
+vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistoryDouble"));
 vi.mock("@/api/client", () => ({
   validatePipeline: vi.fn(),
   listInterpretationEvents: vi.fn().mockResolvedValue([]),

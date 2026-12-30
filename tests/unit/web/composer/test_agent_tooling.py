@@ -841,7 +841,8 @@ class TestCreateBlobSecurity:
         # Sanitized filename should be just the basename
         assert result.data["filename"] == "evil.csv"
 
-    def test_dot_dot_filename_rejected(self, blob_env: dict[str, Any]) -> None:
+    @pytest.mark.parametrize("filename", ["..", "   ", "folder/   "])
+    def test_invalid_filename_rejected(self, blob_env: dict[str, Any], filename: str) -> None:
         # sanitize_filename ValueError is wrapped by ToolArgumentError
         # (CEC1 channel discipline). The original cause carrying the
         # offending filename remains on __cause__ for auditors but
@@ -851,7 +852,7 @@ class TestCreateBlobSecurity:
         with pytest.raises(ToolArgumentError) as exc_info:
             execute_tool(
                 "create_blob",
-                {"filename": "..", "mime_type": "text/csv", "content": "x"},
+                {"filename": filename, "mime_type": "text/csv", "content": "x"},
                 state,
                 catalog,
                 data_dir=blob_env["data_dir"],

@@ -184,7 +184,7 @@ async def test_refused_tool_history_keeps_pipeline_export_and_run_evidence_reada
     for suffix in ("proposals", "proposal-events"):
         assert _ok(await client.get(f"{session_url}/{suffix}", headers=alice)) == []
     for suffix in ("interpretations", "interpretations/opt_out_summary"):
-        assert _ok(await client.get(f"{session_url}/{suffix}", headers=alice)) == {"events": []}
+        assert _ok(await client.get(f"{session_url}/{suffix}", headers=alice)) == {"events": [], "omitted_ids": []}
 
     blobs = _ok(await client.get(f"{session_url}/blobs", headers=alice))
     blob_url = f"{session_url}/blobs/{blob_id}"

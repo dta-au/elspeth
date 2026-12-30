@@ -65,7 +65,6 @@ import type {
   InterpretationResolveRequest,
   InterpretationResolveResponse,
   ListInterpretationEventsResponse,
-  OptOutSummaryResponse,
   PromptReviewSnapshotResponse,
 } from "@/types/interpretation";
 import type { RecoveryTranscriptRow } from "@/types/recovery";
@@ -1992,13 +1991,11 @@ export async function deleteSecret(name: string): Promise<void> {
 
 // ── Interpretation events (Phase 5b) ───────────────────────────────────────
 //
-// HTTP surface mirroring the four routes in
-// src/elspeth/web/sessions/routes.py (Phase 5b Tasks 6 + 7):
+// The full history and automatic decision envelopes use interpretationHistory.ts.
 //
 //   GET  /api/sessions/{id}/interpretations[?status=pending|all]
 //   POST /api/sessions/{id}/interpretations/{event_id}/resolve
 //   POST /api/sessions/{id}/interpretations/opt_out
-//   GET  /api/sessions/{id}/interpretations/opt_out_summary
 //
 // Error envelopes:
 // - 422 (validation, e.g. amended_value missing when choice="amended") flows
@@ -2008,7 +2005,7 @@ export async function deleteSecret(name: string): Promise<void> {
 // - 409 (already-resolved event, or conflict between concurrent resolves)
 //   flows through parseResponse and surfaces as an ApiError with status: 409.
 //
-// Per the existing client convention, all four functions throw the typed
+// Per the existing client convention, these functions throw the typed
 // ApiError envelope; callers branch on error_type / status code, not on
 // detail text.
 
@@ -2118,31 +2115,6 @@ export async function optOutOfInterpretations(
     );
     return parseResponse<InterpretationOptOutResponse>(response);
   }, signal);
-}
-
-/**
- * Retroactive audit of auto-baked interpretations (F-22).
- *
- * After a session has opted out, the composer-LLM continues to auto-bake
- * interpretations.  This route lets the user retroactively review every
- * auto-baked event whose interpretation_source is auto_interpreted_opt_out
- * or auto_interpreted_no_surfaces.  user_approved rows are excluded; the
- * standard list route is the right surface for those.
- */
-export async function getInterpretationOptOutSummary(
-  sessionId: string,
-  signal?: AbortSignal,
-): Promise<InterpretationEvent[]> {
-  const response = await authFetch(
-    `/api/sessions/${sessionId}/interpretations/opt_out_summary`,
-    {
-      method: "GET",
-      headers: authHeaders(),
-      signal,
-    },
-  );
-  const body = await parseResponse<OptOutSummaryResponse>(response);
-  return body.events;
 }
 
 export {

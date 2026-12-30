@@ -21,12 +21,12 @@ import type { CompositionState } from "@/types/api";
 import { compositionStateAuthorityFields } from "@/test/composerFixtures";
 
 // Module-level mock — the store imports `* as api from "@/api/client"` and
-// we replace the four methods with vi.fn()s the tests configure per-case.
+// we replace its methods with vi.fn()s the tests configure per-case.
+vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistoryDouble"));
 vi.mock("@/api/client", () => ({
   listInterpretationEvents: vi.fn(),
   resolveInterpretation: vi.fn(),
   optOutOfInterpretations: vi.fn(),
-  getInterpretationOptOutSummary: vi.fn(),
 }));
 
 // Re-import the mocked module so the tests can configure return values.
@@ -97,6 +97,32 @@ describe("interpretationEventsStore", () => {
   });
 
   describe("snapshot ordering", () => {
+    it("fills late history without replacing the newer pending list", async () => {
+      let finish!: (events: InterpretationEvent[]) => void;
+      const current = makePendingEvent({ id: "current" });
+      const approved = makePendingEvent({ choice: "amended", accepted_value: "cool", resolved_at: "2026-05-18T01:00:00Z" });
+      vi.mocked(api.listInterpretationEvents)
+        .mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }))
+        .mockResolvedValueOnce([current]);
+      const store = useInterpretationEventsStore;
+      const history = store.getState().refreshAll("sess-1");
+      await store.getState().refreshPending("sess-1");
+      finish([approved, makePendingEvent({ id: "older" })]);
+      await history;
+      expect(store.getState().pendingBySession["sess-1"]).toEqual({ current });
+      expect(store.getState().resolvedBySession["sess-1"]).toEqual([approved]);
+      expect(store.getState().refreshOrderBySession["sess-1"].history?.result).toBe(0);
+    });
+
+    it("does not declare history loaded when only the pending cards recovered", async () => {
+      vi.mocked(api.listInterpretationEvents).mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce([]);
+      const store = useInterpretationEventsStore;
+      await expect(store.getState().refreshAll("sess-1")).rejects.toThrow("offline");
+      await store.getState().refreshPending("sess-1");
+      expect(store.getState().refreshFailedBySession["sess-1"]).toBe(false);
+      expect(store.getState().refreshOrderBySession["sess-1"].history?.result).toBe("failed");
+    });
+
     it("uses an earlier answer when the newer request fails", async () => {
       let finish!: (events: InterpretationEvent[]) => void;
       const failure = new Error("Offline");
@@ -395,6 +421,23 @@ describe("interpretationEventsStore", () => {
   });
 
   describe("refreshAll", () => {
+    it("separates the preference, approvals, automatic definitions and events without a surface", async () => {
+      const resolved_at = "2026-05-18T00:04:00Z";
+      const auto = makePendingEvent({ choice: "opted_out", interpretation_source: "auto_interpreted_opt_out", resolved_at });
+      const marker = { ...auto, id: "marker", kind: null, user_term: null };
+      const human = makePendingEvent({ id: "human", choice: "amended", accepted_value: "human", resolved_at });
+      const events = [marker, human, { ...auto, id: "a", accepted_value: "first" }, { ...auto, id: "b", accepted_value: "second" }];
+      vi.mocked(api.listInterpretationEvents).mockResolvedValueOnce(events);
+      await useInterpretationEventsStore.getState().refreshAll("sess-1");
+      const state = useInterpretationEventsStore.getState();
+      expect(state.resolvedCountBySession["sess-1"]).toEqual({ accepted_as_drafted: 0, amended: 1, opted_out: 2 });
+      expect(selectApprovedInterpretations(state.resolvedBySession["sess-1"])).toEqual([human]);
+      vi.mocked(api.listInterpretationEvents).mockResolvedValueOnce([
+        ...events, { ...auto, id: "c", interpretation_source: "auto_interpreted_no_surfaces", user_term: null },
+      ]);
+      await state.refreshAll("sess-1");
+      expect(useInterpretationEventsStore.getState().resolvedCountBySession["sess-1"].opted_out).toBe(3);
+    });
     it("calls the API with status='all' and partitions into pending + resolved counts", async () => {
       const pendingEvt = makePendingEvent({ id: "evt-pending" });
       const acceptedEvt = makePendingEvent({
@@ -480,7 +523,7 @@ describe("interpretationEventsStore", () => {
       expect(state.resolvedCountBySession["sess-1"]).toEqual({
         accepted_as_drafted: 0,
         amended: 0,
-        opted_out: 1,
+        opted_out: 0,
       });
     });
 
@@ -774,7 +817,7 @@ describe("interpretationEventsStore", () => {
       expect(store.getState().pendingBySession["sess-1"]).toEqual({ open: event });
     });
 
-    it("clears cards confirmed settled by the server and counts the opt-out", async () => {
+    it("clears cards confirmed settled by the server without counting the preference", async () => {
       // Seed with two pending events.
       const e1 = makePendingEvent({ id: "evt-a" });
       const e2 = makePendingEvent({ id: "evt-b" });
@@ -800,14 +843,10 @@ describe("interpretationEventsStore", () => {
       const state = useInterpretationEventsStore.getState();
       expect(state.optedOutBySession["sess-1"]).toBe(true);
       expect(state.pendingBySession["sess-1"]).toEqual({});
-      expect(state.resolvedCountBySession["sess-1"]).toEqual({
-        accepted_as_drafted: 0,
-        amended: 0,
-        opted_out: 1,
-      });
+      expect(state.resolvedCountBySession["sess-1"]).toBeUndefined();
     });
 
-    it("counts one opt-out and keeps a card when two calls are answered one after the other", async () => {
+    it("records only the preference and keeps a card across two responses", async () => {
       const answers: Array<() => void> = [];
       vi.mocked(api.optOutOfInterpretations).mockImplementation(() => new Promise((resolve) => {
         answers.push(() => resolve({
@@ -825,10 +864,11 @@ describe("interpretationEventsStore", () => {
       await second;
       const state = useInterpretationEventsStore.getState();
       expect(state.pendingBySession["sess-1"]).toEqual({ waiting: card });
-      expect(state.resolvedCountBySession["sess-1"].opted_out).toBe(1);
+      expect(state.optedOutBySession["sess-1"]).toBe(true);
+      expect(state.resolvedCountBySession["sess-1"]).toBeUndefined();
     });
 
-    it("counts one opt-out and keeps a card received before the second call", async () => {
+    it("records only the preference and keeps a card received before the second call", async () => {
       vi.mocked(api.optOutOfInterpretations).mockResolvedValue({
         session_id: "sess-1", interpretation_review_disabled: true, opted_out_at: "2026-05-18T00:05:00Z",
       });
@@ -839,7 +879,8 @@ describe("interpretationEventsStore", () => {
       await optOut("sess-1");
       const state = useInterpretationEventsStore.getState();
       expect(state.pendingBySession["sess-1"]).toEqual({ waiting: card });
-      expect(state.resolvedCountBySession["sess-1"].opted_out).toBe(1);
+      expect(state.optedOutBySession["sess-1"]).toBe(true);
+      expect(state.resolvedCountBySession["sess-1"]).toBeUndefined();
       expect(api.optOutOfInterpretations).toHaveBeenCalledTimes(1);
     });
 

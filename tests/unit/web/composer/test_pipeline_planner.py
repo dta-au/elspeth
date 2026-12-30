@@ -11541,6 +11541,52 @@ async def test_planner_summary_on_exhaustion_carries_the_full_code_history(
     assert all(entry["codes"] for entry in summary["rejection_history"])
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["repair", "exhaust", "hatch", "hatch_only"])
+async def test_mixed_terminal_rejection_survives_each_exit(tmp_path: Path, tool_context: ToolContext, path: str) -> None:
+    from structlog.testing import capture_logs
+
+    mixed = _response(("list_sources", {}), ("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}))
+    valid = _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}))
+    invalid = _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)}))
+    replies = {
+        "repair": [mixed, valid],
+        "exhaust": [invalid, mixed],
+        "hatch": [mixed, mixed, mixed],
+        "hatch_only": [invalid, invalid, mixed],
+    }[path]
+    recorder = BufferingRecorder()
+    hatch = path.startswith("hatch")
+    completion = _ScriptedCompletion(*replies)
+    with capture_logs() as logs:
+        plan = _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            repair_budget=1,
+            model_overrides={"escape_hatch_model": "openrouter/advisor-under-test", "escape_hatch_provider": "openrouter"}
+            if hatch
+            else {"escape_hatch_model": None},
+        )
+        if path == "repair":
+            assert deep_thaw((await plan).proposal.pipeline) == _pipeline(tmp_path)
+        else:
+            with pytest.raises(PipelinePlannerError) as caught:
+                await plan
+            assert caught.value.code == "repair_exhausted"
+            assert caught.value.detail_codes == ("terminal_call_not_alone",)
+
+    (summary,) = [entry for entry in logs if entry["event"] == "composer.planner_summary"]
+    history = {entry["attempt"]: entry["codes"] for entry in summary["rejection_history"]}
+    for attempt, reply in zip(recorder.planner_attempts, replies, strict=True):
+        if reply is mixed:
+            assert attempt.rejection_codes == ("terminal_call_not_alone",)
+            assert history[attempt.ordinal] == ["terminal_call_not_alone"]
+        else:
+            assert "terminal_call_not_alone" not in attempt.rejection_codes
+
+
 # ── Provider-owned routing semantics (retired ST-02 heuristic scenarios) ──
 
 

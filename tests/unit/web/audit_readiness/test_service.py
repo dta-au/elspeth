@@ -259,11 +259,12 @@ class _InterpretationEventRecordsDispatch:
         status="all",
         composition_state_id=None,
         sources=None,
+        published_only=False,
     ) -> list[InterpretationEventRecord]:
         self.calls.append(
             (
                 (_session_id,),
-                {"status": status, "composition_state_id": composition_state_id, "sources": sources},
+                {"status": status, "composition_state_id": composition_state_id, "sources": sources, "published_only": published_only},
             )
         )
         # `status` and `composition_state_id` accepted for signature
@@ -1449,9 +1450,6 @@ def test_llm_interpretations_not_applicable_when_session_opted_out():
                 interpretation_source=InterpretationSource.AUTO_INTERPRETED_OPT_OUT,
             )
         ],
-        # Even if there were scoped events, opt-out wins. The dispatcher
-        # would never read this bucket because the service short-circuits
-        # after detecting opt-out, but the test pins that intent.
         "scoped": [],
     }
     svc = _make_service(_state(transforms=(("j", "llm"),)), _OK, interpretation_events=events)
@@ -1467,6 +1465,28 @@ def test_llm_interpretations_not_applicable_when_session_opted_out():
     assert "opted out" in row.summary.lower()
     assert row.detail is not None
     assert "stop asking" in row.detail
+    assert "still require" in row.detail
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_opt_out_preserves_pending_warning_and_durable_snapshot_reads_are_strict(fresh: bool) -> None:
+    events = {
+        "opt_out": [
+            _make_event(choice=InterpretationChoice.OPTED_OUT, interpretation_source=InterpretationSource.AUTO_INTERPRETED_OPT_OUT)
+        ],
+        "scoped": [_make_event(choice=InterpretationChoice.PENDING)],
+    }
+    svc = _make_service(_state(transforms=(("j", "llm"),)), _OK, interpretation_events=events)
+    snap = asyncio.run(
+        svc.compute_snapshot(
+            session_id=UUID("11111111-1111-1111-1111-111111111111"),
+            user_id="alice",
+            session_operation_context=_blob_read_context(),
+            fresh=fresh,
+        )
+    )
+    assert _row(snap, "llm_interpretations").summary == "1 pending interpretation review"
+    assert [kw["published_only"] for _, kw in svc._session_service.list_interpretation_events.calls] == [not fresh, not fresh]
 
 
 def test_llm_interpretations_ok_when_auto_interpreted_no_surfaces_baked_in():

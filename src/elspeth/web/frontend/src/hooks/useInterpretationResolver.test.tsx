@@ -18,7 +18,6 @@ vi.mock("@/api/client", () => ({
   listInterpretationEvents: vi.fn(),
   resolveInterpretation: vi.fn(),
   optOutOfInterpretations: vi.fn(),
-  getInterpretationOptOutSummary: vi.fn(),
 }));
 
 import * as api from "@/api/client";

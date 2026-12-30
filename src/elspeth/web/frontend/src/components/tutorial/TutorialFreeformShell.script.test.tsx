@@ -12,6 +12,7 @@ import type { ChatMessage } from "@/types/api";
 import type { InterpretationEvent } from "@/types/interpretation";
 import { TutorialFreeformShell } from "./TutorialFreeformShell";
 
+vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistoryDouble"));
 vi.mock("@/api/client");
 const brief: ChatMessage = { id: "22222222-2222-4222-8222-222222222222", session_id: "11111111-1111-4111-8111-111111111111", role: "user", content: "Old stored brief, never the source for a new turn", tool_calls: null, created_at: "2026-11-13T12:00:00Z" };
 const reply: ChatMessage = { ...brief, id: "reply-1", role: "assistant", content: "I can help with that." };

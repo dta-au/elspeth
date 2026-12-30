@@ -892,6 +892,7 @@ class ListInterpretationEventsResponse(_StrictResponse):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     events: list[InterpretationEventResponse]
+    omitted_ids: list[str] = Field(default_factory=list)
 
 
 class OptOutSummaryResponse(_StrictResponse):
@@ -921,6 +922,7 @@ class OptOutSummaryResponse(_StrictResponse):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     events: list[InterpretationEventResponse]
+    omitted_ids: list[str] = Field(default_factory=list)
 
 
 # Forward reference resolution

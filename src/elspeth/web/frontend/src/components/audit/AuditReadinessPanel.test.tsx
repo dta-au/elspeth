@@ -3,6 +3,7 @@ import { act } from "react";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { AuditReadinessPanel } from "./AuditReadinessPanel";
+import { fetchInterpretationHistory } from "@/api/interpretationHistory";
 import { useSessionStore } from "../../stores/sessionStore";
 import { useAuditReadinessStore, getInitialState } from "../../stores/auditReadinessStore";
 import { useExecutionStore } from "../../stores/executionStore";
@@ -18,6 +19,7 @@ import type { InterpretationEvent } from "@/types/interpretation";
 import { makeComposition, makeAbortablePromise } from "@/test/composerFixtures";
 
 vi.mock("../../api/auditReadiness");
+vi.mock("@/api/interpretationHistory");
 
 const SESSION_ID = "00000000-0000-0000-0000-000000000001";
 const OTHER_SESSION_ID = "00000000-0000-0000-0000-000000000002";
@@ -1223,6 +1225,27 @@ describe("AuditReadinessPanel", () => {
   }
 
   it.each([
+    { optedOut: false, automatic: 1, approved: 0 },
+    { optedOut: true, automatic: 1, approved: 0 },
+    { optedOut: false, automatic: 0, approved: 1 },
+  ])("keeps the server warning with $automatic automatic, $approved approved and opt-out $optedOut", async ({ optedOut, automatic, approved }) => {
+    const summary = "Incomplete interpretation history. Unreadable records omitted: 1.";
+    useInterpretationEventsStore.setState({
+      optedOutBySession: { [SESSION_ID]: optedOut },
+      resolvedCountBySession: {
+        [SESSION_ID]: { accepted_as_drafted: approved, amended: 0, opted_out: automatic },
+      },
+      refreshOrderBySession: { [SESSION_ID]: { started: 1, applied: 1, history: { request: 1, result: 1 } } },
+    });
+    vi.mocked(api.fetchAuditReadiness).mockResolvedValueOnce(snapshotWithLlmRow(1, { status: "warning", summary }));
+    render(<AuditReadinessPanel />);
+    const row = await screen.findByTestId("audit-readiness-row-llm-interpretations");
+    expect(row.querySelector('[data-icon="status-warning"]')).toHaveAttribute("aria-hidden", "true");
+    expect(row.querySelector(".sr-only")).toHaveTextContent("Warning.");
+    expect(row).toHaveTextContent(summary);
+  });
+
+  it.each([
     { status: "warning", optedOut: false },
     { status: "ok", optedOut: false },
     { status: "not_applicable", optedOut: true },
@@ -1239,7 +1262,8 @@ describe("AuditReadinessPanel", () => {
       refreshFailedBySession: { [SESSION_ID]: true },
       optedOutBySession: { [SESSION_ID]: optedOut },
     });
-    vi.mocked(api.fetchAuditReadiness).mockResolvedValueOnce(snapshotWithLlmRow(1, { status }));
+    const summary = "Incomplete interpretation history. Unreadable records omitted: 1.";
+    vi.mocked(api.fetchAuditReadiness).mockResolvedValueOnce(snapshotWithLlmRow(1, { status, summary }));
     render(<AuditReadinessPanel />);
 
     const row = await screen.findByTestId("audit-readiness-row-llm-interpretations");
@@ -1256,7 +1280,7 @@ describe("AuditReadinessPanel", () => {
       });
     });
     if (status === "warning") {
-      expect(row).toHaveTextContent("0 pending review (1 resolved)");
+      expect(row).toHaveTextContent(summary);
     } else {
       expect(screen.getByRole("button", { name: /Audit ready/i })).toBeInTheDocument();
     }
@@ -1309,7 +1333,10 @@ describe("AuditReadinessPanel", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("renders the backend interpretation narrative for a source-only LLM composition", async () => {
+  it.each([undefined, "loading", "failed"] as const)("keeps the source-only LLM narrative with history %s", async result => {
+    if (result) useInterpretationEventsStore.setState({
+      refreshOrderBySession: { [SESSION_ID]: { started: 1, applied: 0, history: { request: 1, result } } },
+    });
     useSessionStore.setState({
       activeSessionId: SESSION_ID,
       compositionState: makeComposition(1, {
@@ -1387,7 +1414,7 @@ describe("AuditReadinessPanel", () => {
       "audit-readiness-row-llm-interpretations",
     );
     expect(row).toHaveTextContent(
-      "Opted out for this session (2 drafted, not reviewed)",
+      "Opted out for this session. 0 approved, 2 automatic",
     );
     expect(row).not.toHaveTextContent(
       "LLM source prompts do not use interpretation review",
@@ -1441,6 +1468,23 @@ describe("AuditReadinessPanel", () => {
     expect(row.querySelector('[data-icon="status-ready"]')).toHaveAttribute("aria-hidden", "true");
   });
 
+  it("shows loading only until the first history, even if that history was empty", async () => {
+    vi.mocked(api.fetchAuditReadiness).mockResolvedValueOnce(snapshotWithLlmRow(1, { status: "ok" }));
+    useInterpretationEventsStore.setState({
+      refreshOrderBySession: { [SESSION_ID]: { started: 1, applied: 0, history: { request: 1, result: "loading" } } },
+    });
+    render(<AuditReadinessPanel />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: /Audit ready/i }));
+    const row = screen.getByTestId("audit-readiness-row-llm-interpretations");
+    expect(row).toHaveTextContent("Loading decision history…");
+    act(() => useInterpretationEventsStore.setState({ resolvedBySession: { [SESSION_ID]: [] } }));
+    expect(row).toHaveTextContent("all 0 resolved");
+    act(() => useInterpretationEventsStore.setState({
+      refreshOrderBySession: { [SESSION_ID]: { started: 2, applied: 1, history: { request: 2, result: "failed" } } },
+    }));
+    expect(row).toHaveTextContent("Could not load decision history. Retry in Approvals.");
+  });
+
   it("renders '{P} pending review ({R} resolved)' when status=warning (Phase 5b.18b.7 §3)", async () => {
     useSessionStore.setState({
       activeSessionId: SESSION_ID,
@@ -1488,7 +1532,7 @@ describe("AuditReadinessPanel", () => {
     expect(row.querySelector('[data-icon="status-warning"]')).toHaveAttribute("aria-hidden", "true");
   });
 
-  it("renders 'opted out for this session ({N} drafted, not reviewed)' when opt-out flag is set (Phase 5b.18b.7 §4)", async () => {
+  it("separates automatic and approved choices and exposes each recorded value by keyboard", async () => {
     useSessionStore.setState({
       activeSessionId: SESSION_ID,
       compositionState: makeComposition(1, {
@@ -1505,11 +1549,21 @@ describe("AuditReadinessPanel", () => {
         ],
       }),
     });
-    // 0 pending (opt-out clears pending locally), 2 drafted auto-interpreted.
+    const automatic = makeInterpretationEvent({
+      choice: "opted_out", interpretation_source: "auto_interpreted_opt_out",
+      accepted_value: "first recorded value", resolved_at: "2026-05-18T11:00:00Z",
+    });
+    const second = { ...automatic, id: "second", accepted_value: "second recorded value" };
+    const marker = { ...automatic, id: "marker", kind: null, user_term: null, accepted_value: null };
+    const human = makeInterpretationEvent({
+      id: "approved", choice: "amended", accepted_value: "human", resolved_at: automatic.resolved_at,
+    });
+    vi.mocked(fetchInterpretationHistory).mockResolvedValueOnce({ events: [marker, automatic, second], omitted_ids: ["missing"] });
     useInterpretationEventsStore.setState({
       pendingBySession: { [SESSION_ID]: {} },
+      resolvedBySession: { [SESSION_ID]: [marker, human, automatic, second] },
       resolvedCountBySession: {
-        [SESSION_ID]: { accepted_as_drafted: 0, amended: 0, opted_out: 2 },
+        [SESSION_ID]: { accepted_as_drafted: 0, amended: 1, opted_out: 2 },
       },
       optedOutBySession: { [SESSION_ID]: true },
     });
@@ -1532,9 +1586,17 @@ describe("AuditReadinessPanel", () => {
       "audit-readiness-row-llm-interpretations",
     );
     expect(row.textContent).toMatch(
-      /opted out for this session \(2 drafted, not reviewed\)/i,
+      /opted out for this session. 1 approved, 2 automatic/i,
     );
     expect(row.querySelector('[data-icon="status-opted-out"]')).toHaveAttribute("aria-hidden", "true");
+    screen.getByText("Automatic decisions").focus();
+    await user.keyboard("{Enter}");
+    expect(await screen.findByText("first recorded value")).toBeVisible();
+    expect(screen.getByText("second recorded value")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(/^Incomplete history\. Unreadable records omitted: 1\.$/);
+    expect(screen.queryByText("engaging")).toBeNull();
+    expect(screen.queryByText("human")).toBeNull();
+    expect(fetchInterpretationHistory).toHaveBeenCalledWith(SESSION_ID, "/opt_out_summary");
   });
 
   it("renders 'not yet surfaced' when an LLM transform exists but no events yet (Phase 5b.18b.7 §5)", async () => {

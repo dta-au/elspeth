@@ -37,6 +37,23 @@ from tests.fixtures.credential_samples import SYNTHETIC_OPENAI_KEY
 SHA = "a" * 64
 
 
+def test_uploaded_basename_round_trips_through_the_share_manifest() -> None:
+    from elspeth.web.blobs.service import sanitize_filename
+    from elspeth.web.shareable_reviews.service import _parse_file_manifest
+
+    with pytest.raises(ValueError, match="blank"):
+        sanitize_filename("folder/  ")
+    binding = FileBinding("source_blob_ref", "source", None, None, None)
+    entry = {
+        "sha256": SHA,
+        "size_bytes": 3,
+        "filename": sanitize_filename("my data.csv"),
+        "mime_type": "text/csv",
+        "bindings": [file_binding_to_json(binding)],
+    }
+    assert _parse_file_manifest([entry])[0]["filename"] == "my data.csv"
+
+
 def _marker(blob_id: UUID, *, encoding: str | None = None, mode: str = "inline_content") -> dict[str, Any]:
     marker: dict[str, Any] = {"blob_ref": str(blob_id), "mode": mode}
     if mode == "inline_content":

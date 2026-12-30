@@ -287,6 +287,7 @@ export interface InterpretationEvent {
  */
 export interface ListInterpretationEventsResponse {
   events: InterpretationEvent[];
+  omitted_ids: string[];
 }
 
 /**
@@ -363,6 +364,7 @@ export interface InterpretationOptOutResponse {
  */
 export interface OptOutSummaryResponse {
   events: InterpretationEvent[];
+  omitted_ids: string[];
 }
 
 /**

@@ -35,7 +35,6 @@ vi.mock("@/api/client", () => ({
   listInterpretationEvents: vi.fn(),
   resolveInterpretation: vi.fn(),
   optOutOfInterpretations: vi.fn(),
-  getInterpretationOptOutSummary: vi.fn(),
   getPromptReviewSnapshot: vi.fn(),
 }));
 

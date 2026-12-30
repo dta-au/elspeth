@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import threading
 import time
 import traceback
@@ -4164,7 +4163,8 @@ class ExecutionServiceImpl:
                         repositories.run_coordination.release_seat(token=token)
                     return
                 existing = repositories.run_lifecycle.get_run(str(run.id))
-                config = json.loads(existing.settings_json) if existing is not None else deep_thaw(cancellation.audit_safe_config)
+                # Integral doubles in the prepared header must round-trip through the permit hash.
+                config = canonical_json_loads(existing.settings_json) if existing is not None else deep_thaw(cancellation.audit_safe_config)
                 repositories.run_lifecycle.materialize_cancelled_permit(
                     binding,
                     config,

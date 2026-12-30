@@ -2077,12 +2077,14 @@ _REVIEWED_WRITERS: tuple[WriterIdentity, ...] = (
         authority="SessionBlobMutationAuthority",
         connection_escape=False,
     ),
+    # Only the name of the helper that checks the stored file name changed. The
+    # statements and their conditions are the same.
     WriterIdentity(
         path="src/elspeth/web/blobs/service.py",
         symbol="reconcile_inline_custody_publications",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="65ffaca70cc2578a",
+        fingerprint="affb34ee02af384f",
         ordinal=1,
         authority="SessionBlobMutationAuthority",
         connection_escape=False,
@@ -6026,12 +6028,14 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         authority=None,
         connection_escape=False,
     ),
+    # Still one select on a connection that stays in the closure. A display list
+    # reads row by row and names what it leaves out; other reads stay strict.
     WriterIdentity(
         path="src/elspeth/web/sessions/service.py",
         symbol="SessionServiceImpl.list_interpretation_events._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="7686d784c07eb70d",
+        fingerprint="2af40a7edc4164cf",
         ordinal=1,
         authority=None,
         connection_escape=False,

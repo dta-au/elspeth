@@ -165,7 +165,7 @@ async function installRoutes(page: Page, fixture: Fixture): Promise<void> {
       return;
     }
     if (path === `/api/sessions/${sid}/interpretations` && method === "GET") {
-      await fulfill({ events: [] });
+      await fulfill({ events: [], omitted_ids: [] });
       return;
     }
     if (path === `/api/sessions/${sid}/composer/preferences` && method === "GET") {

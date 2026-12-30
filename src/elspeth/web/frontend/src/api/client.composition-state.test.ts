@@ -302,7 +302,7 @@ describe("composition state HTTP admission", () => {
         revertCount += 1;
         return new Response(revertCount === 1 ? JSON.stringify(current) : JSON.stringify(stateWithErrors(["legacy"])));
       }
-      return new Response(JSON.stringify({ events: [] }));
+      return new Response(JSON.stringify({ events: [], omitted_ids: [] }));
     });
     await useSessionStore.getState().revertToVersion("state-1");
     expect(fetch).toHaveBeenCalledWith(
