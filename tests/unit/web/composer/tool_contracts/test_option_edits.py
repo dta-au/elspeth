@@ -318,7 +318,7 @@ async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id:
     }[n]
     detail = [
         'Node "inserted" is added: node_type "transform", plugin "passthrough", input "middle", on_success "inserted_out", '
-        'on_error "discard", description "Keep rows.", options (values not shown).',
+        'on_error "discard", description "Keep rows.", other settings hidden.',
         'Node "after", input: "middle" becomes "inserted_out".',
     ]
     if start == "drawn":

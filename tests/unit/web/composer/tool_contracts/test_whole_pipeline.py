@@ -335,7 +335,7 @@ def check_notice(result: Any, planner: bool, auto: bool) -> None:
     if planner:
         assert result.raw_assistant_content == ""
         assert result.message == (
-            "The pipeline proposal needs your acceptance. Review and accept it to open its interpretation cards, "
+            "The pipeline proposal needs your acceptance. Accept it to open the review cards, "
             "then resolve those cards before running. Reject the proposal if it is not what you want."
         )
         return
@@ -455,7 +455,7 @@ async def send(ws: Any, tool: str, patch: pytest.MonkeyPatch, doc: Row, action: 
 def display(staged: Row, seeded: bool) -> Row:
     visible = deepcopy(staged)
     lines = [SUMMARY]
-    suffix = 'on_validation_failure "discard", options (values not shown).'
+    suffix = 'on_validation_failure "discard", other settings hidden.'
     if seeded:
         lines.append(f'Source "source" is removed. It had: plugin "csv", on_success "main", {suffix}')
     for name, source in visible["sources"].items():
@@ -465,10 +465,10 @@ def display(staged: Row, seeded: bool) -> Row:
         shown = ("node_type", "on_success", "branches", "policy", "merge") if node["node_type"] == "coalesce" else settings
         fields = ['route "both" "fork"' if k == "routes" else f"{k} {json.dumps(node[k])}" for k in shown if k in node]
         if "options" in node:
-            fields.append("options (values not shown)")
+            fields.append("other settings hidden")
         lines.append(f'Node "{node["id"]}" is added: {", ".join(fields)}.')
     for sink in visible["outputs"]:
-        lines.append(f'Output "{sink["sink_name"]}" is added: plugin "json", on_write_failure "discard", options (values not shown).')
+        lines.append(f'Output "{sink["sink_name"]}" is added: plugin "json", on_write_failure "discard", other settings hidden.')
     lines.append('Edge "link" from "describe" to "combine" is added.')
     lines.append("The name or description of the pipeline changes (values not shown).")
     visible["metadata"] = "<metadata-patch:description,name>"

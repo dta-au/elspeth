@@ -344,7 +344,7 @@ _PINNED: dict[SiteKey, tuple[Access, str]] = {
     ("cli.py", "health", "create_engine", 1): _BARE_FULL,
     ("core/landscape/database.py", "LandscapeDB._setup_engine", "create_engine", 1): _LANDSCAPE_FULL,
     ("core/landscape/database.py", "LandscapeDB._configure_sqlite", "FULL connect listener", 1): _LANDSCAPE_FULL,
-    ("core/landscape/database.py", "LandscapeDB._create_sqlcipher_engine._creator", "sqlcipher3.connect", 1): _LANDSCAPE_FULL,
+    ("core/landscape/database.py", "LandscapeDB._create_sqlcipher_engine._open", "sqlcipher3.connect", 1): _LANDSCAPE_FULL,
     ("core/landscape/database.py", "LandscapeDB._create_sqlcipher_engine", "create_engine(creator)", 1): _LANDSCAPE_FULL,
     ("core/landscape/database.py", "LandscapeDB.in_memory", "create_engine", 1): _LANDSCAPE_FULL,
     _LANDSCAPE_ADMISSION: ("READ-ONLY", "LandscapeDB._sqlite_read_only_url quotes the path and sets mode=ro and uri=true"),

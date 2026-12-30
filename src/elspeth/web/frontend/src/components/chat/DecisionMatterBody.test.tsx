@@ -40,7 +40,7 @@ describe("DecisionMatterBody", () => {
       '"join\\nother" (feeds "a", "b")',
     ],
     [{ name: "route", value: "main", label: "true" }, "When true, rows go to", "main"],
-    [{ name: "on_error", value: "discard", label: null }, "Rows it cannot route go to", "no output (discard)"],
+    [{ name: "on_error", value: "discard", label: null }, "Rows it cannot route go to", "no output (discard). These rows are dropped and only recorded in the audit trail."],
   ])("shows %o by its name and value", (fact, name, value) => {
     render(<DecisionMatterBody matter={{ shown_by_value: true, facts: [fact], llm_gave_text: false }} llmText="" />);
 

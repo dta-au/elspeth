@@ -1351,7 +1351,7 @@ export interface ApiError {
 }
 
 export interface StorageQuotaRefusal {
-  scope: "identity" | "container";
+  scope: "identity" | "container" | "session";
   limit: string | number;
   cap: string | number | null;
   ceiling: string | number | null;

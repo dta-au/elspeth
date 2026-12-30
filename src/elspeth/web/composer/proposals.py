@@ -142,7 +142,7 @@ def _shown(value: _Setting) -> str:
 def _all_settings(component: _Component) -> str:
     settings = [f"{name} {value}" for name, value in component.settings.items()]
     if component.has_options:
-        settings.append("options (values not shown)")
+        settings.append("other settings hidden")
     return ", ".join(settings)
 
 
@@ -162,7 +162,7 @@ def _draft_changes(before: CompositionState, after: CompositionState, *, name_op
             if was != now:
                 yield f"{component.title}, {name}: {was} becomes {now}."
         if name_options and earlier.options_hash != component.options_hash:
-            yield f"{component.title}: options change (values not shown)."
+            yield f"{component.title}: other settings change. Their values are hidden."
     unchanged = set(before.edges).intersection(after.edges)
     descriptions: dict[EdgeSpec, str] = {}
     for left, right in ((before, after), (after, before)):

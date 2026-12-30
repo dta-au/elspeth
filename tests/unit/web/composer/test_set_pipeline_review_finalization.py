@@ -65,7 +65,11 @@ def _pending_arguments(tmp_path: Path, container: str) -> dict[str, Any]:
     _wire_pending_tone_review(arguments["nodes"][0])
     source = arguments["source"]
     source["options"][INTERPRETATION_REQUIREMENTS_KEY] = [
-        {"kind": "vague_term", "user_term": "source_contract", "draft": "The text column contains operator-supplied statements."}
+        {
+            "kind": "source_data_contract",
+            "user_term": "source_data_contract",
+            "draft": "The text column contains operator-supplied statements.",
+        }
     ]
     if container == "sources":
         arguments["sources"] = {"statements": arguments.pop("source")}

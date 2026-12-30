@@ -15,5 +15,8 @@ export function storageQuotaMessage(refusal: StorageQuotaRefusal): string {
   if (refusal.scope === "container") {
     return `Shared storage quota reached: ${amount} across this deployment. Free shared storage or ask an administrator to increase the shared limit, then try again.`;
   }
+  if (refusal.scope === "session") {
+    return `This session's file storage is full: ${amount}. Delete files from this session, then try again.`;
+  }
   return `Personal storage quota reached: ${amount}. Delete files you no longer need or ask an administrator to increase your limit, then try again.`;
 }

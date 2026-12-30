@@ -189,7 +189,8 @@ def test_another_order_of_the_branches_is_named(node_type: NodeType, names: tupl
 def test_option_values_are_not_shown() -> None:
     before, after = _draft(), _draft(replace(GATE, options={"path": "OTHER_CANARY"}))
 
-    assert _changes(before, after) == ('Node "g": options change (values not shown).',)
+    assert _changes(before, after) == ('Node "g": other settings change. Their values are hidden.',)
+    assert all("CANARY" not in line for line in _changes(before, after))
     # The sentence of this tool says it already.
     assert _changes(before, after, "patch_node_options") == ()
 
@@ -197,7 +198,7 @@ def test_option_values_are_not_shown() -> None:
 def test_a_node_that_comes_or_goes_is_named_with_its_settings() -> None:
     settings = (
         'node_type "gate", input "rows", condition "row[\'score\'] >= 80", route "true" "main", route "false" "discard", '
-        'on_error "discard", options (values not shown).'
+        'on_error "discard", other settings hidden.'
     )
     assert _changes(_draft(None), _draft()) == (f'Node "g" is added: {settings}',)
     assert _changes(_draft(), _draft(None)) == (f'Node "g" is removed. It had: {settings}',)

@@ -854,8 +854,10 @@ class TestBuildSystemPrompt:
         assert "For a file-backed LLM prompt, wire a ready UTF-8 text session blob" in flattened
         assert "The file may be user-created or agent-authored" in flattened
         assert "Binding requires full-text `llm_prompt_template` approval before validation or Run admits the file." in flattened
-        assert "**Prompt text over 100 words goes in a file.**" in result
-        assert "a structured prompt's compiled text hold at most that" in flattened
+        assert "**Prompt text over 100 words or 1,000 characters goes in a file.**" in result
+        assert "Count each prompt, system prompt, query template and compiled structured prompt separately." in flattened
+        assert "Remove Jinja tags and collapse whitespace for counting only." in flattened
+        assert "Local MCP has no session blob storage." in flattened
         assert (
             'set the field to `{"inline_blob": {"filename": "<name>.txt", "mime_type": "text/plain", "content": "<the text>"}}`'
             in flattened
@@ -985,9 +987,11 @@ class TestBuildSystemPrompt:
         assert "Such semantics need their own review card even when they would otherwise appear only as wording in the prompt" in flattened
         assert "LLM node preflight has four independent review checks" in result
         assert "Every create, update, upsert, or patch of an LLM node with a `prompt_template` must repeat this preflight" in flattened
-        assert "carry forward existing pending LLM interpretation requirements and add any missing ones" in flattened
+        assert "Preserve pending reviews." in flattened
+        assert "add only applicable `vague_term` and `pipeline_decision` rows" in flattened
+        assert "The server adds prompt and applicable model reviews." in flattened
         assert "These checks stack" in result
-        assert "may need all four LLM-node review requirements" in flattened
+        assert "Apply all four even when the server handles a review." in flattened
         assert "Interpretation reviews are not pipeline stages" in result
         assert "Never create a transform, passthrough node, sink, output, edge, or placeholder plugin" in flattened
         assert "rejected mutations do not persist partial nodes to remove" in flattened
@@ -1110,6 +1114,8 @@ class TestBuildSystemPrompt:
         fork_block = " ".join(result[block_start:block_end].split())
         assert "transform that passes each row through unchanged" in fork_block
         assert "one the catalog offers" in fork_block
+        assert "Map each to itself for a direct join or to its last step's output connection." in fork_block
+        assert "Never add a nested fork inside a row union branch." in fork_block
         assert "field_mapper" not in result
 
     def test_core_skill_preserves_requested_workflow_during_repairs(self) -> None:
@@ -1779,6 +1785,9 @@ class TestSkillFollowsCurrentToolBehaviour:
         ) in flattened
         assert "Opt-out can resolve inline reviews automatically. Prompt files always need user approval." in flattened
         assert "Other validation errors do not delay prompt cards." in flattened
+        assert "One `llm_prompt_template` review covers all prompts on an LLM node." in flattened
+        assert "ask the user to approve only cards still open" in flattened
+        assert "card for each prompt" not in flattened
 
     def test_declared_schema_modes_say_which_need_fields(self) -> None:
         # contracts.schema refuses mode fixed/flexible without `fields`; three

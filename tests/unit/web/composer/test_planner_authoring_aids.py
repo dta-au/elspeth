@@ -76,6 +76,23 @@ def test_reviewed_slots_teaching_requires_all_queries_to_render_node_template() 
     assert "{{ lookup.<key> }}" in rendered
 
 
+def test_required_control_text_distinguishes_input_and_output_adjacency(tmp_path: Path) -> None:
+    from elspeth.contracts.plugin_capabilities import PluginCapability
+
+    root = Path(__file__).resolve().parents[4]
+    skill = " ".join((root / "src/elspeth/web/composer/skills/pipeline_composer.md").read_text(encoding="utf-8").split())
+    reference = " ".join((root / "docs/reference/configuration.md").read_text(encoding="utf-8").split())
+    view, _snapshot = _direct_control_view(tmp_path, control_mode="required")
+    live = planner_authoring_aids.required_control_authoring_instruction(view, PluginCapability.PROMPT_SHIELD)
+    input_rule = "coalesces with `merge: union`, `passthrough`, `keyword_filter` and pass-through checks may intervene"
+    output_rule = "after it, only gates, queues, row unions and pass-through checks may intervene"
+
+    assert input_rule in skill and output_rule in skill
+    assert input_rule in reference
+    assert "coalesces with merge: union, passthrough, keyword_filter and pass-through check steps" in live
+    assert "After a model, only gates, queues, row unions and pass-through checks may intervene" in reference
+
+
 def _trained_view() -> tuple[PolicyCatalogView, PluginAvailabilitySnapshot]:
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
@@ -1744,9 +1761,8 @@ class TestDiscoveryDigest:
         # closed either way — a supplied catalog is the same policy-projected
         # fact list_models returns, so pre-supplying it removes a discovery
         # turn without widening where an identifier may come from.
-        assert (
-            "Model identifiers come from the supplied model catalog where the request provides one, and otherwise only from `list_models`"
-        ) in core_flat
+        assert "Web LLMs require an offered `options.profile`" in core_flat
+        assert "For local MCP model IDs use the supplied catalog or `list_models`" in core_flat
         assert "list_secret_refs" in core
 
     def test_payload_carries_digest_with_discovery_short_circuit_guidance(self) -> None:
@@ -1982,7 +1998,8 @@ class TestModelCatalogAid:
         view, _snapshot = _trained_view()
 
         guidance = build_planner_authoring_aids(view)["discovery_digest"]["guidance"]
-        assert "Literal model identifiers come only from a fresh list_models result, never from training" in guidance
+        assert "Web LLMs require options.profile." in guidance
+        assert "On local MCP, literal model identifiers come only from a fresh list_models result, never from training" in guidance
         assert "Usable operator-profile aliases are already listed for each plugin" in guidance
         assert "profile-bound authoring needs no model-catalog lookup" in guidance
 
@@ -2518,6 +2535,8 @@ class TestModelCustody:
         assert "options.profile" in rules
         assert "llm_model_choice" in rules
         assert "list_models" in rules
+        assert "Web LLM nodes require options.profile" in rules
+        assert "either options.profile or" not in rules
 
     def test_model_custody_without_a_profile_teaches_discovery_only(self) -> None:
         # The trained fixture serves no llm operator profile: the section must
@@ -2527,6 +2546,8 @@ class TestModelCustody:
         rules = " ".join(build_planner_authoring_aids(view)["model_custody"]["rules"])
         assert "No llm operator profile" in rules
         assert "list_models" in rules
+        assert "In Web Composer, report the missing profile." in rules
+        assert "Only on local MCP, where the schema allows options.model, use a fresh list_models result" in rules
 
     def test_llm_output_contract_blesses_one_string_and_multi_query_only(self) -> None:
         view, _snapshot = _trained_view()

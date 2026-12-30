@@ -584,7 +584,7 @@ class TestStep3DiscoveryTierMigration:
             "option naming the field it writes from — so an edge requiring none has no entry and an empty list is not "
             "proof of a satisfied contract: `from`, `to` which is `output:<name>` for a sink, the `producer_guarantees` "
             "and `consumer_requires` field names, the `missing_fields` between them, and `satisfied`), "
-            "`proof_diagnostics` (may include source URLs), `structural_preview` when present (an advisory re-check whose"
+            "`proof_diagnostics` (never row data), `structural_preview` when present (an advisory re-check whose"
             " `is_valid` is not the verdict), and a read-only overview: `sources` (keyed by source name, each with "
             "`plugin`, `on_success` and `has_schema_config`), `nodes` (each with `id`, `node_type`, `plugin`), `outputs` "
             "(each with `name`, `plugin`), `node_count`, `output_count`.",

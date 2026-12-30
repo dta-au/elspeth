@@ -502,7 +502,7 @@ async def test_each_real_composer_transition_has_its_own_settled_provider_eviden
                 assert user_messages.status_code == 200, user_messages.text
                 assert [(item["role"], item["content"]) for item in user_messages.json()] == [
                     ("user", "Create a pipeline reading hello from an inline text source and writing the text to CSV."),
-                    ("assistant", "I prepared and validated the requested pipeline. ELSPETH will commit it atomically."),
+                    ("assistant", "I prepared and validated the requested pipeline. ELSPETH will apply all changes together."),
                 ]
                 user_proposals = await client.get(f"/api/sessions/{session_id}/proposals")
                 assert user_proposals.status_code == 200, user_proposals.text
@@ -512,8 +512,8 @@ async def test_each_real_composer_transition_has_its_own_settled_provider_eviden
                         "committed",
                         "Replace the pipeline with 1 input, 0 processing nodes, and 1 output.\n"
                         'Source "source" is added: plugin "text", on_success "main", on_validation_failure "discard", '
-                        "options (values not shown).\n"
-                        'Output "main" is added: plugin "csv", on_write_failure "discard", options (values not shown).\n'
+                        "other settings hidden.\n"
+                        'Output "main" is added: plugin "csv", on_write_failure "discard", other settings hidden.\n'
                         "The name or description of the pipeline changes (values not shown).",
                     )
                 ]

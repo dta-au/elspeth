@@ -126,16 +126,6 @@
       "Recorded, not proved"
     ],
     [
-      "These checks stack.",
-      "open",
-      "Recorded, not proved"
-    ],
-    [
-      "A web-scrape-to-LLM scoring node may need all four LLM-node review requirements in the same `interpretation_requirements` list before `set_pipeline`.",
-      "open",
-      "Recorded, not proved"
-    ],
-    [
       "Interpretation reviews are not pipeline stages.",
       "open",
       "Recorded, not proved"

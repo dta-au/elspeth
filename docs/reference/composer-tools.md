@@ -214,7 +214,7 @@ preview stage's own facts:
 - `preview_is_valid` — true only when the authoring check, the runtime check, and the source proof all pass (false when no runtime check ran)
 - `preview_errors` — entries the preview stage itself produces (`runtime_preflight_not_run` when no runtime check was wired); authoring errors stay on `validation.errors`
 - `edge_contracts` for declared producer/consumer field contracts
-- `proof_diagnostics` — the source proof against the bound blob, which can include URL candidates from the source text; a `blocking` entry forces `preview_is_valid` false; a `warning` entry does not stop the run
+- `proof_diagnostics` — the source proof against the bound blob; it never returns row data, and a `blocking` entry forces `preview_is_valid` false while a `warning` entry does not stop the run
 - `structural_preview` when a tolerant structural check ran
 - source, node, and output summary data (`sources`, `nodes`, `outputs`, `node_count`, `output_count`)
 
@@ -780,7 +780,9 @@ Get structural facts about a blob that is to become a source.
 
 **Returns:** `source_kind`, `observed_headers`, `runtime_headers`, `field_name_mapping`, `sample_row_count`, `inferred_types`, `url_candidates`, `warnings`, `byte_range_inspected` and `redacted_identity`. Inspection parses at most 100 rows within the first 8 KiB and streams the whole file for integrity verification. `observed_headers` gives the first CSV record, even without headers, or the union of sampled JSON keys.
 
-**Not yet met in 0.8.22:** the sample stops at 100 rows, but inspection can parse more.
+Inspection describes the structure of the file and returns no row values.
+
+**Not yet met in 0.8.22:** the sample stops at 100 rows, but inspection can parse more. `url_candidates` lists links from the sampled text. For a CSV without a header row, `observed_headers` shows the first record until the source settings say so.
 
 For a JSON document longer than 8 KiB, inspection reports fields and types from complete objects at the start of the array. In a wrapped document it uses the first top-level array that starts with an object. Check `warnings` before using these fields. A single visible line can leave `source_kind` unknown, and zero sampled rows can mean the first record extends beyond the sample.
 

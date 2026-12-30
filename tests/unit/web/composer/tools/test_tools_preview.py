@@ -3275,10 +3275,16 @@ class TestPreviewProofStep:
             assert [d["code"] for d in diagnostics if d["severity"] == "blocking"] == []
             (note,) = [d for d in diagnostics if d["code"] == "text_source_url_without_web_scrape"]
             assert note["severity"] == "warning"
+            assert note["message"] == (
+                "The text source contains 1 possible link and no compatible HTTP fetch transform. "
+                "If the request needs the page, add one; otherwise change nothing."
+            )
+            assert note["evidence_locator"]["url_candidate_count"] == 1
+            assert "url_candidates" not in note["evidence_locator"]
+            assert "https://example.com/data.json" not in str(note)
             # The model has to learn both halves: what to do when the page is wanted, and that nothing is wrong otherwise.
             assert "HTTP fetch transform" in note["suggested_repair"]
             assert "change nothing" in note["suggested_repair"]
-            assert "does not stop the run" in note["message"]
 
     def test_text_url_with_web_scrape_gives_no_note(self) -> None:
         with _blob_operation(self.engine, self.session_id) as (authority, context):

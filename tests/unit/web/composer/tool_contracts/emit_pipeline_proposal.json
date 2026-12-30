@@ -976,7 +976,7 @@
               }
             },
             "answer": {},
-            "notice": "The pipeline proposal needs your acceptance. Review and accept it to open its interpretation cards, then resolve those cards before running. Reject the proposal if it is not what you want."
+            "notice": "The pipeline proposal needs your acceptance. Accept it to open the review cards, then resolve those cards before running. Reject the proposal if it is not what you want."
           }
         ]
       }
