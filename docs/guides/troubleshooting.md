@@ -99,6 +99,14 @@ docker run --rm \
 
 #### Error: HTTP 401 Unauthorized or 403 Forbidden
 
+For a model step, a 401 at the start of a new run stops it immediately.
+A continued run repeats its start-up checks until the key is accepted or
+you stop the run. During processing, each row waits up to
+`max_capacity_retry_seconds` (one hour by default). If the service still
+refuses the key at that limit, the row goes to `on_error`.
+The run keeps its original key. A 403 does not start this wait.
+See [model service waits and the limits for sources and gateways](../reference/configuration.md#llm-transform-llm).
+
 **Cause:** Invalid or missing API credentials for external services (LLM providers, Azure services, etc.).
 
 **Solution:**

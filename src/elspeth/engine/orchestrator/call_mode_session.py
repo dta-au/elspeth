@@ -8,11 +8,11 @@ from contextlib import contextmanager
 from ipaddress import ip_address
 from itertools import batched
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast, get_args
 from urllib.parse import urlsplit
 
 from elspeth.contracts.audit import call_has_limiter_outcome, decode_call_error, validate_call_admission_outcome
-from elspeth.contracts.call_data import HTTPCallError
+from elspeth.contracts.call_data import HTTPCallError, LLMErrorCategory
 from elspeth.contracts.call_mode import (
     ArchivedCallRequestEvidence,
     ReplayCallEvidence,
@@ -406,17 +406,7 @@ class AuditedCallModeSession:
                         and (
                             "category" not in parsed_error
                             or type(parsed_error["category"]) is not str
-                            or parsed_error["category"]
-                            not in {
-                                "rate_limit",
-                                "content_policy",
-                                "context_length",
-                                "server",
-                                "network",
-                                "client",
-                                "unknown",
-                                "response_processing",
-                            }
+                            or parsed_error["category"] not in get_args(LLMErrorCategory)
                         )
                     ):
                         raise AuditIntegrityError(f"Source LLM error call {call.call_id} lacks owned error category")

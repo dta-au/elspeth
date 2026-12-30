@@ -37,6 +37,7 @@ class _ScriptedProvider(ThreadingHTTPServer):
     def __init__(self) -> None:
         super().__init__(("127.0.0.1", 0), _Handler)
         self.statuses: list[int] = []
+        self.error_code: str | None = None
         self.answered: list[int] = []
 
 
@@ -50,7 +51,9 @@ class _Handler(BaseHTTPRequestHandler):
         if status == 0:
             self.close_connection = True
             return
-        body = json.dumps(_COMPLETION if status == 200 else {"error": {"message": "busy", "code": status}}).encode()
+        body = json.dumps(
+            _COMPLETION if status == 200 else {"error": {"message": "busy", "code": self.server.error_code or status}}
+        ).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -135,10 +138,15 @@ def _calls(tmp_path: Path) -> list[tuple[object, ...]]:
     )
 
 
-@pytest.mark.parametrize("status", [429, 503, 0], ids=["rate-limit", "server-error", "connection"])
-def test_a_passing_provider_error_is_retried(tmp_path: Path, provider: _ScriptedProvider, status: int) -> None:
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(429, None), (503, None), (0, None), (429, "insufficient_quota")],
+    ids=["rate-limit", "server-error", "connection", "credit"],
+)
+def test_a_passing_provider_error_is_retried(tmp_path: Path, provider: _ScriptedProvider, status: int, code: str | None) -> None:
     settings = _write_settings(tmp_path, provider)
     provider.statuses = [status]
+    provider.error_code = code
 
     result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute"])
 
@@ -159,6 +167,19 @@ def test_retries_stop_at_the_configured_attempts(tmp_path: Path, provider: _Scri
     assert result.exit_code != 0
     assert "Max retries (2) exceeded: Rate limited (HTTP 429)" in result.output
     assert provider.answered == [429, 429]
+    assert _calls(tmp_path) == [("source_load", "error"), ("source_load", "error")]
+
+
+@pytest.mark.parametrize(("status", "code"), [(429, "insufficient_quota"), (402, None)])
+def test_a_source_with_no_credit_uses_only_its_configured_attempts(
+    tmp_path: Path, provider: _ScriptedProvider, status: int, code: str | None
+) -> None:
+    settings = _write_settings(tmp_path, provider, max_attempts=2)
+    provider.statuses = [status, status]
+    provider.error_code = code
+    result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute"])
+    assert result.exit_code != 0
+    assert provider.answered == [status, status]
     assert _calls(tmp_path) == [("source_load", "error"), ("source_load", "error")]
 
 

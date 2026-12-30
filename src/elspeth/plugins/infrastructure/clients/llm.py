@@ -35,6 +35,7 @@ from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.generation import LLMClientError as LLMClientError
 from elspeth.contracts.generation import MalformedGenerationError as MalformedGenerationError
+from elspeth.contracts.generation import model_refusal, refusal_category
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_provider_headers
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -400,6 +401,9 @@ def _classify_llm_error(exception: Exception) -> LLMErrorCategory:
     instance dict only — a class-level or property ``status_code`` on an SDK
     exception type is not a per-response fact.
     """
+    status_code = _http_status(exception)
+    if refusal := model_refusal(status_code, code=exception.__dict__.get("code")):
+        return refusal
     error_str = str(exception).lower()
 
     if any(pattern in error_str for pattern in _CONTENT_POLICY_PATTERNS):
@@ -409,7 +413,6 @@ def _classify_llm_error(exception: Exception) -> LLMErrorCategory:
 
     if isinstance(_http_failure(exception), _NO_ANSWER_ERRORS):
         return "network"
-    status_code = _http_status(exception)
     if status_code is not None:
         if status_code == 429:
             return "context_length" if "request too large" in error_str else "rate_limit"
@@ -417,7 +420,7 @@ def _classify_llm_error(exception: Exception) -> LLMErrorCategory:
             return "network"
         if 500 <= status_code <= 599:
             return "server"
-        if status_code in (400, 401, 403, 404, 409, 413, 422, 424):
+        if status_code in (400, 403, 404, 409, 413, 422, 424):
             return "client"
 
     # Text fallback is for exceptions without a recognized HTTP status. A
@@ -588,7 +591,7 @@ def _provider_error(category: LLMErrorCategory, *, service_away: bool = False) -
         return ServerError(_AUDIT_SAFE_PROVIDER_ERROR, service_away=service_away)
     if category == "network":
         return NetworkError(_AUDIT_SAFE_PROVIDER_ERROR, service_away=service_away)
-    return LLMClientError(_AUDIT_SAFE_PROVIDER_ERROR)
+    return LLMClientError(_AUDIT_SAFE_PROVIDER_ERROR, refusal=refusal_category(category))
 
 
 def _retained_finish(response: LLMCallResponse) -> str | None:
@@ -1341,7 +1344,6 @@ class AuditedLLMClient(AuditedClientBase):
             provider_error = _provider_error(category, service_away=is_unreachable(exc) or status in SERVICE_AWAY_STATUSES)
             if configured_address:
                 provider_error = LLMClientError(CONFIGURED_ADDRESS_ERROR)
-            provider_error.key_refused = category == "client" and status == 401
             provider_error.call_id = record_sdk_attempt(
                 None,
                 LLMCallError(

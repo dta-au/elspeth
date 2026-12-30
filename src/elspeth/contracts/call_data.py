@@ -276,7 +276,9 @@ class LLMCallResponse:
         }
 
 
+ModelRefusal = Literal["key_refused", "no_credit"]
 LLMErrorCategory = Literal[
+    ModelRefusal,
     "rate_limit",
     "content_policy",
     "context_length",

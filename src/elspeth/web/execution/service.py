@@ -65,7 +65,7 @@ from elspeth.contracts.errors import (
     RunWorkerEvictedError,
 )
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.generation import ModelKeyRefused
+from elspeth.contracts.generation import ModelCheckRefused
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
 from elspeth.contracts.payload_identity import PayloadAssociation, PayloadBinding, PayloadLedgerError, PayloadRunMode
 from elspeth.contracts.payload_policy import RunPayloadPolicy
@@ -246,7 +246,7 @@ from elspeth.web.execution.secret_guard import (
     annotate_pipeline_yaml_with_secret_guard,
     evaluate_execution_secret_guard,
 )
-from elspeth.web.execution.secret_sites import admit_frozen_secret_sites
+from elspeth.web.execution.secret_sites import admit_frozen_secret_sites, bind_model_wait_entries
 from elspeth.web.execution.settlement import select_recovery_settlement, stored_recovery_settlement, waits_for_its_repair
 from elspeth.web.execution.validation_memo import BlobReadLog, BlobReads, ValidationMemoKey, ValidationResultMemo
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
@@ -1138,7 +1138,7 @@ def _sanitize_error_for_client(exc: BaseException) -> str:
         return "One or more secret references could not be resolved. Check the Secrets panel."
     if isinstance(exc, InvalidDatabaseURL):
         return f"Pipeline execution failed (InvalidDatabaseURL: {exc.reason.value})"
-    if isinstance(exc, RuntimePreflightFailedError) and isinstance(exc.cause, ModelKeyRefused):
+    if isinstance(exc, RuntimePreflightFailedError) and isinstance(exc.cause, ModelCheckRefused):
         return str(exc.cause)
     return f"Pipeline execution failed ({type(exc).__name__})"
 
@@ -5321,6 +5321,8 @@ class ExecutionServiceImpl:
             )
             bundle = runtime_graph.plugin_bundle
             graph = runtime_graph.graph
+            if frozen_run_settings is not None and frozen_run_settings.admitted_secret_sites is not None:
+                bind_model_wait_entries(bundle.transforms, frozen_run_settings.admitted_secret_sites)
 
             # The composer validation surface intentionally remains ungated.
             # Only the executable service admits exact factory-owned bindings.

@@ -13,6 +13,7 @@ import pytest
 
 from elspeth.contracts import CallStatus
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.generation import EXHAUSTED_CREDIT_CODES
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
@@ -445,12 +446,28 @@ class TestAzureSpecificCodes:
         "status_code,message,expected",
         [
             (429, "Capacity unavailable", "rate_limit"),
-            (401, "Credential rejected; reference 503", "client"),
+            (401, "Credential rejected; reference 503", "key_refused"),
+            (402, "Account reference 429", "no_credit"),
             (400, "content_filter", "content_policy"),
         ],
     )
     def test_azure_status_and_filter_codes(self, status_code: int, message: str, expected: str) -> None:
         assert _classify_llm_error(_StatusCodeError(message, status_code)) == expected
+
+    @pytest.mark.parametrize(
+        ("status", "code", "expected"),
+        [
+            *((429, code, "no_credit") for code in sorted(EXHAUSTED_CREDIT_CODES)),
+            (429, "rate_limit_exceeded", "rate_limit"),
+            (429, "slow_down", "rate_limit"),
+            (429, None, "rate_limit"),
+            (403, "credit_balance_exhausted", "client"),
+        ],
+    )
+    def test_only_a_balance_code_identifies_exhausted_credit(self, status: int, code: str | None, expected: str) -> None:
+        error = _StatusCodeError("credit_balance_exhausted", status)
+        error.__dict__["code"] = code
+        assert _classify_llm_error(error) == expected
 
     def test_azure_529_model_overloaded_is_retryable(self) -> None:
         """Azure 529 (model overloaded) should be retryable."""

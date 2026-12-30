@@ -120,7 +120,15 @@ def _exercise_stopped_model_check() -> None:
     stopped = errors.ModelCheckStopped(0, "fixed-run")
     assert isinstance(stopped, errors.GracefulShutdownError)
     assert (stopped.run_id, stopped.rows_processed) == ("fixed-run", 0)
-    assert str(stopped) == "The model service did not answer the start-up check before the run was stopped."
+    assert str(stopped) == "The model service did not answer the start-up check before the run was stopped.", "diagnostic fragment missing"
+    refused = errors.ModelCheckStopped(0, "fixed-run", refusal="key_refused")
+    credit = errors.ModelCheckStopped(0, "fixed-run", refusal="no_credit")
+    assert str(refused) == "The model service refused the key during the start-up check. The run was stopped.", (
+        "diagnostic fragment missing"
+    )
+    assert str(credit) == "The model service reported no credit during the start-up check. The run was stopped.", (
+        "diagnostic fragment missing"
+    )
 
 
 def _exercise_join_not_ready_inherited() -> None:
@@ -496,9 +504,9 @@ DIAGNOSTIC_CASES = (
     ),
     DiagnosticCase(
         errors.ModelCheckStopped,
-        frozenset(),
-        "inherited",
-        "The shutdown carries the run ID and zero processed rows. Its message identifies the stopped model check.",
+        frozenset({"refusal"}),
+        "message",
+        "The stopped check distinguishes a refused key, missing credit and no answer.",
         _exercise_stopped_model_check,
     ),
     *_text_cases(errors.GracefulShutdownError, {"rows_processed": 7, "run_id": "fixed-run"}, "run_id"),

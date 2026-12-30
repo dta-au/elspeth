@@ -39,7 +39,7 @@ from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded, Rej
 from elspeth.contracts.events import TelemetryEvent
 from elspeth.contracts.evidence_excerpt import excerpt_text
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.generation import GenerationReason, ModelKeyRefused
+from elspeth.contracts.generation import GenerationReason, ModelCheckRefused
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance, PluginAssistanceExample
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ContentTrust, PluginCapability, WebConfigAuthority
 from elspeth.contracts.schema import FieldDefinition
@@ -502,7 +502,7 @@ class SingleQueryStrategy:
                     raise MalformedGenerationError("response_truncated", call_id=e.call_id) from e
                 if isinstance(e, MalformedGenerationError):
                     raise
-                if not e.retryable:
+                if not e.wait_for_service:
                     return TransformResult.error(
                         {"reason": "llm_call_failed", "error": str(e)},
                         retryable=False,
@@ -923,7 +923,7 @@ class MultiQueryStrategy:
                 raise
             if isinstance(e, EmptyCompletionError) and spec.output_fields:
                 raise MalformedGenerationError("response_truncated", call_id=e.call_id) from e
-            if e.retryable:
+            if e.wait_for_service:
                 raise
             return TransformResult.error(
                 {
@@ -1134,7 +1134,7 @@ class MultiQueryStrategy:
                     result = TransformResult.error(reason, retryable=False)
                     break
                 except LLMClientError as e:
-                    if not e.retryable:
+                    if not e.wait_for_service:
                         # Non-retryable (ContextLength, ContentPolicy) - fail immediately
                         return TransformResult.error(
                             {
@@ -1285,7 +1285,7 @@ class MultiQueryStrategy:
                 state_id=state_id,
                 row_index=i,
                 max_attempts=max_attempts,
-                model_run_id=notice.run_id if notice is not None else None,
+                model_wait=notice,
             )
             for i, spec in enumerate(self.query_specs)
         ]
@@ -1464,8 +1464,10 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     requires_runtime_preflight = True
+    key_entry: str | None = None
+    step_name: str | None = None
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:6940725f96a13117"
+    source_file_hash: str | None = "sha256:2ba36a2f1e3e1a11"
     determinism: Determinism = Determinism.NON_DETERMINISTIC
     config_model = LLMConfig  # Base; get_config_model dispatches to provider-specific
     passes_through_input = True
@@ -1670,7 +1672,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             probe_provider.close()
 
     def __init__(self, config: dict[str, Any]) -> None:
-        profile_alias = require_lowered_llm_profile_alias(config)
+        self.profile_alias = profile_alias = require_lowered_llm_profile_alias(config)
         if profile_alias is None:
             base_config = config
         else:
@@ -2149,7 +2151,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             raise RuntimePreflightFailedError(
                 plugin_name=self.name,
                 provider=self._config.provider,
-                cause=ModelKeyRefused() if exc.key_refused else exc,
+                cause=ModelCheckRefused(reason, self.step_name or self.node_id, self.key_entry) if (reason := exc.refusal) else exc,
             ) from exc
 
     def _create_provider(self, *, llm_call_governance: LLMCallGovernance | None = None) -> LLMProvider:
@@ -2265,7 +2267,7 @@ class LLMTransform(BaseTransform, BatchTransformMixin):
             if failure is not None:
                 return TransformResult.error(failure, retryable=False)
 
-        with closing(ModelWait(ctx.run_id, ctx.shutdown_event)) as notice:
+        with closing(ModelWait(ctx.run_id, ctx.shutdown_event, step=self.step_name or self.node_id, key_entry=self.key_entry)) as notice:
             result = self._strategy.execute(
                 row,
                 ctx,

@@ -598,7 +598,7 @@ def test_a_repeated_row_that_needs_one_more_attempt_names_the_attempts(tmp_path:
     assert "the audited run recorded only: 1" in result.output
 
 
-@pytest.mark.parametrize("second_start", ["finishes", "fails-in-its-check", "is-killed-in-its-check"])
+@pytest.mark.parametrize("second_start", ["finishes", "fails-in-its-check", "is-killed-in-its-check", "second-model-refused"])
 def test_the_checks_of_the_last_start_are_the_ones_repeated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, second_start: str) -> None:
     """Two steps ask two models. Every start checks both, and every start gets other replies."""
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
@@ -615,7 +615,7 @@ def test_the_checks_of_the_last_start_are_the_ones_repeated(tmp_path: Path, monk
 
         def refuse(request: httpx.Request) -> httpx.Response:
             checks.append(_asked(request))
-            return httpx.Response(401) if len(checks) == 2 else _checked(request, 2)
+            return httpx.Response(403) if len(checks) == 2 else _checked(request, 2)
 
         with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
             router.route().mock(side_effect=refuse)
@@ -624,6 +624,12 @@ def test_the_checks_of_the_last_start_are_the_ones_repeated(tmp_path: Path, monk
         assert len(checks) == 2
 
     def answer(request: httpx.Request) -> httpx.Response:
+        if second_start == "second-model-refused" and _is_check(request):
+            checks.append(_asked(request))
+            if len(checks) == 2:
+                return httpx.Response(401)
+            if len(checks) == 1:
+                return _checked(request, 2)
         return _checked(request, 3) if _is_check(request) else _answer(request)
 
     with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
@@ -634,6 +640,7 @@ def test_the_checks_of_the_last_start_are_the_ones_repeated(tmp_path: Path, monk
             _checks(pipeline, run_id)
             == {
                 "finishes": ["completed"] * 4,
+                "second-model-refused": ["completed", "completed", "completed", "failed", "completed", "completed"],
                 "fails-in-its-check": ["completed", "completed", "completed", "failed", "completed", "completed"],
                 "is-killed-in-its-check": ["completed", "completed", "completed", "open", "completed", "completed"],
             }[second_start]

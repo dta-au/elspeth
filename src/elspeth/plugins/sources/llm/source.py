@@ -126,7 +126,7 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d73ce08eeca8ff55"
+    source_file_hash: str | None = "sha256:d4ca9126753ef632"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
@@ -436,7 +436,7 @@ class LLMSource(BaseSource):
         # attempt waits on the rate limiter and records its own calls.
         result, timing = RetryManager(ctx.retry_config).execute_with_retry(
             execute_attempt,
-            is_retryable=is_transient_error,
+            is_retryable=lambda e: is_transient_error(e) or (isinstance(e, LLMClientError) and e.refusal == "no_credit"),
             shutdown_event=ctx.shutdown_event,
             # A stop here only ends this advance of the source. The run asks
             # its caller before the stop decides anything about the run.

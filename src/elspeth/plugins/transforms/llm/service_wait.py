@@ -99,14 +99,14 @@ class ServiceWait:
     def is_over(self, failure: LLMClientError) -> bool:
         """Whether the row ends with this failure, which got no answer to judge."""
         self.tries += 1
-        self._service_away = self._service_away or failure.service_away
+        self._service_away = self._service_away or failure.service_away or failure.refusal is not None
         self._allowed = self._budget
         if not self._service_away and self.tries >= _REQUEST_LEAST_TRIES:
             self._allowed = min(self._budget, self._query_began + _REQUEST_LIMIT_SECONDS)
         if self.limit.reached(self._allowed):
             return True
         if self._notice is not None:
-            self._notice.retry(away=self._service_away, remaining=self._allowed - self.limit.now)
+            self._notice.retry(away=self._service_away, remaining=self._allowed - self.limit.now, refusal=failure.refusal)
         return False
 
     def stopped_in_pause(self) -> bool:

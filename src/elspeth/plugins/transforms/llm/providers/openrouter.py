@@ -32,6 +32,7 @@ from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallEffect
 from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.generation import model_refusal
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token
 from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
 from elspeth.contracts.token_usage import TokenUsage
@@ -424,12 +425,18 @@ class OpenRouterLLMProvider:
                 )
                 response.raise_for_status()
             except httpx.HTTPStatusError as e:
-                parser.observe_error(e.response)
+                valid = parser.observe_error(e.response)
                 declared = wire_failure(parser.data, "OpenRouter request failed")
                 if not declared.retryable:
                     raise declared from e
                 status_code = e.response.status_code
                 body, detail = _summarize_http_error_body(e.response)
+                code = None
+                match parser.data:
+                    case {"error": {"code": str() as reported}} if valid:
+                        code = reported
+                if refusal := model_refusal(status_code, code=code):
+                    raise LLMClientError(f"HTTP {status_code}{detail}", refusal=refusal) from e
                 if status_code == 429:
                     raise RateLimitError(f"Rate limited (HTTP {status_code}){detail}") from e
                 elif status_code == 408:
@@ -451,7 +458,6 @@ class OpenRouterLLMProvider:
                     raise LLMClientError(
                         f"HTTP {status_code}{detail}",
                         retryable=False,
-                        key_refused=status_code == 401,
                     ) from e
             except HTTPResponseAuditRejectedError as e:
                 raise LLMClientError("Provider response violated image audit policy", retryable=False) from e
