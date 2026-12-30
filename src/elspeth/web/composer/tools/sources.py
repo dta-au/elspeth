@@ -52,10 +52,12 @@ from elspeth.web.composer.source_rebind_fit import (
     DamagedDocument,
     FileSample,
     JsonFormatMisfit,
+    RebindFit,
     csv_rebind_fit,
     encoding_fit,
     json_format_misfit,
     json_rebind_fit,
+    shown_encoding,
 )
 from elspeth.web.composer.state import (
     CompositionState,
@@ -1441,15 +1443,21 @@ def _check_kept_options(
         content=data[:_INSPECT_SOURCE_MAX_BYTES], filename=blob["filename"], mime_type=blob["mime_type"], size_bytes=blob["size_bytes"]
     )
     config = {**deep_thaw(_source_options_for_prevalidation(resolved.options)), "on_validation_failure": on_validation_failure}
+    encoding_is_open = False
     if resolved.plugin == "csv":
-        fit = csv_rebind_fit(CSVSourceConfig.from_dict(config), sample)
+        csv_config = CSVSourceConfig.from_dict(config)
+        fit = csv_rebind_fit(csv_config, sample)
+        encoding_is_open = encoding_fit(csv_config.encoding, sample) != RebindFit(checked=True)
     elif resolved.plugin == "text":
         fit = encoding_fit(TextSourceConfig.from_dict(config).encoding, sample)
     else:
         fit = json_rebind_fit(JSONSourceConfig.from_dict(config), sample)
     if fit.misfits in (("encoding",), ("delimiter", "encoding")):
-        encoding = "the file's encoding" if encoding_fit("utf-8", sample).misfits else "'utf-8'"
+        shown = shown_encoding(sample)
+        encoding = "the file's encoding" if shown is None else repr(shown)
         message = f"The kept encoding cannot read the new file. {_RETRY_OPTIONS} and set encoding to {encoding}."
+        if shown is None:
+            message += " The sample cannot identify the file's encoding."
         message += " If the encoding is right and the file is damaged, send the same encoding."
         if "delimiter" in fit.misfits:
             message += f" To split the columns, set delimiter to {delimiter_for_filename(sample.filename) or ','!r}."
@@ -1464,6 +1472,14 @@ def _check_kept_options(
                 message += "To keep one column, send all options except blob_ref with the original delimiter."
                 return refuse(message, "source_options_file_mismatch")
             advice = f" To split the columns, send options with delimiter {delimiter!r}."
+        if encoding_is_open:
+            shown = shown_encoding(sample)
+            advice += (
+                " The sample cannot identify the file's encoding. Send the file's actual encoding"
+                if shown is None
+                else f" The file reads as {shown!r}. Send this encoding"
+            )
+            advice += " and a schema matching its columns with all other source options except blob_ref."
         return refuse(
             f"Source '{source_name}' was not rebound: its kept settings ({', '.join(fit.misfits)}) do not fit the new file. "
             f"Nothing was changed. Look at the new file, then call again and send options for it.{advice}",

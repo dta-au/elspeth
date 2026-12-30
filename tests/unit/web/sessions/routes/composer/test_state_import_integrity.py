@@ -180,14 +180,15 @@ async def test_import_refuses_hand_written_resolved_review_rows(tmp_path: Path) 
     client = TestClient(app)
     session = await service.create_session("alice", "Forged import", "local")
 
+    url = f"/api/sessions/{session.id}/state/yaml"
+    body = {"yaml": _llm_yaml(_FORGED_RESOLVED_ROWS)}
+    checked = client.post(f"{url}/missing-files", json=body)
     with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_pass_preflight):
-        response = client.post(
-            f"/api/sessions/{session.id}/state/yaml",
-            json={"yaml": _llm_yaml(_FORGED_RESOLVED_ROWS)},
-        )
+        response = client.post(url, json=body)
 
     assert response.status_code == 400, response.text
     detail = response.json()["detail"]
+    assert checked.status_code == 400 and checked.json()["detail"] == detail
     assert "Node 'score'" in detail
     assert "resolved" in detail
     # Audit hygiene: the refusal names the component, never echoes row content.
@@ -322,6 +323,7 @@ def _yaml_with_decision(component: str, user_term: str) -> str:
     [
         pytest.param("Source 'source'", _UNKNOWN_TERM, id="source-unknown-term"),
         pytest.param("Node 'score'", _UNKNOWN_TERM, id="node-unknown-term"),
+        pytest.param("Node 'score'", "null", id="node-malformed-term"),
         pytest.param("Sink 'main'", "drop_raw_html_fields", id="sink-registered-term"),
         pytest.param("Node 'score'", "'prompt_injection_shield_recommendation '", id="node-blank-behind"),
         pytest.param("Node 'score'", "' prompt_injection_shield_recommendation'", id="node-blank-before"),
@@ -339,9 +341,12 @@ async def test_import_refuses_a_review_row_that_the_saved_pipeline_could_not_hol
         control = client.post(url, json={"yaml": _llm_yaml("")})
         assert control.status_code == 200, control.text
         before = await service.get_current_state(session.id)
-        response = client.post(url, json={"yaml": _yaml_with_decision(component, user_term)})
+        body = {"yaml": _yaml_with_decision(component, user_term)}
+        checked = client.post(f"{url}/missing-files", json=body)
+        response = client.post(url, json=body)
 
     assert response.status_code == 400, response.text
+    assert checked.status_code == 400 and checked.json()["detail"] == response.json()["detail"]
     assert response.json()["detail"].startswith(component)
     assert _UNKNOWN_TERM not in response.json()["detail"]
     assert await service.get_current_state(session.id) == before
@@ -354,11 +359,14 @@ async def test_import_keeps_a_pending_decision_row_with_a_registered_term(tmp_pa
     client = TestClient(app)
     session = await service.create_session("alice", "Registered term", "local")
 
+    url = f"/api/sessions/{session.id}/state/yaml"
+    body = {"yaml": _yaml_with_decision("Node 'score'", "prompt_injection_shield_recommendation")}
+    checked = client.post(f"{url}/missing-files", json=body)
+    assert checked.status_code == 200, checked.text
+    assert await service.get_current_state(session.id) is None
+    assert await service.list_interpretation_events(session.id, status="all") == []
     with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_pass_preflight):
-        response = client.post(
-            f"/api/sessions/{session.id}/state/yaml",
-            json={"yaml": _yaml_with_decision("Node 'score'", "prompt_injection_shield_recommendation")},
-        )
+        response = client.post(url, json=body)
 
     assert response.status_code == 200, response.text
     record = await service.get_current_state(session.id)

@@ -24166,9 +24166,9 @@ def _transaction_order_violations(
                 return False
         return True
 
-    def call_site_violation(calls: list[ast.Call], *, transaction_scope: ast.AST, caller: ast.AST, expected: int = 1) -> str | None:
-        if len(calls) != expected:
-            return f"call sites={len(calls)} expected={expected}"
+    def call_site_violation(calls: list[ast.Call], *, transaction_scope: ast.AST, caller: ast.AST) -> str | None:
+        if len(calls) != 1:
+            return f"call sites={len(calls)} expected=1"
         if any(not _is_descendant(call, transaction_scope) for call in calls):
             return "subordinate call escapes its caller's fenced transaction"
         if any(_has_repeating_ancestor(call, stop=transaction_scope) for call in calls):
@@ -24259,13 +24259,7 @@ def _transaction_order_violations(
         fenced_context = _fenced_contexts(caller)[0]
         helper = index[helper_key]
         calls = helper_calls_in(caller, caller_key[0], helper_key)
-        # The first HTTP send and the initial intent use mutually exclusive branches.
-        two_sites = (
-            caller_key == (_SINK_LIFECYCLE, "SinkEffectLifecycle.begin_attempt")
-            and helper_key == (_SINK_LIFECYCLE, "SinkEffectLifecycle._insert_call")
-            and _reviewed_writer(caller, "69358c053c51cfa8d7eb03d6")
-        )
-        site_violation = call_site_violation(calls, transaction_scope=fenced_context.owner, caller=caller, expected=2 if two_sites else 1)
+        site_violation = call_site_violation(calls, transaction_scope=fenced_context.owner, caller=caller)
         if site_violation is not None:
             return site_violation
         if any(not exact_connection_argument(call, helper, fenced_context.connection) for call in calls):

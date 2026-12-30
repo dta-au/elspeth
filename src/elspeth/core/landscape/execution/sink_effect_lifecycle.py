@@ -817,69 +817,72 @@ class SinkEffectLifecycle:
                     )
                 ):
                     raise LandscapeRecordError("member send requires its own active HTTP intent")
-                self._insert_call(conn, operation_id=operation.operation_id, attempt=request, timestamp=now())
-                self._dispatches[request.attempt_id] = request
-                del self._pending_http[request.attempt_id]
-                return request
-            if request.member_ordinal is not None:
-                member = conn.execute(
-                    select(sink_effect_members_table)
-                    .where(
-                        sink_effect_members_table.c.effect_id == request.effect_id,
-                        sink_effect_members_table.c.ordinal == request.member_ordinal,
+                attempt = request
+                timestamp = now()
+                deferred = False
+            else:
+                if request.member_ordinal is not None:
+                    member = conn.execute(
+                        select(sink_effect_members_table)
+                        .where(
+                            sink_effect_members_table.c.effect_id == request.effect_id,
+                            sink_effect_members_table.c.ordinal == request.member_ordinal,
+                        )
+                        .with_for_update()
+                    ).fetchone()
+                    if member is None:
+                        raise LandscapeRecordError("sink effect attempt references a missing member")
+                operation = self._lock_operation(conn, request.effect_id)
+                attempt_id, existing_intent = _open_or_next_attempt_on(conn, request)
+                if existing_intent is not None:
+                    if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
+                        require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id, ordinal=request.member_ordinal)
+                    return self._attempt_loader.load(existing_intent)
+                timestamp = now()
+                conn.execute(
+                    sink_effect_attempts_table.insert().values(
+                        attempt_id=attempt_id,
+                        effect_id=request.effect_id,
+                        member_ordinal=request.member_ordinal,
+                        generation=request.generation,
+                        action=request.action.value,
+                        call_kind=request.call_kind.value,
+                        request_hash=request.request_hash,
+                        state=SinkEffectAttemptState.INTENT.value,
+                        evidence_json=None,
+                        evidence_hash=None,
+                        started_at=timestamp,
+                        completed_at=None,
+                        latency_ms=None,
                     )
-                    .with_for_update()
-                ).fetchone()
-                if member is None:
-                    raise LandscapeRecordError("sink effect attempt references a missing member")
-            operation = self._lock_operation(conn, request.effect_id)
-            attempt_id, existing_intent = _open_or_next_attempt_on(conn, request)
-            if existing_intent is not None:
+                )
+                if request.member_ordinal is not None and request.action in {
+                    SinkEffectAttemptAction.COMMIT,
+                    SinkEffectAttemptAction.RECONCILE,
+                }:
+                    conn.execute(
+                        sink_effect_members_table.update()
+                        .where(
+                            sink_effect_members_table.c.effect_id == request.effect_id,
+                            sink_effect_members_table.c.ordinal == request.member_ordinal,
+                            sink_effect_members_table.c.member_state != SinkEffectState.FINALIZED.value,
+                        )
+                        .values(member_state=SinkEffectState.IN_FLIGHT.value)
+                    )
                 if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
                     require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id, ordinal=request.member_ordinal)
-                return self._attempt_loader.load(existing_intent)
-            timestamp = now()
-            conn.execute(
-                sink_effect_attempts_table.insert().values(
-                    attempt_id=attempt_id,
-                    effect_id=request.effect_id,
-                    member_ordinal=request.member_ordinal,
-                    generation=request.generation,
-                    action=request.action.value,
-                    call_kind=request.call_kind.value,
-                    request_hash=request.request_hash,
-                    state=SinkEffectAttemptState.INTENT.value,
-                    evidence_json=None,
-                    evidence_hash=None,
-                    started_at=timestamp,
-                    completed_at=None,
-                    latency_ms=None,
-                )
-            )
-            if request.member_ordinal is not None and request.action in {
-                SinkEffectAttemptAction.COMMIT,
-                SinkEffectAttemptAction.RECONCILE,
-            }:
-                conn.execute(
-                    sink_effect_members_table.update()
-                    .where(
-                        sink_effect_members_table.c.effect_id == request.effect_id,
-                        sink_effect_members_table.c.ordinal == request.member_ordinal,
-                        sink_effect_members_table.c.member_state != SinkEffectState.FINALIZED.value,
-                    )
-                    .values(member_state=SinkEffectState.IN_FLIGHT.value)
-                )
-            if effect.input_kind == SinkEffectInputKind.PIPELINE_MEMBERS.value:
-                require_sink_members_on(conn, run_id=effect.run_id, effect_id=request.effect_id, ordinal=request.member_ordinal)
-            row = conn.execute(select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == attempt_id)).one()
-            attempt = self._attempt_loader.load(row)
-            deferred = request.local_inspection or (request.member_ordinal is not None and request.call_kind is CallType.HTTP)
+                row = conn.execute(select(sink_effect_attempts_table).where(sink_effect_attempts_table.c.attempt_id == attempt_id)).one()
+                attempt = self._attempt_loader.load(row)
+                deferred = request.local_inspection or (request.member_ordinal is not None and request.call_kind is CallType.HTTP)
             if not deferred:
                 self._insert_call(conn, operation_id=operation.operation_id, attempt=attempt, timestamp=timestamp)
+        # Only a committed dispatch consumes the original member intent.
         if deferred:
-            self._pending_http[attempt_id] = attempt
+            self._pending_http[attempt.attempt_id] = attempt
         else:
-            self._dispatches[attempt_id] = attempt
+            self._dispatches[attempt.attempt_id] = attempt
+            if isinstance(request, SinkEffectAttempt):
+                del self._pending_http[attempt.attempt_id]
         return attempt
 
     def get_attempts(self, effect_id: str) -> tuple[SinkEffectAttempt, ...]:
@@ -1387,14 +1390,16 @@ class SinkEffectLifecycle:
             has_provider_usage=False,
         )
         # A local inspection, a nested send's summary and a direct member
-        # refused before dispatch have only a finished call.
-        if not late and (
-            attempt.attempt_id in self._pending_http
-            or (
-                attempt.attempt_id not in self._dispatches
-                and attempt.call_kind == CallType.HTTP.value
-                and (attempt.member_ordinal is not None or attempt.action is SinkEffectAttemptAction.INSPECT)
-                and conn.scalar(select(calls_table.c.call_id).where(calls_table.c.call_id == attempt.attempt_id)) is None
+        # refused before dispatch have only a finished call. A dispatch whose
+        # commit was not confirmed may have left its row.
+        if (
+            not late
+            and attempt.attempt_id not in self._dispatches
+            and attempt.call_kind == CallType.HTTP.value
+            and (attempt.member_ordinal is not None or attempt.action is SinkEffectAttemptAction.INSPECT)
+            and (
+                (attempt.member_ordinal is None and attempt.attempt_id in self._pending_http)
+                or conn.scalar(select(calls_table.c.call_id).where(calls_table.c.call_id == attempt.attempt_id)) is None
             )
         ):
             self._insert_call(

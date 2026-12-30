@@ -3111,7 +3111,7 @@ def _csv_source_field_resolution_error_diagnostic(
             "look like headers, so those values are treated as potential row content."
         ),
         suggested_repair=(
-            "Rename colliding or invalid CSV headers, correct field_mapping keys and "
+            "Set `encoding` to the file's text encoding, rename colliding or invalid CSV headers, correct field_mapping keys and "
             "values to match normalized source headers, or declare explicit `columns` "
             "for headerless input, then re-run preview_pipeline."
         ),

@@ -506,6 +506,7 @@ def test_csv_encoding_that_is_not_text_blocks_the_proof(tmp_path: Path, encoding
     assert [(item["code"], item["severity"], item["evidence_locator"]["error_class"]) for item in diagnostics] == [
         ("csv_source_field_resolution_error", "blocking", "ValueError")
     ]
+    assert "encoding" in diagnostics[0]["suggested_repair"]
 
 
 def test_csv_options_are_refused_in_a_fixed_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

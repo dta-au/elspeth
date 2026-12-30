@@ -20,7 +20,7 @@ import pytest
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.plugins.sources.csv_source import CSVSource, CSVSourceConfig
-from elspeth.web.composer.source_rebind_fit import FileSample, RebindFit, csv_rebind_fit
+from elspeth.web.composer.source_rebind_fit import FileSample, RebindFit, csv_rebind_fit, encoding_fit, shown_encoding
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools import ToolResult, build_set_pipeline_candidate, sources
 from elspeth.web.composer.tools._common import _source_options_for_prevalidation
@@ -324,6 +324,43 @@ def test_delimiter_and_encoding_are_both_named_and_repaired_together(blob_env: d
     assert retry.success and options.items() <= deep_thaw(retry.updated_state.sources["source"].options).items()
 
 
+@pytest.mark.parametrize(("encoding", "misfits"), [("ascii", "schema, encoding"), ("latin-1", "schema")])
+def test_schema_retry_distinguishes_unreadable_bytes_from_an_uncertain_encoding(
+    blob_env: dict[str, Any], encoding: str, misfits: str
+) -> None:
+    state = _bound(blob_env, "a.csv", "order_id,total\n1,10\n", {"schema": _ORDERS, "encoding": encoding})
+    new = _upload_csv(blob_env, "b.csv", "name,email\nZoë,y\n")
+    refused = _call(blob_env, state, new)
+    assert not refused.success and refused.updated_state is state
+    (error,) = [entry for entry in refused.validation.errors if entry.error_code == _CODE]
+    assert f"kept settings ({misfits})" in error.message
+    assert "The file reads as 'utf-8'. Send this encoding and a schema matching its columns" in error.message
+    options = {**_OBSERVED, "encoding": "utf-8"}
+    retry = _call(blob_env, state, new, options)
+    assert retry.success and options.items() <= deep_thaw(retry.updated_state.sources["source"].options).items()
+
+
+def test_every_kept_setting_that_misses_names_an_unreadable_encoding() -> None:
+    def fit(content: bytes, **options: Any) -> RebindFit:
+        config = {"path": "b.csv", "on_validation_failure": "discard", "schema": _OBSERVED["schema"], **options}
+        return csv_rebind_fit(
+            CSVSourceConfig.from_dict(config), FileSample(content=content, filename="b.csv", mime_type="text/csv", size_bytes=len(content))
+        )
+
+    assert fit(b"1,2,\xe9\n", columns=["a", "b"]).misfits == ("columns", "encoding")
+    # Wider characters read as single bytes prove nothing about UTF-8.
+    wide = FileSample(content="name,email\n".encode("utf-16-le"), filename="b.csv", mime_type="text/csv", size_bytes=22)
+    assert encoding_fit("utf-8", wide) == RebindFit(checked=False) and shown_encoding(wide) is None
+
+
+@pytest.mark.parametrize(("encoding", "text"), [("utf-8", "name,email\nZoë,y\n"), ("latin-1", "name,email\nZoe,y\n")])
+def test_a_schema_misfit_in_a_proven_encoding_says_nothing_about_the_encoding(blob_env: dict[str, Any], encoding: str, text: str) -> None:
+    state = _bound(blob_env, "a.csv", "order_id,total\n1,10\n", {"schema": _ORDERS, "encoding": encoding})
+    refused = _call(blob_env, state, _upload_csv(blob_env, "b.csv", text))
+    (error,) = [entry for entry in refused.validation.errors if entry.error_code == _CODE]
+    assert "kept settings (schema)" in error.message and "encoding" not in error.message
+
+
 def test_bytes_the_kept_encoding_cannot_read_are_distinct_from_a_cut_character() -> None:
     def fit(content: bytes, *, complete: bool = False, **options: Any) -> RebindFit:
         config = {"path": "b.csv", "on_validation_failure": "discard", "schema": _ORDERS, **options}
@@ -336,7 +373,7 @@ def test_bytes_the_kept_encoding_cannot_read_are_distinct_from_a_cut_character()
     # The sample may end inside a character.
     assert fit(table.encode()[:-1]) == RebindFit(checked=True)
     # A proven misfit is still refused.
-    assert fit(b"name,email\ncaf\xe9,y\n") == RebindFit(checked=True, misfits=("schema",))
+    assert fit(b"name,email\ncaf\xe9,y\n") == RebindFit(checked=True, misfits=("schema", "encoding"))
     assert fit("name,email\ncaf\u00e9,y\n".encode(), encoding="latin-1") == RebindFit(checked=True, misfits=("schema",))
     # No complete header in this reading until EOF. UTF-8 cannot restore the declared fields either.
     other = b"name,email\nxy,y\n"

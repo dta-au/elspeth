@@ -24,7 +24,7 @@ from elspeth.core.landscape.schema import calls_table, run_coordination_table, t
 from elspeth.core.landscape.transaction_ownership import require_no_active_transaction
 from elspeth.core.payload_ledger import files
 from elspeth.core.payload_ledger.arbitration import NestedAcquisitionError
-from tests.fixtures.landscape import leader_coordination_token
+from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run
 from tests.fixtures.payload_calls import _REQUEST, _RESPONSE, _RUN, _Run, _run
 from tests.unit.core.landscape.test_call_payload_publication import _coverage, _fields
 from tests.unit.core.landscape.test_call_recording import _claim_state, _setup
@@ -91,6 +91,41 @@ class DispatchCases:
             assert json.loads(repeat.context_before_json) == {"repeat_call_ids": [c.call_id for c in opened]}
             assert visit(NodeAttempt(number=2, claim_first=1)).context_before_json is None
             assert factory.query.get_calls(state) == opened
+
+    def test_operation_must_belong_to_the_dispatch_leader_run_before_insert(self, call_url: str) -> None:
+        from elspeth.core.landscape import LandscapeDB
+
+        with LandscapeDB.from_url(call_url) as db:
+            current = make_recorder_with_run(db=db)
+            other = make_recorder_with_run(db=db)
+            execution = RecorderFactory(db).execution
+            own = execution.begin_operation(current.source_node_id, "source_load", coordination_token=current.coordination_token)
+            foreign = execution.begin_operation(other.source_node_id, "source_load", coordination_token=other.coordination_token)
+            inserts = []
+
+            @event.listens_for(db.engine, "before_cursor_execute")
+            def record(conn, cursor, statement, parameters, context, many):
+                if statement.startswith("INSERT INTO calls "):
+                    inserts.append(statement)
+
+            def dispatch(operation_id: str) -> PendingCall:
+                return execution.begin_call(
+                    operation_id=operation_id,
+                    coordination_token=current.coordination_token,
+                    call_index=0,
+                    call_type=CallType.LLM,
+                    effect_class=CallEffect.PAID,
+                    request_data=RawCallPayload({"prompt": 1}),
+                )
+
+            with pytest.raises(AuditIntegrityError, match="call parent operation does not belong to the authorized run"):
+                dispatch(foreign.operation_id)
+            assert inserts == []
+            assert not execution.get_operation_calls(foreign.operation_id)
+            dispatch(own.operation_id)
+            assert len(inserts) == 1
+            (opened,) = execution.get_operation_calls(own.operation_id)
+            assert opened.status is CallStatus.SENT
 
     def test_separate_publications_and_journal(self, call_url: str, tmp_path: Path):
         with _run(call_url, tmp_path) as run:

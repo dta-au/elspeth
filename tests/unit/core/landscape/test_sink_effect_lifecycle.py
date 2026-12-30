@@ -7,7 +7,8 @@ from dataclasses import replace
 from datetime import timedelta
 
 import pytest
-from sqlalchemy import func, select
+from sqlalchemy import Connection, event, func, select
+from sqlalchemy.engine.interfaces import DBAPIConnection
 from sqlalchemy.exc import IntegrityError
 
 from elspeth.contracts import CallType
@@ -464,6 +465,72 @@ def test_attempt_return_records_one_success_call_and_is_idempotent(db_factory: t
     with db.read_only_connection() as conn:
         operation_id = conn.scalar(select(operations_table.c.operation_id).where(operations_table.c.sink_effect_id == effect.effect_id))
         assert conn.scalar(select(calls_table.c.call_index).where(calls_table.c.operation_id == operation_id)) == 0
+
+
+def test_member_http_intent_can_retry_after_dispatch_commit_fails(db_factory: tuple[LandscapeDB, RecorderFactory]) -> None:
+    db, factory = db_factory
+    effect, _, lease = _prepared(factory, count=1)
+    repo = factory.execution.sink_effects
+    token = leader_coordination_token(factory, effect.run_id)
+    intent = repo.begin_attempt(
+        SinkEffectAttemptRequest(effect.effect_id, 0, lease.generation, SinkEffectAttemptAction.COMMIT, CallType.HTTP, "f" * 64),
+        coordination_token=token,
+    )
+    query = select(calls_table.c.call_id, calls_table.c.status)
+
+    def fail_commit(conn: Connection) -> None:
+        assert conn.execute(query).one() == (intent.attempt_id, "sent")
+        raise RuntimeError("dispatch commit failed")
+
+    event.listen(db.engine, "commit", fail_commit)
+    try:
+        with pytest.raises(RuntimeError, match="dispatch commit failed"):
+            repo.begin_attempt(intent, coordination_token=token)
+    finally:
+        event.remove(db.engine, "commit", fail_commit)
+    with db.read_only_connection() as conn:
+        assert conn.execute(query).all() == []
+    assert repo._lifecycle._pending_http.get(intent.attempt_id) is intent
+    assert intent.attempt_id not in repo._lifecycle._dispatches
+
+    assert repo.begin_attempt(intent, coordination_token=token) is intent
+    assert repo._lifecycle._dispatches.get(intent.attempt_id) is intent
+    assert intent.attempt_id not in repo._lifecycle._pending_http
+    with db.read_only_connection() as conn:
+        assert conn.execute(query).one() == (intent.attempt_id, "sent")
+    with pytest.raises(LandscapeRecordError, match="active HTTP intent"):
+        repo.begin_attempt(intent, coordination_token=token)
+
+
+def test_lost_answer_of_a_committed_member_dispatch_can_be_settled(db_factory: tuple[LandscapeDB, RecorderFactory]) -> None:
+    db, factory = db_factory
+    effect, _, lease = _prepared(factory, count=1)
+    repo = factory.execution.sink_effects
+    token = leader_coordination_token(factory, effect.run_id)
+    intent = repo.begin_attempt(
+        SinkEffectAttemptRequest(effect.effect_id, 0, lease.generation, SinkEffectAttemptAction.COMMIT, CallType.HTTP, "f" * 64),
+        coordination_token=token,
+    )
+    commit = db.engine.dialect.do_commit
+
+    def commit_and_lose_the_answer(connection: DBAPIConnection) -> None:
+        commit(connection)
+        raise RuntimeError("commit answer lost")
+
+    with (
+        pytest.MonkeyPatch.context() as patch,
+        pytest.raises(RuntimeError, match="commit answer lost"),
+    ):
+        patch.setattr(db.engine.dialect, "do_commit", commit_and_lose_the_answer)
+        repo.begin_attempt(intent, coordination_token=token)
+    query = select(calls_table.c.call_id, calls_table.c.status)
+    with db.read_only_connection() as conn:
+        assert conn.execute(query).one() == (intent.attempt_id, "sent")
+
+    repo.mark_response_lost(intent.attempt_id, coordination_token=token)
+    with db.read_only_connection() as conn:
+        call_id, status = conn.execute(query).one()
+    assert call_id == intent.attempt_id and status != "sent"
 
 
 def test_attempt_calls_record_adapter_declared_transport(db_factory: tuple[LandscapeDB, RecorderFactory]) -> None:

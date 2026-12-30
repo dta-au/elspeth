@@ -1148,7 +1148,7 @@ def test_rebind_table(blob_env: Any, setting: str, derived: bool, second: bytes,
     assert notice not in hints and notice not in result.approval_notes
 
 
-@pytest.mark.parametrize(("codec", "advice"), [("utf-8", "'utf-8'"), ("latin-1", "the file's encoding")])
+@pytest.mark.parametrize(("codec", "advice"), [("utf-8", "'utf-8'"), ("utf-16", "'utf-16'"), ("latin-1", "the file's encoding")])
 def test_rebind_unreadable_encoding(blob_env: Any, codec: str, advice: str) -> None:
     with blob_env["engine"].begin() as c:
         for key, data in ((ORIGINAL, b"name\nAmy\n"), (TABLE, "name\nZoë\n".encode(codec))):
@@ -1156,9 +1156,10 @@ def test_rebind_unreadable_encoding(blob_env: Any, codec: str, advice: str) -> N
     bound = facts._bind(blob_env, ONE, ORIGINAL, inline._empty_state(), options=edits.OBSERVED | {"encoding": "ascii"})
     result = _execute(ONE, {"blob_id": TABLE, "on_success": "rows"}, bound.updated_state, blob_env)
     assert not result.success and result.updated_state is bound.updated_state
+    uncertainty = " The sample cannot identify the file's encoding." if codec == "latin-1" else ""
     assert result.validation.errors[0].message == (
         "The kept encoding cannot read the new file. Nothing was changed. "
-        f"Retry with all source options except blob_ref, including schema, and set encoding to {advice}."
+        f"Retry with all source options except blob_ref, including schema, and set encoding to {advice}.{uncertainty}"
         " If the encoding is right and the file is damaged, send the same encoding."
     )
     retry = facts._bind(blob_env, ONE, TABLE, bound.updated_state, options=edits.OBSERVED | {"encoding": codec})
