@@ -853,9 +853,8 @@ class TestExecuteEndpoint:
         assert resp.status_code == 500
         detail = resp.json()["detail"]
         assert detail["error_type"] == "blob_source_path_mismatch"
-        assert detail["kind"] == "blob_source_path_mismatch"
+        assert {"kind", "message"}.isdisjoint(detail)
         assert "structurally valid" in detail["detail"]
-        assert detail["message"] == detail["detail"]
         assert "issue" not in detail
         assert "/internal/" not in detail["detail"]
 
@@ -1050,7 +1049,7 @@ class TestExecuteEndpoint:
         body = resp.json()
         detail = body["detail"]
         assert detail["error_type"] == "semantic_contract_violation"
-        assert detail["kind"] == "semantic_contract_violation"
+        assert {"kind", "message"}.isdisjoint(detail)
         assert detail["detail"] == str(exc)
         assert detail["errors"][0]["component"] == "node:explode"
         assert detail["errors"][0]["severity"] == "high"
@@ -1109,7 +1108,7 @@ class TestExecuteEndpoint:
         assert resp.status_code == 422
         detail = resp.json()["detail"]
         assert detail["error_type"] == "pipeline_validation_failure"
-        assert detail["kind"] == "pipeline_validation_failure"
+        assert {"kind", "message"}.isdisjoint(detail)
         assert detail["detail"] == str(exc)
         assert detail["errors"][0]["component_id"] == "rate"
         assert detail["errors"][0]["message"].startswith("Graph validation failed")
@@ -1140,7 +1139,6 @@ class TestExecuteEndpoint:
         assert resp.json()["detail"] == {
             "error_type": "execution_not_ready",
             "detail": "Pipeline is not ready for execution.",
-            "kind": "execution_not_ready",
             "blockers": [
                 {
                     "code": "runtime_admission",
@@ -1169,7 +1167,6 @@ class TestExecuteEndpoint:
         assert resp.json()["detail"] == {
             "error_type": "execution_not_ready",
             "detail": "Pipeline is not ready for execution.",
-            "kind": "execution_not_ready",
             "blockers": [],
         }
 
@@ -1192,8 +1189,6 @@ class TestExecuteEndpoint:
         assert resp.json()["detail"] == {
             "error_type": "completion_gate_integrity_failure",
             "detail": "Persisted completion-gate facts failed integrity validation.",
-            "kind": "completion_gate_integrity_failure",
-            "message": "Persisted completion-gate facts failed integrity validation.",
         }
         log_error.assert_called_once_with(
             "completion_gate_integrity_failure",
@@ -1227,14 +1222,13 @@ class TestExecuteEndpoint:
         body = resp.json()
         detail = body["detail"]
         assert detail["error_type"] == "interpretation_placeholder_unresolved"
-        assert detail["kind"] == "interpretation_placeholder_unresolved"
+        assert {"kind", "message"}.isdisjoint(detail)
         # Message names every unresolved site so the operator sees them
         # without needing to expand the banner.
         assert "{{interpretation:cool}}" in detail["detail"]
         assert "rate_node" in detail["detail"]
         assert "{{interpretation:important}}" in detail["detail"]
         assert "summarise_node" in detail["detail"]
-        assert detail["message"] == detail["detail"]
         # Structured placeholder list — the frontend renders per-site
         # entries from this without parsing the message string.
         assert detail["placeholders"] == [

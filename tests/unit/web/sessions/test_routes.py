@@ -1218,6 +1218,62 @@ def test_send_message_response_includes_pending_proposals_created_during_compose
 
 
 @pytest.mark.asyncio
+async def test_completed_turn_reads_only_undecided_proposals(tmp_path: Path) -> None:
+    from elspeth.web.sessions import service as session_service
+    from elspeth.web.sessions.models import composition_proposals_table as cards
+
+    app, service = _make_app(tmp_path)
+    app.state.composer_service = _make_composer_mock("Continuing")
+    session = await service.create_session("alice", "Review", "local")
+    base = f"/api/sessions/{session.id}"
+    statuses = ("committed", "rejected", "pending", "unknown")
+    for status in statuses:
+        await _create_test_composition_proposal(
+            service,
+            session_id=session.id,
+            tool_call_id=f"call_{status}",
+            tool_name="set_metadata",
+            summary="Set metadata",
+            rationale="Requested",
+            affects=("metadata",),
+            arguments_json={"patch": {"name": status}},
+            base_state_id=None,
+            actor="composer-web:user:alice",
+        )
+
+    with service._engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
+        try:
+            for status in statuses:
+                damaged = cards.update().where(cards.c.tool_call_id == f"call_{status}").values(status=status, arguments_redacted_json=[])
+                assert conn.execute(damaged).rowcount == 1
+        finally:
+            conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        for turn in range(2):
+            head = await service.get_current_state(session.id)
+            body = message_body(f"Continue {turn}", state_id=head.id if head is not None else None)
+            with (
+                structlog.testing.capture_logs() as log,
+                patch.object(session_service, "_proposal_record_from_row", wraps=session_service._proposal_record_from_row) as decode,
+            ):
+                reply = await _settled_composer_response_async(client, app, path=f"{base}/messages", body=body)
+            assert reply.status_code == 200, reply.text
+            assert reply.json()["proposals"] == []
+            assert sorted(call.args[0].status for call in decode.call_args_list) == ["pending", "unknown"]
+            (warning,) = [entry for entry in log if entry["event"] == "composer_turn_proposals_unavailable"]
+            assert warning["session_id"] == str(session.id) and warning["count"] == 2
+
+        listing = await client.get(f"{base}/proposals")
+        assert listing.status_code == 200 and listing.json() == []
+        assert listing.headers["X-Elspeth-Proposals-Unavailable"] == "4"
+        pending = await client.get(f"{base}/proposals?status=pending")
+        assert pending.status_code == 200 and pending.json() == []
+        assert pending.headers["X-Elspeth-Proposals-Unavailable"] == "1"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("road", ["pending", "send", "finish", "reject", "accept", "transaction", "list", "events", "terminal"])
 async def test_proposal_display_boundaries(tmp_path: Path, road: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from elspeth.web.sessions.models import composition_proposals_table as cards

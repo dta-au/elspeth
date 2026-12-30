@@ -531,6 +531,9 @@ async def test_proposal_list_keeps_the_healthy_neighbour(service, damage: str) -
         assert listing.omitted_ids == [str(first.id)]
         (visible,) = listing
         assert visible.id == second.id
+        rejected = await service.list_composition_proposals(session.id, status="rejected", for_display=True)
+        assert [record.id for record in rejected] == [second.id]
+        assert rejected.omitted_ids == ([] if damage == "pending" else [str(first.id)])
     if damage in {"created", "rejected"}:
         with pytest.raises(AuditIntegrityError):
             await service.list_proposal_events(session.id)

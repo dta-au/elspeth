@@ -2371,27 +2371,6 @@ class ElspethSettings(BaseModel):
             )
         return self
 
-    @model_validator(mode="before")
-    @classmethod
-    def reject_legacy_source_field(cls, data: Any) -> Any:
-        """Reject the singular ``source:`` YAML key per ADR-025 §1.
-
-        ELSPETH's source surface is plural by contract. The legacy
-        ``source: { ... }`` shape is deleted, not deprecated. A YAML
-        config that supplies ``source:`` instead of ``sources:`` is a
-        configuration error; the operator must rewrite as
-        ``sources:\\n  <name>: { ... }``.
-        """
-        if type(data) is not dict:
-            return data
-        if "source" in data and data["source"] is not None:
-            raise ValueError(
-                "Configuration uses the deleted singular 'source:' field. "
-                "Per ADR-025 the source surface is plural; rewrite as "
-                "'sources:\\n  <name>: { ... }' (e.g. 'sources: { primary: { plugin: ... } }')."
-            )
-        return data
-
     @model_validator(mode="after")
     def validate_export_sink_exists(self) -> "ElspethSettings":
         """Ensure export.sink references a defined sink when enabled."""

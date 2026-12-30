@@ -4977,14 +4977,14 @@ class SessionServiceImpl:
         conn: Connection,
         *,
         session_id: UUID,
-        status: ProposalLifecycleStatus | None = None,
+        status_filter: ColumnElement[bool] | None,
         for_display: bool = False,
     ) -> ProposalListing[CompositionProposalRecord]:
         enriched = ProposalListing[CompositionProposalRecord]()
         sid = str(session_id)
         stmt = select(composition_proposals_table).where(composition_proposals_table.c.session_id == sid)
-        if status is not None:
-            stmt = stmt.where(composition_proposals_table.c.status == status)
+        if status_filter is not None:
+            stmt = stmt.where(status_filter)
         stmt = stmt.order_by(composition_proposals_table.c.created_at)
         rows = conn.execute(stmt).fetchall()
         records: list[CompositionProposalRecord] = []
@@ -5063,7 +5063,10 @@ class SessionServiceImpl:
 
         def _sync() -> ProposalListing[CompositionProposalRecord]:
             with self._engine.connect() as conn:
-                return self._list_composition_proposals_on_connection(conn, session_id=session_id, status=status, for_display=for_display)
+                predicate = composition_proposals_table.c.status == status if status is not None else None
+                return self._list_composition_proposals_on_connection(
+                    conn, session_id=session_id, status_filter=predicate, for_display=for_display
+                )
 
         return cast(ProposalListing[CompositionProposalRecord], await self._run_sync(_sync))
 
@@ -10690,7 +10693,11 @@ class SessionServiceImpl:
                 if attempted_audit_rows is not None and audit_rows != attempted_audit_rows:
                     raise _ComposerTerminalRetryStateChanged("immutable terminal audit bundle changed")
                 attempted_audit_rows = audit_rows
-                listing = self._list_composition_proposals_on_connection(conn, session_id=running.claim.session_id, for_display=True)
+                status = composition_proposals_table.c.status
+                undecided = and_(status.is_distinct_from("committed"), status.is_distinct_from("rejected"))
+                listing = self._list_composition_proposals_on_connection(
+                    conn, session_id=running.claim.session_id, status_filter=undecided, for_display=True
+                )
                 proposals = tuple(listing)
                 omitted_count = len(listing.omitted_ids)
                 if recovery is not None and recovery.failure_reason == "target_unavailable":
@@ -10759,6 +10766,7 @@ class SessionServiceImpl:
 
         settled = await self._run_composer_terminal_sql(running, _sync, can_retry=_can_retry, required_work=required_work)
         if omitted_count and settled.status == "completed":
+            # Count unavailable proposals with pending or undetermined status.
             self._log.warning("composer_turn_proposals_unavailable", session_id=sid, count=omitted_count)
         return settled
 

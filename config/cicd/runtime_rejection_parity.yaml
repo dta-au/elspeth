@@ -844,16 +844,6 @@ sites:
   disposition: not_authorable
   note: '`collection_probes` is not among the keys _generate_pipeline_dict emits (yaml_generator.py:409);
     it always takes its empty default (config.py:2176), which this validator admits.'
-- key: 776463e24d99af80
-  path: src/elspeth/core/config.py
-  qualname: ElspethSettings.reject_legacy_source_field
-  exception: ValueError
-  message: 'Configuration uses the deleted singular ''source:'' field. Per ADR-025 the source surface
-    is plural; rewrite as ''sources:\n <name>: { ... }'' (e.g. ''sources: { pri'
-  ordinal: 0
-  disposition: not_authorable
-  note: The generator emits the plural `sources` mapping unconditionally (yaml_generator.py:204-206) and
-    has no code path that writes a singular `source:` key, so config.py:2034 cannot fire.
 - key: 479c002a2fa26a75
   path: src/elspeth/core/config.py
   qualname: ElspethSettings.validate_export_sink_exists

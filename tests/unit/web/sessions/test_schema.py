@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
+import pg_query
 import pytest
-from sqlalchemy import CheckConstraint, UniqueConstraint, create_mock_engine, insert, inspect, select, text
+from sqlalchemy import CheckConstraint, Connection, UniqueConstraint, create_mock_engine, insert, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import QueuePool
 
@@ -34,6 +37,8 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.schema import (
     _COORDINATION_HARD_CUT_TABLES,
+    _REQUIRED_AUDIT_TRIGGERS,
+    SessionSchemaAuthority,
     SessionSchemaError,
     _create_session_tables,
     _stamp_schema_sentinels,
@@ -513,37 +518,7 @@ def test_current_schema_includes_coordination_hard_cut_tables_and_expiry_indexes
     # 55 pairs with Landscape40 for identity owners and durable admission evidence.
     # _COORDINATION_HARD_CUT_EPOCH tracks this by exact equality, so a bump
     # that missed it would stop every session DB from opening.
-    # 56 couples sparse proposal display with structured stored validation errors.
-    # Epoch 57 replaces the fallback prompt digest with the approved artifact anchor.
-    # Epoch 58 adds 64-bit quota limits and nullable ledger usage measures.
-    # Epoch 61 defaults preferences to freeform and retires the mode banner.
-    # Epoch 64 admits the distinct cost-accounting failure classification.
-    # Epoch 65: completion_gates.advisor_signoff.note became a required key
-    # (elspeth-032ec69c41), so an epoch-64 envelope cannot be read forward.
-    # Epoch 66 binds control-message provenance in the v2 checksum; v1 rows
-    # must be rejected at startup rather than during conversation replay.
-    # Epoch 67 binds coalesce branch order and sources order in the composer
-    # authority hashes; stored epoch-66 preimages cannot be re-verified.
-    # Epoch 68 adds ordinary proposal checkpoint rebase reasons.
-    # Epoch 69 adds immutable freeform message ingress receipts.
-    # Epoch 70 stores the tutorial Build stage as build.
-    # Epoch 71 removes the Composer mode preference and adds mode-neutral
-    # fork/revert receipts.
-    # Epoch 72 persists durable composer operations and exact operation ingress binding.
-    # Epoch 73 is retired: independent recovery and auth branches used it for
-    # different shapes. Epoch 74 adds recovery bookmarks and checkpoint owners.
-    # Epoch 75 adds auth families and ticket bindings without removing recovery.
-    # Epoch 76 requires committed terminal graph-review facts on effective reads.
-    # Epoch 77 retains that authority, makes container storage optional and
-    # enforces its singleton across actors; neither epoch-76 predecessor suffices.
-    # Epoch 79 adds optional full-text prompt review snapshots and approval evidence.
-    # Epoch 80 adds Composer tool effect receipts.
-    # Epoch 81 indexes private replay identities on both JSON copies.
-    # Epoch 82 persists independent shared import custody.
-    # Epoch 83 changes the stored Composer hint and inventory contracts.
-    # Epoch 84 distinguishes the admitted operation from received tool arguments.
-    # Epoch 88 binds shield decisions to model inputs.
-    assert SESSION_SCHEMA_EPOCH == 88
+    assert SESSION_SCHEMA_EPOCH == 89
     assert {"prompt_review_snapshots", "prompt_file_approvals"} <= set(inspector.get_table_names())
     approval_columns = {column["name"]: column for column in inspector.get_columns("prompt_file_approvals")}
     assert approval_columns["blob_id"]["nullable"] is False
@@ -730,7 +705,7 @@ def test_session_operation_authority_shape_retains_exact_nonnull_fields() -> Non
     assert session_operation_fences_table.primary_key.columns.keys() == ["session_id"]
 
 
-@pytest.mark.parametrize("previous", [72, 73, 87])
+@pytest.mark.parametrize("previous", [72, 73, 87, 88])
 def test_previous_epoch_rejection_does_not_rewrite_store(previous: int) -> None:
     eng = create_session_engine("sqlite:///:memory:")
     initialize_session_schema(eng)
@@ -808,6 +783,31 @@ def test_epoch_36_database_is_rejected_by_epoch_44_runtime() -> None:
         initialize_session_schema(eng)
 
 
+def _required_postgres_trigger_bindings() -> set[tuple[str, str]]:
+    """Read the table and trigger pairs from the catalog query the authority issues."""
+    conn = MagicMock(spec=Connection)
+    conn.dialect = SimpleNamespace(name="postgresql")
+    conn.execute.return_value = [(name,) for name in _REQUIRED_AUDIT_TRIGGERS]
+    SessionSchemaAuthority(conn).validate_required_triggers()
+    (query,) = conn.execute.call_args.args
+    (statement,) = json.loads(pg_query.query_parse_json(str(query)))["stmts"]
+    where = statement["stmt"]["SelectStmt"]["whereClause"]["BoolExpr"]
+    assert where["boolop"] == "AND_EXPR"
+    (tables,) = [arg["BoolExpr"] for arg in where["args"] if "BoolExpr" in arg and arg["BoolExpr"]["boolop"] == "OR_EXPR"]
+    bindings = set()
+    for branch in tables["args"]:
+        assert branch["BoolExpr"]["boolop"] == "AND_EXPR"
+        relation, names = branch["BoolExpr"]["args"]
+        for condition, column in ((relation, ["relation", "relname"]), (names, ["trigger", "tgname"])):
+            expr = condition["A_Expr"]
+            assert expr["name"] == [{"String": {"sval": "="}}]
+            assert [field["String"]["sval"] for field in expr["lexpr"]["ColumnRef"]["fields"]] == column
+        table = relation["A_Expr"]["rexpr"]["A_Const"]["sval"]["sval"]
+        for item in names["A_Expr"]["rexpr"]["List"]["items"]:
+            bindings.add((table, item["A_Const"]["sval"]["sval"]))
+    return bindings
+
+
 def test_postgres_schema_emits_native_audit_trigger_ddl() -> None:
     """PostgreSQL bootstrap emits all native triggers, never SQLite syntax."""
     emitted: list[str] = []
@@ -819,8 +819,16 @@ def test_postgres_schema_emits_native_audit_trigger_ddl() -> None:
     _create_all_on_mock_engine(engine)
 
     assert any("CREATE TABLE chat_messages" in statement for statement in emitted)
-    ddl = "\n".join(emitted)
+    ddl = ";\n".join(emitted)
+    statements = json.loads(pg_query.query_parse_json(ddl))["stmts"]
+    triggers = [row["stmt"]["CreateTrigStmt"] for row in statements if "CreateTrigStmt" in row["stmt"]]
+    bindings = {(trigger["relation"]["relname"], trigger["trigname"]) for trigger in triggers}
+    assert len(bindings) == len(triggers)
+    assert bindings == _required_postgres_trigger_bindings()
+    assert {name for _, name in bindings} == _REQUIRED_AUDIT_TRIGGERS
     for trigger_name in (
+        "trg_composer_async_operations_transition_guard",
+        "trg_composer_async_operations_no_delete_live",
         "trg_interpretation_events_immutable_resolved",
         "trg_interpretation_events_no_delete_resolved",
         "trg_composer_completion_events_no_update",
@@ -1518,7 +1526,6 @@ def test_session_schema_authority_stamps_asserts_and_validates_on_an_engine_or_a
 
     from elspeth.web.sessions.engine import create_session_engine
     from elspeth.web.sessions.models import metadata, schema_identity_table
-    from elspeth.web.sessions.schema import SessionSchemaAuthority
 
     engine = create_session_engine("sqlite:///:memory:")
     metadata.create_all(engine)

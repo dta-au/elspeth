@@ -252,7 +252,7 @@ def test_pipeline_validation_refusal_uses_the_shared_execution_422_shape(closed_
 
     assert response.status_code == 422
     detail = response.json()["detail"]
-    assert detail["kind"] == "pipeline_validation_failure"
+    assert detail["error_type"] == "pipeline_validation_failure"
     assert detail == pipeline_validation_http_exception(compiled.error).detail
     assert audit.requested == []
     with client.app.state.phase3_engine.connect() as conn:

@@ -230,7 +230,7 @@ async def test_a_file_reference_at_a_local_path_option_is_refused_at_run_admissi
 
     assert status == 422, body
     assert body["detail"]["error_type"] == "pipeline_validation_failure"
-    assert body["detail"]["kind"] == "pipeline_validation_failure"
+    assert "kind" not in body["detail"]
     [error] = body["detail"]["errors"]
     assert (error["component_type"], error["component_id"], error["error_code"]) == (component_type, component_id, None)
     assert option in error["message"]

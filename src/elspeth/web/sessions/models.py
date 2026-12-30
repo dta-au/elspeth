@@ -60,34 +60,7 @@ from elspeth.web.sessions.composer_operations import COMPOSER_OPERATION_REQUEST_
 # Pattern mirrors ``SQLITE_SCHEMA_EPOCH`` in ``core/landscape/schema.py``
 # but is independent: the Landscape and session DBs are separate files
 # with separate lifecycles and separate epochs.
-#
-# Epoch 74 adds graph recovery parks and checkpoint operation ownership.
-# Epoch 75 adds durable auth families and derived-token revocation bindings.
-# Epoch 76 makes committed terminal graph-review facts authoritative over
-# immutable snapshots. Older readers ignore these private facts, so sharing
-# or rolling back across this semantic format boundary is unsupported.
-# Epoch 77 retains those graph-review semantics, separates container token caps
-# from optional storage ceilings, and enforces a single active container policy
-# across all granting actors. Both predecessor epoch-76 contracts are incompatible.
-# There is no migration path; preserve incompatible stores and prior access.
-# Epoch 78 binds settled provider attempts to the exact ledger custody tuple,
-# rejects negative token measures, records shared rate bucket policy, and
-# reserves local run output storage before writing physical bytes.
-# Epoch 79 adds file-prompt review snapshots and approval evidence. Earlier
-# rows remain valid with no snapshot; older databases are preserved/refused.
-# Epoch 80 adds Composer tool effect receipts and their provider-attempt custody.
-# Epoch 81 indexes both copies of a private diagnostic's replay identity.
-# Epoch 82 retains independent share import custody and acceptance outcomes.
-# Epoch 83 records post-call hint requirements in retained Composer results.
-# Source and sink inventory rows no longer carry composer_hints.
-# Epoch 84 binds admitted Composer operations to tool calls and private evidence.
-# Epoch 85 records credential findings with detector version 3 and advisor
-# checkpoint passes without a count of removed e-mail addresses.
-# Epoch 86 separates published state from turn checkpoints in history and
-# records credential findings with detector version 4.
-# Epoch 87 records declaration order, ordered prompt inputs and automatic source decisions.
-# Epoch 88 binds prompt shield acknowledgements to the inputs the step reads.
-SESSION_SCHEMA_EPOCH = 88
+SESSION_SCHEMA_EPOCH = 89
 
 _SQLITE_ASCII_WHITESPACE = "char(9) || char(10) || char(11) || char(12) || char(13) || char(32)"
 _POSTGRESQL_ASCII_WHITESPACE = "chr(9) || chr(10) || chr(11) || chr(12) || chr(13) || chr(32)"
@@ -825,20 +798,6 @@ composition_states_table = Table(
     #   - ``convergence_persist``     — routes.py _handle_convergence_error
     #   - ``plugin_crash_persist``    — routes.py _handle_plugin_crash
     #   - ``preflight_persist``       — routes.py _handle_runtime_preflight_failure
-    #   - ``tutorial_normalization``  — DORMANT (no live writer). Formerly
-    #                                    written by tutorial_service.py's
-    #                                    pre-execution template normalizer
-    #                                    (Phase 4 hello-world tutorial), which
-    #                                    rewrote bare ``{{ field }}`` placeholders
-    #                                    to the ``row.field`` namespace before the
-    #                                    live pass. Removed for tutorial-vs-regular
-    #                                    backend parity (the composer already emits
-    #                                    ``row.field`` templates; a 10-run live
-    #                                    battery showed the rewrite firing 0/10).
-    #                                    The value is retained in this CHECK so
-    #                                    historical audit rows remain representable;
-    #                                    re-activation is a governance action per
-    #                                    the NO SILENT EXTENSION block below.
     #   - ``post_compose``            — routes/messages.py send_message and
     #                                    routes/composer.py recompose successful
     #                                    LLM-driven state advances, including the
@@ -868,7 +827,7 @@ composition_states_table = Table(
     # IN PHASE 1A" block below for the same closed-list-of-permitted-
     # writers posture.
     CheckConstraint(
-        "provenance IN ('tool_call', 'convergence_persist', 'plugin_crash_persist', 'preflight_persist', 'tutorial_normalization', 'post_compose', 'session_seed', 'session_fork', 'interpretation_resolve', 'graph_recovery')",
+        "provenance IN ('tool_call', 'convergence_persist', 'plugin_crash_persist', 'preflight_persist', 'post_compose', 'session_seed', 'session_fork', 'interpretation_resolve', 'graph_recovery')",
         name="ck_composition_states_provenance",
     ),
 )
@@ -901,13 +860,13 @@ composition_proposals_table = Table(
     ),
     Column("tool_call_id", String, nullable=False),
     # Originating user chat message for proposals created by the composer
-    # in explicit_approve mode. Nullable for legacy/imported proposals and
+    # in explicit_approve mode. Nullable for imported proposals and
     # future non-chat proposal sources. When present, the composite FK forces
     # same-session ownership so accept/replay cannot bind blobs to another
     # session's message.
     Column("user_message_id", String, nullable=True),
     # Composer provenance captured at proposal creation. Nullable for
-    # legacy/imported/manual proposals, but all-or-none when present. Accept
+    # imported or manual proposals, but all-or-none when present. Accept
     # replay uses these columns for inline/blob-backed source writes so a
     # deferred proposal cannot silently downgrade composer-authored bytes to
     # verbatim merely because the original compose-loop context is gone.
@@ -1148,7 +1107,7 @@ session_operation_receipt_events_table = Table(
 #   Generic tool proposals use the closed current
 #   {schema="tool_proposal_created.v2", tool_call_id, tool_name,
 #   status="pending", base_state_id, private_arguments_hash, admission}
-#   shape. Earlier shapes are refused, never inferred or upgraded.
+#   shape. Reject any other shape without inference or conversion.
 #   Canonical set_pipeline rows use the distinct closed
 #   schema="pipeline_proposal_created.v4" metadata. It binds the exact
 #   private arguments, manifest-redacted audit projection, provenance,
@@ -1635,9 +1594,8 @@ Index(
 )
 
 # Full text is retained with the event, outside ordinary event-list responses.
-# Every llm_prompt_template event surfaced since the reviewed-anchor binding
-# has a row (inline surfaces with no bindings). Legacy events have none and
-# still load, but cannot be approved: resolve requires this row's anchor.
+# Every llm_prompt_template event has a snapshot (inline surfaces have
+# no bindings). Approval requires the snapshot's anchor.
 prompt_review_snapshots_table = Table(
     "prompt_review_snapshots",
     metadata,

@@ -746,14 +746,14 @@ async def test_execute_fails_closed_for_uncovered_llm_source(
 
     assert response.status_code == 422
     detail = response.json()["detail"]
-    assert detail["kind"] == "pipeline_validation_failure"
+    assert detail["error_type"] == "pipeline_validation_failure"
     assert detail["errors"][0]["error_code"] == "required_control_coverage"
     assert detail["errors"][0]["component_id"] == "source"
     assert detail["errors"][0]["component_type"] == "source"
     assert "run_id" not in response.json()
     assert base_url_response.status_code == 422
     base_url_detail = base_url_response.json()["detail"]
-    assert base_url_detail["kind"] == "pipeline_validation_failure"
+    assert base_url_detail["error_type"] == "pipeline_validation_failure"
     assert base_url_detail["errors"][0]["error_code"] == "llm_base_url_not_allowed"
     assert base_url_detail["errors"][0]["component_id"] == "source:briefing"
     assert base_url_detail["errors"][0]["component_type"] == "source"

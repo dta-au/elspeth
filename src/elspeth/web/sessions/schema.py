@@ -35,24 +35,7 @@ _SQLITE_INTERNAL_TABLES: frozenset[str] = frozenset({"sqlite_sequence"})
 _SESSION_METADATA_CREATE_LOCK = Lock()
 _UPGRADE_NOTES_POINTER = " See the upgrade notes for this release."
 
-# Coupled cut: sparse proposal display, structured stored validation errors,
-# timestamp-leading quota scan indexes, and durable fork failure diagnostics.
-# Epoch 69 adds immutable freeform message ingress receipts and their same-session
-# bindings. Existing session stores cannot satisfy the new admission contract.
-# Epoch 70 replaces the persisted tutorial Build stage's old label with build.
-# Epoch 74 adds graph recovery parks and checkpoint operation ownership.
-# Epoch 75 adds durable auth families and derived-token revocation bindings.
-# Epoch 76 requires effective graph-review facts from committed terminal
-# cohorts. Epoch-75 readers ignore them and cannot preserve completion blocks.
-# Epoch 77 retains that semantic authority, separates container storage from
-# identity allowances, and fixes the active container policy singleton across
-# actors. Neither distinct epoch-76 predecessor is this combined contract.
-# Incompatible stores require a separately reviewed compatibility disposition.
-# Epoch 82 makes recipient import custody and publication receipts durable.
-# Epoch 83 changes the stored Composer tool result format.
-# Epoch 84 requires admission evidence in stored Composer tool records.
-# Epoch 88 binds prompt shield reviews to declared inputs.
-_COORDINATION_HARD_CUT_EPOCH = 88
+_COORDINATION_HARD_CUT_EPOCH = 89
 _COORDINATION_HARD_CUT_EXPIRY_INDEXES: dict[str, str] = {
     "auth_session_families": "ix_auth_session_families_expires_at",
     "web_instances": "ix_web_instances_lease_expires_at",

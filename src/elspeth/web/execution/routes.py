@@ -1242,8 +1242,6 @@ def create_execution_router() -> APIRouter:
                 detail={
                     "error_type": "blob_source_path_mismatch",
                     "detail": public_detail,
-                    "kind": "blob_source_path_mismatch",
-                    "message": public_detail,
                 },
             ) from exc
         except CompletionGateIntegrityError as exc:
@@ -1258,8 +1256,6 @@ def create_execution_router() -> APIRouter:
                 detail={
                     "error_type": "completion_gate_integrity_failure",
                     "detail": public_detail,
-                    "kind": "completion_gate_integrity_failure",
-                    "message": public_detail,
                 },
             ) from exc
         except ExecutionSecretApprovalRequired as exc:
@@ -1290,7 +1286,6 @@ def create_execution_router() -> APIRouter:
                 detail={
                     "error_type": "semantic_contract_violation",
                     "detail": str(exc),
-                    "kind": "semantic_contract_violation",
                     "errors": [
                         {
                             "component": entry.component,
@@ -1327,8 +1322,6 @@ def create_execution_router() -> APIRouter:
                 detail={
                     "error_type": pending_detail["error_type"],
                     "detail": pending_detail["detail"],
-                    "kind": "interpretation_placeholder_unresolved",
-                    "message": pending_detail["detail"],
                     "placeholders": pending_detail["placeholders"],
                     "interpretation_sites": [
                         {
@@ -1351,7 +1344,7 @@ def create_execution_router() -> APIRouter:
         except PromptFileReviewStale as exc:
             raise HTTPException(
                 status_code=422,
-                detail={"error_type": exc.error_code, "kind": exc.error_code, "detail": str(exc)},
+                detail={"error_type": exc.error_code, "detail": str(exc)},
             ) from exc
         except ExecutionReadinessError as exc:
             raise HTTPException(
@@ -1359,7 +1352,6 @@ def create_execution_router() -> APIRouter:
                 detail={
                     "error_type": "execution_not_ready",
                     "detail": "Pipeline is not ready for execution.",
-                    "kind": "execution_not_ready",
                     "blockers": [blocker.model_dump() for blocker in exc.blockers],
                 },
             ) from exc

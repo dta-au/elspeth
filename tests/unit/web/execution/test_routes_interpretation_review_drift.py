@@ -54,9 +54,7 @@ async def test_execute_maps_review_drift_to_structured_409(execution_fixture: Ex
     )
     assert resp.json()["detail"] == {
         "error_type": "interpretation_review_drift",
-        "kind": "interpretation_review_drift",
         "detail": public_detail,
-        "message": public_detail,
         "component_id": "rate",
         "component_type": "transform",
         "review_kind": "llm_prompt_template",
@@ -277,3 +275,4 @@ async def test_execute_keeps_typed_review_refusals_at_422(
 
     assert resp.status_code == 422, resp.text
     assert resp.json()["detail"]["error_type"] == error_type
+    assert {"kind", "message"}.isdisjoint(resp.json()["detail"])

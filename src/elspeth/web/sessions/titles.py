@@ -7,10 +7,7 @@ same-day sessions never render as identical rows in the session switcher.
 
 ``is_default_session_title`` is the single predicate for "this title is
 still a mint-time default" — the first-message auto-titler uses it to
-decide whether a session is eligible for a content-derived title. It also
-recognises the two legacy defaults ("New session" from the old frontend
-create payload, "Untitled" from the old switcher fallback) so sessions
-created before this convention still graduate to content-derived titles.
+decide whether a session is eligible for a content-derived title.
 
 Month names are an explicit English table, not ``strftime("%b")``, so the
 minted title is stable regardless of the server process locale.
@@ -23,8 +20,6 @@ from collections.abc import Iterable
 from datetime import datetime
 
 DEFAULT_SESSION_TITLE_PREFIX = "Session — "
-
-_LEGACY_DEFAULT_TITLES = frozenset({"New session", "Untitled"})
 
 _MONTH_ABBREVIATIONS = (
     "Jan",
@@ -77,12 +72,12 @@ def mint_default_session_title(when: datetime, existing_titles: Iterable[str]) -
 
 
 def is_default_session_title(title: str) -> bool:
-    """True when ``title`` is a mint-time default (current or legacy scheme).
+    """True when ``title`` is a mint-time default.
 
     Used by the first-message auto-titler to decide whether the session is
     still eligible for a content-derived title.
     """
-    return title in _LEGACY_DEFAULT_TITLES or _DEFAULT_TITLE_PATTERN.match(title) is not None
+    return _DEFAULT_TITLE_PATTERN.match(title) is not None
 
 
 def abandoned_tutorial_session_title(when: datetime) -> str:

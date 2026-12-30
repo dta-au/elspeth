@@ -261,23 +261,13 @@ ChatMessageWriterPrincipal = Literal[
 # Closed enum mirroring the ``ck_composition_states_provenance`` CHECK
 # constraint in ``web/sessions/models.py``. Same paired-contract posture as
 # ``ChatMessageWriterPrincipal``: extending one without the other lets the
-# Python writer pass while the DB rejects the row (or vice versa). Order
-# mirrors the CHECK declaration (models.py L257) for visual diff clarity.
-# Adding a value is a governance action — see the dormant-value friction
-# block at the ``composition_states_table`` definition for the activation
-# contract (spec amendment + integration test + GitHub issue).
+# Python writer pass while the DB rejects the row (or vice versa).
+# See the extension requirements at composition_states_table.
 CompositionStateProvenance = Literal[
     "tool_call",
     "convergence_persist",
     "plugin_crash_persist",
     "preflight_persist",
-    # DORMANT (no live writer). Formerly written by the first-run tutorial's
-    # pre-execution template normalizer, removed for tutorial-vs-regular
-    # backend parity (the composer already emits ``row.field`` templates).
-    # Retained in the closed list + CHECK constraint so historical audit rows
-    # written under the old behavior remain representable; re-activating it is
-    # a governance action (see the NO SILENT EXTENSION block in ``models.py``).
-    "tutorial_normalization",
     "post_compose",
     "session_seed",
     "session_fork",

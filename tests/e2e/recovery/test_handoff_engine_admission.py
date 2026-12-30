@@ -14,6 +14,7 @@ from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.payload_admission import PayloadAdmissionError
 from elspeth.contracts.run_start import RunStartPermitBinding
+from elspeth.core.checkpoint import CheckpointCorruptionError
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.factory import RecorderFactory
@@ -39,7 +40,7 @@ from tests.e2e.recovery.harness import (
 from tests.fixtures.landscape import make_landscape_db
 from tests.fixtures.run_payload_admission import WEB_POLICY
 from tests.fixtures.stores import MockPayloadStore
-from tests.helpers.checkpoint import remove_recorded_engine_version
+from tests.helpers.checkpoint import change_recorded_engine_version
 
 
 @pytest.mark.parametrize("changed_field", ["version", "source_hash"])
@@ -98,12 +99,16 @@ def test_engine_release_refused_before_resume_cas(tmp_path: Path, version: str |
     with (
         patch.object(manager, "get_latest_checkpoint", wraps=manager.get_latest_checkpoint) as latest,
         patch.object(coordinator, "_repair_resume_batches", wraps=coordinator._repair_resume_batches) as repair,
-        pytest.raises(NonResumableRunError) as exc_info,
     ):
-        orchestrator.resume(point, config, graph, payload_store=crashed.payload_store)
-    assert exc_info.value.cause.value == "engine_version_changed"
-    assert "Restart" in exc_info.value.reason
-    assert (version or "an earlier release") in exc_info.value.reason
+        if version is None:
+            with pytest.raises(CheckpointCorruptionError, match="manifest"):
+                orchestrator.resume(point, config, graph, payload_store=crashed.payload_store)
+        else:
+            with pytest.raises(NonResumableRunError) as exc_info:
+                orchestrator.resume(point, config, graph, payload_store=crashed.payload_store)
+            assert exc_info.value.cause.value == "engine_version_changed"
+            assert "Restart" in exc_info.value.reason
+            assert version in exc_info.value.reason
     assert _coordination_events(crashed.db, crashed.run_id) == before
     latest.assert_not_called()
     repair.assert_not_called()
@@ -136,7 +141,7 @@ def test_release_precedes_stored_topology_refusal(tmp_path: Path, earlier_releas
         )
         assert changed.rowcount == 1
     if earlier_release:
-        remove_recorded_engine_version(crashed.db, crashed.run_id)
+        change_recorded_engine_version(crashed.db, crashed.run_id)
 
     before = _coordination_events(crashed.db, crashed.run_id)
     orchestrator = crashed.resume_orchestrator()
