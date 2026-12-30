@@ -1,7 +1,7 @@
 {
  "teaching": [
   [
-   "Generate ELSPETH pipeline YAML from the current composition state.",
+   "Generate ELSPETH pipeline YAML from the current composition state and list open_decisions separately.",
    "check_yaml",
    "Runtime settings after an unsaved graph edit"
   ]
@@ -106,6 +106,7 @@
       "answer": {
        "success": true,
        "data": "sources:\n  inbox:\n    plugin: text\n    on_success: mapper_in\n    options:\n      column: text\n      schema:\n        mode: observed\n      on_validation_failure: discard\ntransforms:\n- name: map_body\n  plugin: field_mapper\n  input: mapper_in\n  on_success: main\n  on_error: discard\n  options:\n    schema:\n      mode: observed\n      guaranteed_fields:\n      - text\n      required_fields:\n      - text\n    mapping:\n      text: body\nsinks:\n  main:\n    plugin: csv\n    on_write_failure: discard\n    options:\n      schema:\n        mode: observed\n        required_fields:\n        - body\n      mode: write\n      collision_policy: auto_increment\n",
+       "open_decisions": [],
        "state": {
         "version": 8,
         "metadata": {

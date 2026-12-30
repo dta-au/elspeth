@@ -116,7 +116,7 @@ Composer gives three ways to finish a composition.
 |---|---|
 | Share inspect link | Composer marks the current composition as ready for another person to inspect, creates a signed share link, and shows the reviewer a redacted snapshot of readiness and YAML. |
 | Run pipeline | ELSPETH starts a background run, streams progress, and records the run in the audit trail. |
-| Export YAML | Composer renders the pipeline as YAML so an operator or engineer can run, review, or store it outside the web UI. Rebind local files and supply deployment settings before a run. |
+| Export YAML | Composer renders the pipeline as YAML so an operator or engineer can run, review, or store it outside the web UI. Read the open decisions at the top and replace each `{{interpretation:<term>}}` with your own words before import or execution. Rebind local files and supply deployment settings before a run. |
 
 These actions are deliberately separate. A compliance reviewer may want to save
 for review without running anything. A researcher may want to run immediately.

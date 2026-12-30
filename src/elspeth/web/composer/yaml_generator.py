@@ -50,6 +50,7 @@ from elspeth.contracts.errors import PipelineLoweringError
 from elspeth.contracts.secrets import DocumentPathSegment, NamedListEntry
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.config import render_pipeline_yaml
+from elspeth.web import interpretation_state as reviews
 from elspeth.web.composer.state import (
     COMPOSER_NODE_TYPES,
     CompositionState,
@@ -762,7 +763,13 @@ def generate_public_composition_dict(state: CompositionState) -> CompositionStat
             strip_storage_here=True,
             strip_bind_source_mode=True,
         )
-    for node in projected["nodes"]:
+    for step, node in zip(state.nodes, projected["nodes"], strict=True):
+        if step.plugin == "llm" and (parts := reviews._prompt_parts(step.options)):
+            rows = reviews._requirements_by_id(step.options)
+            if any(p["kind"] == "interpretation_ref" and rows[p["requirement_id"]]["status"] == "pending" for p in parts):
+                node["options"]["prompt_template"] = reviews._render_prompt_parts(
+                    parts, rows, unresolved_text=lambda r: "{{interpretation:" + r["user_term"].replace("{", "(").replace("}", ")") + "}}"
+                )
         node["options"] = _recursive_public_option_projection(node["options"])
     for output in projected["outputs"]:
         output["options"] = _recursive_public_option_projection(
@@ -969,8 +976,9 @@ def public_export_notice(state: CompositionState) -> tuple[PublicExportRedaction
     redaction = _storage_redaction(state)
     files = uploaded_file_options(state)
     omitted = omitted_options(state)
+    decisions = "".join(f"# {line}\n" for line in reviews.open_decisions(state))
     if not redaction["sources"] and not redaction["outputs"] and not files and not omitted:
-        return redaction, "", ""
+        return redaction, decisions, ""
     guidance = PUBLIC_EXPORT_REBIND_GUIDANCE
     if files:
         guidance = PUBLIC_EXPORT_FILE_REBIND_GUIDANCE
@@ -996,7 +1004,7 @@ def public_export_notice(state: CompositionState) -> tuple[PublicExportRedaction
         group[name] = sorted(set(group.get(name, ())).union(paths))
         lines.append(f"{prefix}{name} stripped=blob-linkage options={json.dumps(paths)}")
     lines.append(f"# {guidance}")
-    return redaction, "\n".join(lines) + "\n", guidance
+    return redaction, "\n".join(lines) + "\n" + decisions, guidance
 
 
 def public_export_redaction(state: CompositionState) -> PublicExportRedaction:

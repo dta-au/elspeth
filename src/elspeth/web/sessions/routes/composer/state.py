@@ -18,7 +18,7 @@ from elspeth.contracts.blobs_inline import (
     ContentEncoding,
     inline_blob_total_refusal,
 )
-from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigin
+from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.enums import is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
@@ -2053,6 +2053,9 @@ async def seed_state_from_runtime_yaml(
                 ) from exc
             if unsurfaceable_sites:
                 site_labels = ", ".join(f"{site.component_id}:{site.kind.value}" for site in unsurfaceable_sites)
+                if any(site.kind is InterpretationKind.VAGUE_TERM for site in unsurfaceable_sites):
+                    advice = "Replace {{interpretation:<term>}} with the words you mean, then import again."
+                    raise HTTPException(status_code=400, detail=f"Reviews cannot be surfaced for {site_labels}. {advice}")
                 raise HTTPException(
                     status_code=400,
                     detail=(

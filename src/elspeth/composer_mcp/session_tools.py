@@ -78,7 +78,7 @@ SESSION_TOOL_DEFS: tuple[ToolDefinition, ...] = (
     },
     {
         "name": "generate_yaml",
-        "description": "Generate ELSPETH pipeline YAML from the current composition state.",
+        "description": "Generate ELSPETH pipeline YAML from the current composition state and list open_decisions separately.",
         "parameters": {"type": "object", "properties": {}, "required": [], "additionalProperties": False},
     },
 )
