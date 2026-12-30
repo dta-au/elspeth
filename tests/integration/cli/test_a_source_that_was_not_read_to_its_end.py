@@ -233,6 +233,15 @@ def _resume_settings(tmp_path: Path, name: str, first: dict[str, Any]) -> Path:
     return _settings(tmp_path, sources, transforms=[step])
 
 
+def _expire_failed_write_leases(tmp_path: Path) -> None:
+    """Resume after the failed writer's leases lapse without waiting on the clock."""
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}", create_tables=False) as db:
+        for (effect_id,) in _query(tmp_path, "SELECT effect_id FROM sink_effects WHERE lease_owner IS NOT NULL"):
+            expire_sink_effect_lease(db.engine, effect_id)
+        for (item_id,) in _query(tmp_path, "SELECT work_item_id FROM token_work_items WHERE status = 'leased'"):
+            expire_lease(db.engine, item_id)
+
+
 @pytest.mark.parametrize(
     ("content", "state", "exit_code"),
     [(b"", "exhausted", 0), (b"id,na\xffme\n1,a\n", "cut_short", 1), (b"id,id\n1,a\n", "cut_short", 1)],
@@ -247,6 +256,7 @@ def test_resume_after_a_failed_write_keeps_rows_from_the_other_source(tmp_path: 
     assert _rows(tmp_path) == []
     assert dict(_query(tmp_path, "SELECT source_name, lifecycle_state FROM run_sources")) == {"empty_or_cut": state, "whole": "exhausted"}
     ((run_id,),) = _query(tmp_path, "SELECT run_id FROM runs")
+    _expire_failed_write_leases(tmp_path)
     resumed = CliRunner().invoke(app, ["--no-dotenv", "resume", run_id, "--settings", str(settings), "--execute"])
 
     assert resumed.exit_code == exit_code, resumed.output
@@ -293,11 +303,7 @@ def test_resume_after_a_failed_write_keeps_csv_rows_when_the_llm_answer_was_refu
             "candidate": "exhausted",
             "whole": "exhausted",
         }
-        with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'audit.db'}", create_tables=False) as db:
-            for (effect_id,) in _query(tmp_path, "SELECT effect_id FROM sink_effects WHERE lease_owner IS NOT NULL"):
-                expire_sink_effect_lease(db.engine, effect_id)
-            for (item_id,) in _query(tmp_path, "SELECT work_item_id FROM token_work_items WHERE status = 'leased'"):
-                expire_lease(db.engine, item_id)
+        _expire_failed_write_leases(tmp_path)
         resumed = CliRunner().invoke(app, ["--no-dotenv", "resume", run_id, "--settings", str(settings), "--execute"])
 
     assert resumed.exit_code == exit_code, resumed.output

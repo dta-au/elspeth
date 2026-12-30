@@ -7,6 +7,7 @@ from typing import Annotated, Any, ClassVar, Literal
 from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts.emitted_option import EmittedToOutput
+from elspeth.contracts.hashing import CANONICAL_SAFE_INTEGER_MAX
 from elspeth.contracts.http_header_values import require_bearer_token, require_http_header_value
 from elspeth.contracts.identifiers import validate_field_name
 from elspeth.contracts.value_source import ValueSource
@@ -93,7 +94,7 @@ class LLMSourceConfig(DataPluginConfig):
             "the provider, model and reasoning mode; check the provider's documentation before setting an explicit value."
         ),
     )
-    max_tokens: int | None = Field(default=None, gt=0, description="Maximum tokens in response")
+    max_tokens: int | None = Field(default=None, gt=0, le=CANONICAL_SAFE_INTEGER_MAX, description="Maximum tokens in response")
     response_field: str = Field(default="llm_response", description="Field name for LLM response in output")
 
     # Top-level structured output — the same pair the single-prompt LLM

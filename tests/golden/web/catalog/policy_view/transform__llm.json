@@ -223,6 +223,7 @@
           "max_tokens": {
             "anyOf": [
               {
+                "maximum": 9007199254740991,
                 "type": "integer"
               },
               {

@@ -18,6 +18,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.helpers.child_environment import child_environment
+
 REPO = Path(__file__).resolve().parents[3]
 SCRIPT = REPO / "scripts" / "full-suite-gate.sh"
 CI = REPO / ".github" / "workflows" / "ci.yaml"
@@ -100,7 +102,7 @@ def _invoke_gate(
     extra_env: dict[str, str] | None = None,
     workers: str = "0",
 ) -> subprocess.CompletedProcess[str]:
-    env = {k: v for k, v in os.environ.items() if k not in ("ELSPETH_JUDGE_METADATA_HMAC_KEY", "PYTHONPATH", "PYTEST_ADDOPTS")}
+    env = {k: v for k, v in child_environment().items() if k not in ("ELSPETH_JUDGE_METADATA_HMAC_KEY", "PYTHONPATH")}
     env.update(extra_env or {})
     root_args = [] if from_cwd else ["--root", str(root)]
     return subprocess.run(

@@ -17,6 +17,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from tests.helpers.child_environment import child_environment
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _GATEWAY_ROOT = _REPO_ROOT / "gateway"
 
@@ -31,6 +33,7 @@ def _run_gateway_pytest(target: Path) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, "-m", "pytest", str(target), "-q", "-p", "no:xdist"],
         cwd=str(_GATEWAY_ROOT),
+        env=child_environment(),
         capture_output=True,
         text=True,
     )

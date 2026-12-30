@@ -85,6 +85,7 @@ from tests.fixtures.dag_scenario_corpus.schema import (
     SummaryRunExpectation,
     Workflow,
 )
+from tests.helpers.child_environment import child_environment
 
 EXPECTED_DIMENSION_VALUES = (
     "config",
@@ -6391,6 +6392,7 @@ def test_manifest_pytest_evidence_batch_collects_without_running_suites() -> Non
             *(reference.locator for reference in manifest.evidence if reference.kind == "pytest"),
         ],
         cwd=REPOSITORY_ROOT,
+        env=child_environment(),
         check=False,
         capture_output=True,
         text=True,

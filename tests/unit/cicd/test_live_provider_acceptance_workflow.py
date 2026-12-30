@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 import yaml
+from tests.helpers.child_environment import child_environment
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PYPROJECT = REPO_ROOT / "pyproject.toml"
@@ -101,8 +102,7 @@ def _run_synthetic_pytest(
         command.extend(["-m", marker_expression])
     if run_live_provider:
         command.append("--run-live-provider")
-    env = dict(os.environ)
-    env["PYTHONPATH"] = os.pathsep.join((str(REPO_ROOT / "src"), str(REPO_ROOT)))
+    env = child_environment(PYTHONPATH=os.pathsep.join((str(REPO_ROOT / "src"), str(REPO_ROOT / "elspeth-lints/src"), str(REPO_ROOT))))
     started = time.monotonic()
     try:
         return subprocess.run(
@@ -133,7 +133,11 @@ def test_live_provider_marker_is_strict_and_default_deselected() -> None:
 
 
 @pytest.mark.timing_sensitive
-def test_default_deselection_ignores_plausible_dotenv_credentials(tmp_path: Path) -> None:
+@pytest.mark.parametrize("parent_options", ["", "-m live_provider -p no:dotenv -n 2"])
+def test_default_deselection_ignores_plausible_dotenv_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, parent_options: str
+) -> None:
+    monkeypatch.setenv("PYTEST_ADDOPTS", parent_options)
     result = _run_synthetic_pytest(
         tmp_path,
         "import pytest\npytestmark = pytest.mark.live_provider\n"

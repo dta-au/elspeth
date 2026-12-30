@@ -424,7 +424,10 @@ def test_release_lane_inventory_must_cover_every_pb09_plugin() -> None:
         )
 
 
-def test_real_pytest_collector_returns_the_exact_requested_node_without_execution() -> None:
+def test_real_pytest_collector_returns_the_exact_requested_node_without_execution(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-m live_provider -p no:dotenv -n 2 -k never_matches")
+    monkeypatch.setenv("PYTEST_PLUGINS", "nonexistent_parent_plugin")
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     node_id = (
         "tests/unit/plugins/test_state_engine_plugin_matrix.py::test_checked_golden_matches_live_mechanical_projection_without_writing"
     )
