@@ -1222,6 +1222,7 @@ def test_send_message_response_includes_pending_proposals_created_during_compose
 async def test_proposal_display_boundaries(tmp_path: Path, road: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from elspeth.web.sessions.models import composition_proposals_table as cards
     from elspeth.web.sessions.models import proposal_events_table as events
+    from elspeth.web.sessions.routes.composer import proposals
 
     app, service = _make_app(tmp_path)
     app.state.composer_service = _make_composer_mock()
@@ -1289,8 +1290,8 @@ async def test_proposal_display_boundaries(tmp_path: Path, road: str, monkeypatc
             assert reply.json()["arguments_redacted_json"] == display
             assert "wrong-display" not in reply.text
         elif road in ("accept", "transaction"):
-            execute = MagicMock(side_effect=AssertionError("Unverified proposal reached tool execution"))
-            monkeypatch.setattr("elspeth.web.sessions.routes.composer.proposals.execute_tool", execute)
+            execute = create_autospec(proposals.execute_tool, side_effect=AssertionError("Unverified proposal reached tool execution"))
+            monkeypatch.setattr(proposals, "execute_tool", execute)
             with pytest.raises(AuditIntegrityError, match="Stored proposal display"):
                 if road == "accept":
                     await client.post(f"{endpoint}/accept", json={})
@@ -2741,7 +2742,8 @@ async def test_auto_commit_checks_the_review_before_settlement(tmp_path: Path, m
     app.state.composer_service = _make_composer_mock()
     authority = await service.get_authoritative_pipeline_proposal(session_id=sid, proposal_id=row.id)
     changed = replace(authority.row, arguments_redacted_json={"changed": True})
-    monkeypatch.setattr(service, "get_authoritative_pipeline_proposal", AsyncMock(return_value=replace(authority, row=changed)))
+    get_proposal = create_autospec(service.get_authoritative_pipeline_proposal, return_value=replace(authority, row=changed))
+    monkeypatch.setattr(service, "get_authoritative_pipeline_proposal", get_proposal)
     before = await service.get_state_versions(sid)
     async with _compose_session_operation_context(service, sid) as context:
         with pytest.raises(AuditIntegrityError, match="audit payload binding"):

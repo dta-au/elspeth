@@ -22,7 +22,7 @@ from uuid import uuid4
 from elspeth.composer_mcp import session
 from elspeth.contracts import errors
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
-from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.checkpoint import RESUME_NOTICE, ResumeRefusalCause
 from elspeth.contracts.coordination import RegisteredWorker
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.field_spelling import HeaderSpelling
@@ -246,6 +246,7 @@ def _exercise_resume_cause() -> None:
             _emit_not_resumable_event(recovery.NonResumableRunError("same-run", "identical explanation", cause=cause), "json")
         assert json.loads(output.getvalue()) == {
             "event": "not_resumable",
+            "resume_notice": RESUME_NOTICE,
             "run_id": "same-run",
             "reason": cause.value,
             "message": "identical explanation",

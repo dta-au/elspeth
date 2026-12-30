@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from inspect import Parameter, signature
-from unittest.mock import Mock, patch
+from unittest.mock import create_autospec, patch
 
 import pytest
 import sqlalchemy as sa
@@ -68,7 +68,9 @@ def test_scoped_factory_is_required_for_value_resolution() -> None:
 
 
 def test_availability_checks_do_not_open_access_recorder(service: WebSecretService) -> None:
-    recorder_factory = Mock(side_effect=AssertionError("availability checks must not open an access recorder"))
+    recorder_factory = create_autospec(
+        recorded_scoped_secret_accesses, side_effect=AssertionError("availability checks must not open an access recorder")
+    )
     resolver = ScopedSecretResolver(service, "local", secret_recorder_factory=recorder_factory)
     assert resolver.list_refs("user-1")
     assert resolver.has_ref("user-1", "TEST_KEY") is True
