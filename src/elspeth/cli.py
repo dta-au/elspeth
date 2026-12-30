@@ -1305,7 +1305,8 @@ def _preflight_raw_settings_sink_effects(settings_path: Path, *, purpose: object
     # referencing them are deferred to the post-expansion admission gates.
     secrets_config = _parse_raw_secrets_config(raw_config)
     deferrable_env_vars = frozenset(secrets_config.mapping) if secrets_config.source == "keyvault" else frozenset()
-    deferrable_env_vars |= declared_cli_secret_env_names(settings_path)
+    # A projected replay expands nothing, so it waits for no variable.
+    deferrable_env_vars = frozenset() if projected_nonlive else deferrable_env_vars | declared_cli_secret_env_names(settings_path)
     validate_sink_effect_eligibility_from_raw_config(
         raw_config,
         purpose=purpose,
