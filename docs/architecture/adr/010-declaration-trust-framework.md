@@ -157,6 +157,8 @@ Validation asserts `payload.keys() ⊆ required ∪ optional` AND `required ⊆ 
 
 **Layer 2 patterns.** The scrubber uses the patterns of `src/elspeth/contracts/credential_material.py`. They cover maker-marked key formats, including Slack rotating and legacy bot tokens, URL-safe Azure Functions keys, Azure AI Search keys and Azure AD client secrets; private-key headers; Authorization and Proxy-Authorization bearer values; database URLs with credentials (`postgres(ql)?://u:p@`, `mysql://`, `mariadb://`, `mongodb://`, `mssql://`, `amqp(s)://` and `redis(s)://`, in any case of letters, also with a driver such as `postgresql+psycopg://`); HTTP(S) basic-auth URLs (with a required `user:pass@` discriminator so credential-free endpoint URIs pass through), and sensitive parsed URL parameters. A declaration payload carries field names, counts, identifiers and schema modes; no declaration contract reads a field that a config model marks as secret. Whole-string replacement is retained — partial redaction leaks structure.
 
+**Amended 2026-12-31.** The scrubber no longer replaces a value because of its field name. Such names are also ordinary column names, so the rule removed customer data that held no secret. The patterns above still apply to every value.
+
 **Adopter obligation.** Each 2B / 2C declaration contract's ADR MUST name the concrete violation subclass and its `payload_schema` TypedDict in the "Violation" subsection. CI does not yet scan for missing schemas (subclass discoverability is weaker than contract discoverability); the review gate is the ADR itself.
 
 ## Alternatives Considered
