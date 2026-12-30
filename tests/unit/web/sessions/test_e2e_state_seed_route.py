@@ -18,6 +18,7 @@ from elspeth.web.composer.tools._common import _pending_interpretation_requireme
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.schemas import ValidationReadiness, ValidationResult
+from elspeth.web.interpretation_state import PROMPT_SHIELD_USER_TERM
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
@@ -278,9 +279,10 @@ async def test_e2e_state_seed_route_surfaces_pending_review_cards(tmp_path: Path
 
     assert response.status_code == 200, response.text
     events = await service.list_interpretation_events(session.id, status="pending")
-    assert [event.kind for event in events] == [
-        InterpretationKind.LLM_PROMPT_TEMPLATE,
-        InterpretationKind.LLM_MODEL_CHOICE,
+    assert [(event.affected_node_id, event.user_term, event.kind) for event in events] == [
+        ("score", "llm_prompt_template:score", InterpretationKind.LLM_PROMPT_TEMPLATE),
+        ("score", "llm_model_choice:score", InterpretationKind.LLM_MODEL_CHOICE),
+        ("score", PROMPT_SHIELD_USER_TERM, InterpretationKind.PIPELINE_DECISION),
     ]
     assert {str(event.composition_state_id) for event in events} == {response.json()["id"]}
     assert {event.surface_origin for event in events} == {InterpretationSurfaceOrigin.E2E_SEED}

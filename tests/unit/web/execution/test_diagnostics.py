@@ -812,7 +812,7 @@ def test_diagnostics_rejects_corrupt_landscape_types(tmp_path) -> None:
         with db.write_connection() as conn:
             conn.execute(text("UPDATE node_states SET step_index = 1.5 WHERE state_id = 'state-token-0'"))
 
-        with pytest.raises(ValidationError, match="step_index"):
+        with pytest.raises(DamagedRunRecordError) as caught:
             load_run_diagnostics_from_db(
                 db,
                 run_id=web_run_id,
@@ -820,6 +820,10 @@ def test_diagnostics_rejects_corrupt_landscape_types(tmp_path) -> None:
                 run_status="running",
                 limit=1,
             )
+        assert caught.value.run_id == web_run_id
+        assert caught.value.error_type == "ValidationError"
+        assert isinstance(caught.value.__context__, ValidationError)
+        assert [error["loc"] for error in caught.value.__context__.errors()] == [("step_index",)]
     finally:
         db.close()
 
@@ -2127,13 +2131,14 @@ def test_failed_state_requires_recorded_error_for_correlation(raw: str | None) -
 
 
 def test_correlation_uses_execution_exception_only() -> None:
+    from elspeth.contracts.hashing import canonical_json
     from elspeth.web.execution.diagnostics import _node_state_error_correlating_exception
 
     context = {"message": "the real cause"}
     with pytest.raises(AuditIntegrityError):
-        _node_state_error_correlating_exception(json.dumps({"type": "Error", "context": context}), "the real cause")
+        _node_state_error_correlating_exception(canonical_json({"type": "Error", "context": context}), "the real cause")
     for exception in ("   ", "boom"):
-        raw = json.dumps(ExecutionError(exception=exception, exception_type="Error", context=context).to_dict())
+        raw = canonical_json(ExecutionError(exception=exception, exception_type="Error", context=context).to_dict())
         assert _node_state_error_correlating_exception(raw, "the real cause") is None
         assert _node_state_error_correlating_exception(raw, "") is None
     assert _node_state_error_correlating_exception(raw, "boom") == "boom"

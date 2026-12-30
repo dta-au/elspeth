@@ -11,6 +11,7 @@ from httpx import ASGITransport, AsyncClient
 from tests.unit.web.composer._helpers import _make_llm_response
 from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import (
     NODE,
+    PROMPT_SITE,
     _call,
     _compose_turn,
     _Harness,
@@ -18,6 +19,7 @@ from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review
     _pending_cards,
     _upload_prompt_file,
 )
+from tests.unit.web.sessions.routes.composer.test_term_cards_and_proposal_lines import _accept_shield_review
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
@@ -96,6 +98,7 @@ async def test_another_field_behind_a_variable_opens_the_prompt_card(tmp_path: P
     moved = [{**FIRST, "input_fields": {"text": "note"}}, SECOND]
     await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": {"queries": moved}}, "edit-1")
 
+    await _accept_shield_review(harness, PROMPT_SITE)
     [card] = await _prompt_cards(harness)
     assert "Query 'first':\nReads: row.text = \"note\"\n" in card.llm_draft
     assert not await _run_is_open(harness)
@@ -110,6 +113,7 @@ async def test_reading_earlier_answers_opens_the_prompt_card(tmp_path: Path, mon
 
     await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": {"query_input_mode": "ordered"}}, "edit-1")
 
+    await _accept_shield_review(harness, PROMPT_SITE)
     [card] = await _prompt_cards(harness)
     assert "can be the answer of an earlier query." in card.llm_draft
     # The page draws the card from this surface, so it has to carry the mode.
@@ -123,6 +127,7 @@ async def test_a_setting_that_sends_nothing_else_opens_no_card(tmp_path: Path, m
 
     await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": {"temperature": 0.5}}, "edit-1")
 
+    await _accept_shield_review(harness)
     assert await _prompt_cards(harness) == []
     assert await _run_is_open(harness)
 
@@ -133,6 +138,7 @@ async def test_another_field_beside_an_approved_file_opens_the_prompt_card(tmp_p
     blob_id = await _upload_prompt_file(harness, b"Is this short? {{ row.text }}")
     slot = f"node:{NODE}.options.queries.0.template"
     await _edit(harness, "wire_blob_inline_ref", {"field_path": slot, "blob_id": str(blob_id)}, "edit-1")
+    await _accept_shield_review(harness, PROMPT_SITE)
     [card] = await _prompt_cards(harness)
     await _approve(harness, card)
     assert await _prompt_cards(harness) == []
@@ -141,6 +147,7 @@ async def test_another_field_beside_an_approved_file_opens_the_prompt_card(tmp_p
     moved = [first, {**second, "input_fields": {"text": "note"}}]
     await _edit(harness, "patch_node_options", {"node_id": NODE, "patch": {"queries": moved}}, "edit-2")
 
+    await _accept_shield_review(harness, PROMPT_SITE)
     [card] = await _prompt_cards(harness)
     assert not await _run_is_open(harness)
     shown = await _approve(harness, card)

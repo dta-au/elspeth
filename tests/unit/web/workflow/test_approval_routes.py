@@ -31,6 +31,7 @@ from elspeth.web.sessions.models import (
     sessions_table,
 )
 from elspeth.web.sessions.routes.workflow.approvals import create_approvals_router
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from tests.fixtures.identities import ensure_test_identity
 
 _BINDING = ApprovalBinding(
@@ -128,6 +129,7 @@ def _seed(client: TestClient) -> tuple[str, str, _Audit, _CompiledExecution]:
                 id=state_id,
                 session_id=session_id,
                 version=1,
+                metadata_=envelope_state_column({"name": "Approval test", "description": ""}),
                 is_valid=True,
                 provenance="session_seed",
                 created_at=now,
@@ -339,6 +341,7 @@ def test_closed_request_reports_terminal_state_after_new_state(closed_local_app:
                 id=next_id,
                 session_id=session_id,
                 version=2,
+                metadata_=envelope_state_column({"name": "Revised approval test", "description": ""}),
                 is_valid=True,
                 provenance="session_seed",
                 created_at=now,

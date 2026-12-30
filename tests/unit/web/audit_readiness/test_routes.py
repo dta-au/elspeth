@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.audit_readiness.routes import create_audit_readiness_router
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.composer.state import CompositionRestoreError
 from elspeth.web.config import WebSettings
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
-from elspeth.web.sessions.protocol import SessionRecord
+from elspeth.web.sessions.protocol import CompositionStateRecord, SessionRecord
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
 from tests.helpers.session_fences import RecordingSessionOperationAuthority
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
@@ -245,10 +247,7 @@ class _ExplodingOnGetCurrentStateSessionService:
 
 
 class _ExplodingOnStateFromRecordSessionService:
-    """Drives the second explain-handler try/except — get_current_state
-    returns a sentinel that state_from_record cannot parse, raising
-    inside the narrative-build block.
-    """
+    """The stored state lacks the metadata required to restore it."""
 
     async def get_session(self, session_id: UUID) -> SessionRecord:
         return SessionRecord(
@@ -260,12 +259,20 @@ class _ExplodingOnStateFromRecordSessionService:
             updated_at=datetime.now(UTC),
         )
 
-    async def get_current_state(self, session_id: UUID):
-        # Return a sentinel that state_from_record will reject.  The
-        # explain handler does NOT validate the record shape; it goes
-        # straight from the non-None record into state_from_record,
-        # which raises on the unexpected type.
-        return object()
+    async def get_current_state(self, session_id: UUID) -> CompositionStateRecord:
+        return CompositionStateRecord(
+            id=uuid4(),
+            session_id=session_id,
+            version=1,
+            nodes=(),
+            edges=(),
+            outputs=(),
+            metadata_=None,
+            is_valid=False,
+            validation_errors=None,
+            created_at=datetime.now(UTC),
+            derived_from_state_id=None,
+        )
 
 
 def _explain_app(session_service: object) -> FastAPI:
@@ -314,18 +321,15 @@ def test_explain_get_current_state_failure_emits_audit_fetch_failure_counter() -
 def test_explain_state_construction_failure_emits_audit_fetch_failure_counter() -> None:
     """Phase 8 Sub-task 7f — explain handler, second try/except path.
 
-    When ``state_from_record`` raises mid-narrative-build (e.g. the
+    When ``state_from_committed_record`` raises mid-narrative-build (e.g. the
     record shape unexpectedly fails to convert), the explain handler
     must emit ``composer.audit.fetch_failure_total`` and re-raise.
     Distinct from the first path because regression in either exception
     branch would not be caught by the other test.
     """
     app = _explain_app(_ExplodingOnStateFromRecordSessionService())
-    # state_from_record raises AttributeError when handed a sentinel that
-    # is not a SessionRecord shape (it accesses .metadata_ on the input).
-    # This is the realistic failure mode for a corrupt record returned
-    # by get_current_state; the route's second try/except catches the
-    # AttributeError, emits the counter, and re-raises.
-    with TestClient(app) as client, pytest.raises(AttributeError, match="metadata_"):
+    with TestClient(app) as client, pytest.raises(AuditIntegrityError, match="Saved composition state cannot be restored") as caught:
         client.get(f"/api/sessions/{_SESSION_ID}/audit-readiness/explain")
+    assert isinstance(caught.value.__cause__, CompositionRestoreError)
+    assert "metadata_" in str(caught.value.__cause__)
     assert observed_value(app.state.sessions_telemetry.audit_fetch_failure_total) == 1

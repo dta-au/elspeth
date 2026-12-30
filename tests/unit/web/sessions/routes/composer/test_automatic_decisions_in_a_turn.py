@@ -42,11 +42,15 @@ from tests.unit.web.sessions.routes.composer.test_decision_cards_follow_the_draf
 from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import (
     NODE,
     OTHER_MODEL,
+    PROMPT_SITE,
+    SHIELD_SITE,
     _accept,
+    _card_sites,
     _Harness,
     _harness,
     _only_pending_proposal,
 )
+from tests.unit.web.sessions.routes.composer.test_term_cards_and_proposal_lines import _accept_shield_review
 from tests.unit.web.sessions.test_routes import _settled_composer_response_async
 
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
@@ -244,6 +248,7 @@ async def test_change_in_a_session_without_reviews_is_settled_and_the_turn_ends_
     assert answer.status_code == 200, answer.text
     assert REPLY in answer.json()["message"]["content"]
     assert "cannot run" not in answer.json()["message"]["content"]
+    await _accept_shield_review(harness)
     assert await _owed(harness) == []
     decided = await _decided(harness)
     assert decided
@@ -259,6 +264,7 @@ async def test_open_cards_are_settled_when_the_user_only_asks_something_after_sw
 ) -> None:
     harness = await _session(tmp_path, monkeypatch)
     assert (await _message(harness, PLAIN)).status_code == 200
+    await _accept_shield_review(harness, PROMPT_SITE)
     assert await _owed(harness) != []
     await _stop_asking(harness)
 
@@ -428,7 +434,7 @@ async def test_reviews_that_are_on_get_their_card_after_the_draft_was_judged(tmp
     assert (await _message(harness, PLAIN)).status_code == 200
 
     assert cards_while_judged == [0]
-    assert len(await harness.service.list_interpretation_events(harness.session_id)) == 1
+    assert _card_sites(await harness.service.list_interpretation_events(harness.session_id)) == [PROMPT_SITE, SHIELD_SITE]
 
 
 @pytest.mark.asyncio
@@ -445,6 +451,7 @@ async def test_change_made_together_with_the_request_is_not_lost(tmp_path: Path,
 
     assert answer.status_code == 200, answer.text
     assert "cannot run" not in answer.json()["message"]["content"]
+    await _accept_shield_review(harness)
     assert await _owed(harness) == []
     head = await harness.service.get_current_state(harness.session_id)
     [node] = [node for node in state_from_record(head).nodes if node.id == NODE]
@@ -513,6 +520,7 @@ async def test_last_answer_of_a_spent_turn_stands_on_the_decided_draft(tmp_path:
 
     assert answer.status_code == 200, answer.text
     assert "cannot run" not in answer.json()["message"]["content"]
+    await _accept_shield_review(harness)
     assert await _owed(harness) == []
 
 
@@ -530,6 +538,7 @@ async def test_turn_that_ends_at_an_unreadable_source_stands_on_the_decided_draf
 
     assert answer.status_code == 200, answer.text
     assert "could not be verified as ready" in answer.json()["message"]["content"]
+    await _accept_shield_review(harness)
     assert await _owed(harness) == []
     assert (await _message(harness)).status_code == 200
 
@@ -538,6 +547,7 @@ async def test_turn_that_ends_at_an_unreadable_source_stands_on_the_decided_draf
 async def test_abandoned_change_returns_to_the_decided_start_of_the_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     harness = await _session(tmp_path, monkeypatch)
     assert (await _message(harness, PLAIN)).status_code == 200
+    await _accept_shield_review(harness, PROMPT_SITE)
     assert await _owed(harness) != []
     await _stop_asking(harness)
 
@@ -554,6 +564,8 @@ async def test_abandoned_change_returns_to_the_decided_start_of_the_turn(tmp_pat
 @pytest.mark.asyncio
 async def test_change_decided_within_the_turn_can_still_be_abandoned(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     harness = await _session(tmp_path, monkeypatch)
+    assert (await _message(harness, ("set_metadata", {"patch": {"description": "Review rows"}}))).status_code == 200
+    await _accept_shield_review(harness)
     await _stop_asking(harness)
     before = await harness.service.get_current_state(harness.session_id)
 
@@ -573,6 +585,7 @@ async def test_proposal_made_after_switching_reviews_off_can_be_accepted(tmp_pat
     assert (await _message(harness, PLAIN)).status_code == 200
     proposal = await _only_pending_proposal(harness, "patch_node_options")
     assert (await _accept(harness, proposal.id)).status_code == 200
+    await _accept_shield_review(harness, PROMPT_SITE)
     assert await _owed(harness) != []
     await _stop_asking(harness)
 
@@ -593,6 +606,7 @@ async def test_provider_failure_after_the_open_cards_were_settled_is_reported_as
 ) -> None:
     harness = await _session(tmp_path, monkeypatch)
     assert (await _message(harness, PLAIN)).status_code == 200
+    await _accept_shield_review(harness, PROMPT_SITE)
     failed_before = await _message(harness, RuntimeError("provider down"))
     await _stop_asking(harness)
     before = await _owed(harness)
@@ -685,6 +699,9 @@ async def test_turn_ends_between_decisions(
     sid = harness.session_id
     model: Call = ("patch_node_options", {"node_id": NODE, "patch": {"model": OTHER_MODEL}})
     assert (await _message(harness, (VAGUE, model))).status_code == 200
+    [shield] = [card for card in await _open_cards(harness) if card["kind"] == "pipeline_decision"]
+    assert (shield["affected_node_id"], shield["user_term"]) == (NODE, PROMPT_SHIELD_USER_TERM)
+    assert (await _decide(harness, shield["id"])).status_code == 200
     cards = await _open_cards(harness)
     assert sorted(card["kind"] for card in cards) == ["llm_model_choice", "llm_prompt_template", "vague_term"]
     await _stop_asking(harness)
@@ -768,7 +785,9 @@ async def _assert_decision_history(harness: _Harness, base: CompositionStateReco
     [marker] = [event for event in events if event.kind is None]
     assert marker.choice is InterpretationChoice.OPTED_OUT
     assert marker.composition_state_id is None
-    decisions = [event for event in events if event.id != marker.id and str(event.id) not in original_ids]
+    [shield] = [event for event in events if event.choice is InterpretationChoice.ACCEPTED_AS_DRAFTED]
+    assert _card_sites([shield]) == [SHIELD_SITE]
+    decisions = [event for event in events if event.id not in (marker.id, shield.id) and str(event.id) not in original_ids]
     assert len(decisions) == count
     # The first turn made one decision and stopped. The next starts over on
     # the same base and must decide every open question on its own branch.

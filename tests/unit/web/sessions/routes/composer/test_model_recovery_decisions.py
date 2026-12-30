@@ -40,9 +40,10 @@ from tests.unit.web.sessions.routes.composer.test_decisions_stay_known_to_the_se
     _waits_for,
     _write,
 )
-from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import NODE, _Harness
+from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import NODE, PROMPT_SITE, _Harness
 from tests.unit.web.sessions.routes.composer.test_proposal_accept_secret_wiring import _rule
 from tests.unit.web.sessions.routes.composer.test_secret_reference_scope_compose_turn import _secret_service
+from tests.unit.web.sessions.routes.composer.test_term_cards_and_proposal_lines import _accept_shield_review
 from tests.unit.web.sessions.test_blob_proposal_accept import _save_composition_state
 
 from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigin
@@ -371,6 +372,7 @@ async def _approved_draft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, pr
     if prompt:
         harness = await _session(tmp_path, monkeypatch, seed=_with_file_policy)
         await _write(harness, PLAIN)
+        await _accept_shield_review(harness, PROMPT_SITE)
         await _approve_prompt(harness)
     else:
         harness = await _session(tmp_path, monkeypatch, seed=lambda state: _only_source_and_output(_with_file_policy(state)))

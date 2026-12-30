@@ -27,7 +27,12 @@ from elspeth.web.composer.interpretation_surfacing import (
 )
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
-from elspeth.web.interpretation_state import InterpretationReviewPending, interpretation_sites, materialize_state_for_execution
+from elspeth.web.interpretation_state import (
+    PROMPT_SHIELD_USER_TERM,
+    InterpretationReviewPending,
+    interpretation_sites,
+    materialize_state_for_execution,
+)
 from elspeth.web.sessions.converters import composition_save_columns, state_from_record
 from elspeth.web.sessions.pending_interpretation import StoredDraft, _find_llm_transform_node
 from elspeth.web.sessions.protocol import CompositionStateData, InterpretationPlaceholderConsumedError
@@ -42,6 +47,9 @@ OWN_PROMPTS = (
 ONE_WITHOUT = OWN_PROMPTS.replace(", template: \"TWO {{ row['review'] }}\"", "")
 MODEL = "anthropic/claude-sonnet-4.6"
 BOTH = {InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE}
+MODEL_SITE = (NODE, f"llm_model_choice:{NODE}", InterpretationKind.LLM_MODEL_CHOICE)
+SHIELD_SITE = (NODE, PROMPT_SHIELD_USER_TERM, InterpretationKind.PIPELINE_DECISION)
+PROMPT_SITE = (NODE, f"llm_prompt_template:{NODE}", InterpretationKind.LLM_PROMPT_TEMPLATE)
 
 SHAPES = [
     pytest.param(OWN_PROMPTS, True, id="a-prompt-in-each-query"),
@@ -68,8 +76,8 @@ async def test_import_offers_both_cards_or_saves_a_draft_that_cannot_run(tmp_pat
 
     assert response.status_code == 200, response.text
     pending = await env.pending(session_id)
-    kinds = {event.kind for event in pending}
-    assert kinds & BOTH == (BOTH if complete else {InterpretationKind.LLM_MODEL_CHOICE})
+    expected = [PROMPT_SITE, MODEL_SITE, SHIELD_SITE] if complete else [MODEL_SITE, SHIELD_SITE]
+    assert sorted((event.affected_node_id, event.user_term, event.kind) for event in pending) == sorted(expected)
     if not complete:
         assert response.json()["is_valid"] is False
         record = await env.service.get_current_state(session_id)
@@ -82,6 +90,13 @@ async def test_import_offers_both_cards_or_saves_a_draft_that_cannot_run(tmp_pat
         )
         assert resolved.status_code == 200, resolved.text
         assert resolved.json()["event"]["accepted_value"] == MODEL
+        [shield] = await env.pending(session_id)
+        assert (shield.affected_node_id, shield.user_term, shield.kind) == SHIELD_SITE
+        decided = env.client.post(
+            f"/api/sessions/{session_id}/interpretations/{shield.id}/resolve",
+            json={"choice": "accepted_as_drafted"},
+        )
+        assert decided.status_code == 200, decided.text
         assert await env.pending(session_id) == []
         head = await env.service.get_current_state(session_id)
         assert head is not None and not head.is_valid
@@ -193,13 +208,13 @@ async def test_a_draft_whose_only_prompt_was_a_file_neither_runs_nor_exports(tmp
 
     assert imported.status_code == 200, imported.text
     assert imported.json()["is_valid"] is False
-    assert [event.kind for event in await env.pending(session_id)] == [InterpretationKind.LLM_MODEL_CHOICE]
+    assert [(event.affected_node_id, event.user_term, event.kind) for event in await env.pending(session_id)] == [MODEL_SITE, SHIELD_SITE]
     record = await env.service.get_current_state(session_id)
     assert record is not None
     # The run asks this first; an open review stops it.
     gate = materialize_state_for_execution(state_from_record(record))
     assert isinstance(gate, InterpretationReviewPending)
-    assert {site.kind for site in gate.sites} == {InterpretationKind.LLM_MODEL_CHOICE}
+    assert [(site.component_id, site.user_term, site.kind) for site in gate.sites] == [MODEL_SITE, SHIELD_SITE]
     exported = env.client.get(f"/api/sessions/{session_id}/state/yaml")
     assert exported.status_code == 409, exported.text
     assert "yaml" not in exported.json()

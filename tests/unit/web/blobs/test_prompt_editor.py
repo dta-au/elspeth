@@ -15,17 +15,19 @@ import pytest
 from sqlalchemy import null, select, text, update
 
 import tests.integration.pipeline.test_composer_runtime_agreement as agreement
-from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
+from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import run_prompt_inputs_table
 from elspeth.web.blobs import prompt_text_routes
 from elspeth.web.blobs.service import content_hash
+from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
 from elspeth.web.composer.tools._common import _options_with_default_model_choice_review, _options_with_default_prompt_template_review
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.execution.service import ExecutionServiceImpl, _run_prompt_input_evidence
 from elspeth.web.interpretation_state import (
+    PROMPT_SHIELD_USER_TERM,
     InterpretationReviewPending,
     materialize_state_for_execution,
     prompt_review_anchor_hash_from_options,
@@ -598,6 +600,36 @@ def _approve_card(service: Any, blob_service: Any, session_id: str, event_id: UU
     assert resolved.choice is InterpretationChoice.ACCEPTED_AS_DRAFTED
 
 
+async def _surface_missing_cards(service: Any, session_id: str, operation: Any) -> None:
+    record = await service.get_current_state(UUID(session_id))
+    assert record is not None
+    await surface_pending_interpretation_reviews_for_state(
+        state_from_record(record),
+        sessions_service=service,
+        session_id=session_id,
+        current_state_id=str(record.id),
+        surface_origin=InterpretationSurfaceOrigin.COMPOSER_LLM,
+        model_identifier="test-model",
+        model_version="test-model",
+        provider="test-provider",
+        composer_skill_hash="a" * 64,
+        only_missing_evidence=True,
+        session_operation_context=operation,
+    )
+
+
+def _approve_shield_card(service: Any, blob_service: Any, session_id: str) -> None:
+    _, pending = _review_state(service, session_id)
+    assert isinstance(pending, InterpretationReviewPending)
+    expected = ("first", PROMPT_SHIELD_USER_TERM, InterpretationKind.PIPELINE_DECISION)
+    assert [(site.component_id, site.user_term, site.kind) for site in pending.sites] == [expected]
+    with fenced_operation_context(blob_service._engine, session_id) as operation:
+        asyncio.run(_surface_missing_cards(service, session_id, operation))
+    [card] = asyncio.run(service.list_interpretation_events(UUID(session_id), status="pending"))
+    assert (card.affected_node_id, card.user_term, card.kind) == expected
+    _approve_card(service, blob_service, session_id, card.id, prompt_card=False)
+
+
 @pytest.mark.parametrize("field_path", ["prompt_template", "queries.q.template", "queries.0.template"])
 def test_multiple_prompt_files_allow_successive_audited_human_edits(tmp_path: Path, field_path: str) -> None:
     client, service, blob_service, session_id, first, _second, events = _live_prompt_setup(
@@ -749,6 +781,7 @@ def test_save_admits_then_agent_edit_requires_review(tmp_path: Path) -> None:
         _admit(service, blob_service, session_id)
     assert refusal.value.error_code == "prompt_file_review_stale"
     _approve_card(service, blob_service, session_id, new_event.id)
+    _approve_shield_card(service, blob_service, session_id)
     assert [snapshot.node_id for snapshot in _admit(service, blob_service, session_id)] == ["first"]
 
 
@@ -806,6 +839,7 @@ def test_agent_patch_of_unrelated_option_keeps_approved_file_prompt_admitted(tmp
     node = next(node for node in updated.nodes if node.id == "first")
     assert node.options["temperature"] == 0.3
     assert _review_state(service, session_id)[0]["first"] == "resolved"
+    _approve_shield_card(service, blob_service, session_id)
     assert [snapshot.node_id for snapshot in _admit(service, blob_service, session_id)] == ["first"]
 
 
@@ -1482,6 +1516,7 @@ def test_agent_edit_of_inline_query_beside_inherited_file_reopens_card(tmp_path:
 
     # Approving the card, which showed b's new text, admits exactly that text.
     _approve_card(service, blob_service, session_id, reopened)
+    _approve_shield_card(service, blob_service, session_id)
     admitted = _admit(service, blob_service, session_id)
     assert [snapshot.node_id for snapshot in admitted] == ["first"]
     assert _query_b(admitted[0].authored_surface, queries_form)["template"] == _QUERY_B_AGENT
@@ -1836,9 +1871,6 @@ def test_fork_of_approved_file_prompt_reopens_review_in_child_only(tmp_path: Pat
     repair surfacer (the validate route's pass) turns into a card the child's
     owner can approve; the parent's approval stays exactly as it was.
     """
-    from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigin
-    from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
-
     client, service, blob_service, session_id, first, _second, events = _live_prompt_setup(tmp_path)
     _approve_card(service, blob_service, session_id, events["first"])
     assert [snapshot.node_id for snapshot in _admit(service, blob_service, session_id)] == ["first"]
