@@ -1,6 +1,8 @@
 """Only a repeated model check during resume has a model wait."""
 
 import time
+from datetime import UTC, datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 
@@ -37,7 +39,12 @@ def test_repeated_model_check_is_visible_until_it_finishes(monkeypatch: pytest.M
 
 
 def test_startup_names_the_refused_step_without_a_row_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
-    reasons = [ModelCheckRefused("key_refused", "score", "MODEL"), ModelCheckRefused("no_credit", "rank", "SECOND")]
+    reasons = [
+        ModelCheckRefused("key_refused", "score", "MODEL"),
+        ModelCheckRefused("key_refused", "rank", "SECOND"),
+        ModelCheckRefused("no_credit", "rank", "SECOND"),
+    ]
+    start = datetime(2026, 1, 1, tzinfo=UTC)
     pauses: list[float] = []
 
     def check() -> None:
@@ -49,11 +56,29 @@ def test_startup_names_the_refused_step_without_a_row_deadline(monkeypatch: pyte
         wait = model_wait_of_run("run")
         assert wait is not None
         assert (wait.kind, wait.step, wait.key_entry, wait.until) == (cause.refusal, cause.step, cause.key_entry, None)
+        assert wait.since == start + timedelta(seconds=sum(pauses))
         pauses.append(seconds)
 
     monkeypatch.setattr(time, "sleep", pause)
-    _repeat_checks("run", check, None, None)
-    assert pauses == [5, 10] and model_wait_of_run("run") is None
+    with patch("elspeth.core.service_waits.datetime") as clock:
+        clock.now.side_effect = lambda tz: start + timedelta(seconds=sum(pauses))
+        _repeat_checks("run", check, None, None)
+    assert pauses == [5, 10, 20] and model_wait_of_run("run") is None
+
+
+def test_caller_refusal_before_pause_is_final_even_when_it_looks_retryable(monkeypatch: pytest.MonkeyPatch) -> None:
+    pauses: list[float] = []
+    monkeypatch.setattr(time, "sleep", pauses.append)
+    lost = RuntimePreflightFailedError(plugin_name="llm", provider="test", cause=ModelCheckRefused("key_refused", "score", "MODEL"))
+
+    def lease() -> None:
+        raise lost
+
+    latch = CallerLatch(lease)
+    with pytest.raises(RuntimePreflightFailedError) as caught:
+        _repeat_checks("run", latch, None, latch)
+    assert caught.value is lost and pauses == []
+    assert model_wait_of_run("run") is None
 
 
 def test_repeated_check_stops_on_lease_loss_during_pause(monkeypatch: pytest.MonkeyPatch) -> None:

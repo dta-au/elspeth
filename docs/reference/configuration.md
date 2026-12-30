@@ -1431,6 +1431,7 @@ Stopping the run ends the wait at once.
 A new run stops immediately if a model step's start-up check reports a
 refused key or no credit. When a run continues after an interruption, it
 repeats its start-up checks for either refusal or a retryable service failure.
+While a later step is refused, each healthy model step before it makes one small, billable check per round.
 Pauses grow from five seconds to five minutes. The checks do not count
 against any row's time limit. You can stop the run at any time. Replay and verify use the
 last complete round of checks.

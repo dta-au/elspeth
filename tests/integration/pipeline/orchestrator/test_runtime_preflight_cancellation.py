@@ -44,7 +44,7 @@ from tests.fixtures.plugins import CollectSink, ListSource, PassTransform
 from tests.fixtures.provider_runs import make_provider_run
 from tests.integration.pipeline.test_replay_failed_rows import _Pipeline
 from tests.integration.pipeline.test_replay_resumed_rows import _LLM, _NAMES, _ROWS, _answer, _checks, _completed, _is_check, _resume
-from tests.unit.plugins.llm.test_provider_gateway import _completion_body, _gateway_response, _readyz_body
+from tests.unit.plugins.llm.test_provider_gateway import _completion_body, _error_body, _gateway_response, _readyz_body
 
 
 class _Readiness(PassTransform):
@@ -629,6 +629,31 @@ def test_openrouter_row_keeps_http_reason_and_audit(tmp_path: Path, monkeypatch:
         _completed(pipeline.replay())
 
 
+def test_foreign_gateway_refusal_waits_past_ordinary_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
+    options = {**_LLM, "provider": "gateway", "endpoint": "https://gateway.example/v1", "model": "standard"}
+    pipeline = _Pipeline(tmp_path, "llm", options, _ROWS[:2])
+    pipeline.settings["rate_limit"] = {"enabled": False}
+    row_calls = 0
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        nonlocal row_calls
+        if request.url.path == "/readyz":
+            return _gateway_response(_readyz_body())
+        if not _is_check(request):
+            row_calls += 1
+            if row_calls <= 3:
+                return _gateway_response(_error_body("upstream_unauthorized"), status_code=403, contract_header=None)
+        return _gateway_response(_completion_body(content="7"))
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.route().mock(side_effect=answer)
+        run_id = pipeline.live({**_NAMES})
+    assert pipeline.live_exit_code == 0 and pipeline.failures(run_id) == []
+    assert row_calls == 5
+    assert [row["n"] for row in json.loads(pipeline.artifacts[0].read_text())] == [0, 1]
+
+
 class _RoundClock(threading.Event):
     def __init__(self, *, cancel: bool) -> None:
         super().__init__()
@@ -656,8 +681,10 @@ class _RoundClock(threading.Event):
         "moderated",
         "cancel",
         "cancel-refused",
+        "cancel-credit",
         "long",
         "audit",
+        "audit-refused",
         "gateway",
         "gateway-refused",
         "gateway-credit",
@@ -678,6 +705,7 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         sink["options"]["format"] = "jsonl"
     refusal = 401 if case.endswith("refused") else 402 if case.endswith("credit") else None
     clock = _RoundClock(cancel=case.startswith("cancel"))
+    audit = case.startswith("audit")
     starting = not case.startswith("fresh")
     failures = 0
 
@@ -721,7 +749,7 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         starting = False
         clock.clear()
         with monkeypatch.context() as fault:
-            if case == "audit":
+            if audit:
 
                 def fail_close(*args: Any, **kwargs: Any) -> None:
                     raise RuntimeError("controlled audit write failure")
@@ -729,7 +757,7 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                 fault.setattr(ExecutionRepository, "complete_operation", fail_close)
             resumed = _resume(tmp_path, run_id)
         checks = _checks(pipeline, run_id)[1:]
-        if refusal and not clock.cancel:
+        if refusal and not clock.cancel and not audit:
             _completed(resumed)
             assert failures == 2 and checks == ["failed", "failed", "completed"] and clock.pauses == [5, 10]
             assert ("The model service refuses the key" if refusal == 401 else "The model service reports no credit") in resumed.output
@@ -754,13 +782,21 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         else:
             assert resumed.exit_code != 0, resumed.output
             assert failures == (1 if case == "moderated" or refusal else 2)
-            assert checks == ["open" if case == "audit" else "failed"]
+            assert checks == ["open" if audit else "failed"]
             assert clock.pauses == ([5] if clock.cancel else [])
+            if audit:
+                assert resumed.exit_code == 4 and "was not recorded" in resumed.output
             if case == "moderated":
                 assert "HTTP 403 | provider error body redacted" in resumed.output
                 assert "refused the key" not in resumed.output
             if clock.cancel:
-                assert resumed.exit_code == 3 and "model service did not answer" in resumed.output
+                assert resumed.exit_code == 3
+                if refusal:
+                    reason = "refused the key" if refusal == 401 else "reported no credit"
+                    assert f"The model service {reason} during the start-up check. The run was stopped." in resumed.output
+                    assert "model service did not answer" not in resumed.output
+                else:
+                    assert "model service did not answer" in resumed.output
             with pipeline.database() as db, db.connection() as conn:
                 status = conn.execute(select(runs_table.c.status)).scalar_one()
             assert status == (RunStatus.INTERRUPTED if clock.cancel else RunStatus.FAILED).value

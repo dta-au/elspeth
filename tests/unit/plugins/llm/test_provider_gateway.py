@@ -1261,12 +1261,17 @@ class TestRuntimePreflight:
         transform, mock = _make_transform_with_mock_provider(
             _make_config(provider="gateway", endpoint=_ENDPOINT, model="standard", api_key="test-key")
         )
+        transform.node_id = "transform_score_1"
+        transform.step_name = "score"
+        transform.key_entry = "MODEL"
         mock.runtime_preflight.side_effect = provider.runtime_preflight
         ctx = make_context(run_id="run-1", coordination_token=_LEADER_TOKEN)
         ctx.operation_id = "op-1"
         with pytest.raises(RuntimePreflightFailedError) as caught:
             transform.runtime_preflight(ctx)
         assert isinstance(caught.value.cause, ModelCheckRefused) is (status != 403)
+        if isinstance(caught.value.cause, ModelCheckRefused):
+            assert (caught.value.cause.step, caught.value.cause.key_entry) == ("score", "MODEL")
         assert str(caught.value.cause) == ("Gateway LLM request failed" if status == 403 else "The model service refused the key.")
 
     @respx.mock

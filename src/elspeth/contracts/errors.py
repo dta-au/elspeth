@@ -34,6 +34,7 @@ FrameworkBugError = tier_1_error(
 )(_FrameworkBugError)
 
 if TYPE_CHECKING:
+    from elspeth.contracts.call_data import ModelRefusal
     from elspeth.contracts.checkpoint import ResumeRefusalCause
     from elspeth.contracts.coalesce_metadata import CoalesceMetadata
     from elspeth.contracts.coordination import RegisteredWorker
@@ -1087,7 +1088,15 @@ class GracefulShutdownError(Exception):
 
 # TIER-2: Cooperative stop during a continued run's model check.
 class ModelCheckStopped(GracefulShutdownError):
+    def __init__(self, rows_processed: int, run_id: str, *, refusal: ModelRefusal | None = None) -> None:
+        super().__init__(rows_processed, run_id)
+        self.refusal = refusal
+
     def __str__(self) -> str:
+        if self.refusal == "key_refused":
+            return "The model service refused the key during the start-up check. The run was stopped."
+        if self.refusal == "no_credit":
+            return "The model service reported no credit during the start-up check. The run was stopped."
         return "The model service did not answer the start-up check before the run was stopped."
 
 

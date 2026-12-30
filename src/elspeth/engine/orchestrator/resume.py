@@ -198,7 +198,7 @@ def _repeat_checks(run_id: str, check_services: Callable[[], None], stop: thread
                 latch()
             if stop is not None and stop.is_set():
                 if isinstance(cause, LLMClientError):
-                    raise ModelCheckStopped(0, run_id)
+                    raise ModelCheckStopped(0, run_id, refusal=cause.refusal)
                 raise RetryShutdownRequestedError("Stopped during the start-up check")
             delay = min(300, delay * 2)
 
