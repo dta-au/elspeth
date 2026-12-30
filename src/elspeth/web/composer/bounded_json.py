@@ -10,6 +10,8 @@ from typing import Any, Final
 
 from pydantic import JsonValue
 
+from elspeth.contracts.hashing import canonical_json_loads
+
 JSON_MAX_DEPTH: Final[int] = 64
 JSON_MAX_ITEMS: Final[int] = 10_000
 JSON_MAX_STRING_CHARS: Final[int] = 65_536
@@ -136,6 +138,7 @@ def bounded_json_loads(
     *,
     label: str,
     object_pairs_hook: Callable[[list[tuple[str, Any]]], Any] | None = None,
+    canonical_numbers: bool = False,
 ) -> Any:
     """Decode exact JSON text under fixed byte, depth, item, and text bounds.
 
@@ -143,7 +146,8 @@ def bounded_json_loads(
     their precise malformed-JSON class. Resource violations use the closed
     ``JsonBoundaryError`` class. ``object_pairs_hook`` is forwarded to the
     decoder so callers that must reject duplicate object keys keep doing so
-    inside the same bounded decode.
+    inside the same bounded decode. Only use ``canonical_numbers`` for text
+    written by ``canonical_json``, which prints some doubles as integers.
     """
     if type(raw) is not str:
         raise TypeError(f"{label} must be an exact JSON string")
@@ -156,7 +160,10 @@ def bounded_json_loads(
         raise ValueError(f"{label} contains a non-finite JSON number")
 
     try:
-        value = json.loads(raw, parse_constant=reject_constant, object_pairs_hook=object_pairs_hook)
+        if canonical_numbers:
+            value = canonical_json_loads(raw, object_pairs_hook=object_pairs_hook)
+        else:
+            value = json.loads(raw, parse_constant=reject_constant, object_pairs_hook=object_pairs_hook)
     except RecursionError as exc:
         raise JsonBoundaryError(f"{label} exceeds the JSON decoder recursion limit") from exc
     _validate_decoded_json(value, label=label)

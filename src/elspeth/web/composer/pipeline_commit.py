@@ -87,6 +87,7 @@ def _validate_exact_canonical_json(payload: str) -> dict[str, JsonValue]:
             payload,
             label="persisted pipeline dispatch canonical payload",
             object_pairs_hook=_reject_duplicate_json_object_keys,
+            canonical_numbers=True,
         )
     except JsonBoundaryError as exc:
         raise AuditIntegrityError("persisted pipeline dispatch canonical payload exceeds the JSON resource bounds") from exc
