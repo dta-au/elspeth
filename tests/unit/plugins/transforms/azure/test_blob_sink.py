@@ -522,4 +522,4 @@ class TestAzureBlobSinkAuthClientCreation:
             sink._auth_config.create_blob_service_client()
 
             # Verify from_connection_string was called
-            mock_service_client_cls.from_connection_string.assert_called_once_with(TEST_CONNECTION_STRING)
+            mock_service_client_cls.from_connection_string.assert_called_once_with(TEST_CONNECTION_STRING, permit_redirects=False)
