@@ -128,7 +128,7 @@ a single summary line. From
 
 ```
 [DATABASE] Connecting...
-Rate limits: 60/min default, no wait cap; 0 services configured
+Rate limits: 200/min default, no wait cap; 0 services configured
 [DATABASE] ✓ Completed in 0.17s
 [GRAPH] Building...
 [GRAPH] ✓ Completed in 0.00s
@@ -943,6 +943,12 @@ Composer. The composer's `/validate` and
 `/execute`
 endpoints use the same runtime assembly and graph validation contracts as
 `elspeth validate` and `elspeth run` — there is no separate UI-only validator.
+
+If **Queued — waiting to start** stays on the page, the run may be waiting
+for a stored password or for the server's storage. If the server cannot
+save progress during a run, **Running — counts so far** may stay on the
+page with the counts unchanged. Enter the same password again if it's
+missing, ask the operator to check the storage, or choose **Cancel**.
 
 ### Attach uploaded files to rows
 

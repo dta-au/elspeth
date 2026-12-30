@@ -5786,7 +5786,8 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         # PostgreSQL installs keepalives. SQLite uses the typed pool callback and contained PRAGMA probe.
-        fingerprint="e4216f4ceeb51dc2",
+        # Both dialects report a refused write through an error listener; it opens no connection.
+        fingerprint="7ca2763c50e01926",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6466,11 +6467,12 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
     ),
     WriterIdentity(
         "src/elspeth/core/landscape/database.py",
-        "LandscapeDB._create_sqlcipher_engine._creator",
+        "LandscapeDB._create_sqlcipher_engine._open",
         "<sessions-write-connection>",
         "write_connection",
         # The SQLCipher creator uses the same compiled arguments as its descriptor.
-        "a4287874fa09c6e8",
+        # A failed connect is raised as the sqlite3 error of the same code; the call is unchanged.
+        "6a37e8017bd62bfb",
         1,
         None,
         connection_escape=True,
@@ -6768,9 +6770,10 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "RunCoordinationRepository.dead_non_leader_workers",
         "<non-session-write-connection>",
         "write_connection",
-        "46816ecaea62a2e3",
+        "9e85d97021367e94",
         1,
         None,
+        # The rows are read before the connection is given back. Same statement and lock.
         # 039c88bd0: +18 lines (live_leader added above); POSITION only.
         # fix/0818-late-call-record: +273 lines; POSITION only.
         # The abandon takeover's not-running refusal: +14 lines above; POSITION only.

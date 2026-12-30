@@ -179,7 +179,7 @@ def test_create_session_engine_rejects_normal_sync_at_startup(file_db_url: str, 
         return register
 
     # Run after the production connect listener and before the startup probe.
-    monkeypatch.setattr(session_engine, "event", SimpleNamespace(listens_for=listens_for))
+    monkeypatch.setattr(session_engine, "event", SimpleNamespace(listens_for=listens_for, listen=event.listen))
     with pytest.raises(RuntimeError, match=r"rejected PRAGMA synchronous=FULL \(got 1\)"):
         create_session_engine(file_db_url).dispose()
 

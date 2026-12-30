@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { act, waitFor } from "@testing-library/react";
-import { initStoreSubscriptions, _resetSubscriptionsForTesting, requestValidate } from "./subscriptions";
+import { initStoreSubscriptions, _resetSubscriptionsForTesting, requestValidate, requestValidateAfterImport } from "./subscriptions";
 import { useSessionStore } from "./sessionStore";
 import { useExecutionStore } from "./executionStore";
 import { useAuditReadinessStore } from "./auditReadinessStore";
@@ -10,7 +10,10 @@ import { useAuthStore } from "./authStore";
 import { usePreferencesStore } from "./preferencesStore";
 import { useInterpretationEventsStore } from "./interpretationEventsStore";
 import * as api from "@/api/client";
-import { makeComposition } from "@/test/composerFixtures";
+import * as observer from "@/api/composerOperationObserver";
+import * as retries from "./sessionOperationRetry";
+import { authenticateComposerCustody, purgeComposerCustody } from "./composerOperationCustody";
+import { makeComposition, makeValidationResult } from "@/test/composerFixtures";
 import type { Session } from "../types/api";
 import type { InterpretationEvent, InterpretationKind } from "../types/interpretation";
 import {
@@ -990,8 +993,12 @@ describe("auto-validate on composition-state version change", () => {
     expect(validate).not.toHaveBeenCalled();
   });
 
-  it("does not fire when version is unchanged (reference change only)", async () => {
-    const validate = vi.fn().mockResolvedValue(undefined);
+  it("does not fire when version is unchanged and the verdict is held (reference change only)", async () => {
+    const verdict = makeValidationResult();
+    const validate = vi.fn(async () => {
+      useExecutionStore.setState({ validationResult: verdict });
+      return true;
+    });
     useExecutionStore.setState({ validate } as never);
 
     useSessionStore.setState({
@@ -1009,6 +1016,7 @@ describe("auto-validate on composition-state version change", () => {
       await Promise.resolve();
     });
     expect(validate).toHaveBeenCalledTimes(1);
+    expect(useExecutionStore.getState().validationResult).toBe(verdict);
   });
 
   it("does NOT fire while executing", async () => {
@@ -1914,6 +1922,253 @@ describe("subscriptions — run rehydration on session activation", () => {
   });
 });
 
+describe("validation after replacing a draft with equal content", () => {
+  const original = makeComposition(2, { id: "original", session_id: SESSION_A });
+  const restored = makeComposition(3, { id: "restored", session_id: SESSION_A });
+  const ready = makeValidationResult();
+  const validate = vi.fn<typeof api.validatePipeline>();
+
+  beforeEach(async () => {
+    _resetSubscriptionsForTesting();
+    vi.restoreAllMocks();
+    useSessionStore.setState(useSessionStore.getInitialState(), true);
+    useExecutionStore.setState(useExecutionStore.getInitialState(), true);
+    useExecutionStore.setState({ rehydrateActiveRun: vi.fn().mockResolvedValue(undefined) });
+    useInterpretationEventsStore.setState({ refreshInBackground: vi.fn() });
+    useSessionStore.setState({
+      sessions: [SESSION_A, SESSION_B].map((id) => ({ id, title: id, created_at: "", updated_at: "" })),
+      activeSessionId: SESSION_A,
+      compositionStateLoaded: true,
+    });
+    vi.spyOn(api, "fetchCompositionProposals").mockResolvedValue([]);
+    vi.spyOn(api, "fetchCompositionState").mockResolvedValue(restored);
+    vi.spyOn(api, "fetchMessages").mockResolvedValue([]);
+    vi.spyOn(api, "listBlobs").mockResolvedValue([]);
+    vi.spyOn(api, "fetchComposerOperationFailures").mockImplementation(async (session_id) => ({
+      session_id, items: [], next_cursor: null,
+    }));
+    vi.spyOn(api, "fetchComposerPreferences").mockImplementation(async (session_id) => ({
+      session_id, trust_mode: "auto_commit", density_default: "medium",
+      interpretation_review_disabled: false, updated_at: restored.created_at,
+    }));
+    vi.spyOn(api, "revertToVersion").mockResolvedValue(restored);
+    vi.spyOn(api, "validatePipeline").mockImplementation(validate);
+    validate.mockReset().mockResolvedValue(ready).mockResolvedValueOnce(makeValidationResult());
+    initStoreSubscriptions();
+    useSessionStore.setState({ compositionState: original });
+    await flushMicrotasks();
+    expect(validate.mock.calls).toEqual([[SESSION_A, "original"]]);
+    expect(useExecutionStore.getState().validationResult?.is_valid).toBe(true);
+    validate.mockClear();
+  });
+
+  afterEach(() => {
+    _resetSubscriptionsForTesting();
+    purgeComposerCustody();
+    useInterpretationEventsStore.setState(useInterpretationEventsStore.getInitialState(), true);
+    vi.restoreAllMocks();
+  });
+
+  async function expectRestoredVerdict() {
+    await flushMicrotasks();
+    expect(useSessionStore.getState().compositionState).toEqual(restored);
+    expect(validate.mock.calls).toEqual([[SESSION_A, "restored"]]);
+    expect(useExecutionStore.getState().validationResult).toBe(ready);
+  }
+
+  it("checks the new head after reverting", async () => {
+    await useSessionStore.getState().revertToVersion("earlier");
+    await expectRestoredVerdict();
+  });
+
+  it("checks a previously visited version once on return", async () => {
+    vi.mocked(api.fetchCompositionState)
+      .mockResolvedValueOnce(makeComposition(2, { id: "other", session_id: SESSION_B }))
+      .mockResolvedValueOnce({ ...original });
+    await useSessionStore.getState().selectSession(SESSION_B);
+    await flushMicrotasks();
+    expect(validate.mock.calls).toEqual([[SESSION_B, "other"]]);
+    const returning = deferred<typeof ready>();
+    validate.mockReturnValueOnce(returning.promise);
+    await useSessionStore.getState().selectSession(SESSION_A);
+    expect(useExecutionStore.getState().validationResult).toBeNull();
+    returning.resolve(ready);
+    await flushMicrotasks();
+    expect(validate.mock.calls).toEqual([[SESSION_B, "other"], [SESSION_A, "original"]]);
+    expect(useExecutionStore.getState().validationResult).toBe(ready);
+  });
+
+  it("clears before publishing the head recovered from an orphaned operation", async () => {
+    retries.acquireSessionOperationRetry("session_fork", SESSION_A, ["message", "old"]);
+    vi.spyOn(retries, "isSessionOperationRetryReplayable").mockReturnValueOnce(false);
+    vi.spyOn(api, "fetchSessions").mockResolvedValue(useSessionStore.getState().sessions);
+    vi.spyOn(api, "forkFromMessage").mockRejectedValueOnce({ status: 409 });
+    const seen: (typeof ready | null)[] = [];
+    const unsubscribe = useSessionStore.subscribe((state, previous) => {
+      if (state.compositionState !== previous.compositionState) seen.push(useExecutionStore.getState().validationResult);
+    });
+    try {
+      await useSessionStore.getState().forkFromMessage("message", "new");
+      expect(seen).toEqual([null]);
+      await expectRestoredVerdict();
+    } finally {
+      unsubscribe();
+      retries.clearAllSessionOperationRetries();
+    }
+  });
+
+  it("keeps a fresh verdict when a pending draft reload returns the now displayed head", async () => {
+    const reload = deferred<typeof restored>();
+    vi.mocked(api.fetchCompositionState).mockReturnValueOnce(reload.promise);
+    useSessionStore.setState({ draftRefreshFailed: true, compositionStateLoaded: false });
+    const refreshing = useSessionStore.getState().retryDraftRefresh();
+    useExecutionStore.getState().clearValidation();
+    useSessionStore.setState({ compositionState: restored });
+    await expectRestoredVerdict();
+    reload.resolve({ ...restored });
+    await refreshing;
+    await expectRestoredVerdict();
+  });
+
+  it.each(["before", "after"])("discards the old check when it finishes %s the revert publishes", async (order) => {
+    const oldCheck = deferred<typeof ready>();
+    const newCheck = deferred<typeof ready>();
+    const revert = deferred<typeof restored>();
+    vi.mocked(api.revertToVersion).mockReturnValueOnce(revert.promise);
+    validate.mockReturnValueOnce(oldCheck.promise).mockReturnValueOnce(newCheck.promise);
+    requestValidate(SESSION_A, original.version);
+    const reverting = useSessionStore.getState().revertToVersion("earlier");
+    const oldResult = makeValidationResult();
+    if (order === "before") {
+      oldCheck.resolve(oldResult);
+      await flushMicrotasks();
+      expect(useExecutionStore.getState().validationResult).toBe(oldResult);
+    }
+    revert.resolve(restored);
+    await reverting;
+    expect(useExecutionStore.getState().validationResult).toBeNull();
+    if (order === "after") oldCheck.resolve(oldResult);
+    await flushMicrotasks();
+    expect(useExecutionStore.getState().validationResult).toBeNull();
+    expect(validate.mock.calls).toEqual([[SESSION_A, "original"], [SESSION_A, "restored"]]);
+    newCheck.resolve(ready);
+    await flushMicrotasks();
+    expect(useExecutionStore.getState().validationResult).toBe(ready);
+  });
+
+  it("checks the new head after an ordinary turn", async () => {
+    authenticateComposerCustody({ principalId: "user", authProvider: "local" });
+    vi.spyOn(observer, "submitAndObserveComposerOperation").mockResolvedValue({
+      message: { id: "reply", session_id: SESSION_A, content: "Done", role: "assistant", tool_calls: null, created_at: restored.created_at },
+      state: restored, proposals: [],
+    });
+    vi.spyOn(api, "fetchSessions").mockResolvedValue(useSessionStore.getState().sessions);
+    await useSessionStore.getState().sendMessage("Keep the current settings");
+    await expectRestoredVerdict();
+  });
+
+  it("checks the accepted proposal after refetching its head", async () => {
+    vi.spyOn(api, "acceptCompositionProposal").mockResolvedValue({
+      id: "proposal", session_id: SESSION_A, status: "committed", tool_name: "set_pipeline",
+      tool_call_id: "call", summary: "Pipeline", rationale: "Keep settings", affects: [],
+      arguments_redacted_json: {}, declared_order: restored.declared_order, audit_event_id: null,
+      base_state_id: original.id, committed_state_id: restored.id,
+      created_at: original.created_at, updated_at: restored.created_at,
+    });
+    await useSessionStore.getState().acceptProposal("proposal");
+    await expectRestoredVerdict();
+  });
+
+  it("checks once across the import refetch and explicit import request", async () => {
+    await useSessionStore.getState().selectSession(SESSION_A);
+    requestValidateAfterImport(SESSION_A);
+    await expectRestoredVerdict();
+  });
+
+  it("does not queue another import check while the first is in flight", async () => {
+    const pending = deferred<typeof ready>();
+    validate.mockReturnValueOnce(pending.promise);
+    await useSessionStore.getState().selectSession(SESSION_A);
+    requestValidateAfterImport(SESSION_A);
+    expect(validate.mock.calls).toEqual([[SESSION_A, "restored"]]);
+    pending.resolve(ready);
+    await flushMicrotasks();
+    expect(validate.mock.calls).toEqual([[SESSION_A, "restored"]]);
+  });
+
+  it("does not repeat a failed validation when the import refetch settles", async () => {
+    validate.mockRejectedValueOnce({ status: 500 });
+    await useSessionStore.getState().selectSession(SESSION_A);
+    await flushMicrotasks();
+    expect(useExecutionStore.getState().validationError).toBeTruthy();
+    requestValidateAfterImport(SESSION_A);
+    await flushMicrotasks();
+    expect(validate.mock.calls).toEqual([[SESSION_A, "restored"]]);
+    expect(useExecutionStore.getState().validationResult).toBeNull();
+  });
+
+  it("leaves a failed load alone until a draft is available", async () => {
+    vi.mocked(api.fetchCompositionState).mockRejectedValueOnce({ status: 500 });
+    await useSessionStore.getState().selectSession(SESSION_A);
+    expect(useSessionStore.getState().compositionState).toBeNull();
+    expect(useExecutionStore.getState().validationResult).toBeNull();
+    expect(validate).not.toHaveBeenCalled();
+    await useSessionStore.getState().selectSession(SESSION_A);
+    await expectRestoredVerdict();
+  });
+
+  it("attempts a failed check once and leaves the retry to Validate", async () => {
+    validate.mockRejectedValueOnce({ status: 500 });
+    await useSessionStore.getState().revertToVersion("earlier");
+    await useSessionStore.getState().loadCompositionProposals();
+    await flushMicrotasks();
+    expect(validate.mock.calls).toEqual([[SESSION_A, "restored"]]);
+    expect(useExecutionStore.getState().validationError).toBeTruthy();
+    expect(useExecutionStore.getState().validationResult).toBeNull();
+
+    const retry = deferred<typeof ready>();
+    validate.mockReturnValueOnce(retry.promise);
+    requestValidate(SESSION_A, restored.version);
+    await useSessionStore.getState().loadCompositionProposals();
+    expect(useExecutionStore.getState().isValidating).toBe(true);
+    retry.resolve(ready);
+    await flushMicrotasks();
+    expect(validate.mock.calls).toEqual([[SESSION_A, "restored"], [SESSION_A, "restored"]]);
+    expect(useExecutionStore.getState().validationResult).toBe(ready);
+  });
+
+  it("discards the restored verdict when the session changes mid-check", async () => {
+    const first = deferred<typeof ready>();
+    const second = deferred<typeof ready>();
+    validate.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    await useSessionStore.getState().revertToVersion("earlier");
+    expect(validate.mock.calls).toEqual([[SESSION_A, "restored"]]);
+    vi.mocked(api.fetchCompositionState).mockResolvedValueOnce(makeComposition(3, { id: "other", session_id: SESSION_B }));
+    await useSessionStore.getState().selectSession(SESSION_B);
+    first.resolve(ready);
+    await flushMicrotasks();
+    expect(useExecutionStore.getState().validationResult).toBeNull();
+    expect(validate.mock.calls).toEqual([[SESSION_A, "restored"], [SESSION_B, "other"]]);
+    const other = makeValidationResult();
+    second.resolve(other);
+    await flushMicrotasks();
+    expect(useExecutionStore.getState().validationResult).toBe(other);
+  });
+
+  it("does not enqueue another attempt when a check yields no verdict", async () => {
+    const pending = deferred<boolean>();
+    const check = vi.spyOn(useExecutionStore.getState(), "validate").mockReturnValue(pending.promise);
+    await useSessionStore.getState().revertToVersion("earlier");
+    expect(check).toHaveBeenCalledTimes(1);
+    pending.resolve(false);
+    await flushMicrotasks();
+    await useSessionStore.getState().loadCompositionProposals();
+    await flushMicrotasks();
+    expect(check).toHaveBeenCalledTimes(1);
+    expect(useExecutionStore.getState().validationResult).toBeNull();
+  });
+});
+
 describe("content-equal version bumps carry the verdict forward", () => {
   /** The cached readiness the badge, the Execute button and the ambient sync
    *  all match on `composition_version` before they will use. */
@@ -1974,7 +2229,11 @@ describe("content-equal version bumps carry the verdict forward", () => {
   });
 
   it("does not fire /validate on a content-equal version bump, and carries the cache forward", async () => {
-    const validate = vi.fn().mockResolvedValue(undefined);
+    const verdict = makeValidationResult();
+    const validate = vi.fn(async () => {
+      useExecutionStore.setState({ validationResult: verdict });
+      return true;
+    });
     useExecutionStore.setState({ validate } as never);
 
     useSessionStore.setState({
@@ -2004,6 +2263,7 @@ describe("content-equal version bumps carry the verdict forward", () => {
       await Promise.resolve();
     });
     expect(validate).toHaveBeenCalledTimes(1);
+    expect(useExecutionStore.getState().validationResult).toBe(verdict);
   });
 
   it("still clears and re-validates when the nodes change (interpretation Accept shape)", async () => {

@@ -4,6 +4,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -60,7 +61,7 @@ from tests.unit.web.sessions.routes.composer.test_yaml_ingress import _YAML
 from tests.unit.web.sessions.test_blob_proposal_accept import _save_composition_state
 
 from elspeth.contracts.composer_effect_receipts import UserRequest
-from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigin
+from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationSurfaceOrigin
 from elspeth.contracts.composer_messages import SystemMessage
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer import yaml_generator
@@ -546,6 +547,59 @@ async def _model_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reviews_enabled", [True, False], ids=["reviews_on", "reviews_off"])
+async def test_fork_shows_open_decisions_in_a_copied_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reviews_enabled: bool
+) -> None:
+    harness, blob = await _new_draft(tmp_path, monkeypatch)
+    await _author(harness, _pipeline(blob, _model_step()))
+    parent = await _head(harness)
+    if not reviews_enabled:
+        await _stop_asking(harness)
+    assert (await _message(harness)).status_code == 200
+    messages = await harness.service.get_messages(harness.session_id, limit=None)
+    [point] = [message for message in messages if message.role == "user" and message.composition_state_id == parent.id]
+
+    forked = await _post(
+        harness, "/fork", {"operation_id": str(uuid4()), "from_message_id": str(point.id), "new_message_content": "Go on here"}
+    )
+    copied = replace(harness, session_id=UUID(forked["session_id"]))
+    events = await copied.service.list_interpretation_events(copied.session_id, status="all")
+    choices = {event.choice for event in events}
+    assert choices == {InterpretationChoice.PENDING}
+    assert {event.surface_origin for event in events} == {InterpretationSurfaceOrigin.STATE_REVERT}
+    expected = [PROMPT_SITE, MODEL_SITE, SHIELD_SITE]
+    assert sorted(_card_sites(await _pending_cards(copied))) == sorted(expected)
+
+
+@pytest.mark.asyncio
+async def test_finished_fork_survives_open_decision_surfacing_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    harness, blob = await _new_draft(tmp_path, monkeypatch)
+    await _author(harness, _pipeline(blob, _model_step()))
+    parent = await _head(harness)
+    assert (await _message(harness)).status_code == 200
+    messages = await harness.service.get_messages(harness.session_id, limit=None)
+    [point] = [message for message in messages if message.role == "user" and message.composition_state_id == parent.id]
+
+    with monkeypatch.context() as isolated:
+        surface = AsyncMock(side_effect=RuntimeError("surface interrupted"))
+        isolated.setattr(
+            "elspeth.web.sessions.routes.composer.state._surface_reverted_interpretation_reviews",
+            surface,
+        )
+        forked = await _post(
+            harness,
+            "/fork",
+            {"operation_id": str(uuid4()), "from_message_id": str(point.id), "new_message_content": "Go on here"},
+        )
+        surface.assert_awaited_once()
+    copied = replace(harness, session_id=UUID(forked["session_id"]))
+    assert await _pending_cards(copied) == []
+    assert (await _message(copied)).status_code == 200
+    assert sorted(_card_sites(await _pending_cards(copied))) == sorted([PROMPT_SITE, MODEL_SITE, SHIELD_SITE])
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["reset_to_turn_start", "reset_to_safe_checkpoint"])
 @pytest.mark.parametrize("case", ["open", "accepted", "add", "remove", "import", "fork"])
 async def test_reset_restores_shield_decision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, action: str) -> None:
@@ -557,7 +611,7 @@ async def test_reset_restores_shield_decision(tmp_path: Path, monkeypatch: pytes
     sites = pending_execution_interpretation_sites(state_from_record(start))
     assert sorted((s.component_id, s.user_term, s.kind) for s in sites) == sorted(expected)
     events = await _pending_cards(harness)
-    assert sorted(_card_sites(events)) == ([] if case == "fork" else sorted(expected))
+    assert sorted(_card_sites(events)) == sorted(expected)
     if action == "reset_to_safe_checkpoint":
         _leave_only_checkpoint_editable(harness, monkeypatch, start)
     response = await _message(harness, edit, _handoff(action))
@@ -585,9 +639,6 @@ async def test_reset_restores_shield_decision(tmp_path: Path, monkeypatch: pytes
         assert opened["status"] == "pending"
     assert (restored.sources, restored.nodes, restored.edges, restored.outputs) == (start.sources, start.nodes, start.edges, start.outputs)
     assert pending_execution_interpretation_sites(state_from_record(restored)) == sites
-    if case == "fork":
-        assert await _pending_cards(harness) == []
-        assert (await _message(harness)).status_code == 200
     assert sorted(_card_sites(await _pending_cards(harness))) == sorted(expected)
 
 

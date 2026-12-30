@@ -38,6 +38,7 @@ from elspeth.plugins.llm.config_validation import MaxTokens
 from elspeth.plugins.transforms.llm import LLM_GUARANTEED_SUFFIXES, _llm_created_output_fields
 from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig
 from elspeth.plugins.transforms.llm.multi_query import (
+    OPEN_TERM_RE,
     OrderedQueryPlan,
     OutputFieldConfig,
     QueryDefinition,
@@ -552,6 +553,8 @@ class LLMConfig(TransformDataConfig):
             return None
         if not v or not v.strip():
             raise ValueError("prompt_template cannot be empty")
+        if OPEN_TERM_RE.search(v):
+            raise ValueError("prompt_template cannot carry {{interpretation:...}} tokens; resolve every open term first")
         # Validate template syntax at config time
         try:
             PromptTemplate(v)

@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, literal_column, update
-from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
+from sqlalchemy.exc import DisconnectionError, InterfaceError, InternalError, OperationalError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from structlog.testing import capture_logs
 
@@ -1014,13 +1014,70 @@ async def test_poll_loop_reports_a_store_without_an_answer_again_after_its_inter
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fault", ["missing table", "read-only"])
-async def test_poll_loop_still_ends_at_five_scans_the_store_answered_with_a_fault(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, fault: str
-) -> None:
-    # The store answered, and no wait mends its answer: the bound of five holds.
-    scans = await _assert_poll_loop_escalates(tmp_path, monkeypatch, [sqlite_driver_error(tmp_path, fault) for _ in range(5)])
+async def test_poll_retries_postgres_read_only_but_propagates_other_internal_errors(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.web.sessions.engine import create_session_engine
+
+    postgres = create_session_engine("postgresql+psycopg://")
+    errors = postgres.dialect.loaded_dbapi.errors
+    classify = worker_module.store_refuses_writes
+    # The fixture uses SQLite for its queue. Classify only the injected driver errors with their own dialect.
+    monkeypatch.setattr(worker_module, "store_refuses_writes", lambda exc, engine: classify(exc, postgres))
+
+    def unexpected(exc, engine):
+        raise AssertionError("An InternalError cannot be an unanswered scan")
+
+    monkeypatch.setattr(worker_module, "store_gave_no_answer", unexpected)
+    try:
+        refused = InternalError(None, None, errors.ReadOnlySqlTransaction())
+        damage = InternalError(None, None, errors.DataCorrupted())
+        with capture_logs() as logs:
+            assert await _assert_poll_loop_escalates(tmp_path, monkeypatch, [refused, damage]) == 2
+        assert [e["event"] for e in logs if e["event"] == "composer_operation.worker_poll_write_refused"] == [
+            "composer_operation.worker_poll_write_refused"
+        ]
+    finally:
+        postgres.dispose()
+
+
+@pytest.mark.asyncio
+async def test_poll_loop_still_ends_at_five_missing_tables(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    scans = await _assert_poll_loop_escalates(tmp_path, monkeypatch, [sqlite_driver_error(tmp_path, "missing table") for _ in range(5)])
     assert scans == 5
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["acquire", "own_lapsed"])
+async def test_only_a_custody_free_poll_waits_out_a_read_only_store(tmp_path, monkeypatch: pytest.MonkeyPatch, fault: str) -> None:
+    async with asyncio.timeout(60):
+        failures: list[BaseException | None] = [sqlite_driver_error(tmp_path, "read-only") for _ in range(8)]
+        with capture_logs() as logs:
+            record, worker, watchdog, authority, engine, scans = await _poll_loop_with_claim_failures(tmp_path, monkeypatch, failures)
+            try:
+
+                def completed() -> bool:
+                    current = authority.get(session_id=record.session_id, operation_id=record.operation_id)
+                    return current is not None and current.status == "completed"
+
+                assert await _until(lambda: worker._loop_task.done() or completed(), seconds=60)
+                assert len(scans) > len(failures) and completed()
+                assert not worker._loop_task.done() and not watchdog.signals and not watchdog.reasons
+            finally:
+                await _stop_poll_loop(worker, engine)
+        assert len([entry for entry in logs if entry["event"] == "composer_operation.worker_poll_write_refused"]) == 1
+
+        owned = tmp_path / "owned"
+        owned.mkdir()
+        worker, watchdog, engine, raised, _, _ = await _poll_loop_reaping_one_lease(
+            owned, monkeypatch, fault=fault, error=sqlite_driver_error(owned, "read-only")
+        )
+        try:
+            assert await _until(lambda: bool(watchdog.signals), seconds=60)
+            failure = worker._loop_task.exception()
+            assert type(failure) is worker_module.ComposerReapCustodyUnknown
+            assert failure.__cause__ is raised
+            assert watchdog.reasons == [RecoveryReason.REQUIRED_WORKER_LOST]
+        finally:
+            await _stop_poll_loop(worker, engine)
 
 
 @pytest.mark.asyncio
@@ -1036,7 +1093,7 @@ async def test_poll_loop_counts_answered_faults_around_scans_without_an_answer(t
 @pytest.mark.asyncio
 async def test_poll_loop_does_not_count_scans_without_an_answer_between_answered_faults(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     # Four answered faults, then six scans without an answer: never five that count.
-    failures: list[BaseException | None] = [sqlite_driver_error(tmp_path, "read-only") for _ in range(4)]
+    failures: list[BaseException | None] = [sqlite_driver_error(tmp_path, "missing table") for _ in range(4)]
     failures += [sqlite_driver_error(tmp_path, "busy") for _ in range(6)]
     _record, worker, watchdog, _authority, engine, scans = await _poll_loop_with_claim_failures(tmp_path, monkeypatch, failures)
     try:

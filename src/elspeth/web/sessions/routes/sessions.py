@@ -1496,6 +1496,12 @@ def register_session_routes(router: APIRouter) -> None:
 
                     for leaf in close_failure_leaves:
                         record_fork_settled_close_failed(request.app.state.sessions_telemetry, leaf=leaf)
+                    if staged is not None:
+                        from elspeth.web.sessions.routes.composer.state import open_cards_of_a_copied_session
+
+                        await open_cards_of_a_copied_session(
+                            service, session_id=staged.session.id, method=request.method, route=http_route_template(request)
+                        )
                 else:
                     await _close_fork_operation_leases(
                         child_lease,

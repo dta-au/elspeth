@@ -102,7 +102,7 @@ from elspeth.web.execution.runtime_preflight import (
 )
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.execution.validation import validate_pipeline
-from elspeth.web.interpretation_state import with_card_advisories
+from elspeth.web.interpretation_state import open_decisions, with_card_advisories
 from elspeth.web.paths import require_mcp_root_context
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 
@@ -206,6 +206,7 @@ class GenerateYamlResponse(TypedDict):
 
     success: bool
     data: NotRequired[str]
+    open_decisions: NotRequired[list[str]]
     error: NotRequired[str]
     validation: NotRequired[_ValidationPayload]
     state: CompositionStatePayload
@@ -598,6 +599,7 @@ def _dispatch_session_tool(
         generated: GenerateYamlResponse = {
             "success": True,
             "data": yaml_str,
+            "open_decisions": open_decisions(state),
             "state": generate_public_composition_dict(state),
         }
         return generated

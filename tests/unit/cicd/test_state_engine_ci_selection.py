@@ -117,15 +117,19 @@ def test_state_engine_validation_job_pins_actions_and_frozen_install() -> None:
 
 def test_suites_report_independently_and_ci_success_requires_static_analysis() -> None:
     """Python suites report independently, and the aggregate requires every job."""
+    assert _job("static-analysis")["needs"] == ["release-gate"]
+    assert _job("supply-chain-audit")["needs"] == ["release-gate"]
     assert _job("test")["needs"] == ["release-gate"]
     assert _job("testcontainer-shard")["needs"] == ["release-gate"]
     assert _job("testcontainer")["needs"] == ["release-gate", "testcontainer-shard"]
     assert _job("integration")["needs"] == ["release-gate", "test"]
     assert _job("timing-sensitive")["needs"] == ["release-gate", "test"]
-    for dependant in ("state-engine-validation", "azure-container-apps-bicep", "supply-chain-audit"):
+    for dependant in ("state-engine-validation", "azure-container-apps-bicep"):
         assert _job(dependant)["needs"] == ["release-gate", "static-analysis"], dependant
     ci_success = _job("ci-success")
     assert "static-analysis" in ci_success["needs"]
+    assert "supply-chain-audit" in ci_success["needs"]
+    assert 'if [[ "${{ needs.supply-chain-audit.result }}" != "success" ]]' in _run_lines(ci_success)
     assert " ".join(ci_success["if"].split()).startswith("${{ always() && ")
     assert 'if [[ "${{ needs.static-analysis.result }}" != "success" ]]' in _run_lines(ci_success)
 

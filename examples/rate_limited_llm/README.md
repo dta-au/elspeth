@@ -74,7 +74,7 @@ distinguish the wait from provider time.
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Enable/disable rate limiting |
-| `default_requests_per_minute` | `60` | Rate for services without an explicit rate |
+| `default_requests_per_minute` | `200` | Rate for services without an explicit rate |
 | `default_limiter_wait_seconds` | `null` | Positive finite wait cap in seconds, or no cap |
 | `persistence_path` | `null` | SQLite path for cross-process rate limits |
 | `services` | `{}` | Override `requests_per_minute` and `limiter_wait_seconds` independently |

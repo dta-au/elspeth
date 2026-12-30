@@ -81,7 +81,7 @@ RoutingAction.fork_to_paths(["left", "right"])
 | `ROUTE` | Exactly one | `MOVE` or `DIVERT` (COPY forbidden) | Use `fork_to_paths` for multi-destination |
 | `FORK_TO_PATHS` | One or more | `COPY` only | Path names must be unique, list must not be empty |
 
-**Not yet met in 0.8.21:** `__post_init__` does not check that fork path names are unique. `RoutingAction.fork_to_paths()`, which the engine uses, does.
+**Not yet met in 0.8.22:** `__post_init__` does not check that fork path names are unique. `RoutingAction.fork_to_paths()`, which the engine uses, does.
 
 ### RoutingReason (Audit Metadata)
 
@@ -362,7 +362,7 @@ Parent Token (T1)
 3. **Contract preservation** — All children share the same `SchemaContract` reference (contracts are immutable frozen dataclasses, safe to share).
 4. **Parent is terminal** — The parent token reaches `(transient, fork_parent)` and never processes further. Only children continue.
 5. **Branch names are unique** — Enforced by `RoutingAction.__post_init__()`.
-   **Not yet met in 0.8.21:** `RoutingAction.fork_to_paths()` enforces it instead.
+   **Not yet met in 0.8.22:** `RoutingAction.fork_to_paths()` enforces it instead.
 6. **All branches must be wired** — If a gate produces a branch name without a consumer or sink, DAG validation fails at construction time.
 
 ### Fork Audit Trail
@@ -677,7 +677,7 @@ aggregations:
 | `condition` | Row matches expression | Immediate flush |
 | End-of-source | Source exhausted | Always checked (implicit) |
 
-**Not yet met in 0.8.21:** a `condition` can read `row['batch_count']` and `row['batch_age_seconds']` only, not the fields of the arriving row.
+**Not yet met in 0.8.22:** a `condition` can read `row['batch_count']` and `row['batch_age_seconds']` only, not the fields of the arriving row.
 
 ### Aggregation Execution Flow
 

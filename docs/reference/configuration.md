@@ -3685,7 +3685,7 @@ rate_limit:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | Enable rate limiting |
-| `default_requests_per_minute` | int | `60` | Positive rate for any service without its own rate |
+| `default_requests_per_minute` | int | `200` | Positive rate for any service without its own rate |
 | `default_limiter_wait_seconds` | float | `null` | Maximum seconds a call may wait for capacity. Use a finite positive value or leave unset for no cap. |
 | `persistence_path` | string | - | SQLite path for cross-process rate limit state |
 | `services` | object | `{}` | Per-service rate limit configurations |
@@ -3721,9 +3721,14 @@ ELSPETH's built-in plugins use these service names for rate limiting:
 | `gateway` | `llm` (provider: gateway) | Model gateway calls |
 | `azure_content_safety` | `azure_content_safety` | Azure Content Safety API |
 | `azure_prompt_shield` | `azure_prompt_shield` | Azure Prompt Shield API |
+| `web_scrape` | `web_scrape` | Page requests to all sites together |
 
 Match the plugin's service name exactly. For example, an entry named
 `azure-openai` leaves `azure_openai` on the defaults.
+
+`web_scrape` has one rate for every site a pipeline reads. With the default, a
+single site can receive up to 200 requests per minute. Set a lower rate for
+`web_scrape` when a site asks for one.
 
 ### How Rate Limiting Works
 
@@ -4017,7 +4022,7 @@ telemetry:
 | `drop` | Evict the oldest queued event to admit the newest when full | No pipeline impact, lossy telemetry |
 | `slow` | Reserved | Refused at runtime |
 
-**Not yet met in 0.8.21:** `block` waits at most 30 seconds for queue space and then drops the incoming event.
+**Not yet met in 0.8.22:** `block` waits at most 30 seconds for queue space and then drops the incoming event.
 
 **Recommendation:** Use `block` for debugging sessions (complete data), `drop` for production (no pipeline impact).
 
@@ -4477,7 +4482,7 @@ retry:
 
 rate_limit:
   enabled: true
-  default_requests_per_minute: 60
+  default_requests_per_minute: 200
   services:
     azure_openai:
       requests_per_minute: 100

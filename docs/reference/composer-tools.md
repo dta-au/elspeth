@@ -559,7 +559,7 @@ Apply a shallow merge-patch to an output's options.
 
 Atomically replace the entire pipeline in one call. Failed mutations do not create reusable blobs.
 
-**Not yet met in 0.8.22:** a rejected replacement can leave reusable files in the session.
+**Not yet met in 0.8.22:** a late failure can leave new files ready for reuse.
 
 Applied `source.inline_blob` returns `data.inline_blob`. An approval receipt gives proposal details instead. Supply `on_error` for every transform, aggregation and gate, even when replacing a node with the same ID.
 
@@ -643,7 +643,7 @@ List uploaded/created files (blobs) in this session with metadata.
 
 **Returns:** Array of blob records with ID, filename, MIME type, size, creation time, status, creator and creation modality. Pages list up to 50 files, newest first. When the session holds more, the result carries a `post_call_hints` entry that starts `Incomplete list:` and gives the number of older files not listed. It also gives the next offset or marks the end. An unlisted ready file still works by its ID.
 
-**Not yet met in 0.8.21:** the records carry no creation time, and on later pages the hint gives the total and the offset, not the number of older files.
+**Not yet met in 0.8.22:** the records carry no creation time, and on later pages the hint gives the total and the offset, not the number of older files.
 
 ---
 

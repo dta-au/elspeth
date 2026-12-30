@@ -103,11 +103,8 @@ def _normalize_value(obj: Any) -> Any:
     if isinstance(obj, np.datetime64):
         if np.isnat(obj):
             return None
-        # Convert to pd.Timestamp for consistent UTC ISO 8601 output
-        ts = pd.Timestamp(obj)
-        if ts.tz is None:
-            return ts.tz_localize("UTC").isoformat()
-        return ts.tz_convert("UTC").isoformat()
+        # A datetime64 carries no zone. It is read as UTC, like a naive timestamp.
+        return pd.Timestamp(obj).tz_localize("UTC").isoformat()
 
     # Pandas types
     if isinstance(obj, pd.Timestamp):

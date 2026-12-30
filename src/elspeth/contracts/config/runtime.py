@@ -35,6 +35,7 @@ from elspeth.contracts.config.protocols import (
 from elspeth.contracts.engine import RetryPolicy
 from elspeth.contracts.enums import _IMPLEMENTED_BACKPRESSURE_MODES, BackpressureMode, TelemetryGranularity
 from elspeth.contracts.freeze import freeze_fields, require_bool, require_int
+from elspeth.contracts.rate_limit import DEFAULT_REQUESTS_PER_MINUTE
 from elspeth.contracts.trust_boundary import trust_boundary
 
 
@@ -460,11 +461,11 @@ class RuntimeRateLimitConfig:
     def default(cls) -> "RuntimeRateLimitConfig":
         """Factory for default rate limit configuration.
 
-        Returns disabled rate limiting with 60 requests/minute default.
+        Returns disabled rate limiting with the default rate.
         """
         return cls(
             enabled=False,
-            default_requests_per_minute=60,
+            default_requests_per_minute=DEFAULT_REQUESTS_PER_MINUTE,
             default_limiter_wait_seconds=None,
             persistence_path=None,
             services=MappingProxyType({}),

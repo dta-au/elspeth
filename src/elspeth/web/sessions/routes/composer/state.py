@@ -18,9 +18,9 @@ from elspeth.contracts.blobs_inline import (
     ContentEncoding,
     inline_blob_total_refusal,
 )
-from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigin
+from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.enums import is_llm_authored_creation_modality
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import TIER_1_ERRORS, AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import DeferredSecretValueValidation, WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
@@ -262,8 +262,8 @@ async def _surface_reverted_interpretation_reviews(
             sessions_service=service,
             session_id=str(session_id),
             current_state_id=str(state_record.id),
-            # The revert consults no LLM: the origin names the route and the
-            # LLM provenance stays empty rather than carrying a label.
+            # A revert or a copied session consults no LLM: the origin names the
+            # server's own pass and the LLM provenance stays empty.
             surface_origin=InterpretationSurfaceOrigin.STATE_REVERT,
             model_identifier=None,
             model_version=None,
@@ -272,6 +272,18 @@ async def _surface_reverted_interpretation_reviews(
             only_missing_evidence=True,
             session_operation_context=repair_lease.context,
         )
+
+
+async def open_cards_of_a_copied_session(service: SessionServiceProtocol, *, session_id: UUID, method: str, route: str | None) -> None:
+    """Open the cards that a fork's copied draft still needs. The fork is committed, so a failure here only logs."""
+    try:
+        head = await service.get_current_state(session_id)
+        if head is not None:
+            await _surface_reverted_interpretation_reviews(service, session_id=session_id, state_record=head, method=method, route=route)
+    except TIER_1_ERRORS:
+        raise
+    except Exception as failure:
+        slog.warning("session.fork_review_surfacing_failed", session_id=str(session_id), exc_class=type(failure).__name__)
 
 
 def _composition_plugin_policy_findings(
@@ -1754,6 +1766,9 @@ async def revert_state(
         method=method,
         route=route,
     )
+    # With reviews switched off the pass above settles its cards in a version of
+    # its own, and the next message must build on that one.
+    new_state = await service.get_current_state(session.id) or new_state
 
     return _state_response(new_state)
 
@@ -2053,11 +2068,18 @@ async def seed_state_from_runtime_yaml(
                 ) from exc
             if unsurfaceable_sites:
                 site_labels = ", ".join(f"{site.component_id}:{site.kind.value}" for site in unsurfaceable_sites)
+                if any(site.kind is InterpretationKind.VAGUE_TERM for site in unsurfaceable_sites):
+                    advice = "Replace {{interpretation:<term>}} with the words you mean, then import again."
+                    if any(site.kind is not InterpretationKind.VAGUE_TERM for site in unsurfaceable_sites):
+                        advice += (
+                            " Each other listed review marks a step that cannot be imported as written; repair or remove that step first."
+                        )
+                    raise HTTPException(status_code=400, detail=f"Reviews cannot be surfaced for {site_labels}. {advice}")
                 raise HTTPException(
                     status_code=400,
                     detail=(
                         "Imported YAML contains pending interpretation review site(s) that cannot be surfaced: "
-                        f"{site_labels}. Every prompt of such a step must be text, and a hand-written "
+                        f"{site_labels}. Each listed step cannot be imported as written. Every prompt of such a step must be text, and a hand-written "
                         "interpretation_requirements entry must fit its step. Repair the step and import again."
                     ),
                 )

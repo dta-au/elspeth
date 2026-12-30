@@ -217,8 +217,8 @@ def test_local_timing_stage_matches_ci(tmp_path: Path, respell_interpreter: bool
     ("original", "replacement", "failure"),
     [
         pytest.param(
-            " -m pytest tests/ -m '$TIMING_MARKERS'",
-            " -m pytest tests/test_one.py -m '$TIMING_MARKERS'",
+            " -m pytest -p no:dotenv tests/ -m '$TIMING_MARKERS'",
+            " -m pytest -p no:dotenv tests/test_one.py -m '$TIMING_MARKERS'",
             "must select exactly tests/",
             id="file-selection",
         ),
@@ -287,7 +287,9 @@ def test_local_shards_plan_only_changes_ordinary_pytest(tmp_path: Path, monkeypa
 
     plain = plan()
     local = plan("--local-shards", "7")
-    assert plain["pytest"][1:6] == ["-m", "pytest", "tests/", "-n", "3"]
+    for stage in ("pytest", "timing", "testcontainer"):
+        assert plain[stage][1:6] == ["-m", "pytest", "-p", "no:dotenv", "tests/"]
+    assert plain["pytest"][6:8] == ["-n", "3"]
     assert local["pytest"][1:] == ["-m", "scripts.local_pytest_shards", "--workers", "3", "--shards", "7", "--run-dir", "<run-dir>"]
     for stage in ("timing", "testcontainer"):
         assert local[stage] == plain[stage]

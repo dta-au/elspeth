@@ -1903,11 +1903,9 @@ async def test_prepared_cancel_checks_the_original_settings_hash(
     execution._settings = Mock(spec=WebSettings)
     execution._settings.get_payload_store_path.return_value = root
     execution._session_service = Mock(spec=SessionServiceImpl)
-    execution._session_service.get_run_execution_input = AsyncMock(return_value=Mock(spec=RunExecutionInput))
-    execution._session_service.observe_run_start_permit_for_cleanup = AsyncMock(
-        return_value=RunStartPermitRecord(
-            run_id, StartPermitState.START_PERMITTED, binding.permit_id, binding.permit_epoch, binding.subject_hash, datetime.now(UTC), None
-        )
+    execution._session_service.get_run_execution_input.return_value = Mock(spec=RunExecutionInput)
+    execution._session_service.observe_run_start_permit_for_cleanup.return_value = RunStartPermitRecord(
+        run_id, StartPermitState.START_PERMITTED, binding.permit_id, binding.permit_epoch, binding.subject_hash, datetime.now(UTC), None
     )
     envelope = SimpleNamespace(
         user_id="user-1",

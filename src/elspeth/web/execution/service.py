@@ -27,11 +27,11 @@ from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
-from functools import partial
+from functools import partial, wraps
 from itertools import batched
 from pathlib import Path, PurePath
 from types import CoroutineType, MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Never, Protocol, TypeVar, cast
 from uuid import UUID
 
 import structlog
@@ -95,6 +95,7 @@ from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.query_repository import standing_node_failure
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
+from elspeth.core.landscape.unanswered import setup_store_origin, store_deferral_reason
 from elspeth.core.payload_ledger.arbitration import repeat_while_held
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
@@ -154,6 +155,7 @@ from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOp
 from elspeth.web.coordination.lifecycle import SessionOperationLease, SessionStoreWaitEnded, release_ended_run_leases
 from elspeth.web.coordination.quota_authority import RUN_TOKEN_USAGE_PAGE, TokenUsageEntry
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
+from elspeth.web.execution import settlement
 from elspeth.web.execution._semantic_helpers import semantic_affected_component_id
 from elspeth.web.execution._validation_materialization import (
     FILE_INJECT_PLUGIN,
@@ -257,7 +259,7 @@ from elspeth.web.interpretation_state import (
     refuse_unregistered_stored_decision_reviews,
     with_prompt_shield_reviews,
 )
-from elspeth.web.landscape_access import audit_store_did_not_answer, open_landscape_db, read_audit_run_status
+from elspeth.web.landscape_access import audit_store_did_not_answer, open_landscape_db, read_audit_run_status, store_refuses_writes
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, WebPluginPolicy
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
@@ -1724,6 +1726,34 @@ def _log_run_not_continued_for_its_owner(run_id: UUID, decided: WorkerRecoveryRe
     )
 
 
+type _ReportHold = Callable[[str, settlement.RecoveryDeferralCause | None], None]
+
+
+def _defers_a_refused_write(
+    settle: Callable[
+        [ExecutionServiceImpl, UUID, SessionOperationLease, ResumeRefusalCause | None], Coroutine[Never, Never, WorkerRecoveryRefusalResult]
+    ],
+) -> Callable[
+    [ExecutionServiceImpl, UUID, SessionOperationLease, ResumeRefusalCause | None], Coroutine[Never, Never, WorkerRecoveryRefusalResult]
+]:
+    """A store that refuses the settlement decides nothing: the run waits for the next pass."""
+
+    @wraps(settle)
+    async def settle_or_defer(
+        service: ExecutionServiceImpl, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause | None
+    ) -> WorkerRecoveryRefusalResult:
+        try:
+            return await settle(service, run_id, lease, cause)
+        except (DBAPIError, AuditIntegrityError) as error:
+            if service._audit_engine is None or not store_refuses_writes(error, service._audit_engine):
+                raise
+            if service._takeover_got_no_answer is not None:
+                service._takeover_got_no_answer(str(run_id), settlement.RecoveryDeferralCause.STORE_WRITE_REFUSED)
+            return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
+
+    return settle_or_defer
+
+
 class ExecutionServiceImpl:
     """Pipeline execution service with ThreadPoolExecutor backend.
 
@@ -1758,6 +1788,7 @@ class ExecutionServiceImpl:
         operator_profile_registry: OperatorProfileRegistry | None,
         web_plugin_policy: WebPluginPolicy | None,
         catalog: CatalogService,
+        session_engine: Engine | None = None,
         principal_is_active: Callable[[str], bool] | None = None,
         _composition_root: object | None = None,
     ) -> None:
@@ -1775,6 +1806,7 @@ class ExecutionServiceImpl:
         self._broadcaster = broadcaster
         self._settings = settings
         self._session_service = session_service
+        self._session_engine = session_engine
         self._yaml_generator = yaml_generator
         self._telemetry = telemetry
         self._blob_service = blob_service
@@ -1827,7 +1859,7 @@ class ExecutionServiceImpl:
         # left run waits for the periodic pass, and an audit read that failed
         # is judged by the run's own audit engine.
         self._early_recovery_passes: EarlyRecoveryPasses | None = None
-        self._takeover_got_no_answer: Callable[[str], None] | None = None
+        self._takeover_got_no_answer: _ReportHold | None = None
         self._audit_engine: Engine | None = None
         # Advisory validate_state memo: collapses the POST /validate +
         # GET /audit-readiness pair for one composition version. Execution
@@ -2519,9 +2551,7 @@ class ExecutionServiceImpl:
         self._openrouter_catalog_sha256 = sha256
         self._openrouter_catalog_source = cast(Literal["live", "bundled"], source)
 
-    def connect_run_recovery(
-        self, *, early_passes: EarlyRecoveryPasses, takeover_got_no_answer: Callable[[str], None], audit_engine: Engine
-    ) -> None:
+    def connect_run_recovery(self, *, early_passes: EarlyRecoveryPasses, takeover_got_no_answer: _ReportHold, audit_engine: Engine) -> None:
         """Connect the application's run recovery; called once, from the lifespan.
 
         ``early_passes`` takes requests for a recovery pass ahead of the
@@ -3686,6 +3716,7 @@ class ExecutionServiceImpl:
             launch_secret_occurrence_id=launch_secret_occurrence_id,
         )
 
+    @_defers_a_refused_write
     async def _settle_worker_recovery_refusal(
         self, run_id: UUID, lease: SessionOperationLease, cause: ResumeRefusalCause | None
     ) -> WorkerRecoveryRefusalResult:
@@ -5964,6 +5995,11 @@ class ExecutionServiceImpl:
             return None
 
         except ExecutionEnvelopeRefused as exc:
+            if durable_admission and settlement.waits_for_a_secret(exc.reason):
+                if self._takeover_got_no_answer is not None:
+                    unavailable = settlement.RecoveryDeferralCause.SECRET_UNAVAILABLE
+                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id, unavailable)
+                return None
             _log_failure_before_recording(
                 "run_pipeline_recovery_required",
                 run_id=run_id,
@@ -6090,6 +6126,17 @@ class ExecutionServiceImpl:
                     operator_action="none; a recovery pass continues this run or says why it cannot",
                 )
                 return None
+            if durable_admission and handed_to_engine:
+                from elspeth.core.landscape.errors import LandscapeRecordError
+
+                # The cancel is durable. Keep the run recoverable until the audit agrees.
+                try:
+                    if read_audit_run_status(self._settings, run_id) is not RunStatus.INTERRUPTED:
+                        self._note_left_to_recovery(run_id, session_operation_lease.execution_obligation)
+                        return None
+                except (SQLAlchemyError, LandscapeRecordError, DamagedRunRecordError) as unread:
+                    slog.warning("run_cancel_audit_record_not_read", run_id=run_id, exc_class=type(unread).__name__)
+                    return None
             bridged_run.ended = True
             # Orchestrator detected shutdown during processing and raised
             # after flushing in-progress work. Finalize → status → broadcast.
@@ -6192,6 +6239,22 @@ class ExecutionServiceImpl:
             # A refusal that is recorded as recovery-required below is a
             # decision about the run, not a failure of it: it keeps its record.
             refused_for_recovery = durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError))
+            db = setup_store_origin(exc)
+            deferral = store_deferral_reason(exc)
+            store_wait = durable_admission and (
+                deferral is not None or isinstance(exc, SessionStoreWaitEnded) or (db is not None and audit_store_did_not_answer(exc, db))
+            )
+            if store_wait and not handed_to_engine and not continues_a_recorded_run:
+                wait = settlement.RecoveryDeferralCause.AUDIT_STORE_UNANSWERED
+                if deferral == "write_refused":
+                    wait = settlement.RecoveryDeferralCause.STORE_WRITE_REFUSED
+                elif deferral == "pool_timeout":
+                    wait = settlement.RecoveryDeferralCause.POOL_UNANSWERED
+                elif isinstance(exc, SessionStoreWaitEnded) or (db is not None and db is self._session_engine):
+                    wait = settlement.RecoveryDeferralCause.SESSION_STORE_UNANSWERED
+                if self._takeover_got_no_answer is not None:
+                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id, wait)
+                return None
             may_have_an_audit_record = (continues_a_recorded_run or landscape_db is not None) and not refused_for_recovery
             # A signal interrupted the run; it did not fail at a node.
             failed_node_id = None if exc_is_signal else self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
@@ -6204,24 +6267,30 @@ class ExecutionServiceImpl:
             class_chain = tuple(_exception_class_chain(exc))
             earlier_chain, failure_logged = self._left_open.get(run_id, ((), False))
             logged = earlier_chain == class_chain
-            only_the_worker_ended = self._waits_for_its_repair(exc)
+            write_refused = deferral == "write_refused"
+            only_the_worker_ended = store_wait or self._waits_for_its_repair(exc)
             tells_failure = (
                 exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal) and not (logged and failure_logged)
             )
             if tells_failure and only_the_worker_ended:
-                if not logged:
+                # Recovery reports a refused write once across workers.
+                if not logged and not write_refused:
                     _log_worker_ended_early(run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             elif tells_failure:
                 _log_failure_before_recording("run_pipeline_failed", run_id=run_id, exc=exc, failed_node_id=failed_node_id)
             # Only a run that recovery started reads kept inputs, and it does so
             # before the engine has it: there may be no audit record to ask yet.
-            kept_input_away = isinstance(exc, RetainedInputStoreAway)
-            if kept_input_away or (may_have_an_audit_record and not self._audit_record_allows_failed(run_id, landscape_db)):
+            action = "fail"
+            if isinstance(exc, RetainedInputStoreAway):
+                action = "wait"
+            elif may_have_an_audit_record:
+                action = self._worker_failure_action(run_id, landscape_db, needs_record=store_wait)
+            if action != "fail":
                 # The audit record does not say this run failed, or could not
                 # be asked. Record nothing and finalize nothing: the recovery
                 # pass carries the audit record's own outcome across, or
                 # continues a run that has none yet.
-                if not logged:
+                if not logged and not write_refused:
                     slog.warning(
                         "run_worker_failure_left_to_recovery",
                         run_id=run_id,
@@ -6230,9 +6299,10 @@ class ExecutionServiceImpl:
                         operator_action="none; the next recovery pass settles or continues this run",
                     )
                 self._left_open[run_id] = (class_chain, not only_the_worker_ended or (logged and failure_logged))
-                if handed_to_engine:
-                    # A failure before the engine waits for the periodic pass:
-                    # asking at once would repeat the same setup at once.
+                if handed_to_engine and ((action == "recover" and not write_refused) or self._stop_cause(run_id) is StopCause.USER):
+                    # A failure before the engine and a refused write wait for the
+                    # periodic pass: asking at once would repeat the same step at
+                    # once. A run that its user cancelled repeats nothing.
                     self._note_left_to_recovery(run_id, session_operation_lease.execution_obligation)
                 # A run whose payload store cannot be used, whose own record is
                 # damaged, or that a store gave no answer, waits: it does not
@@ -6240,7 +6310,8 @@ class ExecutionServiceImpl:
                 # engine seat are counted, so this needs no look at how far this one came.
                 if self._takeover_got_no_answer is not None and only_the_worker_ended:
                     # Before the lease is released, so before a pass can take the run again.
-                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id)
+                    cause = settlement.RecoveryDeferralCause.STORE_WRITE_REFUSED if write_refused else None
+                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id, cause)
                 if exc_is_signal or exc is diagnosed_failure:
                     raise
                 return None
@@ -6579,11 +6650,13 @@ class ExecutionServiceImpl:
             return True
         return self._audit_engine is not None and audit_store_did_not_answer(error, self._audit_engine)
 
-    def _audit_record_allows_failed(self, run_id: str, landscape_db: LandscapeDB | None) -> bool:
-        """Whether a worker that failed may record its run as failed in Sessions.
+    def _worker_failure_action(
+        self, run_id: str, landscape_db: LandscapeDB | None, *, needs_record: bool
+    ) -> Literal["fail", "wait", "recover"]:
+        """Decide once whether to fail, wait for a periodic pass or reconcile promptly.
 
-        Only when the audit record says FAILED, or holds no record of the run,
-        so that both records end the same. Any other status belongs to the
+        Only FAILED or a pipeline error with no record permits failure.
+        A store error before the first record waits. Other statuses belong to the
         recovery pass, and so do an audit store that gives no answer and
         damage to the run's own row there: recovery sets that run aside until
         its record is repaired. Runs on the pipeline's worker thread, on a
@@ -6597,15 +6670,17 @@ class ExecutionServiceImpl:
             status = read_audit_run_status(self._settings, run_id)
         except DamagedRunRecordError as damage:
             slog.warning("run_audit_record_not_read", run_id=run_id, exc_class=damage.error_type, unanswered=False)
-            return False
+            return "recover"
         except Exception as unread:
             engine = self._audit_engine
             if engine is None and landscape_db is not None:
                 engine = landscape_db.engine
             unanswered = engine is not None and audit_store_did_not_answer(unread, engine)
             slog.warning("run_audit_record_not_read", run_id=run_id, exc_class=type(unread).__name__, unanswered=unanswered)
-            return not unanswered
-        return status is None or status is RunStatus.FAILED
+            return "wait" if unanswered or (engine is not None and store_refuses_writes(unread, engine)) else "fail"
+        if status is None:
+            return "wait" if needs_record else "fail"
+        return "fail" if status is RunStatus.FAILED else "recover"
 
     def _note_left_to_recovery(self, run_id: str, obligation: ExecutionAcquisitionObligation | None) -> None:
         """Remember, on the worker thread, that this run needs a recovery pass once its lease is released."""

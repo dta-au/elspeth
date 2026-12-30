@@ -2095,7 +2095,7 @@ def test_settings_from_env_reads_execution_rate_limit_block(monkeypatch: pytest.
     """The operator's run rate-limit block must be settable from the environment.
 
     A composition cannot carry ``rate_limit``, so this is the only place a web
-    deployment can raise the engine's 60 calls/minute default. ``WebSettings``
+    deployment can raise the engine's 200 calls/minute default. ``WebSettings``
     is loaded by a hand-rolled env reader: a nested-model field that is not
     registered as a JSON object reaches pydantic as a raw string and crash-loops
     the service at startup.
@@ -2105,7 +2105,7 @@ def test_settings_from_env_reads_execution_rate_limit_block(monkeypatch: pytest.
     for key, value in _REQUIRED_ENV_FOR_RATE_LIMIT_TESTS.items():
         monkeypatch.setenv(key, value)
 
-    assert settings_from_env().execution_rate_limit.get_service_config("openrouter").requests_per_minute == 60
+    assert settings_from_env().execution_rate_limit.get_service_config("openrouter").requests_per_minute == 200
 
     monkeypatch.setenv(
         "ELSPETH_WEB__EXECUTION_RATE_LIMIT",
@@ -2115,7 +2115,7 @@ def test_settings_from_env_reads_execution_rate_limit_block(monkeypatch: pytest.
 
     assert configured.get_service_config("openrouter").requests_per_minute == 60000
     assert configured.get_service_config("openrouter").limiter_wait_seconds == 1.5
-    assert configured.get_service_config("bedrock").requests_per_minute == 60
+    assert configured.get_service_config("bedrock").requests_per_minute == 200
     assert configured.get_service_config("bedrock").limiter_wait_seconds == 2.5
 
 
@@ -2138,7 +2138,7 @@ def test_settings_from_env_rejects_malformed_execution_rate_limit(
 
     for key, value in _REQUIRED_ENV_FOR_RATE_LIMIT_TESTS.items():
         monkeypatch.setenv(key, value)
-    assert settings_from_env().execution_rate_limit.default_requests_per_minute == 60
+    assert settings_from_env().execution_rate_limit.default_requests_per_minute == 200
 
     monkeypatch.setenv("ELSPETH_WEB__EXECUTION_RATE_LIMIT", raw)
     with pytest.raises(error):

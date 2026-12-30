@@ -43,6 +43,7 @@ from elspeth.contracts.config.runtime import ResolvedServiceRateLimit
 from elspeth.contracts.emitted_option import ENV_VAR_REFERENCE_PATTERN
 from elspeth.contracts.enums import UNIQUE_NODE_NAMES_RULE, OutputMode, RunMode
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.rate_limit import DEFAULT_REQUESTS_PER_MINUTE
 from elspeth.contracts.security import SecretFingerprintError as SecretFingerprintError
 from elspeth.contracts.sink import FAILSINK_ELIGIBLE_PLUGIN_TEXT, validate_raw_csv_headers
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -1949,7 +1950,7 @@ class RateLimitSettings(BaseModel):
     Example YAML:
         rate_limit:
           enabled: true
-          default_requests_per_minute: 60
+          default_requests_per_minute: 200
           persistence_path: ./rate_limits.db
           services:
             openai:
@@ -1961,7 +1962,9 @@ class RateLimitSettings(BaseModel):
     model_config = {"frozen": True, "extra": "forbid"}
 
     enabled: bool = Field(default=True, description="Enable rate limiting for external calls")
-    default_requests_per_minute: int = Field(default=60, gt=0, description="Requests per minute unless overridden for a service")
+    default_requests_per_minute: int = Field(
+        default=DEFAULT_REQUESTS_PER_MINUTE, gt=0, description="Requests per minute unless overridden for a service"
+    )
     default_limiter_wait_seconds: float | None = Field(
         default=None,
         strict=True,

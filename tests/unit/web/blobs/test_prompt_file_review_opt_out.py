@@ -391,9 +391,12 @@ def test_forked_session_reviews_its_prompt_and_terms(tmp_path: Path, case: str, 
     assert record.composer_meta is not None
     assert record.composer_meta["validation_lane"] == "authoring_only"
     assert deep_thaw(record.composer_meta["implicit_decisions"]) == build_implicit_decisions_report(state)
-    assert _pending(client, child) == []
+    opened = {event.id for event in _pending(client, child)}
+    assert opened
 
+    # The copy already shows every open decision. Another look adds none.
     _surface(service, engine, child)
+    assert {event.id for event in _pending(client, child)} == opened
     events = [event for event in _pending(client, child) if event.kind is InterpretationKind.VAGUE_TERM]
     child_record = asyncio.run(service.get_session(UUID(child)))
     assert asyncio.run(service.fork_term_answers(replace(child_record, user_id="another-owner"))) == {}

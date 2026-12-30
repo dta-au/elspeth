@@ -25,6 +25,8 @@ import pytest
 
 def pytest_sessionstart(session):
     assert session.config.option.numprocesses == 0
+    assert session.config.pluginmanager.is_blocked("dotenv")
+    assert not os.environ.get("PYTEST_ADDOPTS")
 
 def pytest_collectstart(collector):
     if isinstance(collector, pytest.Module):

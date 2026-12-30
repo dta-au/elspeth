@@ -1048,6 +1048,7 @@ async def _service_lifespan(app: FastAPI) -> AsyncIterator[None]:
             broadcaster=broadcaster,
             settings=settings,
             session_service=session_service,
+            session_engine=app.state.session_engine,
             yaml_generator=yaml_generator_module,
             telemetry=app.state.sessions_telemetry,
             blob_service=app.state.blob_service,

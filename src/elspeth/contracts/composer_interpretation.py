@@ -95,7 +95,7 @@ class InterpretationSurfaceOrigin(StrEnum):
 
     COMPOSER_LLM  — the compose loop or its repair pass, carrying the
                     proposal row's planner identity.
-    STATE_REVERT  — ``POST state/revert`` re-raising the restored state's debt.
+    STATE_REVERT  — server recovery/copy routes re-raising a restored state's debt.
     YAML_IMPORT   — ``POST state/yaml`` raising the imported pipeline's debt.
     E2E_SEED      — the E2E state-seed route.
     """

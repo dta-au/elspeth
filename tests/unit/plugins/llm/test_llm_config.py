@@ -43,6 +43,25 @@ _OPENROUTER_MODEL = "anthropic/claude-3.5-sonnet"
 class TestLLMConfigBase:
     """Tests for LLMConfig base class changes."""
 
+    @pytest.mark.parametrize(
+        "template",
+        (
+            "{% raw %}{{interpretation:very cool}}{% endraw %}",
+            "{# {{interpretation:very cool}} #}Classify the row.",
+            "{{ '{{interpretation:very cool}}' }}",
+            "{% raw %}{{ interpretation : very cool }}{% endraw %}",
+        ),
+        ids=("raw-block", "comment", "quoted-string", "with-spaces"),
+    )
+    def test_prompt_template_refuses_open_interpretation_term_in_literal_jinja_text(self, template: str) -> None:
+        with pytest.raises(ValidationError, match="prompt_template cannot carry"):
+            LLMConfig(
+                provider="azure",
+                prompt_template=template,
+                schema_config=_OBSERVED_SCHEMA,
+                required_input_fields=[],
+            )
+
     def test_config_validation_rejects_constant_power_template(self) -> None:
         with pytest.raises(ValidationError, match="Invalid Jinja2 template"):
             LLMConfig(

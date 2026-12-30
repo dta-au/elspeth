@@ -118,9 +118,9 @@ class TestRuntimeRateLimitFromSettings:
         settings = RateLimitSettings()
         config = RuntimeRateLimitConfig.from_settings(settings)
 
-        # RateLimitSettings defaults: enabled=True, default_requests_per_minute=60
+        # RateLimitSettings defaults: enabled=True, default_requests_per_minute=200
         assert config.enabled is True
-        assert config.default_requests_per_minute == 60
+        assert config.default_requests_per_minute == 200
         assert config.default_limiter_wait_seconds is None
         assert config.persistence_path is None
         assert config.services == {}
@@ -135,7 +135,7 @@ class TestRuntimeRateLimitConvenienceFactories:
 
         # Default should be disabled (no rate limiting by default)
         assert config.enabled is False
-        assert config.default_requests_per_minute == 60
+        assert config.default_requests_per_minute == 200
         assert config.default_limiter_wait_seconds is None
         assert config.persistence_path is None
         assert config.services == {}

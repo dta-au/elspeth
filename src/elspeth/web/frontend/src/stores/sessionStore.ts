@@ -173,13 +173,13 @@ async function reconcileOrphanedSessionOperationRetry(
       api.fetchSessions(),
     ]);
     if (useSessionStore.getState().activeSessionId === requestedSessionId) {
+      getExecutionStore().clearValidation();
       useSessionStore.setState({
         compositionState,
         unavailableCompositionHead: null,
         compositionStateLoaded: true,
         sessions,
       });
-      getExecutionStore().clearValidation();
     }
   } catch {
     // Best-effort: the next action still revalidates against server authority.
@@ -566,7 +566,7 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
     const terminalErrorText = error?.error_type === "request_cancelled"
       ? "Composition stopped. Your pipeline is unchanged."
       : errorText;
-    if (changed && (surface === "terminal" || surface === "state")) getExecutionStore().clearValidation();
+    if (nextState?.version !== state.compositionState?.version && (surface === "terminal" || surface === "state")) getExecutionStore().clearValidation();
     const recovery = error && isComposerRecoveryError(error) ? {
       recoveryError: error,
       recoveryBaseline: beforeState,
@@ -984,7 +984,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   ...initialState,
 
   async retryDraftRefresh() {
-    const { activeSessionId, compositionState, draftRefreshFailed, compositionStateLoaded } = get();
+    const { activeSessionId, draftRefreshFailed, compositionStateLoaded } = get();
     if (!activeSessionId || !draftRefreshFailed || compositionStateLoaded) return;
     const current = captureSessionPublicationGuard(activeSessionId);
     set({ draftRefreshFailed: false });
@@ -1002,7 +1002,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       set({ draftRefreshFailed: true });
       return;
     }
-    if (next?.id !== compositionState?.id) getExecutionStore().clearValidation();
+    if (next?.id !== get().compositionState?.id) getExecutionStore().clearValidation();
     const { selectedNodeId } = get();
     set({ ...snapshot, compositionStateLoaded: true,
       ...(get().error === ACCEPT_REFRESH_ERROR ? { error: null } : {}),
@@ -2155,10 +2155,6 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const retry = acquisition.handle;
 
     try {
-      // R4-H3: Clear validation BEFORE updating compositionState
-      // to prevent a frame where stale validation is visible with the new version
-      getExecutionStore().clearValidation();
-
       // A recovery replaces an unreadable head. Block another submission
       // against it until the fenced operation settles.
       if (unavailable) set({ compositionStateLoaded: false });
@@ -2174,6 +2170,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       set((state) => {
         const current = state.compositionState;
         if (current !== null && current.session_id === activeSessionId && (current.version > compositionState.version || (current !== headAtDispatch && current.version === compositionState.version))) return {};
+        // A check for the displayed head may have finished while the revert was pending.
+        getExecutionStore().clearValidation();
         return {
           compositionState, selectedNodeId: null,
           ...(unavailable || state.recoveryError?.partial_state.id === stateId ? { ...clearedRecoveryState(), compositionStateLoaded: true, error: null, errorDetails: null } : {}),

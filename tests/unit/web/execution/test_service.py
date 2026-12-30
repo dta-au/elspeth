@@ -1564,7 +1564,7 @@ sinks:
             db.close()
 
         settings_json = json.loads(run_row.settings_json)
-        assert settings_json["rate_limit"]["default_requests_per_minute"] == 60
+        assert settings_json["rate_limit"]["default_requests_per_minute"] == 200
         policy = json.loads(run_row.rate_limit_policy_json)
         assert policy["default_requests_per_minute"] == 731
         assert policy["default_limiter_wait_seconds"] == 3.25
@@ -1949,7 +1949,7 @@ class TestB3Construction:
 
         A composition cannot carry ``rate_limit``, so the loaded pipeline's value
         is only ever the engine default; building the limiter from it pinned
-        every web run to 60 calls/minute with no operator override.
+        every web run to that rate with no operator override.
         """
         _configure_runtime_success(
             mock_load=mock_load,

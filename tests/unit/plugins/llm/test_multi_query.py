@@ -482,16 +482,12 @@ class TestQueryTemplateCompileParity:
     operator review resolution. Compose-ready passed what execute refuses.
     """
 
-    def test_interpretation_token_in_query_template_is_rejected_with_the_platform_gap_named(self) -> None:
-        import pytest
-
+    @pytest.mark.parametrize("term", ("{{interpretation:cool}}", "{% raw %}{{ interpretation : cool }}{% endraw %}"))
+    def test_interpretation_token_in_query_template_is_rejected_with_the_platform_gap_named(self, term: str) -> None:
         from elspeth.plugins.transforms.llm.multi_query import QueryDefinition
 
-        with pytest.raises(ValueError, match="interpretation"):
-            QueryDefinition(
-                input_fields={"field_a": "field_a"},
-                template="Rate {{interpretation:cool}} for {{ field_a }}",
-            )
+        with pytest.raises(ValueError, match="cannot carry"):
+            QueryDefinition(input_fields={"field_a": "field_a"}, template=f"Rate {term} for {{{{ field_a }}}}")
 
     def test_jinja_invalid_query_template_is_rejected_at_config_time(self) -> None:
         import pytest

@@ -617,7 +617,7 @@ class WebSettings(BaseModel):
     # External-call rate limits for web-executed runs: the same block a CLI
     # pipeline sets as ``rate_limit:`` in settings.yaml. A composition cannot
     # carry run-execution settings, so without this every web run was pinned to
-    # the engine default (60 calls/minute per service) with no operator
+    # the engine default (200 calls/minute per service) with no operator
     # override. Operator-owned, never author-settable. Limiters are keyed by
     # provider type (``openrouter``, ``azure_openai``, ``bedrock``,
     # ``gateway``), so one ``services`` entry covers every LLM profile that

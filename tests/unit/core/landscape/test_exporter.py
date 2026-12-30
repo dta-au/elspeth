@@ -870,7 +870,7 @@ class TestConstructor:
                 "rate_limit_policy": {
                     "version": 1,
                     "enabled": False,
-                    "default_requests_per_minute": 60,
+                    "default_requests_per_minute": 200,
                     "default_limiter_wait_seconds": None,
                     "persistence_enabled": False,
                     "services": [],

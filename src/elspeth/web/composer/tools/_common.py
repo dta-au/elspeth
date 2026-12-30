@@ -125,6 +125,7 @@ from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
     DISPLAY_TITLE_MAX_LENGTH,
     INTERPRETATION_REQUIREMENTS_KEY,
+    PENDING_INTERPRETATION_AUTHORING_TEXT,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
     AuthoredReviewRow,
@@ -2982,7 +2983,7 @@ def _mask_pending_interpretation_placeholders_for_authoring_validation(
     if not isinstance(prompt_template, str):
         return
     options["prompt_template"] = INTERPRETATION_PLACEHOLDER_RE.sub(
-        "pending interpretation",
+        PENDING_INTERPRETATION_AUTHORING_TEXT,
         prompt_template,
     )
 
