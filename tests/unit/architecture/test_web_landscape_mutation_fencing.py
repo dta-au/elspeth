@@ -16311,7 +16311,7 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Both constructors and the read-only engine note the driver's code of a refused write, and a failed
     # SQLCipher connect is reported as sqlite3 reports it. No statement, schema entry or guard changed.
     # Locked EMPTY admission and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "9b0d275351a4ae9e26215355d8456239dea5c1237e6b1c5bd8a7307f00e7cfd3",
+    "src/elspeth/core/landscape/database.py": "54c0689f8bd72a707ea032ca515f3df7aabcbb65fe3e92081977c6472b3cc4dd",
     # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
     "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
 }
@@ -18514,7 +18514,7 @@ _REVIEWED_REGISTRY_MODULES = {
     # Both constructors and the read-only engine note the driver's code of a refused write, and a failed
     # SQLCipher connect is reported as sqlite3 reports it. No statement, schema entry or guard changed.
     # Guard installation and order, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "c8accbda295905cba3f8a04fa26607da9a236007aeae3ede5f06622b4db5af9c",
+    "src/elspeth/core/landscape/database.py": "7eebf3ee8e6b7a75625763f105f47e260af29a582ae43e26f8dde3c98f8f4a7f",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the

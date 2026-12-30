@@ -1753,14 +1753,17 @@ class LandscapeDB:
         arguments = LandscapeDB.sqlcipher_arguments(parsed, read_only=read_only)
         target, _ = _scrub_database_query(parsed, cipher=arguments)
 
-        def _creator() -> object:
+        def _open() -> sqlcipher3.Connection:
             try:
-                conn = sqlcipher3.connect(arguments.filename, **arguments.kwargs)
+                return sqlcipher3.connect(arguments.filename, **arguments.kwargs)
             except sqlcipher3.OperationalError as error:
                 # The pysqlite dialect only reports failed connects for its own driver.
                 failure = sqlite3.OperationalError(*error.args)
                 failure.sqlite_errorcode = sqlite_result_code(error)
                 raise failure from error
+
+        def _creator() -> object:
+            conn = _open()
             try:
                 # PRAGMA key MUST be the first statement — SQLCipher contract.
                 # Escape double quotes in the passphrase (SQLite literal syntax:

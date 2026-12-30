@@ -1497,26 +1497,11 @@ def register_session_routes(router: APIRouter) -> None:
                     for leaf in close_failure_leaves:
                         record_fork_settled_close_failed(request.app.state.sessions_telemetry, leaf=leaf)
                     if staged is not None:
-                        try:
-                            from elspeth.web.sessions.routes.composer.state import _surface_reverted_interpretation_reviews
+                        from elspeth.web.sessions.routes.composer.state import open_cards_of_a_copied_session
 
-                            child_state = await service.get_current_state(staged.session.id)
-                            if child_state is not None:
-                                await _surface_reverted_interpretation_reviews(
-                                    service,
-                                    session_id=staged.session.id,
-                                    state_record=child_state,
-                                    method=request.method,
-                                    route=http_route_template(request),
-                                )
-                        except contract_errors.TIER_1_ERRORS:
-                            raise
-                        except Exception as surfacing_error:
-                            slog.warning(
-                                "session.fork_review_surfacing_failed",
-                                session_id=str(staged.session.id),
-                                exc_class=type(surfacing_error).__name__,
-                            )
+                        await open_cards_of_a_copied_session(
+                            service, session_id=staged.session.id, method=request.method, route=http_route_template(request)
+                        )
                 else:
                     await _close_fork_operation_leases(
                         child_lease,

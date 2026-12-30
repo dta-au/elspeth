@@ -55,7 +55,7 @@ def test_startup_refusal_disposes_engine(tmp_path: Path, monkeypatch: pytest.Mon
         return register
 
     url = f"sqlite:///{tmp_path / 'startup.db'}"
-    monkeypatch.setattr(session_engine, "event", SimpleNamespace(listens_for=listens_for))
+    monkeypatch.setattr(session_engine, "event", SimpleNamespace(listens_for=listens_for, listen=event.listen))
     try:
         with pytest.raises(RuntimeError) as caught:
             session_engine.create_session_engine(url)
