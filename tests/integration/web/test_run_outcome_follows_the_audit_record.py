@@ -24,18 +24,23 @@ from uuid import UUID
 import pytest
 import structlog
 from sqlalchemy import Engine, event, select
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, mint_worker_id
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.secrets import SecretDecryptionError
 from elspeth.core import rate_limit
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.landscape import database as landscape_database
+from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.held_locks import LockWaitStopped
+from elspeth.core.landscape.unanswered import setup_store_origin, store_deferral_reason
 from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.engine.orchestrator.ceremony import RunCeremony
+from elspeth.plugins.sinks.database_sink import DatabaseSink
 from elspeth.web import app as app_module
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.blobs.service import BlobServiceImpl, OutputStoreAway
@@ -44,14 +49,400 @@ from elspeth.web.execution import recovery
 from elspeth.web.execution import service as service_module
 from elspeth.web.execution.recovery import RunRecoveryCoordinator
 from elspeth.web.execution.schemas import RunEvent
-from elspeth.web.execution.settlement import CONTINUATIONS_USED_UP, NOTHING_WRITTEN, WRITTEN_AGAIN
-from elspeth.web.sessions.models import runs_table
+from elspeth.web.execution.settlement import CONTINUATIONS_USED_UP, NOTHING_WRITTEN, WRITTEN_AGAIN, RecoveryDeferralCause
+from elspeth.web.landscape_access import read_audit_run_status
+from elspeth.web.sessions.models import runs_table, session_operation_fences_table
 from elspeth.web.sessions.protocol import RunEventRecord
+from tests.fixtures.base_classes import inject_write_failure
+from tests.fixtures.landscape_outage import SqliteFault, StatementFault, real_sqlite_error
+from tests.helpers.recovered_run_app import (
+    admit_runs,
+    kill_before_the_first_effect,
+    kill_during_the_step,
+    recovery_app,
+    request,
+    retained_path,
+)
+from tests.helpers.session_store_errors import busy_store
+from tests.integration.plugins.sinks.test_database_sink_effects import _config, _prepare
 from tests.integration.web import test_execute_terminal_write_held as held
+from tests.integration.web.test_an_output_with_a_secret_reference import _ENV_URL, FIELDS, StoredTable, dataverse_sink, session_with_output
 from tests.integration.web.test_execute_terminal_write_held import _bounded, _HeldRun, _run_with_a_held_write
 
 #: More passes than either bound allows, so a missing bound ends the test instead of hanging it.
 _PASSES = 7
+
+
+@pytest.fixture
+def recovery_passes(monkeypatch: pytest.MonkeyPatch) -> list[RunRecoveryCoordinator]:
+    """Keep the application's coordinator to drive a pass after the lease is released."""
+    seen: list[RunRecoveryCoordinator] = []
+    recover = RunRecoveryCoordinator.recover
+
+    async def observe(self: RunRecoveryCoordinator, *, early: bool = False) -> frozenset[str]:
+        seen.append(self)
+        return await recover(self, early=early)
+
+    monkeypatch.setattr(RunRecoveryCoordinator, "recover", observe)
+    return seen
+
+
+async def _released(app: Any, run_id: UUID) -> None:
+    state = app.state
+    session_id = (await state.session_service.get_run(run_id)).session_id
+    fence = session_operation_fences_table.c
+    async with asyncio.timeout(60):
+        while True:
+            with state.session_engine.connect() as db:
+                released = db.scalar(select(fence.released_at).where(fence.session_id == str(session_id)))
+            if released is not None and str(run_id) not in state.execution_service.get_live_run_ids():
+                return
+            await asyncio.sleep(0.05)
+
+
+@pytest.fixture
+def closing_steps(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    steps: list[str] = []
+    finalize = BlobServiceImpl.finalize_run_output_blobs
+    dispose = service_module._dispose_failed_web_stage
+
+    async def observed_finalize(*args: Any, **kwargs: Any) -> Any:
+        steps.append("finalize")
+        return await finalize(*args, **kwargs)
+
+    def observed_dispose(*args: Any, **kwargs: Any) -> bool:
+        steps.append("dispose")
+        return dispose(*args, **kwargs)
+
+    monkeypatch.setattr(BlobServiceImpl, "finalize_run_output_blobs", observed_finalize)
+    monkeypatch.setattr(service_module, "_dispose_failed_web_stage", observed_dispose)
+    return steps
+
+
+async def _waiting(app: Any, run_id: UUID, closing_steps: list[str], *, status: str = "pending") -> None:
+    sessions = app.state.session_service
+    run = await sessions.get_run(run_id)
+    assert (run.status, run.error, run.finished_at, run.recovery_required_reason) == (status, None, None, None)
+    assert read_audit_run_status(app.state.settings, str(run_id)) is None
+    assert [r.id for r in await sessions.list_recoverable_run_records()] == [run_id]
+    assert await sessions.list_run_events(run_id) == []
+    assert closing_steps == []
+    assert (await retained_path(app, run)).is_file()
+
+
+async def _completed_on_next_pass(app: Any, run_id: UUID, coordinator: RunRecoveryCoordinator) -> None:
+    await coordinator.recover()
+    await _released(app, run_id)
+    sessions = app.state.session_service
+    run = await sessions.get_run(run_id)
+    assert (run.status, run.landscape_run_id) == ("completed", str(run_id))
+    assert [e.event_type for e in await sessions.list_run_events(run_id) if e.event_type != "progress"] == ["completed"]
+    assert await sessions.list_recoverable_run_records() == ()
+
+
+@pytest.fixture
+def start_logs() -> Iterator[list[Any]]:
+    with structlog.testing.capture_logs() as logs:
+        yield logs
+
+
+def _one_hold(logs: list[Any], run_id: UUID, cause: RecoveryDeferralCause) -> None:
+    events = [entry for entry in logs if entry.get("run_id") == str(run_id)]
+    assert [(entry["cause"], entry["operator_action"]) for entry in events if entry["event"] == "run_recovery_deferred"] == [
+        (cause.value, recovery._DEFERRAL_ACTIONS[cause])
+    ]
+    assert not [
+        e
+        for e in events
+        if e["event"]
+        in {
+            "run_worker_ended_early",
+            "run_worker_failure_left_to_recovery",
+            "run_pipeline_failed",
+            "run_recovery_candidate_failed",
+            "run_recovery_no_longer_deferred",
+        }
+    ]
+
+
+def _store_error(engine: Engine, path: Path, kind: SqliteFault = "busy") -> DBAPIError:
+    """Have SQLAlchemy report the driver's error on the actual store before handing it to the worker."""
+    fault = StatementFault(engine, real_sqlite_error(kind, path))
+    fault.arm()
+    with pytest.raises(DBAPIError) as caught, engine.connect() as connection:
+        connection.exec_driver_sql("SELECT 1")
+    assert fault.raised == 1
+    assert setup_store_origin(caught.value) is engine
+    return caught.value
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["sessions", "audit", "wrapped", "full", "staged", "cancel", "plugin_pool"])
+async def test_unanswered_start_waits_for_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recovery_passes: list[RunRecoveryCoordinator],
+    closing_steps: list[str],
+    fault: str,
+    start_logs: list[Any],
+) -> None:
+    app = recovery_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        sessions = app.state.session_service
+        read = sessions.get_run
+        opened = service_module.open_landscape_db
+        preflight = service_module.preflight_runtime_sink_effects
+        bind_outputs = BlobServiceImpl.run_output_write_admission
+        failures: list[str] = []
+        cause = RecoveryDeferralCause.SESSION_STORE_UNANSWERED
+        if fault in ("audit", "wrapped", "plugin_pool"):
+            cause = RecoveryDeferralCause.AUDIT_STORE_UNANSWERED
+        elif fault == "full":
+            cause = RecoveryDeferralCause.STORE_WRITE_REFUSED
+        tries = 3 if fault in ("sessions", "audit") else 1
+        errors: list[DBAPIError] = []
+        if fault in ("sessions", "staged", "cancel", "full"):
+            errors = [_store_error(app.state.session_engine, tmp_path, "full" if fault == "full" else "busy") for _ in range(tries)]
+        if fault == "wrapped":
+            with opened(app.state.settings) as audit:
+                errors = [_store_error(audit.engine, tmp_path)]
+
+        during_visit = False
+
+        async def first_question(run_id: UUID) -> Any:
+            if len(failures) < tries and (during_visit or service_module._BRIDGED_RUN.get() is not None):
+                failures.append(fault)
+                raise errors.pop()
+            return await read(run_id)
+
+        def first_open(*args: Any, **kwargs: Any) -> Any:
+            if len(failures) < tries:
+                failures.append(fault)
+                if fault == "wrapped":
+                    raise LandscapeRecordError("audit unavailable") from errors.pop()
+                raise PoolTimeoutError("no connection")
+            return opened(*args, **kwargs)
+
+        def check_output(*args: Any, **kwargs: Any) -> Any:
+            if not failures:
+                failures.append(fault)
+                raise PoolTimeoutError("output pool away")
+            return preflight(*args, **kwargs)
+
+        def after_staging(*args: Any, **kwargs: Any) -> Any:
+            if not failures:
+                failures.append("staged")
+                raise errors.pop()
+            return bind_outputs(*args, **kwargs)
+
+        if fault == "plugin_pool":
+            monkeypatch.setattr(service_module, "preflight_runtime_sink_effects", check_output)
+        elif fault == "staged":
+            monkeypatch.setattr(BlobServiceImpl, "run_output_write_admission", after_staging)
+        elif fault in ("audit", "wrapped"):
+            monkeypatch.setattr(service_module, "open_landscape_db", first_open)
+        else:
+            monkeypatch.setattr(sessions, "get_run", first_question)
+        (run,) = await admit_runs(app, tmp_path, 1)
+        await _released(app, run.id)
+        assert failures == [fault]
+        _one_hold(start_logs, run.id, cause)
+        status = "running" if fault == "staged" else "pending"
+        await _waiting(app, run.id, closing_steps, status=status)
+        shown = await request(app, "GET", f"/api/runs/{run.id}")
+        assert (shown.status_code, shown.json()["status"], shown.json()["error"]) == (200, status, None)
+        if fault == "cancel":
+            assert (await request(app, "POST", f"/api/runs/{run.id}/cancel")).status_code == 200
+            assert (await sessions.get_run(run.id)).status == "cancelled"
+            assert (await request(app, "GET", f"/api/runs/{run.id}")).json()["status"] == "cancelled"
+            again = await request(app, "POST", f"/api/sessions/{run.session_id}/execute")
+            assert again.status_code == 202, again.text
+            second = UUID(again.json()["run_id"])
+            assert second != run.id
+            await _released(app, second)
+            assert (await sessions.get_run(second)).status == "completed"
+        else:
+            for attempt in range(2, tries + 1):
+                # The same cause in the coordinator's own read, then in the next worker.
+                during_visit = fault == "sessions" and attempt == 2
+                await recovery_passes[0].recover()
+                during_visit = False
+                await _released(app, run.id)
+                assert failures == [fault] * attempt
+                await _waiting(app, run.id, closing_steps)
+                _one_hold(start_logs, run.id, cause)
+            await _completed_on_next_pass(app, run.id, recovery_passes[0])
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["unreadable", "cancel", "removed", "changed", "damaged"])
+async def test_secret_at_first_start(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    recovery_passes: list[RunRecoveryCoordinator],
+    closing_steps: list[str],
+    fault: str,
+    start_logs: list[Any],
+) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+    folder = tmp_path / "table"
+    folder.mkdir()
+    monkeypatch.setattr(dataverse_sink, "DataverseClient", lambda **kwargs: StoredTable(folder))
+    auth = {"method": "service_principal", "tenant_id": "tenant", "client_id": "client", "client_secret": {"secret_ref": "OUTPUT_SECRET"}}
+    options = {
+        "environment_url": _ENV_URL,
+        "auth": auth,
+        "entity": "contacts",
+        "alternate_key": "emailaddress1",
+        "field_mapping": {"email": "emailaddress1", "name": "fullname"},
+        "schema": FIELDS,
+    }
+    async with session_with_output(tmp_path, "dataverse", "auth.client_secret", options) as session:
+        app = session.app
+        secrets = app.state.secret_service
+        sessions = app.state.session_service
+        owner = await sessions.get_session(UUID(session.session_id))
+        secrets.set_user_secret(owner.user_id, "OUTPUT_SECRET", "local fixture", auth_provider_type="local")
+        restore = service_module.ExecutionServiceImpl._restore_admitted_run
+        attempts: list[UUID] = []
+
+        def unavailable(*args: Any, **kwargs: Any) -> None:
+            raise SecretDecryptionError("unavailable for this read")
+
+        async def one_restore(self: Any, run: Any, **kwargs: Any) -> Any:
+            attempts.append(run.id)
+            if len(attempts) == 1 or (fault == "unreadable" and len(attempts) <= 3):
+                if fault == "removed":
+                    assert secrets.delete_user_secret(owner.user_id, "OUTPUT_SECRET", auth_provider_type="local")
+                elif fault == "changed":
+                    secrets.set_user_secret(owner.user_id, "OUTPUT_SECRET", "replacement", auth_provider_type="local")
+                elif fault == "damaged":
+                    (await retained_path(app, run)).write_bytes(b"damaged")
+                else:
+                    with monkeypatch.context() as patch:
+                        patch.setattr(secrets._user_store, "get_secret", unavailable)
+                        return await restore(self, run, **kwargs)
+            return await restore(self, run, **kwargs)
+
+        monkeypatch.setattr(service_module.ExecutionServiceImpl, "_restore_admitted_run", one_restore)
+        path = f"/api/sessions/{session.session_id}/execute"
+
+        async def start() -> UUID:
+            code, asked = await session.request("POST", path)
+            assert code == 428, asked
+            code, reply = await session.request("POST", path, json={"secret_ack_token": asked["detail"]["secret_guard"]["ack_token"]})
+            assert code == 202, reply
+            return UUID(reply["run_id"])
+
+        rid = await start()
+        await _released(app, rid)
+        assert attempts == [rid]
+        if fault in ("changed", "damaged"):
+            refused = await sessions.get_run(rid)
+            assert refused.saga_state.value == "recovery_required"
+            assert refused.recovery_required_reason == ("incomplete_source" if fault == "damaged" else "secret_version_unavailable")
+            assert await sessions.list_recoverable_run_records() == ()
+            await recovery_passes[0].recover()
+            assert attempts == [rid]
+            return
+        await _waiting(app, rid, closing_steps)
+        code, shown = await session.request("GET", f"/api/runs/{rid}")
+        assert (code, shown["status"], shown["error"]) == (200, "pending", None)
+        _one_hold(start_logs, rid, RecoveryDeferralCause.SECRET_UNAVAILABLE)
+        if fault in ("removed", "unreadable"):
+            for attempt in (2, 3):
+                await recovery_passes[0].recover()
+                assert attempts == [rid] * attempt
+                await _waiting(app, rid, closing_steps)
+                _one_hold(start_logs, rid, RecoveryDeferralCause.SECRET_UNAVAILABLE)
+        if fault in ("removed", "cancel"):
+            assert (await session.request("POST", f"/api/runs/{rid}/cancel"))[0] == 200
+            assert (await sessions.get_run(rid)).status == "cancelled"
+            assert (await session.request("GET", f"/api/runs/{rid}"))[1]["status"] == "cancelled"
+            if fault == "removed":
+                secrets.set_user_secret(owner.user_id, "OUTPUT_SECRET", "local fixture", auth_provider_type="local")
+            second = await start()
+            assert second != rid
+            await _released(app, second)
+            assert (await sessions.get_run(second)).status == "completed"
+        else:
+            await _completed_on_next_pass(app, rid, recovery_passes[0])
+            assert attempts == [rid] * 4
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["output", "unattributed", "configuration", "integrity", "engine", "engine_pool"])
+async def test_a_start_failure_without_an_unanswered_web_store_is_final(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    app = recovery_app(tmp_path)
+    async with app.router.lifespan_context(app):
+        failures: list[str] = []
+        if fault in ("integrity", "engine"):
+            session_error = _store_error(app.state.session_engine, tmp_path)
+            assert store_deferral_reason(session_error) is None
+
+        def fail(*args: Any, **kwargs: Any) -> None:
+            failures.append(fault)
+            if fault == "configuration":
+                raise ValueError("invalid pipeline configuration")
+            if fault == "integrity":
+                raise session_error from AuditIntegrityError("damaged record")
+            if fault == "engine":
+                raise session_error
+            if fault == "unattributed":
+                raise busy_store()
+            if fault == "engine_pool":
+                raise PoolTimeoutError("output pool away")
+            # Local SQLite outputs are excluded at admission. Exercise a real sink at preflight.
+            output = inject_write_failure(DatabaseSink(_config(f"sqlite:///{tmp_path / 'absent' / 'output.db'}")))
+            try:
+                _prepare(output, ({"id": 1, "name": "alpha"},))
+            finally:
+                output.close()
+
+        if fault in ("engine", "engine_pool"):
+            monkeypatch.setattr(service_module.Orchestrator, "run", fail)
+        else:
+            monkeypatch.setattr(service_module, "preflight_runtime_sink_effects", fail)
+        (run,) = await admit_runs(app, tmp_path, 1)
+        await _released(app, run.id)
+        sessions = app.state.session_service
+        assert failures == [fault]
+        failed = await sessions.get_run(run.id)
+        assert failed.status == "failed"
+        if fault == "output":
+            assert "OperationalError" in failed.error
+        assert [e.event_type for e in await sessions.list_run_events(run.id)] == ["failed"]
+        assert await sessions.list_recoverable_run_records() == ()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prepare", [kill_before_the_first_effect, kill_during_the_step], ids=["prepared", "resume"])
+async def test_a_peer_retries_an_unanswered_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recovery_passes: list[RunRecoveryCoordinator], prepare: Callable[..., Any]
+) -> None:
+    run = await prepare(monkeypatch, tmp_path)
+    peer = recovery_app(tmp_path)
+    opened = service_module.open_landscape_db
+    failures: list[str] = []
+
+    def first_open(*args: Any, **kwargs: Any) -> Any:
+        if not failures:
+            failures.append("audit")
+            raise PoolTimeoutError("no connection")
+        return opened(*args, **kwargs)
+
+    monkeypatch.setattr(service_module, "open_landscape_db", first_open)
+    async with peer.router.lifespan_context(peer):
+        await _released(peer, run.id)
+        assert failures == ["audit"]
+        assert (await peer.state.session_service.get_run(run.id)).status == "running"
+        await _completed_on_next_pass(peer, run.id, recovery_passes[-1])
 
 
 @pytest.fixture(autouse=True)

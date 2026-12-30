@@ -95,7 +95,7 @@ from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits
 from elspeth.core.landscape.query_repository import standing_node_failure
 from elspeth.core.landscape.run_lifecycle_repository import is_valid_sha256_hex
 from elspeth.core.landscape.schema import calls_table, node_states_table, nodes_table, operations_table
-from elspeth.core.landscape.unanswered import store_deferral_reason
+from elspeth.core.landscape.unanswered import setup_store_origin, store_deferral_reason
 from elspeth.core.payload_ledger.arbitration import repeat_while_held
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
@@ -155,6 +155,7 @@ from elspeth.web.coordination.contracts import RecoveryRequiredReason, SessionOp
 from elspeth.web.coordination.lifecycle import SessionOperationLease, SessionStoreWaitEnded, release_ended_run_leases
 from elspeth.web.coordination.quota_authority import RUN_TOKEN_USAGE_PAGE, TokenUsageEntry
 from elspeth.web.deployment_contract import resolve_deployment_state_mode
+from elspeth.web.execution import settlement
 from elspeth.web.execution._semantic_helpers import semantic_affected_component_id
 from elspeth.web.execution._validation_materialization import (
     FILE_INJECT_PLUGIN,
@@ -1725,6 +1726,7 @@ def _log_run_not_continued_for_its_owner(run_id: UUID, decided: WorkerRecoveryRe
     )
 
 
+type _ReportHold = Callable[[str, settlement.RecoveryDeferralCause | None], None]
 type _SettleRefusal = Callable[
     [ExecutionServiceImpl, UUID, SessionOperationLease, ResumeRefusalCause | None], Coroutine[Any, Any, WorkerRecoveryRefusalResult]
 ]
@@ -1743,7 +1745,7 @@ def _defers_a_refused_write(settle: _SettleRefusal) -> _SettleRefusal:
             if service._audit_engine is None or not store_refuses_writes(error, service._audit_engine):
                 raise
             if service._takeover_got_no_answer is not None:
-                service._takeover_got_no_answer(str(run_id), True)
+                service._takeover_got_no_answer(str(run_id), settlement.RecoveryDeferralCause.STORE_WRITE_REFUSED)
             return WorkerRecoveryRefusalResult.DEFER_TO_RECOVERY
 
     return settle_or_defer
@@ -1783,6 +1785,7 @@ class ExecutionServiceImpl:
         operator_profile_registry: OperatorProfileRegistry | None,
         web_plugin_policy: WebPluginPolicy | None,
         catalog: CatalogService,
+        session_engine: Engine | None = None,
         principal_is_active: Callable[[str], bool] | None = None,
         _composition_root: object | None = None,
     ) -> None:
@@ -1800,6 +1803,7 @@ class ExecutionServiceImpl:
         self._broadcaster = broadcaster
         self._settings = settings
         self._session_service = session_service
+        self._session_engine = session_engine
         self._yaml_generator = yaml_generator
         self._telemetry = telemetry
         self._blob_service = blob_service
@@ -1852,7 +1856,7 @@ class ExecutionServiceImpl:
         # left run waits for the periodic pass, and an audit read that failed
         # is judged by the run's own audit engine.
         self._early_recovery_passes: EarlyRecoveryPasses | None = None
-        self._takeover_got_no_answer: Callable[[str, bool], None] | None = None
+        self._takeover_got_no_answer: _ReportHold | None = None
         self._audit_engine: Engine | None = None
         # Advisory validate_state memo: collapses the POST /validate +
         # GET /audit-readiness pair for one composition version. Execution
@@ -2544,9 +2548,7 @@ class ExecutionServiceImpl:
         self._openrouter_catalog_sha256 = sha256
         self._openrouter_catalog_source = cast(Literal["live", "bundled"], source)
 
-    def connect_run_recovery(
-        self, *, early_passes: EarlyRecoveryPasses, takeover_got_no_answer: Callable[[str, bool], None], audit_engine: Engine
-    ) -> None:
+    def connect_run_recovery(self, *, early_passes: EarlyRecoveryPasses, takeover_got_no_answer: _ReportHold, audit_engine: Engine) -> None:
         """Connect the application's run recovery; called once, from the lifespan.
 
         ``early_passes`` takes requests for a recovery pass ahead of the
@@ -5988,6 +5990,11 @@ class ExecutionServiceImpl:
             return None
 
         except ExecutionEnvelopeRefused as exc:
+            if durable_admission and not handed_to_engine and settlement.waits_for_a_secret(exc.reason):
+                if self._takeover_got_no_answer is not None:
+                    unavailable = settlement.RecoveryDeferralCause.SECRET_UNAVAILABLE
+                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id, unavailable)
+                return None
             _log_failure_before_recording(
                 "run_pipeline_recovery_required",
                 run_id=run_id,
@@ -6216,6 +6223,18 @@ class ExecutionServiceImpl:
             # A refusal that is recorded as recovery-required below is a
             # decision about the run, not a failure of it: it keeps its record.
             refused_for_recovery = durable_admission and isinstance(exc, (SinkEffectCapabilityError, IncompleteSourceResumeError))
+            setup = durable_admission and not handed_to_engine and not continues_a_recorded_run
+            db = setup_store_origin(exc) if setup else None
+            deferral = None if setup and db is None and isinstance(exc, DBAPIError | AuditIntegrityError) else store_deferral_reason(exc)
+            if setup and (deferral or isinstance(exc, SessionStoreWaitEnded) or (db is not None and audit_store_did_not_answer(exc, db))):
+                wait = settlement.RecoveryDeferralCause.AUDIT_STORE_UNANSWERED
+                if deferral == "write_refused":
+                    wait = settlement.RecoveryDeferralCause.STORE_WRITE_REFUSED
+                elif isinstance(exc, SessionStoreWaitEnded) or (db is not None and db is self._session_engine):
+                    wait = settlement.RecoveryDeferralCause.SESSION_STORE_UNANSWERED
+                if self._takeover_got_no_answer is not None:
+                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id, wait)
+                return None
             may_have_an_audit_record = (continues_a_recorded_run or landscape_db is not None) and not refused_for_recovery
             # A signal interrupted the run; it did not fail at a node.
             failed_node_id = None if exc_is_signal else self._lookup_failed_node_id(landscape_db, run_id=run_id).node_id
@@ -6228,7 +6247,7 @@ class ExecutionServiceImpl:
             class_chain = tuple(_exception_class_chain(exc))
             earlier_chain, failure_logged = self._left_open.get(run_id, ((), False))
             logged = earlier_chain == class_chain
-            write_refused = store_deferral_reason(exc) == "write_refused"
+            write_refused = deferral == "write_refused"
             only_the_worker_ended = write_refused or self._waits_for_its_repair(exc)
             tells_failure = (
                 exc is not diagnosed_failure and (may_have_an_audit_record or not exc_is_signal) and not (logged and failure_logged)
@@ -6265,7 +6284,8 @@ class ExecutionServiceImpl:
                 # engine seat are counted, so this needs no look at how far this one came.
                 if self._takeover_got_no_answer is not None and only_the_worker_ended:
                     # Before the lease is released, so before a pass can take the run again.
-                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id, write_refused)
+                    cause = settlement.RecoveryDeferralCause.STORE_WRITE_REFUSED if write_refused else None
+                    self._loop.call_soon_threadsafe(self._takeover_got_no_answer, run_id, cause)
                 if exc_is_signal or exc is diagnosed_failure:
                     raise
                 return None

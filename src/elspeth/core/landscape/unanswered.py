@@ -60,19 +60,29 @@ _LOCK = Lock()
 # Identity only: an error object is recorded against the engine whose own
 # error hook saw it raised. The entry goes when the error object does.
 _RAISED_BY: WeakKeyDictionary[DBAPIError, Engine] = WeakKeyDictionary()
+_SETUP_ORIGINS: WeakKeyDictionary[DBAPIError, Engine] = WeakKeyDictionary()
 
 
-def _record_origin(context: ExceptionContext) -> None:
+def _record_origin(context: ExceptionContext, *, setup: bool = False) -> None:
     raised = context.sqlalchemy_exception
     engine = context.engine
     if isinstance(raised, DBAPIError) and engine is not None:
         with _LOCK:
-            _RAISED_BY[raised] = engine
+            (_SETUP_ORIGINS if setup else _RAISED_BY)[raised] = engine
 
 
 def record_write_refusal(ctx: ExceptionContext) -> None:
+    _record_origin(ctx, setup=True)
     if isinstance(exc := ctx.sqlalchemy_exception, DBAPIError) and ctx.engine is not None and driver_refused_write(exc, ctx.engine):
         _record_origin(ctx)
+
+
+def setup_store_origin(exc: BaseException) -> Engine | None:
+    error = exc.__cause__ if type(exc) is LandscapeRecordError else exc
+    if not isinstance(error, DBAPIError) or any(isinstance(e, contract_errors.TIER_1_ERRORS) for e in _linked_errors(exc)):
+        return None
+    with _LOCK:
+        return _SETUP_ORIGINS.get(error)
 
 
 def watch_engine_errors(engine: Engine) -> None:

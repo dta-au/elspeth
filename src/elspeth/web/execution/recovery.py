@@ -779,6 +779,7 @@ class RunOnHold:
 _DEFERRAL_ACTIONS: Mapping[RecoveryDeferralCause, str] = MappingProxyType(
     {
         RecoveryDeferralCause.AUDIT_STORE_UNANSWERED: "none; the next recovery pass looks at this run again",
+        RecoveryDeferralCause.SESSION_STORE_UNANSWERED: "none; the next recovery pass looks at this run again",
         RecoveryDeferralCause.STORE_WRITE_REFUSED: "free space or make the store writable. Each recovery pass checks this run again",
         RecoveryDeferralCause.FILE_STORE_UNANSWERED: (
             "restore the file store if it stays away; each recovery pass looks at this run again"
@@ -977,6 +978,8 @@ class RunRecoveryCoordinator:
     def _leave_for_next_pass(self, run_id: str, failure: Exception) -> None:
         """Put a run that this pass could not finish on the list of runs on hold; log it when its cause is new."""
         cause = recovery_deferral_cause(failure)
+        if cause is None and self._session_engine is not None and store_gave_no_answer(failure, self._session_engine):
+            cause = RecoveryDeferralCause.SESSION_STORE_UNANSWERED
         if cause is None and self._audit_engine is not None and store_refuses_writes(failure, self._audit_engine):
             cause = RecoveryDeferralCause.STORE_WRITE_REFUSED
         hold = RunOnHold(RecoveryDeferralCause.VISIT_FAILED, error_type=type(failure).__name__) if cause is None else RunOnHold(cause)
@@ -1049,7 +1052,7 @@ class RunRecoveryCoordinator:
         if run_id in self._on_hold and self._on_hold[run_id].cause is RecoveryDeferralCause.STORE_WRITE_REFUSED:
             self._keeps_logged_state.add(run_id)
 
-    def takeover_got_no_answer(self, run_id: str, write_refused: bool = False) -> None:
+    def takeover_got_no_answer(self, run_id: str, cause: RecoveryDeferralCause | None = None) -> None:
         """Take one hand-over out of the count: a store or the run's record kept the engine from the run.
 
         A store gave the worker no answer before it had the engine seat, the
@@ -1062,8 +1065,8 @@ class RunRecoveryCoordinator:
         if run_id in self._handed_over:
             at_epoch, count = self._handed_over[run_id]
             self._handed_over[run_id] = (at_epoch, max(0, count - 1))
-        if write_refused:
-            self._leave_for_next_pass(run_id, RunRecoveryDeferred(RecoveryDeferralCause.STORE_WRITE_REFUSED))
+        if cause is not None:
+            self._leave_for_next_pass(run_id, RunRecoveryDeferred(cause))
 
     async def _observe(self, run_id: str) -> RecoveryObservation:
         """Observe one run on its own connection; an audit store that gives no answer defers that run."""
@@ -1833,6 +1836,8 @@ class RunRecoveryCoordinator:
             # A run whose audit header is still PREPARED restarts unless its
             # envelope is refused, and then ends the same way.
             transferred = await self._reconcile_or_transfer(run, observation, lease, goes_on=goes_on, settle_drift=True)
+            if transferred and not goes_on:
+                self._keeps_logged_state.add(str(run.id))
             if transferred and goes_on:
                 self._count_handover(str(run.id), observation)
         except DamagedRunRecordError as damage:

@@ -940,6 +940,12 @@ Composer. The composer's `/validate` and
 endpoints use the same runtime assembly and graph validation contracts as
 `elspeth validate` and `elspeth run` — there is no separate UI-only validator.
 
+If **Queued — waiting to start** stays on the page, the run may be waiting
+for a stored password or for the server's storage. If the server cannot
+save progress during a run, **Running — counts so far** may stay on the
+page with the counts unchanged. Enter the same password again if it's
+missing, ask the operator to check the storage, or choose **Cancel**.
+
 ### Attach uploaded files to rows
 
 The `file_inject` transform writes the whole content of a file into a row
