@@ -1066,7 +1066,7 @@ def test_web_scrape_untrusted_lead_uses_shared_provenance_neutral_wording() -> N
 
 
 def test_shield_between_textract_and_llm_is_silent() -> None:
-    """An authorized shield downstream of the extraction sanitizes it (State A)."""
+    """An authorized shield downstream of the extraction sanitizes it: no warning."""
     state = _state(
         (
             _textract("extract", input_stream="rows", on_success="extracted"),
@@ -1119,7 +1119,7 @@ def test_queue_fan_in_shield_authorized_only_when_all_predecessors_shielded() ->
     message = next(msg for component, msg in warning_pairs if component == "node:classify")
     assert "consumes untrusted or externally controlled upstream content produced by web_scrape" in message
 
-    # When EVERY predecessor path is shielded, State A is silent.
+    # When EVERY predecessor path is shielded, there is no warning.
     fully_shielded = _state(
         (
             _web_scrape("scrape_a", input_stream="rows_a", on_success="scraped_a"),

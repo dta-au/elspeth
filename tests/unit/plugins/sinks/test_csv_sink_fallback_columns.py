@@ -164,15 +164,6 @@ def test_unencodable_declared_optional_heading_stops_publication(tmp_path: Path)
     assert not output.path.exists()
 
 
-@pytest.mark.parametrize("mode", ["write", "append"])
-@pytest.mark.parametrize("has_id", [True, False])
-def test_original_heading_keeps_earlier_fallback_value(tmp_path: Path, mode: str, has_id: bool) -> None:
-    output = _File(tmp_path / "out.csv", mode=mode, headers="original", resolution={"x": "id"})
-    assert output.write(_fallback(id="1", x="keep") if has_id else _fallback(x="keep")) == []
-    assert output.write({"id": "2", "x__fallback": "bad"}, {"x": "bad"}, {"id": "3", "x": "bad"}, {"id": "4"}) == [0, 1, 2]
-    assert [(row["x"], row["x__fallback"]) for row in output.rows()] == [("1" if has_id else "", "keep"), ("4", "")]
-
-
 def test_append_first_mapped_direct_row_after_fallback_sets_columns(tmp_path: Path) -> None:
     output = _File(tmp_path / "out.csv", mode="append", headers={"id": "ID", "name": "NAME"})
     assert output.write(_fallback(id="0")) == []

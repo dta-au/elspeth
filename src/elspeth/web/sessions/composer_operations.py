@@ -422,7 +422,7 @@ class ComposerOperationDamagedError(AuditIntegrityError):
     With a sound envelope the worker can fail an unreadable request before start.
     """
 
-    error_type: Final = "composer_operation_damaged"
+    request_error_type: Final = "composer_request_unreadable"
 
 
 class ComposerOperationConflictError(RuntimeError):

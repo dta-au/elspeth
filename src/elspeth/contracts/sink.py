@@ -15,8 +15,8 @@ from elspeth.contracts.schema import SchemaConfig, get_raw_schema_config
 
 
 def validate_csv_headers(schema: SchemaConfig, headers: Mapping[str, str] | None) -> None:
-    """A custom CSV mapping must cover even optional columns before any rows arrive."""
-    if headers is not None and schema.fields and any(field.name not in headers for field in schema.fields):
+    """A custom CSV mapping must cover every declared or required column before any rows arrive."""
+    if headers is not None and not {field.name for field in schema.fields or ()} | set(schema.required_fields or ()) <= headers.keys():
         raise ValueError("Map every declared CSV field in headers or use headers: normalized.")
 
 

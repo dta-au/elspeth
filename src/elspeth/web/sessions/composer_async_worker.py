@@ -631,7 +631,7 @@ class ComposerAsyncWorker:
         try:
             record = await _owned(run_sync_in_worker(self._authority.get_for_turn, session_id=sid, operation_id=operation_id))
         except ComposerOperationDamagedError as damage:
-            code = damage.error_type
+            code = damage.request_error_type
             detail = "This request could not be read and was not carried out. Please send it again."
             failure = ComposerOperationError(
                 http_status=409, failure_code="http_error", error_type=code, body={"error_type": code, "detail": detail}, diagnostic_id=None

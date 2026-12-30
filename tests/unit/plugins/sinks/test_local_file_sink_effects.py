@@ -258,7 +258,7 @@ def test_json_fallback_collision_refuses_only_that_row(tmp_path: Path, fmt: str,
     assert sink.commit_effect(plan, _CTX).accepted_ordinals == (1,)
     (refusal,) = sink._get_diversions()
     assert refusal.row_index == 0 and refusal.kind.value == "output_schema_mismatch"
-    assert refusal.reason == "CSV row contains fields outside the established columns: x__fallback"
+    assert refusal.reason == "Two fields of this row need the same output key: x__fallback"
     expected = {"x": "2", "x__fallback": "kept", **markers}
     assert json.loads(path.read_text()) == ([expected] if fmt == "json" else expected)
 

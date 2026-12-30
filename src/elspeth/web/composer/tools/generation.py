@@ -1793,8 +1793,8 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "before the splice. Nothing was mutated. If you repeated an insertion, the step is still in place and unchanged.",
         "Repair each error the insertion added: fix the inserted node's options (for a schema_contract_violation, "
         "remove or satisfy the fields it names) or splice at a position whose producer supplies those fields. Existing "
-        "errors, even reworded, block retries unless the insertion fixes them. Repair them first or, when no node "
-        "configuration is invalid, add the step with upsert_node and use upsert_node with routing_only=true to re-point "
+        "errors, even reworded, block retries unless the insertion fixes them. Repair them first or, for a new "
+        "insertion where no node configuration is invalid, add the step with upsert_node and use upsert_node with routing_only=true to re-point "
         "the successor's input. Split any drawn edge with two upsert_edge calls, reusing its ID for the first.",
     ),
     DirectValidationGuidance(

@@ -96,10 +96,8 @@ def _project_listing(
     assistant_ids = {row.id for row in page if row.role == "assistant"}
     tool_ids = {row.id for row in page if row.role == "tool"}
     audit_ids = {row.id for row in page if row.role == "audit"}
-    # Only the first page reports audits absent from the entire view. Both
-    # sequences are in transcript order, so keep just the next listed ID.
-    listed_audits = (row.id for row in first_page_view or () if row.role == "audit")
-    next_listed = next(listed_audits, None)
+    # Only the first page reports audits that no page of this view lists.
+    listed = {row.id for row in first_page_view or ()}
     tools: dict[UUID, ChatMessageResponse] = {}
     outcomes: dict[UUID, dict[str, _ToolCallOutcome]] = {}
     unreadable: dict[UUID, set[str]] = {}
@@ -110,10 +108,7 @@ def _project_listing(
             continue
         try:
             if row.role == "audit":
-                listed = row.id == next_listed
-                if listed:
-                    next_listed = next(listed_audits, None)
-                if row.id not in audit_ids and (first_page_view is None or listed):
+                if row.id not in audit_ids and (first_page_view is None or row.id in listed):
                     continue
                 require_readable_stored_tool_invocations((row,))
                 continue
@@ -132,8 +127,7 @@ def _project_listing(
         except (AuditIntegrityError, ValidationError):
             unavailable += 1
             if row.role == "audit":
-                if row.id in audit_ids:
-                    unreadable_audits.add(row.id)
+                unreadable_audits.add(row.id)
                 continue
             if row.parent_assistant_id is not None and row.tool_call_id is not None:
                 unreadable.setdefault(row.parent_assistant_id, set()).add(row.tool_call_id)

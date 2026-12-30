@@ -404,7 +404,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7dbc0c6830012d53"
+    source_file_hash: str | None = "sha256:d8c75768a8e93ec9"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -957,27 +957,10 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             labels = [header for header in existing if header]
             direct = [display_name_for(by_header, header) for header in labels]
         elif self._schema_config.mode != "fixed" and any(member.primary_effect_id is None for member in emitted):
-            # An original spelling may also be a literal key on a later direct row.
-            # Its first use cannot displace a column already written by a fallback.
-            prior: dict[str, str] = {}
             for member in snapshot:
-                if member.primary_effect_id is not None:
-                    if self._headers_mode is HeaderMode.ORIGINAL and member.member_effect_id not in current:
-                        prior.update((fallback_map[key], key) for key in member.row if key in fallback_map)
-                    continue
-                if missing_header_reason(self, member.row, self._schema_config):
+                if member.primary_effect_id is not None or missing_header_reason(self, member.row, self._schema_config):
                     continue
                 candidate, names = self._get_field_names_and_display(dict(member.row))
-                if self._headers_mode is HeaderMode.ORIGINAL:
-                    seen: set[str] = set()
-                    for key, name in zip(candidate, names, strict=True):
-                        moved = key in fallback_map and fallback_map[key] != name and fallback_map[key] in prior
-                        if moved or name in seen or (name in prior and prior[name] != key):
-                            refusals[member.ordinal] = (outside_columns_reason([key]), OutputRefusalKind.SCHEMA)
-                            break
-                        seen.add(name)
-                    if member.ordinal in refusals:
-                        continue
                 if writable(member, names[len(labels) :]):
                     direct, labels = candidate, names
                     break

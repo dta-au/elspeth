@@ -6801,7 +6801,9 @@ _reserve_CANCEL_CONSUMERS = {
     # The stored-data error the turn re-raises has a new class name.
     "src/elspeth/web/sessions/composer_turn.py": "a3e68985c49357e24b3043ea0a015433457bc28af6cc6315ef90179747f2372a",
     # The settled log line also names the HTTP status and a listed error type.
-    "src/elspeth/web/sessions/composer_async_worker.py": "01eb506c988ff1c8d51f2b6582865cca7ca1dd3c994dbc1d21777bd65eb8f215",
+    # A claimed request whose stored body cannot be read is settled as failed
+    # before it takes a lease. No cancellation or history step changed.
+    "src/elspeth/web/sessions/composer_async_worker.py": "d83d78a00a60d83b34cd73adf67571aa1861c05758d525880a86923eef3ac7a5",
 }
 
 
@@ -12782,6 +12784,35 @@ def _reserve_supported_boundary(units):
             error_carrier_calls.update({(worker_path, id(inner)), (worker_path, id(outer))})
     if len(error_carrier_calls) != 2 or not error_carrier_calls <= actual_nodes:
         return _reserve_ProtectedBoundary(("normal worker error settlement transfer changed",), (), (), (), ())
+    # A request whose stored body cannot be read ends in the handler that builds
+    # its error. The one value goes from that constructor to this settlement only.
+    unreadable = [
+        handler
+        for handler in ast.walk(job)
+        if isinstance(handler, ast.ExceptHandler)
+        and handler.type is not None
+        and ast.unparse(handler.type) == "ComposerOperationDamagedError"
+    ]
+    built = [statement for handler in unreadable for statement in handler.body if ast.unparse(statement).startswith("failure = ")]
+    ended = [
+        node
+        for handler in unreadable
+        for node in ast.walk(handler)
+        if isinstance(node, ast.Call)
+        and ast.unparse(node)
+        == "run_sync_in_worker(self._authority.settle_unstarted, claim, session_id=sid, operation_id=operation_id, failure=failure)"
+    ]
+    if (
+        len(unreadable) != 1
+        or len(built) != 1
+        or not isinstance(built[0], ast.Assign)
+        or not isinstance(built[0].value, ast.Call)
+        or ast.unparse(built[0].value.func) != "ComposerOperationError"
+        or len(ended) != 1
+        or sum(isinstance(node, ast.Name) and node.id == "failure" for node in ast.walk(job)) != 2
+    ):
+        return _reserve_ProtectedBoundary(("normal worker unreadable request settlement transfer changed",), (), (), (), ())
+    error_carrier_calls.add((worker_path, id(ended[0])))
     # These are the current owned data carriers for protected Error/Running
     # instances.  Bind each Call to the already qualified definition on these
     # same SourceUnit ASTs.  Nested Calls are checked at their own sites; an

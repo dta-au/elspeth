@@ -55,7 +55,6 @@ from elspeth.plugins.infrastructure.display_headers import (
     init_display_headers,
     map_display_row,
     missing_header_reason,
-    outside_columns_reason,
     set_resume_field_resolution,
 )
 from elspeth.plugins.infrastructure.output_paths import (
@@ -148,7 +147,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:edc3b72e532237f6"
+    source_file_hash: str | None = "sha256:8ca12fcd74bac245"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -498,7 +497,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
                             original, fallback_map if fallback else display_map, require_mapping=custom and not fallback
                         )
                     except HeaderCollision as exc:
-                        reason = outside_columns_reason([exc.key])
+                        reason = f"Two fields of this row need the same output key: {exc.key}"
                 if reason is not None:
                     if current_member is None:
                         raise ValueError(f"Predecessor JSON snapshot is incompatible: {reason}")

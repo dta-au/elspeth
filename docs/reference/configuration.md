@@ -1140,7 +1140,7 @@ use an existing fallback column if its schema permits that field. This also
 applies when another output created the file in the same run. A fixed schema
 limits direct rows to its declared fields.
 
-For local, Azure Blob and S3 CSV outputs, map every field in a fixed or flexible schema (including optional fields) in `headers` or use `headers: normalized`.
+For local, Azure Blob and S3 CSV outputs, map every field in a fixed or flexible schema (including optional fields) and every field in `required_fields` in `headers`, or use `headers: normalized`.
 In a CSV `headers` mapping, do not rename a field to a name ending in
 `__fallback` or to any of the three diversion names above. Settings checks
 identify the output and the header to change. A field may keep its own name.

@@ -216,11 +216,18 @@ class TestSinkSettings:
     """SinkSettings matches architecture specification."""
 
     @pytest.mark.parametrize("plugin", ["csv", "aws_s3", "azure_blob"])
-    @pytest.mark.parametrize("mode", ["fixed", "flexible"])
-    def test_csv_headers_cover_optional_fields(self, plugin: str, mode: str) -> None:
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            {"mode": "fixed", "fields": ["id: str", "name: str?"]},
+            {"mode": "flexible", "fields": ["id: str", "name: str?"]},
+            {"mode": "observed", "required_fields": ["name"]},
+        ],
+    )
+    def test_csv_headers_cover_declared_and_required_fields(self, plugin: str, schema: dict[str, object]) -> None:
         from elspeth.core.config import SinkSettings
 
-        options = {"schema": {"mode": mode, "fields": ["id: str", "name: str?"]}, "headers": {"id": "ID"}}
+        options = {"schema": schema, "headers": {"id": "ID"}}
         with pytest.raises(ValidationError, match="Map every declared CSV field in headers or use headers: normalized"):
             SinkSettings(plugin=plugin, on_write_failure="discard", options=options)
         for headers in ("normalized", {"id": "ID", "name": "Name"}):

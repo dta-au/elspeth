@@ -119,8 +119,8 @@ async def test_unreadable_body_ends_the_request_and_allows_another_message(tmp_p
         snapshot = polled.json()
         assert snapshot["status"] == "failed"
         error = snapshot["error"]
-        assert (error["failure_code"], error["http_status"], error["error_type"]) == ("http_error", 409, "composer_operation_damaged")
-        assert error["body"]["error_type"] == "composer_operation_damaged"
+        assert (error["failure_code"], error["http_status"], error["error_type"]) == ("http_error", 409, "composer_request_unreadable")
+        assert error["body"]["error_type"] == "composer_request_unreadable"
         assert error["body"]["detail"] == _RESEND
         assert error["body"]["request_id"] == accepted.headers["X-Request-ID"]
 
@@ -164,7 +164,7 @@ async def test_worker_settles_unreadable_bodies_and_serves_the_next_user(tmp_pat
     for row in rows:
         assert (row.status, row.settled_by, row.attempt, row.started_at, row.request_json) == ("failed", "settle_unstarted", 1, None, None)
         error = ComposerOperationError.model_validate_json(row.result_json, strict=True)
-        assert (error.error_type, error.body["detail"]) == ("composer_operation_damaged", _RESEND)
+        assert (error.error_type, error.body["detail"]) == ("composer_request_unreadable", _RESEND)
     assert _stored_rows(operation_store, envelope) == before
     assert authority.get(session_id=other.id, operation_id=request.operation_id).status == "completed"
     assert composer.messages == ["Next user"]

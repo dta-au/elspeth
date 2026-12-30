@@ -1168,7 +1168,11 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # Previous registry pin 30e631c0...
 # The JSON source of both halves of round 2 is one file again: its digest moves in
 # one node record. Previous registry pins e0f57df2... and ead3205d...
-EXPECTED_CASE_REGISTRY_SHA256 = "788700b546a116fb594a56b0ce1f5cfa9aafc082fe54c0dddc1c9168208f2b84"
+# The JSON output refuses one row whose fields need the same key: its plugin
+# digest moves in seventeen places, and with it the reopen-resume full history
+# (bddb92f6... -> a8f8d27a..., measured by the production harness; with the former
+# digest put back the former history holds). Previous registry pin 788700b5...
+EXPECTED_CASE_REGISTRY_SHA256 = "935370f7949b8af354e0d699cb4f904ed1b3c892311e130534ca5e80b3b743a1"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

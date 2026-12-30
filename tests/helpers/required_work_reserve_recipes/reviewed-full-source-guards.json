@@ -5,7 +5,7 @@
   },
   "src/elspeth/web/coordination/composer_operation_authority.py": {
     "protected_exports": [],
-    "sha256": "d4f1a3a4125a3cf0264e22241f5d3d8721d28ad3ffcfaf7c6195a7988d7a759d"
+    "sha256": "331610606ff5551209b70fc19b3e40ee5021f2ca5963adbefbbf41a6bf310cd6"
   },
   "src/elspeth/web/coordination/lifecycle.py": {
     "protected_exports": [],
@@ -41,7 +41,7 @@
       "ComposerOperationRunning",
       "ComposerOperationFenceLost"
     ],
-    "sha256": "8172632888490303a79b13480415cddb675d4a97288dff40cfcc8354efcb4d91"
+    "sha256": "fb51d2fa7ae1896818a12c34f1f6d7a72728245805e60c38bc6f53051096d115"
   },
   "src/elspeth/web/sessions/proposal_authority.py": {
     "protected_exports": [],
