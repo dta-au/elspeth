@@ -446,9 +446,7 @@ def _reject_values_without_canonical_form(state: CompositionState) -> None:
     runs on the finished state, so it covers every stored value; the search
     asks the same authority about each value alone.
 
-    It looks at the pipeline as the session store reads it back. YAML reads a
-    character that is written as two escapes, as JSON writes an emoji, as two
-    halves, and the store's JSON joins them again.
+    It looks at the pipeline as the session store reads it back.
     """
     document = json.loads(json.dumps(state.to_dict()))
     try:
