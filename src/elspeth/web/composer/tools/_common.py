@@ -4451,6 +4451,9 @@ def _applied_component_echo(
             if source_name in state.sources and source_name not in source_names:
                 source_names.append(source_name)
             continue
+        # A drawn edge names a source by its plain key. A step of the same name is shown beside it.
+        if component in state.sources and component not in source_names:
+            source_names.append(component)
         if component in state_node_ids:
             node_ids.add(component)
         elif component in state_output_names:

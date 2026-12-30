@@ -253,6 +253,28 @@ def test_source_route_takes_its_drawn_sink_edge(target: str, live: Any) -> None:
     assert not bare.post_call_hints
 
 
+def test_an_edge_edit_shows_the_named_source_it_changed(live: Any) -> None:
+    state = draft("upsert_edge")
+    args = {"id": "side", "from_node": "orders", "to_node": "other", "edge_type": "on_success", "label": "Changed"}
+
+    def echo(tool: str, arguments: dict[str, Any], on: CompositionState) -> dict[str, Any]:
+        result = execute_tool(tool, arguments, on, live[1], plugin_snapshot=live[1].snapshot)
+        assert result.success, result.to_dict()
+        return result.to_dict()["applied_component"]
+
+    moved = echo("upsert_edge", args, state)
+    assert moved["sources"]["orders"]["on_success"] == "other"
+    assert set(moved["sources"]) == {"orders"} and "nodes" not in moved
+    removed = echo("remove_edge", {"id": "side"}, state)
+    assert set(removed["sources"]) == {"orders"}
+    # The edge between two steps names no source.
+    assert "sources" not in echo("remove_edge", {"id": "link"}, state)
+    # A step may carry the name of a source. The answer then shows both.
+    twin = replace(state, nodes=(*state.nodes, replace(state.nodes[0], id="orders", input="spare")))
+    both = echo("upsert_edge", args, twin)
+    assert set(both["sources"]) == {"orders"} and [node["id"] for node in both["nodes"]] == ["orders"]
+
+
 @pytest.mark.asyncio
 async def test_source_edge_to_step_reports_unchanged_route(live: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     state = draft("upsert_edge")
