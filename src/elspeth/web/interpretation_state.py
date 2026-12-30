@@ -14,7 +14,7 @@ from __future__ import annotations
 import heapq
 import json
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
 from hashlib import sha256
@@ -1669,6 +1669,25 @@ def pending_execution_interpretation_sites(
     )
 
 
+def open_decisions(state: CompositionState) -> list[str]:
+    advice: dict[str, str] = {
+        InterpretationKind.VAGUE_TERM: "replace the placeholder for {} with your own words before running or importing this file",
+        InterpretationKind.LLM_PROMPT_TEMPLATE: "review the prompt when asked after import",
+        InterpretationKind.LLM_MODEL_CHOICE: "review the model when asked after import",
+        InterpretationKind.SOURCE_DATA_CONTRACT: "check the source fields when asked after import",
+        InterpretationKind.INVENTED_SOURCE: "check the generated source before import because Composer will not ask again",
+        GATE_CONDITION_AUTHORED_USER_TERM: "check the gate condition before import because Composer will not ask again",
+        WEB_SCRAPE_HTTP_IDENTITY_USER_TERM: "check the web request identity before import because Composer will not ask again",
+        RAW_HTML_CLEANUP_USER_TERM: "review raw HTML removal in Composer because import can refuse this step",
+        PROMPT_SHIELD_USER_TERM: "review the prompt shield if asked after import",
+    }
+    lines = []
+    for site in pending_execution_interpretation_sites(state):
+        key = site.user_term if site.kind is InterpretationKind.PIPELINE_DECISION else site.kind
+        lines.append(f"Open decision for {json.dumps(site.component_id)} — {advice[key].format(json.dumps(site.user_term))}.")
+    return lines
+
+
 def source_demand_refusal(state: CompositionState, validation: ValidationSummary) -> str | None:
     """Use the same review enumeration as the turn writer, including accepted contracts."""
     if state.sources:
@@ -2203,9 +2222,7 @@ def _missing_model_choice_review_sites(node: NodeSpec) -> tuple[InterpretationRe
     Parallel to :func:`_missing_prompt_template_review_sites` for the
     ``llm_model_choice`` review kind. The mutation-time auto-stager
     (:func:`_options_with_default_model_choice_review`) catches new
-    options-mutations; this enumerator catches pre-existing state that
-    pre-dates the auto-stager (e.g. composition rows loaded from
-    ``sessions.db`` before the gate was added). Together they guarantee
+    option changes. Together the stager and this check guarantee
     that no LLM node with a non-empty ``options.model`` ever reaches a
     runnable state without a surfaced model-choice review.
     """
@@ -4130,7 +4147,7 @@ def _render_prompt_parts(
     parts: tuple[PromptPart, ...],
     requirements_by_id: Mapping[str, InterpretationRequirement],
     *,
-    unresolved_text: str | None,
+    unresolved_text: str | Callable[[InterpretationRequirement], str] | None,
     component_id: str | None = None,
 ) -> str:
     rendered: list[str] = []
@@ -4152,7 +4169,7 @@ def _render_prompt_parts(
         if requirement["status"] == "pending":
             if unresolved_text is None:
                 raise ValueError(f"interpretation requirement {requirement_id!r} is still pending")
-            rendered.append(unresolved_text)
+            rendered.append(unresolved_text(requirement) if callable(unresolved_text) else unresolved_text)
             continue
         accepted = requirement["accepted_value"]
         if accepted is None:

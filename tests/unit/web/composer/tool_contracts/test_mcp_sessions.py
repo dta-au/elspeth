@@ -71,6 +71,8 @@ def check_yaml(draft: Row, wire: Row) -> None:
     (sink,) = public["outputs"]
     del source["options"]["path"], sink["options"]["path"]
     assert wire["state"] == public
+    # The unsaved mapper has no open decisions. The separate list still travels with the YAML.
+    assert wire["open_decisions"] == []
     settings = load_settings_from_yaml_string(wire["data"])
     (node,) = public["nodes"]
     source["options"]["on_validation_failure"] = source.pop("on_validation_failure")
