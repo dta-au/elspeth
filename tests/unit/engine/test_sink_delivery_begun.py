@@ -433,6 +433,40 @@ def _publication_driver(
     raise AssertionError(f"Missing publication driver for registered sink {name}")
 
 
+def test_a_whole_write_begun_during_the_check_stays_uncertain(
+    setup: RecorderSetup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check before a commit cannot see a write that another worker begins meanwhile."""
+    output = look._csv(tmp_path, "append")
+    request = members._request(setup, output.sink.name, output.row)
+    with pytest.raises(SinkEffectInjectedFault):
+        look._execute(setup, output, request, cut=look._CUT_BEFORE_THE_COMMIT)
+    output.contradict()
+    with pytest.raises(SinkEffectUnknownError):
+        look._execute(setup, output, request)
+    output.restore()
+    repo = setup.execution.sink_effects
+    (effect,) = repo.get_open_pipeline_effects(setup.run_id)
+    check = output.sink.reconcile_effect
+
+    def another_worker_begins(*args: Any, **kwargs: Any) -> Any:
+        answer = check(*args, **kwargs)
+        (now,) = repo.get_open_pipeline_effects(setup.run_id)
+        repo.begin_attempt(
+            SinkEffectAttemptRequest(
+                effect.effect_id, None, now.generation, SinkEffectAttemptAction.COMMIT, output.sink.effect_call_type, "f" * 64
+            ),
+            coordination_token=setup.coordination_token,
+        )
+        return answer
+
+    monkeypatch.setattr(output.sink, "reconcile_effect", another_worker_begins)
+    with pytest.raises(SinkEffectUnknownError):
+        look._execute(setup, output, request)
+    assert _commits(setup) == [(None, SinkEffectAttemptState.INTENT)]
+    assert output.writes() == 0
+
+
 @pytest.mark.parametrize("registered", get_shared_plugin_manager().get_sinks(), ids=lambda cls: cls.name)
 def test_commit_is_visible_at_first_publication(
     setup: RecorderSetup, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered: type[Any]

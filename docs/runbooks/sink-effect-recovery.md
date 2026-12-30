@@ -111,7 +111,7 @@ is not written again.
 
 | Observed condition | Safe action |
 |---|---|
-| `RESERVED` | Resume normally. Before the first commit attempt, a pipeline output inspects the target again when it claims preparation. |
+| `RESERVED` | Resume normally. A pipeline output inspects the target again each time it claims preparation. |
 | `PREPARED`, no live lease | Resume normally. The coordinator acquires the lease and reconciles before any commit. |
 | `IN_FLIGHT`, lease live | Leave it alone. A second worker must not steal a live generation. |
 | `IN_FLIGHT`, lease expired | Resume through the coordinator. Only the run's leader may take over the lease (ADR-030 D2). Takeover checks expiry on the Landscape database clock and increments the generation. |
