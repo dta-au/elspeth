@@ -813,7 +813,7 @@ Create a file in this session from inline text.
 
 Replace the content of an unbound text file created by the assistant. The filename and MIME type stay.
 Edit text files only and use `create_blob` to make a new text file for a PDF or an image.
-Disconnect a bound assistant file first or use `create_blob` and connect the new file.
+If the saved pipeline or the draft uses the file, use `create_blob` and connect the new file.
 For user files, including prompts saved in the editor, create and connect a new file.
 For `file_inject`, ask the user to upload the changed file and connect that upload with `wire_blob_inline_ref`.
 
@@ -830,7 +830,8 @@ For `file_inject`, ask the user to upload the changed file and connect that uplo
 
 ### `delete_blob`
 
-Delete a file created by the assistant and its stored content. Disconnect it from the pipeline first.
+Delete a file created by the assistant and its stored content only when neither the saved pipeline nor the draft uses it.
+To change the content, use `create_blob` and connect the new file. Delete the old file in a later turn.
 Only the user can delete a user file, on the page.
 
 | Parameter | Type | Required | Description |

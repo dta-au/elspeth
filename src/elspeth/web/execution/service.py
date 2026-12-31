@@ -254,9 +254,11 @@ from elspeth.web.execution.validation_memo import BlobReadLog, BlobReads, Valida
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.interpretation_state import (
     InterpretationReviewPending,
+    _source_authoring_metadata,
     materialize_state_for_execution,
     pending_execution_interpretation_sites,
     refuse_unregistered_stored_decision_reviews,
+    source_component_id,
     with_prompt_shield_reviews,
 )
 from elspeth.web.landscape_access import audit_store_did_not_answer, open_landscape_db, read_audit_run_status, store_refuses_writes
@@ -2309,7 +2311,7 @@ class ExecutionServiceImpl:
             except BlobNotFoundError:
                 if blob_reads is not None:
                     blob_reads.record(parsed_blob_id, None)
-                resolved_by_blob_id[blob_id] = _unresolved(blob_id)
+                resolved_by_blob_id[blob_id] = UnresolvedClaimedProofBlob(missing=True)
                 return resolved_by_blob_id[blob_id]
             if type(record) is not BlobRecord:
                 raise TypeError("BlobServiceProtocol.get_blob() must return an exact BlobRecord")
@@ -2353,10 +2355,10 @@ class ExecutionServiceImpl:
                         session_operation_context=session_operation_context,
                     )
                 )
-            except (BlobNotFoundError, BlobContentMissingError, BlobStateError):
+            except (BlobNotFoundError, BlobContentMissingError, BlobStateError) as exc:
                 if blob_reads is not None:
                     blob_reads.mark_uncacheable()
-                resolved_by_blob_id[blob_id] = _unresolved(blob_id)
+                resolved_by_blob_id[blob_id] = UnresolvedClaimedProofBlob(missing=type(exc) in (BlobNotFoundError, BlobContentMissingError))
                 return resolved_by_blob_id[blob_id]
             resolved = ResolvedProofBlob(
                 metadata=metadata,
@@ -2383,7 +2385,7 @@ class ExecutionServiceImpl:
 
         ``blob_reads`` is supplied only by the advisory validate_state memo.
         """
-        from elspeth.web.composer.tools.generation import compute_proof_diagnostics
+        from elspeth.web.composer.tools.generation import ResolvedProofBlob, UnresolvedClaimedProofBlob, compute_proof_diagnostics
         from elspeth.web.execution.validation import validate_pipeline
 
         def _blob_get_metadata(blob_id: UUID) -> BlobRecord | None:
@@ -2444,28 +2446,15 @@ class ExecutionServiceImpl:
         if not result.is_valid:
             return result
 
+        proof = self._authoritative_proof_blob_resolver(
+            state, session_id=session_id, session_operation_context=session_operation_context, blob_reads=blob_reads
+        )
         if session_id is not None:
-            try:
-                self._assert_state_prompt_file_approvals(
-                    state,
-                    session_id=session_id,
-                    session_operation_context=session_operation_context,
-                )
-            except PromptFileReviewStale as exc:
-                error = ValidationError(
-                    component_id=None,
-                    component_type="transform",
-                    message=str(exc),
-                    suggestion="Review the current prompt file card.",
-                    error_code=exc.error_code,
-                )
+
+            def file_refusal(component: str | None, kind: str, code: str, message: str, advice: str) -> ValidationResult:
+                error = ValidationError(component_id=component, component_type=kind, message=message, suggestion=advice, error_code=code)
                 blocker = ValidationReadinessBlocker(
-                    code=exc.error_code,
-                    component_id=None,
-                    component_type="transform",
-                    detail=str(exc),
-                    suggestion="Review the current prompt file card.",
-                    note=None,
+                    code=code, component_id=component, component_type=kind, detail=message, suggestion=advice, note=None
                 )
                 readiness = result.readiness.model_copy(
                     update={
@@ -2482,15 +2471,37 @@ class ExecutionServiceImpl:
                     }
                 )
 
-        diagnostics = compute_proof_diagnostics(
-            state,
-            context=self._authoritative_proof_blob_resolver(
-                state,
-                session_id=session_id,
-                session_operation_context=session_operation_context,
-                blob_reads=blob_reads,
-            ),
-        )
+            try:
+                self._assert_state_prompt_file_approvals(state, session_id=session_id, session_operation_context=session_operation_context)
+            except PromptFileReviewStale as exc:
+                return file_refusal(None, "transform", exc.error_code, str(exc), "Review the current prompt file card.")
+
+            def verified_source(blob_id: str) -> ResolvedProofBlob | UnresolvedClaimedProofBlob | None:
+                try:
+                    return proof.resolve(blob_id)
+                except (OSError, RunBridgeUnsettledError):
+                    if blob_reads is not None:
+                        blob_reads.mark_uncacheable()
+                    return UnresolvedClaimedProofBlob()
+
+            for name, source in state.sources.items():
+                authoring = _source_authoring_metadata(source.options)
+                if authoring is None:
+                    continue
+                blob = verified_source(source.options["blob_ref"]) if "blob_ref" in source.options else None
+                if type(blob) is ResolvedProofBlob:
+                    if blob.verified_content_hash == authoring["content_hash"]:
+                        continue
+                    reason, advice = "has changed", "Reconnect the file"
+                elif "blob_ref" not in source.options or (type(blob) is UnresolvedClaimedProofBlob and blob.missing):
+                    reason, advice = "is missing", "Create a new file and connect it"
+                else:
+                    message = f"Source '{name}' could not be read now. Try again."
+                    return file_refusal(source_component_id(name), "source", "source_blob_unavailable", message, "Try again.")
+                message = f"Source '{name}' {reason}. Ask Composer to {advice.lower()} to '{name}', then review the rows."
+                return file_refusal(source_component_id(name), "source", "source_file_review_stale", message, advice + ".")
+
+        diagnostics = compute_proof_diagnostics(state, context=proof)
         return _merge_authoritative_proof_diagnostics(result, diagnostics)
 
     async def _authoritative_state_preflight(

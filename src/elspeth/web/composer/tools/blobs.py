@@ -2517,7 +2517,10 @@ def _blob_mutation_refusal(state: CompositionState, record: BlobRecord, *, delet
         reason = f"Blob '{key}' is referenced by the current composition and cannot be "
         if deleting:
             return _failure_result(
-                state, reason + "deleted. Disconnect it from the pipeline first, then delete it.", error_code="blob_bound_delete"
+                state,
+                reason + "deleted. Use create_blob for changed content and connect the new file. "
+                "Delete the old file in a later turn once the saved pipeline no longer uses it.",
+                error_code="blob_bound_delete",
             )
         return _failure_result(
             state,
@@ -2735,7 +2738,7 @@ _UPDATE_BLOB_DECLARATION = ToolDeclaration(
     ),
     kind=ToolKind.BLOB_MUTATION,
     description=(
-        "Replace an unbound text file's content only if it belongs to the assistant. For file_inject, ask the user to upload "
+        "Replace an assistant text file only if neither the saved pipeline nor the draft uses it. For file_inject, ask the user to upload "
         "the changed file and connect that upload with wire_blob_inline_ref. For other user files, bound files, PDFs or images, "
         "use create_blob and connect the new file. Keeps name and MIME type; content you write "
         "makes the file yours, not the user's, so binding it as a source needs the user's review. "
@@ -2803,7 +2806,7 @@ def _execute_delete_blob(
                 context=operation,
                 origin=origin,
             )
-        except (BlobNotFoundError, BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError) as exc:
+        except (BlobNotFoundError, BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError, BlobStateError) as exc:
             return _failure_result(state, str(exc))
     return _discovery_result(state, {"blob_id": blob_id, "deleted": True})
 
@@ -2813,7 +2816,8 @@ _DELETE_BLOB_DECLARATION = ToolDeclaration(
     response_contract=DELETE_BLOB_RESPONSE,
     binding=bind_arguments(BlobIdArgumentsModel, _execute_delete_blob, label="delete_blob arguments"),
     kind=ToolKind.BLOB_MUTATION,
-    description="Delete an unbound blob belonging to the assistant and its storage. Disconnect it first, then delete it. "
+    description="Delete an unbound blob belonging to the assistant and its storage. Neither the draft nor the saved pipeline may use it. "
+    "For changes, use create_blob and connect the new file. Delete the old file in a later turn. "
     "Only the user can delete a user file, on the page. Returns the deleted `blob_id` and `deleted`: true.",
     json_schema={
         "type": "object",
