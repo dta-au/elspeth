@@ -119,10 +119,10 @@ preceded by a filesystem-writability preflight. No supervisor daemon.
 > refuses runs with a count trigger (including a condition that reads
 > `batch_count`), an aggregation or collector fed by a split, one aggregation
 > feeding another, or a merge that can finish without all branches.
-> It also refuses runs where a step after a split, fork or group sends
-> ordinary rows to a local CSV output with an observed or flexible schema,
-> even in append mode. To use several workers, declare all the output
-> fields in a fixed schema.
+> It also refuses runs where a split, a fork or a step after a split,
+> fork or group sends ordinary rows to a local CSV output with an
+> observed or flexible schema, even in append mode.
+> To use several workers, declare all the output fields in a fixed schema.
 > See [which runs can take another
 > worker](../../guides/user-manual.md#adding-a-worker). Let the running worker finish
 > alone. If it has stopped, use `elspeth resume <run_id> --settings <settings_file>` to check how to continue.

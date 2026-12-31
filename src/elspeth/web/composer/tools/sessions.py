@@ -96,6 +96,7 @@ from elspeth.web.composer.tools._common import (
     _OUTPUT_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
     _TRIGGER_CONDITION_DESCRIPTION,
+    _WEB_SOURCE_FILE_BINDING_MESSAGE,
     FailureRouteChoiceError,
     FailureRouteField,
     FailureRouteIntent,
@@ -1327,7 +1328,7 @@ def _build_set_pipeline_candidate(
                 state,
                 _path_policy_refusal_message(
                     context,
-                    "Source file path options (path or file) must use this session's permitted source locations. Use the session's blob binding or an authorized source path.",
+                    _WEB_SOURCE_FILE_BINDING_MESSAGE,
                 ),
                 error_code="source_path_policy_invalid",
                 rejected_component="source",
@@ -1556,7 +1557,7 @@ def _build_set_pipeline_candidate(
                         state,
                         _path_policy_refusal_message(
                             context,
-                            "Source file path options (path or file) must use this session's permitted source locations. Use the session's blob binding or an authorized source path.",
+                            _WEB_SOURCE_FILE_BINDING_MESSAGE,
                         ),
                         error_code="source_path_policy_invalid",
                         rejected_component=source_ref,

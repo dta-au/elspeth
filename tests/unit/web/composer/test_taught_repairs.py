@@ -23,6 +23,7 @@ from typing import Any, get_args
 import pytest
 from pydantic import ValidationError
 
+from elspeth.contracts.composer_paths import McpConfiguredRootAuthority
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.core.config import (
     _MAX_CONNECTION_NAME_LENGTH,
@@ -69,7 +70,10 @@ from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
 
 def _propose(args: Args, tmp_path: Path, mode: ControlMode | None = None) -> SetPipelineCandidate:
-    context = _trained_context(data_dir=tmp_path)
+    context = _trained_context(
+        session_id=None,
+        mcp_root_authority=McpConfiguredRootAuthority(root=tmp_path.resolve()),
+    )
     if mode is not None:
         snapshot = replace(context.plugin_snapshot, control_modes=((PluginCapability.CONTENT_SAFETY, mode),))
         catalog = PolicyCatalogView.for_trained_operator(create_catalog_service(), snapshot)

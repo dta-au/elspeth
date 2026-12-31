@@ -829,8 +829,7 @@ def _reject_redacted_sources_without_rebind(state: CompositionState, *, yaml_tex
             detail=(
                 f"Source '{source_name}' was custody-redacted at export: its local path / blob linkage was "
                 "stripped, so this YAML is not runnable as-is. Upload the source data to this session and "
-                f'include source_blob_ids={{"{source_name}": "<blob id>"}} with the import, '
-                "or re-add an allowed path option to the source."
+                f'include source_blob_ids={{"{source_name}": "<blob id>"}} with the import.'
             ),
         )
 

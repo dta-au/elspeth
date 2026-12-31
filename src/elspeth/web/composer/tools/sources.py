@@ -71,6 +71,7 @@ from elspeth.web.composer.tools._common import (
     _SOURCE_BLOBS_OPTION_KEY,
     _SOURCE_VALIDATION_FAILURE_DESCRIPTION,
     _STEP_DESCRIPTION_DESCRIPTION,
+    _WEB_SOURCE_FILE_BINDING_MESSAGE,
     EmptyToolArgumentsModel,
     FailureRouteChoiceError,
     OmittedFailureRoute,
@@ -1253,8 +1254,7 @@ def _execute_set_source(
             state,
             _path_policy_refusal_message(
                 context,
-                "Source file path options (path or file) must use this session's permitted source locations. "
-                "Use the session's blob binding or an authorized source path.",
+                _WEB_SOURCE_FILE_BINDING_MESSAGE,
             ),
             error_code="source_path_policy_invalid",
             rejected_component=_source_component_id(source_name),
@@ -2535,8 +2535,7 @@ def _execute_patch_source_options(
             state,
             _path_policy_refusal_message(
                 context,
-                "Source file path options (path or file) must use this session's permitted source locations. "
-                "Use the session's blob binding or an authorized source path.",
+                _WEB_SOURCE_FILE_BINDING_MESSAGE,
             ),
             error_code="source_path_policy_invalid",
             rejected_component=_source_component_id(source_name),

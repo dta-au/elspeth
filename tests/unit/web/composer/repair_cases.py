@@ -1242,7 +1242,7 @@ CASES: tuple[RepairCase, ...] = (
         "source_path_policy_invalid",
         _edit(_LINEAR, lambda args: args["source"]["options"].update(path="/etc/input.csv")),
         _LINEAR,
-        "canonical authenticated blob binding",
+        "use a path inside the configured data root",
     ),
     _case(
         "connection_label_invalid",
@@ -1385,6 +1385,7 @@ _UNPROVEN_REASONS: Mapping[str, frozenset[str]] = {
             "source_blob_plugin_required",
             "source_blob_review_required",
             "source_blob_unavailable",
+            "source_file_review_required",
             "source_file_review_stale",
         }
     ),

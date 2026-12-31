@@ -3704,6 +3704,7 @@ sinks:
         detail = reimported.json()["detail"]
         assert "custody-redacted" in detail
         assert "source_blob_ids" in detail
+        assert "path option" not in detail
         assert "path Field required" not in detail
 
     @pytest.mark.asyncio

@@ -583,15 +583,17 @@ the result according to which row arrives first.
 - A merge can finish without every branch. This includes `first`,
   `quorum` below the number of branches and `best_effort` with a timeout.
   Different branches could contribute to the result.
-- A local CSV output with an observed or flexible schema receives ordinary
-  rows through a step after a split, fork or group. A second worker could
-  change which row sets the columns. This rule also applies when appending
+- A split, a fork or a step after a split, fork or group sends ordinary
+  rows to a local CSV output with an observed or flexible schema.
+  A second worker could change which row sets the columns, even when appending
   to an existing file. To use several workers, declare all the output
   fields in a fixed schema.
 
-An end-of-input group of unsplit rows, a split that goes straight to an
-output, and a merge that waits for all branches can all take another worker
-if no other step needs a single worker. If the leader has stopped, use
+An end-of-input group of unsplit rows can send rows straight to any output.
+A split or fork can send rows straight to a local CSV output with a fixed
+schema or to another kind of output. These runs and merges that wait for
+all branches can take another worker if none of the rules above apply.
+If the leader has stopped, use
 `elspeth resume <run_id> --settings <settings_file>` to check how to continue.
 
 ### Leaderless Runs (`abandon`)

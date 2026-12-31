@@ -343,6 +343,8 @@ Export the current composition state as deterministic pipeline YAML.
 
 Set or replace the pipeline source.
 
+The Web Composer does not accept a file path here, so use `set_source_from_blob` to connect a file from this session.
+
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `plugin` | string | **Yes** | Source plugin name (e.g. `"csv"`, `"json"`, `"text"`) |

@@ -1895,9 +1895,9 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     ),
     DirectValidationGuidance(
         "source_path_policy_invalid",
-        "The source path is outside this session's permitted input locations. The candidate was not applied.",
-        "Keep the intended input artifact and use its canonical authenticated blob binding, or preserve an approved "
-        "existing source binding. Do not invent an absolute host directory or replace the input with empty data.",
+        "The Web Composer does not accept source file paths. The candidate was not applied.",
+        "Upload the file if it is missing from this session. Use set_source_from_blob (where offered) or set "
+        "source.blob_id to the file's ID in the proposal. In standalone MCP, use a path inside the configured data root.",
     ),
     DirectValidationGuidance(
         "sink_path_policy_invalid",
@@ -2008,6 +2008,12 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "The artifact changed while its source binding was being checked. The attempted binding was not applied.",
         "Re-read the intended artifact's current metadata and content evidence, then retry the binding against that "
         "version. Do not keep a stale hash or change unrelated graph structure.",
+    ),
+    DirectValidationGuidance(
+        "source_file_review_required",
+        "This source file needs the user's row review before it can run.",
+        "Follow the message: bind the intended file through set_source_from_blob (where offered), then have the user review its rows. "
+        "Upload a finished output first when it is not already in the session's files.",
     ),
     DirectValidationGuidance(
         "source_file_review_stale",

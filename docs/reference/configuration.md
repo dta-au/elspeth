@@ -115,6 +115,10 @@ a `verification_mismatch` event. Replay and verify must run with
 `concurrency.max_workers: 1`; the source live run may use a different worker
 count, including the default of 4.
 
+**Not yet met in 0.8.22.** Declare decimal columns as `float` in the source
+schema before the live run so replay does not read `1.0` as `1` and stop
+when a later step turns it into different text.
+
 If you plan to replay or verify an LLM transform with two or more queries,
 use `pool_size: 1` for the original live run and keep that setting for later
 runs. Set it in the profile for a profile-bound transform. Ordered queries
@@ -1148,9 +1152,11 @@ row that can be written sets the columns for ordinary rows. Later ordinary
 rows with extra fields go to `on_write_failure` even if a rejected row has
 already added columns for those fields. Rows sent by
 `on_validation_failure` or `on_error` can add columns on the right, even when
-the same output also receives ordinary rows. Other records have empty cells
-in those columns. A refused row adds no columns. A fixed schema still limits
-source and step failures to the declared fields. Rows sent by another
+the same output also receives ordinary rows. An unmapped field uses its own
+name as the column heading, with `__fallback` added if that heading is taken.
+Other records have empty cells in those columns. A refused row adds no
+columns. A fixed schema still limits source and step failures to the
+declared fields. Rows sent by another
 output's `on_write_failure` can add columns even with a fixed schema.
 
 For local, Azure Blob and S3 CSV outputs, map every field in a fixed or flexible schema (including optional fields) and every field in `required_fields` in `headers`, or use `headers: normalized`.
@@ -2894,13 +2900,13 @@ of rows and cannot run one row at a time.
 > refuses runs with a count trigger (including a condition that reads
 > `batch_count`), an aggregation or collector fed by a split, one aggregation
 > feeding another, or a merge that can finish without all branches.
-> It also refuses runs where a step after a split, fork or group sends
-> ordinary rows to a local CSV output with an observed or flexible schema,
-> even in append mode. To use several workers, declare all the output
-> fields in a fixed schema.
+> It also refuses runs where a split, a fork or a step after a split,
+> fork or group sends ordinary rows to a local CSV output with an
+> observed or flexible schema, even in append mode.
+> To use several workers, declare all the output fields in a fixed schema.
 > See [which runs can take another
 > worker](../guides/user-manual.md#adding-a-worker). Let the running worker finish
-> alone. If it has stopped, use `elspeth resume <run_id>` to check how to continue.
+> alone. If it has stopped, use `elspeth resume <run_id> --settings <settings_file>` to check how to continue.
 
 Every trigger type is optional. Configure any combination for early flushes, or
 omit `trigger` (or use `{}`) to flush only at end of source, which is always
