@@ -12,9 +12,7 @@ import codecs
 import csv
 import io
 import re
-import threading
-from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
@@ -76,10 +74,13 @@ from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode_enabl
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import (
     BYTE_ESCAPE_ERRORS,
+    AppendBoundaryError,
     LineByteCodec,
     checked_append_text,
+    code_unit_bytes,
     contains_escaped_bytes,
     copy_for_append,
+    damage_hides_line_ends,
     decoding_codec,
     line_byte_codec,
     line_byte_codec_from_head,
@@ -134,11 +135,6 @@ class _Columns:
     direct_fields: frozenset[str]
 
 
-# The csv module's cell size limit is one value for the whole process.
-_CELL_LIMIT_LOCK = threading.Lock()
-_NO_CELL_LIMIT = 2**31 - 1
-
-
 _FALLBACK_SUFFIX = "__fallback"
 _RESERVED_HEADERS = (
     "Do not rename a field to a header ending in '__fallback' or to '__diversion_reason', '__diverted_from' "
@@ -158,117 +154,108 @@ def _header_in_file(target: Path, *, encoding: str, delimiter: str) -> list[str]
     return header
 
 
-def _scan_csv_end(chunks: Iterable[str], delimiter: str) -> tuple[bool, str]:
-    """Return whether CSV ends inside a quoted cell and the last character, given non-empty chunks."""
-    opening = re.compile(f'[{re.escape(delimiter)}\r\n]"')
-    separators = {delimiter, "\r", "\n"}
-    state: Literal["start", "quoted", "closing", "plain"] = "start"
-    last = ""
-    for chunk in chunks:
-        index = 0
-        last = chunk[-1]
-        while index < len(chunk):
-            if state == "quoted":
-                quote = chunk.find('"', index)
-                if quote < 0:
-                    break
-                state = "closing"
-                index = quote + 1
-            elif state == "closing":
-                char = chunk[index]
-                index += 1
-                if char == '"':
-                    state = "quoted"
-                elif char in separators:
-                    state = "start"
-                else:
-                    state = "plain"
-            elif state == "start" and chunk[index] == '"':
-                state = "quoted"
-                index += 1
-            else:
-                # In plain text only a separator followed by a quote opens a quoted cell.
-                match = opening.search(chunk, index)
-                if match is None:
-                    state = "start" if last in separators else "plain"
-                    break
-                state = "quoted"
-                index = match.end()
-                del match  # The match holds the entire chunk.
-        del chunk
-    return state == "quoted", last
+class _CSVScan:
+    """Count cells in nonblank records and expose each physical line ending for byte insertion."""
+
+    def __init__(self, delimiter: str) -> None:
+        self.delimiter = delimiter
+        self.tokens = re.compile('["\r\n]|[^"\r\n]+')
+        self.state = "start"
+        self.last = ""
+        self.cells = self.width = self.record = self.too_wide = 0
+
+    def end_record(self) -> int:
+        cells = self.cells
+        if cells:
+            self.record += 1
+            self.width = self.width or cells
+            if cells > self.width and not self.too_wide:
+                self.too_wide = self.record
+        self.cells = 0
+        self.state = "start"
+        return cells
+
+    def feed(self, chunk: str) -> Iterator[tuple[str, int]]:
+        if chunk:
+            self.last = chunk[-1]
+        for token in self.tokens.finditer(chunk):
+            char = chunk[token.start()]
+            if char in "\r\n":
+                yield char, 0 if self.state == "quoted" else self.end_record()
+                continue
+            self.cells = self.cells or 1
+            if char == '"':
+                if self.state == "quoted":
+                    self.state = "closing"
+                elif self.state != "plain":
+                    self.state = "quoted"
+            elif self.state != "quoted":
+                self.cells += chunk.count(self.delimiter, token.start(), token.end())
+                self.state = "start" if chunk[token.end() - 1] == self.delimiter else "plain"
+
+    def finish(self, target: Path, sink_node_id: str, widening: bool) -> int:
+        if self.state == "quoted":
+            message = f"Existing CSV output {sink_node_id} is incompatible: the file ends inside a quoted cell and no row can follow it"
+            if widening:
+                message += ". It cannot get further columns"
+            raise AppendBoundaryError(message, "Close the quoted cell in the file and resume the same run with unchanged settings.")
+        cells = self.end_record()
+        if widening and self.too_wide:
+            raise AppendBoundaryError(
+                f"record {self.too_wide} has more cells than its header and cannot get further columns",
+                "Repair the record or choose another file.",
+                prefix=f"Existing CSV output {sink_node_id} ({target}) ",
+            )
+        return cells
 
 
 def _append_needs_ending(target: Path, *, encoding: str, delimiter: str, widening: bool, sink_node_id: str) -> bool:
-    """Inspect record boundaries only. The byte copy preserves even undecodable cells."""
+    """Check the complete file before staging an append."""
+    scan = _CSVScan(delimiter)
     with target.open("rb") as stream:
         chunks = iter(lambda: stream.read(64 * 1024), b"")
-        quoted, last = _scan_csv_end(checked_append_text(chunks, encoding, f"CSV output {sink_node_id}", ending="\r\n"), delimiter)
-    if quoted:
-        message = f"Existing CSV output {sink_node_id} is incompatible: the file ends inside a quoted cell and no row can follow it."
-        if widening:
-            message += " It cannot get further columns."
-        raise ValueError(message + " Close the quoted cell in the file and resume the same run with unchanged settings.")
-    return bool(last) and last not in ("\r", "\n")
+        for text in checked_append_text(chunks, encoding, f"CSV output {sink_node_id}", ending="\r\n"):
+            for _ in scan.feed(text):
+                pass
+    scan.finish(target, sink_node_id, widening)
+    return bool(scan.last) and scan.last not in ("\r", "\n")
 
 
-@contextmanager
 def _widened_records(
     target: Path, *, encoding: str, delimiter: str, added: Sequence[str], sink_node_id: str
-) -> Iterator[tuple[LineByteCodec, Iterator[str]]]:
-    """Provide the file's codec and its records with ``added`` columns at the right.
-
-    Records are found by the csv reader, because a quoted cell can hold line
-    breaks. The text of each record is kept as it is and only gets empty cells
-    at its end.
-    """
+) -> Generator[bytes, None, codecs.IncrementalEncoder]:
+    """Insert columns at aligned line ends, keeping even noncanonical cell bytes."""
     names = io.StringIO(newline="")
-    csv.writer(names, delimiter=delimiter, lineterminator="").writerow(added)
-    consumed: list[str] = []
-    ended = False
+    csv.writer(names, delimiter=delimiter).writerow(added)
+    scan = _CSVScan(delimiter)
+    with target.open("rb") as stream:
+        head = stream.peek(4)[:4]
+        line = line_byte_codec_from_head(head, decoding_codec(encoding, head))
+        yield stream.read(len(line.first_line_prefix))
+        decoder = codecs.getincrementaldecoder(line.codec)(errors="replace")
+        encoder = codecs.getincrementalencoder(line.codec)()
+        unit = code_unit_bytes(line.codec)
 
-    def lines(stream: Iterable[str]) -> Iterator[str]:
-        nonlocal ended
-        for line in stream:
-            consumed.append(line)
-            yield line
-        ended = True
+        def insertion(cells: int) -> bytes:
+            if scan.record == 1:
+                return encoder.encode(delimiter + names.getvalue()[:-2])
+            return encoder.encode(delimiter * (scan.width - cells + len(added)))
 
-    def records(stream: Iterable[str]) -> Iterator[str]:
-        reader = csv.reader(lines(stream), delimiter=delimiter)
-        header_width: int | None = None
-        while True:
-            # A cell this sink wrote may be longer than the reader's limit.
-            with _CELL_LIMIT_LOCK:
-                limit = csv.field_size_limit(_NO_CELL_LIMIT)
-                try:
-                    record = next(reader, None)
-                finally:
-                    csv.field_size_limit(limit)
-            if record is None:
-                return
-            if ended:
-                # The reader wanted more text to finish this record.
-                raise ValueError(f"Existing CSV output {sink_node_id} ends inside a quoted cell; it cannot get further columns")
-            text = "".join(consumed)
-            consumed.clear()
-            if not record:
-                yield text
-                continue
-            body = text.rstrip("\r\n")
-            ending = text[len(body) :] or "\r\n"
-            if header_width is None:
-                header_width = len(record)
-                yield body + delimiter + names.getvalue() + ending
-            elif len(record) > header_width:
-                raise ValueError(
-                    f"Existing CSV output {sink_node_id} has a record with more cells than its header; it cannot get further columns"
-                )
-            else:
-                yield body + delimiter * (header_width - len(record) + len(added)) + ending
-
-    with target.open(encoding=decoding_codec(encoding), newline="") as stream:
-        yield line_byte_codec(stream, stream.encoding), records(stream)
+        for raw in iter(lambda: stream.read(64 * 1024), b""):
+            start = offset = 0
+            for char, cells in scan.feed(decoder.decode(raw)):
+                end = char.encode(line.codec)
+                pos = raw.index(end, offset)
+                while pos % unit:
+                    pos = raw.index(end, pos + 1)
+                if cells:
+                    yield raw[start:pos] + insertion(cells)
+                    start = pos
+                offset = pos + len(end)
+            yield raw[start:]
+        if cells := scan.finish(target, sink_node_id, True):
+            yield insertion(cells) + encoder.encode("\r\n")
+        return encoder
 
 
 class CSVSinkConfig(SinkPathConfig):
@@ -412,7 +399,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:26aef11999a73ea1"
+    source_file_hash: str | None = "sha256:6d0325f441eda557"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -527,7 +514,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         append here would keep another run's bytes under this run's rows.
         """
 
-    def validate_output_target(self) -> OutputValidationResult:
+    def validate_output_target(self, *, fresh: bool = False) -> OutputValidationResult:
         """Validate existing CSV file headers against configured schema.
 
         Checks that:
@@ -560,9 +547,14 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         if not existing:
             return OutputValidationResult.success()
 
-        return self._validate_header(existing)
+        if fresh:
+            widen = self.route_can_widen
+            if widen and damage_hides_line_ends(self._encoding):
+                return OutputValidationResult.failure(message=f"Cannot add columns in place with encoding {self._encoding}")
+            _append_needs_ending(self._path, encoding=self._encoding, delimiter=self._delimiter, widening=widen, sink_node_id=self.name)
+        return self._validate_header(existing, fresh=fresh)
 
-    def _validate_header(self, existing: list[str]) -> OutputValidationResult:
+    def _validate_header(self, existing: list[str], *, fresh: bool = False) -> OutputValidationResult:
         from elspeth.contracts.sink import OutputValidationResult
 
         seen: set[str] = set()
@@ -592,6 +584,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             # Map normalized -> display for comparison against file headers
             expected = [display_name_for(display_map, f) for f in expected_normalized]
         elif self._headers_mode == HeaderMode.ORIGINAL:
+            if fresh:
+                return OutputValidationResult.success(target_fields=existing)
             return OutputValidationResult.failure(
                 message="CSV headers: original requires source field resolution before resume validation",
                 target_fields=existing,
@@ -653,6 +647,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         # PathConfig (via DataPluginConfig) ensures schema_config is not None
         self._schema_config = cfg.schema_config
         self.requires_terminal_path = not self._include_audit_context and self._schema_config.mode != "fixed"
+        self.route_can_widen = False
 
         # CSV supports all schema modes via infer-and-lock:
         # - mode='fixed': columns from config, extras rejected at write time
@@ -788,12 +783,13 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         data_fields = columns.data_fields
         display_fields = columns.display_fields
         widening = len(display_fields) != len(existing_headers)
+        check_width = widening or self.route_can_widen
         # A declared predecessor pins a file whose last row this sink terminated.
         needs_ending = (
             baseline_nonempty
             and not predecessor_declared
             and _append_needs_ending(
-                target, encoding=self._encoding, delimiter=self._delimiter, widening=widening, sink_node_id=ctx.sink_node_id
+                target, encoding=self._encoding, delimiter=self._delimiter, widening=check_width, sink_node_id=ctx.sink_node_id
             )
         )
 
@@ -812,17 +808,13 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                 if needs_ending:
                     yield encoder.encode("\r\n")
             elif baseline_nonempty:
-                with _widened_records(
+                encoder = yield from _widened_records(
                     target,
                     encoding=self._encoding,
                     delimiter=self._delimiter,
                     added=display_fields[len(existing_headers) :],
                     sink_node_id=ctx.sink_node_id,
-                ) as (line_codec, records):
-                    mark, encoder = header_encoder(line_codec)
-                    yield mark
-                    for text in records:
-                        yield encoder.encode(text)
+                )
             else:
                 head = b""
                 if has_baseline:

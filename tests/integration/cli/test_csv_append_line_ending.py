@@ -93,6 +93,17 @@ def test_run_refuses_append_inside_quoted_cell(tmp_path: Path) -> None:
     assert target.read_bytes() == before
 
 
+def _damage_at_inspection(monkeypatch: pytest.MonkeyPatch, path: Path, damage: bytes) -> None:
+    inspect = CSVSink.inspect_effect
+
+    def change(sink, request, ctx):
+        if sink.write_target().display == str(path):
+            path.write_bytes(damage)
+        return inspect(sink, request, ctx)
+
+    monkeypatch.setattr(CSVSink, "inspect_effect", change)
+
+
 @pytest.mark.parametrize("again", [False, True])
 def test_repair_quoted_cell_and_resume_the_same_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, again: bool) -> None:
     root = tmp_path / "run"
@@ -118,10 +129,12 @@ sinks:
 """,
     )
     before = b'dest,id,name\nb,9,"old'
-    second.write_bytes(before)
+    second.write_bytes(before + b'"\n')
     runner = CliRunner()
     args = ["--settings", str(settings), "--execute"]
-    refused = runner.invoke(app, ["run", *args])
+    with monkeypatch.context() as patch:
+        _damage_at_inspection(patch, second, before)
+        refused = runner.invoke(app, ["run", *args])
     assert refused.exit_code != 0
     assert "Close the quoted cell in the file and resume the same run with unchanged settings." in refused.stderr
     assert second.read_bytes() == before
@@ -153,7 +166,7 @@ sinks:
     assert second.read_text().splitlines() == ["dest,id,name", 'b,9,"old"', "b,1,bob", "b,2,cat"]
 
 
-def test_restore_complete_file_and_resume_after_cut_character(tmp_path: Path) -> None:
+def test_restore_complete_file_and_resume_after_cut_character(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "run"
     target = root / "out.csv"
     settings = write_settings(
@@ -169,10 +182,11 @@ def test_restore_complete_file_and_resume_after_cut_character(tmp_path: Path) ->
     sink = inject_write_failure(CSVSink({"path": str(target), "schema": {"mode": "observed"}}))
     sink.commit_effect(_prepare(sink, effect_id="1" * 64, rows=[{"id": 9, "dest": "a", "name": "雪"}]), _CTX)
     original = target.read_bytes()
-    target.write_bytes(original[:-3])
     runner = CliRunner()
     args = ["--settings", str(settings), "--execute"]
-    refused = runner.invoke(app, ["run", *args])
+    with monkeypatch.context() as patch:
+        _damage_at_inspection(patch, target, original[:-3])
+        refused = runner.invoke(app, ["run", *args])
     assert refused.exit_code != 0, refused.output
     assert "Restore the complete file and resume the same run with unchanged settings." in refused.stderr
     assert target.read_bytes() == original[:-3]

@@ -389,8 +389,10 @@ def test_resume_still_refuses_an_append_target_with_other_columns(tmp_path: Path
     """A sink set to append keeps the file, so a file it cannot extend is refused before any write."""
     other = _OTHER_COLUMNS["csv"]
     root = tmp_path / "cut"
-    settings = _start_directory(root, "csv", "append", "append_or_create", other, sink_schema=_FIXED, original_headers=original_headers)
+    header = "ID,Name\n" if original_headers else "id,name\n"
+    settings = _start_directory(root, "csv", "append", "append_or_create", header, sink_schema=_FIXED, original_headers=original_headers)
     run_id = _cut_run(root, settings, _NOTHING_PUBLISHED)
+    (root / "out.csv").write_text(other)
 
     resumed = runner.invoke(app, ["resume", run_id, "--settings", str(settings), "--execute"])
 

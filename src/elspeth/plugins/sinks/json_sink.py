@@ -147,7 +147,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:a8c10c109bf54595"
+    source_file_hash: str | None = "sha256:fcb8317695897607"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -269,7 +269,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
             return "Existing JSONL output does not end at an LF record boundary", None
         return None, first_line_keys
 
-    def validate_output_target(self) -> "OutputValidationResult":
+    def validate_output_target(self, *, fresh: bool = False) -> "OutputValidationResult":
         """Validate existing JSONL file structure against configured schema.
 
         Scans every line so a baseline that cannot be appended to byte-for-byte
@@ -291,7 +291,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         Returns:
             OutputValidationResult indicating compatibility.
         """
-        return self._validate_output_target(*self._header_maps())
+        return self._validate_output_target(*self._header_maps(), fresh=fresh)
 
     def _header_maps(self) -> tuple[dict[str, str] | None, dict[str, str] | None]:
         display_map = get_effective_display_headers(self)
@@ -299,7 +299,13 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
             return display_map, fallback_headers(display_map)
         return display_map, display_map
 
-    def _validate_output_target(self, display_map: dict[str, str] | None, fallback_map: dict[str, str] | None) -> "OutputValidationResult":
+    def _check_boundary(self, target: Path, sink_node_id: str) -> None:
+        for _ in checked_append_text(iter_path_chunks(target), self._encoding, f"JSONL output {sink_node_id}", start='{"'):
+            pass
+
+    def _validate_output_target(
+        self, display_map: dict[str, str] | None, fallback_map: dict[str, str] | None, *, fresh: bool = False
+    ) -> "OutputValidationResult":
         from elspeth.contracts.sink import OutputValidationResult
 
         # Only JSONL supports resume - JSON array rewrites entirely
@@ -311,6 +317,8 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         if present is None or present.st_size == 0:
             return OutputValidationResult.success()
 
+        if fresh:
+            self._check_boundary(self._path, self.name)
         baseline_failure, existing = self._scan_existing_jsonl()
         if baseline_failure is not None:
             return OutputValidationResult.failure(message=baseline_failure)
@@ -336,6 +344,8 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
             # Map normalized -> display for comparison against file keys
             expected = [display_name_for(display_map, f) for f in expected_normalized]
         elif self._headers_mode == HeaderMode.ORIGINAL:
+            if fresh:
+                return OutputValidationResult.success(target_fields=existing)
             return OutputValidationResult.failure(
                 message="JSONL headers: original requires source field resolution before resume validation",
                 target_fields=existing,
@@ -534,8 +544,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         def jsonl_chunks() -> Iterator[bytes]:
             if include_baseline and target_was_present(request.inspection):
                 if not predecessor_declared:
-                    for _ in checked_append_text(iter_path_chunks(target), self._encoding, f"JSONL output {ctx.sink_node_id}", start='{"'):
-                        pass
+                    self._check_boundary(target, ctx.sink_node_id)
                 validation = self._validate_output_target(display_map, fallback_map)
                 if not validation.valid:
                     raise ValueError(f"Existing JSONL output is incompatible: {validation.error_message}")

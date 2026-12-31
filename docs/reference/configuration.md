@@ -1184,6 +1184,8 @@ For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can mak
 | `auto_increment` | `mode: write` | Pick a free sibling path such as `results-1.json` |
 | `append_or_create` | `mode: append` | Append to an existing output or create it if missing |
 
+Before dependencies or rows run, ELSPETH checks every local append file, even an unused one, and asks you to repair an incompatible file or choose another output.
+
 **One path for two outputs.** Two outputs of one run may name the same local
 file only if each uses `append_or_create` (all rows in one file) or
 `auto_increment` (one numbered file each). Appending also needs one file format

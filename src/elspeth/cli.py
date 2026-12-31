@@ -72,6 +72,7 @@ from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_f
 from elspeth.core.template_materialization import TemplateFileError
 from elspeth.engine.executors.sink_effects import SinkEffectUnknownError, output_notes
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
+from elspeth.engine.orchestrator.run_modes import check_fresh_append_targets
 from elspeth.managed import (
     PIPELINE_COMMANDS,
     activation_configured,
@@ -1511,6 +1512,7 @@ def run(
     # assembly above remains free of sink publication preflight.
     try:
         execution_sinks, execution_sink_modes, sink_effect_admission = _preflight_execution_sinks(config, plugins)
+        check_fresh_append_targets(config.run_mode, execution_sinks, graph)
     except contract_errors.TIER_1_ERRORS:
         raise
     except Exception as e:
@@ -2553,6 +2555,7 @@ def _bootstrap_and_run_impl(
         max_bound_region_depth=config.max_bound_region_depth,
     )
     graph.validate()
+    check_fresh_append_targets(config.run_mode, execution_sinks, graph)
 
     passphrase = _resolve_command_audit_passphrase(config)
     if config.run_mode is RunMode.LIVE:

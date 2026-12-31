@@ -6,6 +6,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
 
+from elspeth.contracts import RoutingMode, SinkName, SinkProtocol
 from elspeth.contracts.call_mode import RuntimeRunMode as RuntimeRunMode
 from elspeth.contracts.enums import RunMode
 from elspeth.engine.orchestrator.run_mode_policy import (
@@ -26,7 +27,50 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from elspeth.core.config import ElspethSettings
+    from elspeth.core.dag import ExecutionGraph
     from elspeth.engine.orchestrator.types import PipelineConfig
+
+
+class AppendTargetError(ValueError):
+    """A local file cannot accept the configured append."""
+
+
+def bind_csv_routes(sinks: Mapping[str, SinkProtocol], graph: ExecutionGraph) -> None:
+    from elspeth.plugins.infrastructure.base import BaseSink
+    from elspeth.plugins.sinks.csv_sink import CSVSink
+
+    ids = graph.get_sink_id_map()
+    for name, sink in sinks.items():
+        if isinstance(sink, BaseSink) and isinstance(sink, CSVSink) and sink.needs_first_publication and not sink.requires_audit_context:
+            incoming = graph.get_incoming_edges(ids[SinkName(name)])
+            sink.route_can_widen = any(
+                e.mode is RoutingMode.DIVERT and (sink.requires_terminal_path or graph.is_sink_node(e.from_node)) for e in incoming
+            )
+
+
+def check_fresh_append_targets(mode: RunMode, sinks: Mapping[str, SinkProtocol], graph: ExecutionGraph) -> None:
+    if mode is not RunMode.LIVE:
+        return
+    from elspeth.plugins.infrastructure.base import BaseSink
+    from elspeth.plugins.infrastructure.text_decoding import AppendBoundaryError
+    from elspeth.plugins.sinks.csv_sink import CSVSink
+    from elspeth.plugins.sinks.json_sink import JSONSink
+    from elspeth.plugins.sinks.text_sink import TextSink
+
+    bind_csv_routes(sinks, graph)
+    for sink in sinks.values():
+        if not isinstance(sink, BaseSink) or not isinstance(sink, (CSVSink, JSONSink, TextSink)):
+            continue
+        if (target := sink.write_target()).on_existing != "append":
+            continue
+        try:
+            result = sink.validate_output_target() if isinstance(sink, TextSink) else sink.validate_output_target(fresh=True)
+            if result.valid:
+                continue
+            reason = result.error_message
+        except (OSError, ValueError) as exc:
+            reason = exc.reason if isinstance(exc, AppendBoundaryError) else str(exc)
+        raise AppendTargetError(f"Cannot append to {target.display}: {str(reason).rstrip('.')}. Repair the file or choose another output.")
 
 
 def _checked_run_mode(config: PipelineConfig, settings: ElspethSettings | None) -> tuple[RuntimeRunMode, tuple[tuple[object, type], ...]]:

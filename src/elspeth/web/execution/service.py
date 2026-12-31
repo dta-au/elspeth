@@ -112,6 +112,7 @@ from elspeth.engine.orchestrator.preflight import (
     SinkEffectExecutionPurpose,
     assemble_and_validate_pipeline_config,
 )
+from elspeth.engine.orchestrator.run_modes import AppendTargetError, check_fresh_append_targets
 from elspeth.engine.orchestrator.types import PipelineConfig
 from elspeth.plugins.infrastructure.runtime_factory import (
     validate_landscape_export_settings_from_raw_config,
@@ -1144,6 +1145,8 @@ def _sanitize_error_for_client(exc: BaseException) -> str:
     """
     if isinstance(exc, SinkEffectUnknownError):
         return exc.web_message
+    if isinstance(exc, AppendTargetError):
+        return "Cannot append to an existing output. Repair the file or choose another output."
     if notes := output_notes(exc):
         return f"Pipeline execution failed ({type(exc).__name__}). {notes}"
     if isinstance(exc, SecretResolutionError):
@@ -5429,6 +5432,8 @@ class ExecutionServiceImpl:
             # The composer validation surface intentionally remains ungated.
             # Only the executable service admits exact factory-owned bindings.
             _execution_sinks, execution_sink_modes, sink_effect_admission = preflight_runtime_sink_effects(settings, bundle)
+            if not resume_existing:
+                check_fresh_append_targets(settings.run_mode, _execution_sinks, graph)
             sink_effect_gate_passed = True
 
             try:

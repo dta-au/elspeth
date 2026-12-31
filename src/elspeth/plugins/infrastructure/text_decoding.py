@@ -122,6 +122,12 @@ def _append_codec(first: bytes, encoding: str) -> tuple[LineByteCodec, codecs.In
     return line_codec, encoder
 
 
+class AppendBoundaryError(ValueError):
+    def __init__(self, reason: str, remedy: str, *, prefix: str = "") -> None:
+        self.reason = reason
+        super().__init__(f"{prefix}{reason}. {remedy}")
+
+
 def checked_append_text(baseline: Iterator[bytes], encoding: str, output: str, *, start: str = "ab", ending: str = "") -> Iterator[str]:
     """Scan existing text without finalising the decoder until it sees the next record."""
     first = next(baseline, b"")
@@ -134,8 +140,8 @@ def checked_append_text(baseline: Iterator[bytes], encoding: str, output: str, *
             yield text
     probe = start if last in ("\r", "\n") else ending + start
     if decoder.decode(encoder.encode(probe), final=True) != probe:
-        message = f"Existing {output} is incompatible: the file ends in the middle of a character."
-        raise ValueError(message + " Restore the complete file and resume the same run with unchanged settings.")
+        message = f"Existing {output} is incompatible: the file ends in the middle of a character"
+        raise AppendBoundaryError(message, "Restore the complete file and resume the same run with unchanged settings.")
 
 
 def line_byte_codec(stream: io.TextIOWrapper, read_encoding: str) -> LineByteCodec:

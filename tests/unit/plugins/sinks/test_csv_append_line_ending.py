@@ -90,6 +90,14 @@ def _reader_ends_in_quote(text: str, delimiter: str) -> bool:
     return any(exhausted for _record in csv.reader(lines(), delimiter=delimiter))
 
 
+def _scan_end(chunks: Iterable[str], delimiter: str) -> tuple[bool, str]:
+    scan = csv_sink._CSVScan(delimiter)
+    for chunk in chunks:
+        list(scan.feed(chunk))
+        del chunk
+    return scan.state == "quoted", scan.last
+
+
 def test_scan_csv_end_matches_reader() -> None:
     rng = random.Random(306)
     open_cells = 0
@@ -101,7 +109,7 @@ def test_scan_csv_end_matches_reader() -> None:
         chunks = (text[start : start + size] for start in range(0, len(text), size))
         expected = _reader_ends_in_quote(text, delimiter)
         open_cells += expected
-        assert csv_sink._scan_csv_end(chunks, delimiter) == (expected, text[-1]), (text, delimiter, size)
+        assert _scan_end(chunks, delimiter) == (expected, text[-1]), (text, delimiter, size)
     assert open_cells >= 500
     assert 4000 - open_cells >= 500
 
@@ -120,7 +128,7 @@ def test_scan_csv_end_matches_reader() -> None:
     ],
 )
 def test_scan_csv_end_transitions(chunks: list[str], expected: tuple[bool, str]) -> None:
-    assert csv_sink._scan_csv_end(chunks, ",") == expected
+    assert _scan_end(chunks, ",") == expected
 
 
 def test_scan_csv_end_releases_each_chunk() -> None:
@@ -135,7 +143,7 @@ def test_scan_csv_end_releases_each_chunk() -> None:
             del chunk
             assert reference() is None
 
-    assert csv_sink._scan_csv_end(chunks(), ",") == (True, "x")
+    assert _scan_end(chunks(), ",") == (True, "x")
 
 
 def test_append_preserves_cell_limit_during_scan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -143,18 +151,14 @@ def test_append_preserves_cell_limit_during_scan(tmp_path: Path, monkeypatch: py
     path.write_bytes(b'id,name\n0,"' + b"x" * 65536 + b'"')
     limit = csv.field_size_limit()
     sizes: list[int] = []
-    scan = csv_sink._scan_csv_end
+    feed = csv_sink._CSVScan.feed
 
-    def observed(chunks: Iterable[str]) -> Iterator[str]:
-        for chunk in chunks:
-            assert csv.field_size_limit() == limit
-            sizes.append(len(chunk))
-            yield chunk
+    def check_scan(scan: csv_sink._CSVScan, chunk: str) -> Iterator[tuple[str, int]]:
+        assert csv.field_size_limit() == limit
+        sizes.append(len(chunk))
+        yield from feed(scan, chunk)
 
-    def check_scan(chunks: Iterable[str], delimiter: str) -> tuple[bool, str]:
-        return scan(observed(chunks), delimiter)
-
-    monkeypatch.setattr(csv_sink, "_scan_csv_end", check_scan)
+    monkeypatch.setattr(csv_sink._CSVScan, "feed", check_scan)
     assert csv_sink._append_needs_ending(path, encoding="utf-8", delimiter=",", widening=False, sink_node_id=_CTX.sink_node_id)
     assert sizes == [65536, 12]
 
@@ -502,6 +506,66 @@ def test_append_widens_unterminated_record(tmp_path: Path) -> None:
     plan = _append_plan(sink, member)
     sink.commit_effect(plan, _CTX)
     _assert_published_csv(path, plan, b"id,name,__diversion_reason,__diverted_from,__diversion_timestamp\n0,z,,,\r\n1,a,r,out,t\r\n")
+
+
+@pytest.mark.parametrize("split", [b'""', b"\r\n", "雪".encode()])
+def test_widen_keeps_raw_spans_across_blocks(tmp_path: Path, split: bytes) -> None:
+    path = tmp_path / "out.csv"
+    sink = _append_sink(path)
+    start = b'\r\nid,name\n0,"'
+    first = start + b"x" * (65535 - len(start)) + split + b'\xff,tail"'
+    path.write_bytes(first + b"\r\n\n2\r3,last")
+    member = replace(_member(0, _fallback(id="1", name="a")), primary_effect_id="e" * 64)
+    plan = _append_plan(sink, member)
+    sink.commit_effect(plan, _CTX)
+    widened = first.replace(b"name\n", b"name,__diversion_reason,__diverted_from,__diversion_timestamp\n")
+    _assert_published_csv(path, plan, widened + b",,,\r\n\n2,,,,\r3,last,,,\r\n1,a,r,out,t\r\n")
+
+
+@pytest.mark.parametrize("can_widen", [False, True])
+def test_first_append_checks_logical_width_before_publication(tmp_path: Path, can_widen: bool) -> None:
+    path = tmp_path / "out.csv"
+    sink = _append_sink(path)
+    sink.route_can_widen = can_widen
+    text = sink._row_text({"id": 0, "name": "one\ntwo"}, ("id", "name"), ("id", "name"))
+    before = text.encode() + b"2,x,extra"
+    path.write_bytes(before)
+    if not can_widen:
+        plan = _append_plan(sink)
+        sink.commit_effect(plan, _CTX)
+        _assert_published_csv(path, plan, before + b"\r\n1,a\r\n")
+        return
+    with pytest.raises(ValueError, match=r"out\.csv.*record 3.*more cells.*[Rr]epair"):
+        _append_plan(sink)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("encoding", ["utf-7", "hz", "iso2022_jp"])
+def test_existing_shifted_target_needs_a_route_that_can_add_columns_to_be_refused(tmp_path: Path, encoding: str) -> None:
+    path = tmp_path / "out.csv"
+    sink = _append_sink(path, encoding=encoding)
+    sink.route_can_widen = True
+    assert sink.validate_output_target(fresh=True).valid
+    path.touch()
+    assert sink.validate_output_target(fresh=True).valid
+    sink.commit_effect(_append_plan(sink), _CTX)
+    sink.route_can_widen = False
+    assert sink.validate_output_target(fresh=True).valid
+    sink.route_can_widen = True
+    assert not sink.validate_output_target(fresh=True).valid
+
+
+def test_widen_preserves_a_split_crlf_and_an_unaligned_utf16_line_feed(tmp_path: Path) -> None:
+    path = tmp_path / "out.csv"
+    sink = _append_sink(path, encoding="utf-16-le")
+    start = "id,name\n0,\u0a15\u0100"
+    before = start + "x" * (32767 - len(start)) + "\r\n"
+    path.write_bytes(before.encode("utf-16-le"))
+    member = replace(_member(0, _fallback(id="1", name="a")), primary_effect_id="e" * 64)
+    plan = _append_plan(sink, member)
+    sink.commit_effect(plan, _CTX)
+    expected = before[:-2].replace("name\n", "name,__diversion_reason,__diverted_from,__diversion_timestamp\n")
+    _assert_published_csv(path, plan, (expected + ",,,\r\n1,a,r,out,t\r\n").encode("utf-16-le"))
 
 
 @pytest.mark.parametrize(

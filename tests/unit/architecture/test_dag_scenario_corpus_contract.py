@@ -1181,7 +1181,11 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # ends: two plugin digests move, and with the output's the reopen-resume full
 # history (41447968... -> b5415421..., measured by the production harness).
 # Previous registry pin c29e26dd...
-EXPECTED_CASE_REGISTRY_SHA256 = "5b89a677a88e552d93ccd48b6c30790867e0ac060ce852b1ff9f2ae003f48e94"
+# The JSON output can be checked before a run starts: its plugin digest moves,
+# and with it the reopen-resume full history (b5415421... -> 0ce64c06...,
+# measured by the production harness; with the former digest the former value holds).
+# Previous registry pin 5b89a677...
+EXPECTED_CASE_REGISTRY_SHA256 = "196d01e6a70b026f40c77c390645eed551771d8d6fcbc66fe172ba6d3e8aa34a"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

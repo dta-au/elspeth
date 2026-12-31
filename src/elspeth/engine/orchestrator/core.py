@@ -50,7 +50,7 @@ from elspeth.engine.orchestrator.processor_factory import ProcessorFactory
 from elspeth.engine.orchestrator.resume import ResumeCoordinator
 from elspeth.engine.orchestrator.run_context_factory import RunContextFactory
 from elspeth.engine.orchestrator.run_lifecycle import RunLifecycleCoordinator, resolve_new_run_id
-from elspeth.engine.orchestrator.run_modes import RunModeAdmissions, RuntimeRunMode, resolve_runtime_run_mode
+from elspeth.engine.orchestrator.run_modes import RunModeAdmissions, RuntimeRunMode, bind_csv_routes, resolve_runtime_run_mode
 from elspeth.engine.orchestrator.run_state import (
     _RunFailedWithPartialResultError as _RunFailedWithPartialResultError,
 )
@@ -355,6 +355,8 @@ class Orchestrator:
             runtime_bindings=config.sink_effect_bindings,
             run_mode=runtime_mode.mode,
         )
+        if graph is not None and runtime_mode.mode is RunMode.LIVE:
+            bind_csv_routes(config.sinks, graph)
         if store_unanswered is StoreUnansweredPolicy.LEAVE:
             watch_engine_errors(self._db.engine)
         return self._run_lifecycle.run(
@@ -495,6 +497,7 @@ class Orchestrator:
             runtime_bindings=config.sink_effect_bindings,
             run_mode=runtime_mode.mode,
         )
+        bind_csv_routes(config.sinks, graph)
         if store_unanswered is StoreUnansweredPolicy.LEAVE:
             watch_engine_errors(self._db.engine)
         return self._resume_coordinator.resume(
