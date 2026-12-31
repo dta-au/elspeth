@@ -2393,7 +2393,13 @@ class ExecutionServiceImpl:
 
         ``blob_reads`` is supplied only by the advisory validate_state memo.
         """
-        from elspeth.web.composer.tools.generation import ResolvedProofBlob, UnresolvedClaimedProofBlob, compute_proof_diagnostics
+        from elspeth.web.composer.tools.generation import (
+            MISSING_SOURCE_FILE_REPAIR,
+            ResolvedProofBlob,
+            UnresolvedClaimedProofBlob,
+            compute_proof_diagnostics,
+            missing_source_file_message,
+        )
         from elspeth.web.execution.validation import validate_pipeline
 
         def _blob_get_metadata(blob_id: UUID) -> BlobRecord | None:
@@ -2466,74 +2472,94 @@ class ExecutionServiceImpl:
                 ),
             )
 
-        def file_refusal() -> _FileRefusal | None:
-            """Return the first file whose review does not cover what would run."""
-            if session_id is None:
+        def verified_source(blob_id: str) -> ResolvedProofBlob | UnresolvedClaimedProofBlob | None:
+            try:
+                return proof.resolve(blob_id)
+            except (OSError, RunBridgeUnsettledError):
+                if blob_reads is not None:
+                    blob_reads.mark_uncacheable()
                 return None
+
+        def stale_source_refusal(name: str, reason: str, advice: str) -> _FileRefusal:
+            message = f"Source '{name}' {reason}. Ask Composer to {advice.lower()} to '{name}', then review the rows."
+            return refuse(source_component_id(name), "source", "source_file_review_stale", message, advice + ".")
+
+        def source_refusal(name: str, options: Mapping[str, Any]) -> _FileRefusal | None:
+            """Refuse a file unless this read shows who wrote it and that its rows were reviewed."""
+            component = source_component_id(name)
+            authoring = _source_authoring_metadata(options)
+            review = f"Source '{name}' needs review. Ask Composer to connect its file to '{name}', then review the rows."
+            review_advice = "Connect the file, then review the rows."
+            if "blob_ref" not in options:
+                if authoring is not None:
+                    return stale_source_refusal(name, "is missing", "Create a new file and connect it")
+                if source_file_lacks_binding(options):
+                    review += " If the file is not in this session's files, upload it first."
+                    return refuse(component, "source", "source_file_review_required", review, review_advice)
+                return None
+            blob = verified_source(options["blob_ref"])
+            if type(blob) is not ResolvedProofBlob:
+                # A later read may succeed, but it does not ask who wrote the file.
+                if type(blob) is not UnresolvedClaimedProofBlob or not blob.missing:
+                    message = f"Source '{name}' could not be read now. Try again."
+                    if blob is not None:
+                        message += f" If that does not help, ask Composer to connect its file to '{name}' again."
+                    return refuse(component, "source", "source_blob_unavailable", message, "Try again.")
+                if authoring is not None:
+                    return stale_source_refusal(name, "is missing", "Create a new file and connect it")
+                return refuse(component, "source", "source_blob_unavailable", missing_source_file_message(name), MISSING_SOURCE_FILE_REPAIR)
+            if authoring is not None:
+                if blob.verified_content_hash == authoring["content_hash"]:
+                    return None
+                return stale_source_refusal(name, "has changed", "Reconnect the file")
+            if CreationModality(blob.metadata["creation_modality"]).requires_llm_provenance():
+                return refuse(component, "source", "source_file_review_required", review, review_advice)
+            return None
+
+        def file_refusals() -> list[_FileRefusal]:
+            """Return the files, up to the response cap, whose review does not cover what would run."""
+            if session_id is None:
+                return []
+            refusals: list[_FileRefusal] = []
             try:
                 self._assert_state_prompt_file_approvals(state, session_id=session_id, session_operation_context=session_operation_context)
             except PromptFileReviewStale as exc:
-                return refuse(None, "transform", exc.error_code, str(exc), "Review the current prompt file card.")
-
-            def verified_source(blob_id: str) -> ResolvedProofBlob | UnresolvedClaimedProofBlob | None:
-                try:
-                    return proof.resolve(blob_id)
-                except (OSError, RunBridgeUnsettledError):
-                    if blob_reads is not None:
-                        blob_reads.mark_uncacheable()
-                    return UnresolvedClaimedProofBlob()
-
-            def unreviewed_source_refusal(name: str, *, needs_upload: bool = False) -> _FileRefusal:
-                message = f"Source '{name}' needs review. Ask Composer to connect its file to '{name}', then review the rows."
-                if needs_upload:
-                    message += " If the file is not in this session's files, upload it first."
-                return refuse(
-                    source_component_id(name),
-                    "source",
-                    "source_file_review_required",
-                    message,
-                    "Connect the file, then review the rows.",
-                )
-
+                refusals.append(refuse(None, "transform", exc.error_code, str(exc), "Review the current prompt file card."))
             for name, source in state.sources.items():
-                blob = verified_source(source.options["blob_ref"]) if "blob_ref" in source.options else None
-                authoring = _source_authoring_metadata(source.options)
-                if authoring is not None:
-                    if type(blob) is ResolvedProofBlob:
-                        if blob.verified_content_hash == authoring["content_hash"]:
-                            continue
-                        reason, advice = "has changed", "Reconnect the file"
-                    elif "blob_ref" not in source.options or (type(blob) is UnresolvedClaimedProofBlob and blob.missing):
-                        reason, advice = "is missing", "Create a new file and connect it"
-                    else:
-                        message = f"Source '{name}' could not be read now. Try again."
-                        return refuse(source_component_id(name), "source", "source_blob_unavailable", message, "Try again.")
-                    message = f"Source '{name}' {reason}. Ask Composer to {advice.lower()} to '{name}', then review the rows."
-                    return refuse(source_component_id(name), "source", "source_file_review_stale", message, advice + ".")
-                if source_file_lacks_binding(source.options):
-                    return unreviewed_source_refusal(name, needs_upload=True)
-                if type(blob) is ResolvedProofBlob and CreationModality(blob.metadata["creation_modality"]).requires_llm_provenance():
-                    return unreviewed_source_refusal(name)
-            return None
+                if len(refusals) == _MAX_AUTHORITATIVE_PROOF_DIAGNOSTICS:
+                    break
+                refusal = source_refusal(name, source.options)
+                if refusal is not None:
+                    refusals.append(refusal)
+            return refusals
 
-        refusal = file_refusal()
+        refusals = file_refusals()
         try:
-            merged = _merge_authoritative_proof_diagnostics(result, compute_proof_diagnostics(state, context=proof))
+            known = _merge_authoritative_proof_diagnostics(result, compute_proof_diagnostics(state, context=proof))
         except (OSError, RunBridgeUnsettledError):
-            if refusal is None:
+            if not refusals:
                 raise
-            merged = result
-        if refusal is None:
-            return merged
-        # The refusal already says what to do about the file. Findings that
-        # stand without it must not wait for the next attempt.
-        known = result if merged.readiness.authoring_valid else merged
+            known = result
+        if not refusals:
+            return known
+        # Findings that stand without the refused files must not wait for the
+        # next attempt. An unread file already has its own refusal.
         return known.model_copy(
             update={
                 "is_valid": False,
-                "errors": [*known.errors, refusal.error],
+                "errors": [
+                    *(error for error in known.errors if error.error_code != "source_blob_unavailable"),
+                    *(refusal.error for refusal in refusals),
+                ],
                 "readiness": known.readiness.model_copy(
-                    update={"execution_ready": False, "completion_ready": False, "blockers": [*known.readiness.blockers, refusal.blocker]}
+                    update={
+                        "execution_ready": False,
+                        "completion_ready": False,
+                        "blockers": [
+                            *(blocker for blocker in known.readiness.blockers if blocker.code != "source_blob_unavailable"),
+                            *(refusal.blocker for refusal in refusals),
+                        ],
+                    }
                 ),
             }
         )

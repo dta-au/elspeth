@@ -68,7 +68,7 @@ _SHARED_SAVE_CODES = frozenset({"prompt_file_too_large"})
 _REDACTION_VOCABULARY_SITE = ("composer/redaction.py", "<module>", "REGISTERED_ERROR_CODES")
 _PROMPT_REVIEW_HTTP_SITES = frozenset(
     {
-        ("execution/service.py", "file_refusal", "exc.error_code"),
+        ("execution/service.py", "file_refusals", "exc.error_code"),
         ("execution/routes.py", "execute_pipeline", "exc.error_code"),
         ("sessions/routes/interpretation.py", "resolve_interpretation", "PromptFileReviewStale.error_code"),
         ("sessions/routes/workflow/approvals.py", "request_approval", "exc.error_code"),

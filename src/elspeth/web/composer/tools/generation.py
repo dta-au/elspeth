@@ -4263,6 +4263,13 @@ def _declared_input_type_diagnostics_for_observed_csv(
     return diagnostics
 
 
+MISSING_SOURCE_FILE_REPAIR: Final = "Upload the file, then connect it."
+
+
+def missing_source_file_message(source_name: str) -> str:
+    return f"Source '{source_name}' is missing its file. Upload it again, then ask Composer to connect it to '{source_name}'."
+
+
 def _compute_proof_diagnostics_for_source(
     state: CompositionState,
     *,
@@ -4285,8 +4292,8 @@ def _compute_proof_diagnostics_for_source(
         return [
             _blocking_diagnostic(
                 code="source_blob_unavailable",
-                message=f"Source '{source_name}' is missing its file. Upload it again, then ask Composer to connect it to '{source_name}'.",
-                suggested_repair="Upload the file, then connect it.",
+                message=missing_source_file_message(source_name),
+                suggested_repair=MISSING_SOURCE_FILE_REPAIR,
                 evidence_locator={"source": "blob", "blob_id": blob_id},
             )
         ]

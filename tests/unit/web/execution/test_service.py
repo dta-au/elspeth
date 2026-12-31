@@ -5207,7 +5207,7 @@ class TestBlobOwnership:
             await _execute(service, session_id=executing_session_id, authority=authority, execution_fixture=execution_fixture)
         assert [error.error_code for error in exc_info.value.errors] == ["source_blob_unavailable"]
         assert [error.message for error in exc_info.value.errors] == [
-            "The claimed source content could not be verified as ready for this request."
+            "Source 'source' could not be read now. Try again. If that does not help, ask Composer to connect its file to 'source' again."
         ]
         assert str(other_session_id) not in str(exc_info.value)
 
@@ -5337,7 +5337,7 @@ class TestBlobSourcePathReadGuard:
             await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
         assert [error.error_code for error in exc_info.value.errors] == ["source_blob_unavailable"]
         assert [error.message for error in exc_info.value.errors] == [
-            "The claimed source content could not be verified as ready for this request."
+            "Source 'source' could not be read now. Try again. If that does not help, ask Composer to connect its file to 'source' again."
         ]
 
         # Critical: create_run was never called — the session is not
