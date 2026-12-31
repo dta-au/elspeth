@@ -16,7 +16,6 @@ from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.sessions.routes.composer.test_import_missing_prompt_files import COMMON, NODE, _import, _yaml
 from tests.unit.web.sessions.test_converters import _make_record
 from tests.unit.web.sessions.test_import_source_binding_prompt_file import _Env
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.session_operation import SessionOperationKind

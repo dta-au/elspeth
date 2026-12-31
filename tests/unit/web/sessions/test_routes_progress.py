@@ -30,7 +30,6 @@ from tests.unit.web.sessions.test_routes import (
     _settled_composer_response_async,
     _state_data_with_preflight,
 )
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
 
 class TestComposerProgressRoutes:

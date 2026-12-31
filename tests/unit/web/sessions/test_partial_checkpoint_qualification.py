@@ -23,7 +23,6 @@ from tests.unit.web.sessions.test_routes import (
     _make_composer_mock,
     _save_test_composition_state,
 )
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 from tests.unit.web.sessions.test_run_composer_turn import _run, _running_job
 from tests.unit.web.sessions.test_unwind_persist_forensics import _tool_invocation
 

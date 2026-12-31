@@ -23,6 +23,7 @@ import pytest
 from hypothesis import Phase, Verbosity, settings
 
 from elspeth.core.litellm_policy import configure_litellm_pricing
+from tests.helpers.app_session_engines import close_app_session_engines
 
 # Belt-and-suspenders fence: the Tier-1 guards in production code are
 # explicit ``raise AuditIntegrityError`` (survives ``python -O``), but a
@@ -898,7 +899,20 @@ def _timing_sensitive_tests_start_from_a_frozen_heap(request: pytest.FixtureRequ
     gc.freeze()
 
 
-def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> None:
-    """Unfreeze after a timing_sensitive test unless the next test is one too."""
+@pytest.hookimpl(wrapper=True)
+def pytest_runtest_teardown(item: pytest.Item, nextitem: pytest.Item | None) -> Iterator[None]:
+    """Let go of what the finished test built.
+
+    Pytest keeps every test item until the session ends, and an item keeps the
+    test class instance with everything ``setup_method`` put on it.
+    """
+    # Unfreeze after a timing_sensitive test unless the next test is one too.
     if _is_timing_sensitive(item) and (nextitem is None or not _is_timing_sensitive(nextitem)):
         gc.unfreeze()
+    try:
+        return (yield)
+    finally:
+        if isinstance(item, pytest.Function) and item.cls is not None:
+            for name in ("_instance", "_obj"):
+                item.__dict__.pop(name, None)
+        close_app_session_engines()

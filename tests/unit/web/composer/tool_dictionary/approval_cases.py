@@ -38,6 +38,7 @@ from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.routes.composer import proposals
 from elspeth.web.sessions.service import SessionServiceImpl
+from tests.helpers.app_session_engines import APP_SESSION_ENGINES
 from tests.helpers.session_fences import acquire_compose_context
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _make_llm_response
 from tests.unit.web.composer.conftest import _make_settings
@@ -47,7 +48,7 @@ from tests.unit.web.composer.test_private_evidence_persistence import _private_r
 from tests.unit.web.composer.tool_dictionary.facts import surface_facts
 from tests.unit.web.composer.tool_dictionary.observations import ResourceObservation, VariantObservation, WireObservation, case_bytes
 from tests.unit.web.composer.tool_dictionary.web_cases import WebStep, _arguments, _extra_refusal, _feedback, _observe_schema_rejection
-from tests.unit.web.sessions.test_routes import _APP_SESSION_ENGINES, _make_app, _save_test_composition_state
+from tests.unit.web.sessions.test_routes import _make_app, _save_test_composition_state
 
 _TOOL = ToolId("set_metadata")
 _UNCHANGED = "The pipeline is unchanged; no proposal was submitted for approval."
@@ -344,8 +345,8 @@ async def run_approval_case(
     )
     async with AsyncExitStack() as stack:
         app, sessions = _make_app(root)
-        # The route test module's engine disposal fixture is local to that module.
-        stack.callback(_APP_SESSION_ENGINES.remove, sessions._engine)
+        # Close it here: the shared cleanup runs only after the whole test.
+        stack.callback(APP_SESSION_ENGINES.remove, sessions._engine)
         stack.callback(sessions._engine.dispose)
         # Each isolated store gets the same sequence of distinct IDs at creation.
         # Leave operation IDs, lease tokens and lease clocks under real authority.

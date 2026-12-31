@@ -25,7 +25,6 @@ from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.sessions.test_import_source_binding_prompt_file import CSV, _Env
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin

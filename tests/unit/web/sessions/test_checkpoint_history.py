@@ -8,7 +8,6 @@ import pytest
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.helpers.earlier_release_reviews import earlier_release_state_dict
 from tests.unit.web.sessions.test_revert_checkpoint_recovery import _damage, _history, _seed
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 from tests.unit.web.sessions.test_routes import _save_test_composition_state
 
 pytestmark = pytest.mark.asyncio

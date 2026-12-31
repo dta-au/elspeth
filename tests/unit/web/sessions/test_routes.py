@@ -8,7 +8,7 @@ import json
 import logging
 import threading
 import uuid
-from collections.abc import AsyncIterator, Callable, Iterator, Mapping, Sequence
+from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -125,6 +125,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
+from tests.helpers.app_session_engines import APP_SESSION_ENGINES
 from tests.helpers.async_rendezvous import wait_for_event_or_producer
 from tests.helpers.composer_operations import (
     RunningComposerOperation,
@@ -156,9 +157,6 @@ _EMPTY_STATE = CompositionState(
 )
 
 
-_APP_SESSION_ENGINES: list[Engine] = []
-
-
 def _assert_terminal_private_failure(
     messages: Sequence[ChatMessageRecord], operation: ComposerOperationRecord
 ) -> ComposerDiagnosticEvidence:
@@ -188,16 +186,6 @@ def _assert_terminal_private_failure(
     assert evidence.result.content is not None
     assert json.loads(evidence.result.content)["record_type"] == "failure_facts"
     return evidence
-
-
-@pytest.fixture(autouse=True)
-def _close_app_session_engines() -> Iterator[None]:
-    """Release every session engine created by this module's app helper."""
-    try:
-        yield
-    finally:
-        while _APP_SESSION_ENGINES:
-            _APP_SESSION_ENGINES.pop().dispose()
 
 
 class _RecordedSyncCall:
@@ -879,7 +867,7 @@ def _make_app(
     # Detached workers and lease renewals use independent connections.
     tmp_path.mkdir(parents=True, exist_ok=True)
     engine = create_session_engine(f"sqlite:///{tmp_path / 'route-sessions.db'}")
-    _APP_SESSION_ENGINES.append(engine)
+    APP_SESSION_ENGINES.append(engine)
     initialize_session_schema(engine)
     with engine.begin() as conn:
         ensure_test_identity(conn, identity_id=user_id)

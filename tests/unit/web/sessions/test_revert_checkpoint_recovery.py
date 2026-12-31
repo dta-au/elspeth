@@ -20,7 +20,6 @@ from elspeth.web.sessions.schemas import CompositionStateResponse, RevertStateRe
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.state_envelope import envelope_state_column
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 from tests.unit.web.sessions.test_routes import _install_stored_review_handlers, _make_app, _save_test_composition_state
 
 pytestmark = pytest.mark.asyncio

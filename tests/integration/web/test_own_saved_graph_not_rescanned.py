@@ -54,7 +54,6 @@ from tests.integration.web.conftest import _passthrough_composition_state, _save
 from tests.unit.web.composer._helpers import _composer_service_with_session, _make_llm_response, _make_settings, _mock_catalog
 from tests.unit.web.sessions.test_import_scans_bound_state import FIRST_OVER_SCAN, _import_body
 from tests.unit.web.sessions.test_import_source_binding_prompt_file import _Env
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
 # Built at runtime so the source carries no literal token. The admission detector matches it.
 PLANTED_TOKEN = "sk-" + "a" * 24

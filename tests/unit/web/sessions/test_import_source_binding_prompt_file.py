@@ -41,7 +41,6 @@ from tests.helpers.prompt_review import accept_body
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 from tests.unit.web.sessions.test_routes import _make_app, _ready_blob_record
 
 NODE = "rate_step"
