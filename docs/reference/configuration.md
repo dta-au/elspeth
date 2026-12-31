@@ -2379,6 +2379,10 @@ which re-runs every configured field under a new attempt; each call from the
 failed attempt stays recorded against that attempt. Web Composer sessions do
 not expose this option and use the default.
 
+**Not yet met in 0.8.22:** a malformed response that the AWS library itself
+cannot read, for example a body that is not valid UTF-8, ends the run instead
+of the row. This also holds for the two Textract steps below.
+
 The harmful-content categories required by this AWS plugin do not include
 Azure Content Safety's `self_harm` category. A deployment must not claim Azure
 coverage parity unless an additional approved control covers that category.
