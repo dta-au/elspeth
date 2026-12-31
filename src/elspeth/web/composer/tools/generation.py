@@ -2010,6 +2010,12 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "version. Do not keep a stale hash or change unrelated graph structure.",
     ),
     DirectValidationGuidance(
+        "source_file_review_stale",
+        "The rows of this source file were approved, and the file is now missing or holds other content.",
+        "Follow the message: reconnect the file the user means to the named source, or create a new file and connect it. "
+        "The user then reviews the rows again. Do not restore the old approval.",
+    ),
+    DirectValidationGuidance(
         "content_protection_error_route_shares_output",
         "A content-protection step sends rejected rows to an output its successful rows can also reach.",
         "Follow the refusal message: send rejected rows to a separate output or discard them. Remove the step only when "

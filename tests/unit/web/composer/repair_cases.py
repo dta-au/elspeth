@@ -1385,6 +1385,7 @@ _UNPROVEN_REASONS: Mapping[str, frozenset[str]] = {
             "source_blob_plugin_required",
             "source_blob_review_required",
             "source_blob_unavailable",
+            "source_file_review_stale",
         }
     ),
     "Graph and field shapes not built here yet.": frozenset(
