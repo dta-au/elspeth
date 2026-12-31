@@ -29,6 +29,7 @@ from elspeth.core.litellm_policy import configure_litellm_pricing
 configure_litellm_pricing()
 
 _log = structlog.get_logger()
+_AdmittedProviderCost = tuple[float | None, ComposerLLMProviderCostSource, bool]
 
 
 def resolution_signs_in(model: str, provider: str | None) -> bool:
@@ -112,7 +113,7 @@ def provider_cost_from_response(
     if response is None:
         return None, PROVIDER_COST_SOURCE_NOT_AVAILABLE
     usage = _provider_field(response, "usage")
-    return provider_cost_from_captured_usage(response, usage, pricing_model=pricing_model)
+    return provider_cost_from_captured_usage(response, usage, pricing_model=pricing_model)[:2]
 
 
 @observation_boundary(
@@ -126,39 +127,33 @@ def provider_cost_from_response(
         "object.__getattribute__ so no provider-named property is invoked, and it never raises"
     ),
 )
-def provider_cost_from_captured_usage(
-    response: Any,
-    usage: Any | None,
-    *,
-    pricing_model: str | None = None,
-) -> tuple[float | None, ComposerLLMProviderCostSource]:
+def provider_cost_from_captured_usage(response: Any, usage: Any | None, *, pricing_model: str | None = None) -> _AdmittedProviderCost:
     """Extract cost without resolving the response's usage field again."""
 
     usage_fields = _provider_field_map(usage)
     if usage_fields is not None and "cost" in usage_fields and usage_fields["cost"] is not None:
-        return validated_provider_cost(usage_fields["cost"], PROVIDER_COST_SOURCE_RESPONSE_USAGE_COST)
+        cost, source = validated_provider_cost(usage_fields["cost"], PROVIDER_COST_SOURCE_RESPONSE_USAGE_COST)
+        return cost, source, cost is None
 
     service_tier = _provider_field(response, "service_tier")
 
     try:
         private = object.__getattribute__(response, "__pydantic_private__")
     except AttributeError:
-        return calculate_missing_provider_cost(usage, pricing_model=pricing_model, service_tier=service_tier)
+        return (*calculate_missing_provider_cost(usage, pricing_model=pricing_model, service_tier=service_tier), False)
     if private is None:
-        return calculate_missing_provider_cost(usage, pricing_model=pricing_model, service_tier=service_tier)
+        return (*calculate_missing_provider_cost(usage, pricing_model=pricing_model, service_tier=service_tier), False)
     if not isinstance(private, Mapping):
-        return None, PROVIDER_COST_SOURCE_NOT_AVAILABLE
+        return None, PROVIDER_COST_SOURCE_NOT_AVAILABLE, False
     if "_hidden_params" not in private:
-        return calculate_missing_provider_cost(usage, pricing_model=pricing_model, service_tier=service_tier)
+        return (*calculate_missing_provider_cost(usage, pricing_model=pricing_model, service_tier=service_tier), False)
     hidden_params = private["_hidden_params"]
     if not isinstance(hidden_params, Mapping):
-        return None, PROVIDER_COST_SOURCE_NOT_AVAILABLE
+        return None, PROVIDER_COST_SOURCE_NOT_AVAILABLE, False
     if "response_cost" not in hidden_params or hidden_params["response_cost"] is None:
-        return calculate_missing_provider_cost(usage, pricing_model=pricing_model, service_tier=service_tier)
-    return validated_provider_cost(
-        hidden_params["response_cost"],
-        PROVIDER_COST_SOURCE_HIDDEN_PARAMS_RESPONSE_COST,
-    )
+        return (*calculate_missing_provider_cost(usage, pricing_model=pricing_model, service_tier=service_tier), False)
+    cost, source = validated_provider_cost(hidden_params["response_cost"], PROVIDER_COST_SOURCE_HIDDEN_PARAMS_RESPONSE_COST)
+    return cost, source, cost is None
 
 
 _PYDANTIC_EXTRA_SLOT = "__pydantic_extra__"

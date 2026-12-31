@@ -1397,32 +1397,38 @@ async def test_length_stopped_parseable_calls_are_discarded_before_dispatch(
 
 
 @pytest.mark.asyncio
-async def test_length_stopped_parseable_proposal_never_reaches_the_finalizer_without_repair_budget(
+async def test_length_stopped_parseable_proposal_is_discarded_without_spending_repair_budget(
     tmp_path: Path,
     tool_context: ToolContext,
 ) -> None:
-    completion = _ScriptedCompletion(_length_stopped_tool_response(tmp_path))
+    completion = _ScriptedCompletion(
+        _length_stopped_tool_response(tmp_path),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
     recorder = BufferingRecorder()
     finalized: list[object] = []
 
     def finalize(_before: object, candidate: object) -> None:
         finalized.append(candidate)
 
-    with pytest.raises(PipelinePlannerError) as caught:
-        await _plan(
-            tmp_path=tmp_path,
-            tool_context=tool_context,
-            completion=completion,
-            recorder=recorder,
-            repair_budget=0,
-            candidate_finalizer=finalize,
-        )
+    result = await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        recorder=recorder,
+        repair_budget=0,
+        candidate_finalizer=finalize,
+    )
 
-    assert caught.value.code == "repair_exhausted"
-    assert finalized == []
-    assert len(recorder.llm_calls) == 1
+    assert result.proposal.repair_count == 0
+    assert len(finalized) == 1
+    assert len(recorder.llm_calls) == 2
+    assert recorder.llm_calls[0].error_message == "response_truncated"
     assert recorder.invocations == ()
-    assert all(attempt.outcome is not ComposerPlannerAttemptOutcome.ACCEPTED for attempt in recorder.planner_attempts)
+    assert [attempt.outcome for attempt in recorder.planner_attempts] == [
+        ComposerPlannerAttemptOutcome.TRUNCATED,
+        ComposerPlannerAttemptOutcome.ACCEPTED,
+    ]
 
 
 @pytest.mark.asyncio
@@ -1477,7 +1483,7 @@ async def test_length_stop_repair_keeps_the_original_deadline_and_audits_every_a
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("response_elapsed_seconds", [0.0, 6.0], ids=["immediate", "beyond-fixture-deadline"])
-async def test_reasoning_only_length_stop_spends_the_shared_repair_budget(
+async def test_reasoning_only_length_stop_does_not_spend_the_shared_repair_budget(
     tmp_path: Path,
     tool_context: ToolContext,
     response_elapsed_seconds: float,
@@ -1494,28 +1500,29 @@ async def test_reasoning_only_length_stop_spends_the_shared_repair_budget(
     response = _cut_off_response(completion_tokens=800, finish_reason="length")
     response.choices[0].message.tool_calls = None
     response.usage = {**response.usage, "completion_tokens_details": {"reasoning_tokens": 800}}
-    completion = ReasoningCompletion(response, response)
+    completion = ReasoningCompletion(
+        response,
+        response,
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+    )
     recorder = BufferingRecorder()
 
-    with (
-        patch.object(pipeline_planner, "_planner_deadline_time", side_effect=lambda: elapsed),
-        pytest.raises(PipelinePlannerError) as caught,
-    ):
+    with patch.object(pipeline_planner, "_planner_deadline_time", side_effect=lambda: elapsed):
         # Keep room for both truncated replies; deadline exhaustion is covered
         # by the preceding test with the same explicit operation allowance.
-        await _plan(
+        result = await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,
             completion=completion,
             recorder=recorder,
-            repair_budget=1,
+            repair_budget=0,
             model_overrides={"timeout_seconds": 300.0},
         )
 
-    assert caught.value.code == "repair_exhausted"
-    assert len(completion.requests) == 2
-    assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2]
-    assert all(call.completion_tokens == 800 for call in recorder.llm_calls)
-    assert all(call.reasoning_tokens == 800 for call in recorder.llm_calls)
-    assert all(call.error_message == "response_truncated" for call in recorder.llm_calls)
+    assert result.proposal.repair_count == 0
+    assert len(completion.requests) == 3
+    assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2, 3]
+    assert all(call.completion_tokens == 800 for call in recorder.llm_calls[:2])
+    assert all(call.reasoning_tokens == 800 for call in recorder.llm_calls[:2])
+    assert all(call.error_message == "response_truncated" for call in recorder.llm_calls[:2])
     assert recorder.invocations == ()

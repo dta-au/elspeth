@@ -196,11 +196,11 @@ def _conversational_completion() -> Any:
     return completion
 
 
-def _cost_unavailable_completion() -> Any:
+def _malformed_cost_completion() -> Any:
     async def completion(**_kwargs: Any) -> _Response:
         return _Response(
             choices=[_Choice(message=_Message(content=_PROVIDER_LEAK_SENTINEL))],
-            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+            usage={"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "cost": "bad"},
         )
 
     return completion
@@ -887,7 +887,7 @@ def test_complete_multi_clause_request_enters_empty_pipeline_planner(
         # LiteLLM API errors are the declared retryable provider failure, so
         # every configured physical attempt must be present in the audit.
         (_provider_error_completion, 503, "provider_unavailable", "provider_error", 3, 0),
-        (_cost_unavailable_completion, 503, "cost_unavailable", "cost_unavailable", 1, 0),
+        (_malformed_cost_completion, 503, "cost_unavailable", "cost_unavailable", 1, 0),
     ],
     ids=["malformed", "timeout", "provider_error", "cost_unavailable"],
 )
@@ -2221,7 +2221,7 @@ def _natural_decline_completion() -> Any:
     ],
 )
 @pytest.mark.parametrize("hatch", [False, True], ids=["planner", "hatch"])
-def test_planner_reply_after_retry_requires_known_cost(
+def test_planner_reply_after_retry_uses_an_unknown_price_share(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, hatch: bool, failure: str, source: str
 ) -> None:
     from litellm import exceptions as le
@@ -2288,20 +2288,10 @@ def test_planner_reply_after_retry_requires_known_cost(
     assert attempts == 2
     [failed] = [call for call in _llm_call_records(engine) if call["status"] != "success"]
     assert failed["prompt_tokens"] is failed["completion_tokens"] is failed["total_tokens"] is None
-    if source == "not_available":
-        assert reviewed == []
-        assert _DECLINE_TEXT not in content
-        assert content == (
-            "[ELSPETH-SYSTEM] The reply was withheld because the completion review could not run: the cost of an earlier model call "
-            "in this request could not be confirmed. Continue in a new message."
-            "\n\n---\n\n[ELSPETH-SYSTEM] The completion review could not finish, so the reply was withheld."
-        )
-        assert failed["provider_cost"] is None
-    else:
-        [review] = reviewed
-        assert _DECLINE_TEXT in review
-        assert content == _DECLINE_TEXT
-        assert failed["provider_cost"] == 0.0
+    [review] = reviewed
+    assert _DECLINE_TEXT in review
+    assert content == _DECLINE_TEXT
+    assert failed["provider_cost"] == (0.0 if source != "not_available" else None)
     assert failed["provider_cost_source"] == source
 
 
@@ -2376,9 +2366,8 @@ def test_planner_cost_follows_each_calls_own_answer(
     failed = [call for call in _llm_call_records(engine) if call["status"] != "success"]
     assert left == []
     assert [call["provider_cost"] for call in failed] == costs
-    published = costs == [0.0]
-    assert reviews == int(published)
-    assert (_DECLINE_TEXT in settled.final.text) is published
+    assert reviews == 1
+    assert _DECLINE_TEXT in settled.final.text
 
 
 @pytest.mark.parametrize(

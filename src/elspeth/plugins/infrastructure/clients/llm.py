@@ -1382,7 +1382,7 @@ class AuditedLLMClient(AuditedClientBase):
             try:
                 provider_usage = response.usage
                 usage = _extract_usage_from_provider_response(provider_usage)
-                provider_cost, provider_cost_source = provider_cost_from_captured_usage(
+                provider_cost, provider_cost_source, _provider_cost_malformed = provider_cost_from_captured_usage(
                     response, provider_usage, pricing_model=pricing_model
                 )
             finally:

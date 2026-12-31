@@ -460,7 +460,7 @@ async def test_sql_quota_refusal_keeps_retry_reservation_without_second_sdk_call
             deadline=asyncio.get_running_loop().time() + 60,
             reserved_calls=0,
             validated_cost=Decimal("0"),
-            cost_known=True,
+            unknown_cost_calls=0,
         )
         budget.validate_for(
             session_id=context.fence.session_id,
@@ -483,7 +483,7 @@ async def test_sql_quota_refusal_keeps_retry_reservation_without_second_sdk_call
                 recorder=recorder,
             )
         assert caught.value.decision.refusal_reason is AdmissionRefusalReason.QUOTA_EXCEEDED
-        assert budget.reserved_calls == 2 and budget.validated_cost == Decimal("0.01") and budget.cost_known
+        assert budget.reserved_calls == 2 and budget.validated_cost == Decimal("0.01") and budget.unknown_cost_calls == 0
         # The first check sends its new text in one call. The retry's check
         # sends its new feedback, then a window call with earlier allowed text.
         # Every call carries the user prompt with documents.

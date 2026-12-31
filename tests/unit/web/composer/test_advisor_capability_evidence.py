@@ -276,7 +276,7 @@ async def test_real_review_call_paths_carry_capabilities(site, make_service, sim
             deadline=deadline,
             reserved_calls=0,
             validated_cost=Decimal("0"),
-            cost_known=True,
+            unknown_cost_calls=0,
         )
         # Assertion rather than a TypeError on the unmodified base.
         assert "plugin_snapshot" in inspect.signature(service._planning_application._review_planner_decline).parameters

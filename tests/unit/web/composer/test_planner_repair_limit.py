@@ -1,6 +1,6 @@
 """The repair limit is exact: a budget of N allows N repairs, then the turn ends.
 
-The planner counts a repair in five places, one per kind of refused reply, and
+The planner counts a repair in four places, one per kind of refused reply, and
 each compares the count with the budget itself. Every kind is run at each limit
 with replies to spare, so a planner that asked once more would show it.
 """
@@ -57,7 +57,6 @@ def _bad_option(tmp_path: Path) -> Any:
 
 
 _REFUSED = [
-    pytest.param(_cut_off, ComposerPlannerAttemptOutcome.TRUNCATED, id="cut-off"),
     pytest.param(_proposal_beside_a_read, ComposerPlannerAttemptOutcome.GUARD_FIRED, id="not-alone"),
     pytest.param(_no_source, ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED, id="before-the-build"),
     pytest.param(_bad_argument, ComposerPlannerAttemptOutcome.ARG_ERROR, id="argument"),
@@ -90,11 +89,52 @@ async def _run(
                 secret_service=None,
                 runtime_preflight=None,
             ),
-            model_overrides={"timeout_seconds": 300.0},
+            model_overrides={"timeout_seconds": 300.0, "max_composition_turns": len(replies)},
         )
     except PipelinePlannerError as error:
         outcome = error
     return outcome, completion, recorder
+
+
+@pytest.mark.asyncio
+async def test_cut_answers_continue_without_spending_repairs(
+    tmp_path: Path, tool_context: ToolContext, request: pytest.FixtureRequest
+) -> None:
+    outcome, completion, recorder = await _run(
+        [_cut_off(tmp_path)] * 3,
+        limit=0,
+        then_accept=True,
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        request=request,
+    )
+
+    assert type(outcome) is not PipelinePlannerError, outcome
+    assert outcome.proposal.repair_count == 0
+    assert len(completion.requests) == 4
+    assert [attempt.outcome for attempt in recorder.planner_attempts] == [
+        ComposerPlannerAttemptOutcome.TRUNCATED,
+        ComposerPlannerAttemptOutcome.TRUNCATED,
+        ComposerPlannerAttemptOutcome.TRUNCATED,
+        ComposerPlannerAttemptOutcome.ACCEPTED,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_five_real_refusals_still_exhaust_repairs(tmp_path: Path, tool_context: ToolContext, request: pytest.FixtureRequest) -> None:
+    outcome, completion, recorder = await _run(
+        [_bad_option(tmp_path)] * 5,
+        limit=4,
+        then_accept=False,
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        request=request,
+    )
+
+    assert type(outcome) is PipelinePlannerError
+    assert outcome.code == ComposerPlannerCode.REPAIR_EXHAUSTED
+    assert len(completion.requests) == 5
+    assert [attempt.outcome for attempt in recorder.planner_attempts] == [ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED] * 5
 
 
 @pytest.mark.asyncio

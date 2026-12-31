@@ -98,7 +98,7 @@ async def test_real_withheld_callers_publish_system_notice(path, unavailable, ma
             deadline=deadline,
             reserved_calls=0,
             validated_cost=Decimal("0"),
-            cost_known=True,
+            unknown_cost_calls=0,
         )
         blocked = await service._planning_application._review_planner_decline(
             declined=PlannerDeclined("declined", decline_text=candidate, continuation_budget=budget),
@@ -127,33 +127,31 @@ async def test_real_withheld_callers_publish_system_notice(path, unavailable, ma
     assert candidate not in result.message
 
 
-_COST_UNKNOWN_DETAIL = (
-    "The reply was withheld because the completion review could not run: "
-    "the cost of an earlier model call in this request could not be confirmed."
-)
 _BUDGET_DETAIL = "The reply was withheld because the completion review could not run within the existing request limits."
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("draft", ["draft", "empty"])
 @pytest.mark.parametrize(
-    ("cost_known", "reserved_calls", "deadline_offset", "validated_cost", "expected_reason"),
+    ("max_calls", "unknown_cost_calls", "reserved_calls", "deadline_offset", "validated_cost", "review_failure", "expected_reason"),
     [
-        pytest.param(False, 0, 60.0, "0", "prior_call_cost_unknown", id="cost_unknown"),
-        pytest.param(False, 1, 60.0, "0", "budget_exhausted", id="cost_unknown_and_call_count_reached"),
-        pytest.param(False, 0, -1.0, "0", "budget_exhausted", id="cost_unknown_and_deadline_passed"),
-        pytest.param(False, 0, 60.0, "1", "budget_exhausted", id="cost_unknown_and_cost_at_cap"),
-        pytest.param(True, 0, 60.0, "2", "budget_exhausted", id="known_cost_over_cap"),
+        pytest.param(2, 1, 1, 60.0, "0", "unavailable", "unavailable", id="estimated_share_has_headroom"),
+        pytest.param(1, 1, 1, 60.0, "0", "unavailable", "budget_exhausted", id="estimated_share_reaches_cap"),
+        pytest.param(2, 1, 1, -1.0, "0", "unavailable", "budget_exhausted", id="deadline_passed"),
+        pytest.param(2, 0, 0, 60.0, "2", "unavailable", "budget_exhausted", id="known_cost_over_cap"),
+        pytest.param(2, 0, 0, 60.0, "0", "budget_exhausted", "budget_exhausted", id="review_budget_exhausted"),
     ],
 )
-async def test_planner_decline_names_an_unknown_earlier_cost_only_when_it_alone_refuses_the_review(
+async def test_planner_decline_uses_estimated_cost_headroom_before_naming_the_terminal_reason(
     make_service,
     simple_state,
     draft: str,
-    cost_known: bool,
+    max_calls: int,
+    unknown_cost_calls: int,
     reserved_calls: int,
     deadline_offset: float,
     validated_cost: str,
+    review_failure: str,
     expected_reason: str,
 ) -> None:
     service = make_service()
@@ -165,7 +163,7 @@ async def test_planner_decline_names_an_unknown_earlier_cost_only_when_it_alone_
         return AdvisorCheckpointVerdict(
             ok=False,
             blocking=False,
-            failure_class="budget_exhausted",
+            failure_class=review_failure,
             findings_text="Final review cannot be admitted within the existing planner budget.",
         )
 
@@ -188,7 +186,7 @@ async def test_planner_decline_names_an_unknown_earlier_cost_only_when_it_alone_
     )
     deadline = asyncio.get_running_loop().time() + deadline_offset
     budget = PlannerContinuationBudget(
-        policy=PlannerBudgetPolicy(1, 1_000_000, 100, Decimal("1")),
+        policy=PlannerBudgetPolicy(max_calls, 1_000_000, 100, Decimal("1")),
         session_id=None,
         request_id="request",
         request_hash=stable_hash(request),
@@ -197,7 +195,7 @@ async def test_planner_decline_names_an_unknown_earlier_cost_only_when_it_alone_
         deadline=deadline,
         reserved_calls=reserved_calls,
         validated_cost=Decimal(validated_cost),
-        cost_known=cost_known,
+        unknown_cost_calls=unknown_cost_calls,
     )
     blocked = await service._planning_application._review_planner_decline(
         declined=PlannerDeclined("declined", decline_text=candidate, continuation_budget=budget),
@@ -217,13 +215,15 @@ async def test_planner_decline_names_an_unknown_earlier_cost_only_when_it_alone_
     assert blocked.advisor_terminal_publication is not None
     assert blocked.advisor_terminal_publication.reason == expected_reason
     assert len(reviews) == 1
-    detail = _COST_UNKNOWN_DETAIL if expected_reason == "prior_call_cost_unknown" else _BUDGET_DETAIL
-    suggestion = "Saved draft progress remains available; continue in a new message." if draft == "draft" else "Continue in a new message."
-    segments = policy.visible_message_segments(content=blocked.message, raw_content=blocked.raw_assistant_content)
-    assert [(segment.kind, segment.content) for segment in segments] == [
-        ("trusted_system_notice", f"{detail} {suggestion}"),
-        ("trusted_system_notice", "The completion review could not finish, so the reply was withheld."),
-    ]
+    if expected_reason == "budget_exhausted":
+        suggestion = (
+            "Saved draft progress remains available; continue in a new message." if draft == "draft" else "Continue in a new message."
+        )
+        segments = policy.visible_message_segments(content=blocked.message, raw_content=blocked.raw_assistant_content)
+        assert [(segment.kind, segment.content) for segment in segments] == [
+            ("trusted_system_notice", f"{_BUDGET_DETAIL} {suggestion}"),
+            ("trusted_system_notice", "The completion review could not finish, so the reply was withheld."),
+        ]
     assert candidate not in blocked.message
 
 

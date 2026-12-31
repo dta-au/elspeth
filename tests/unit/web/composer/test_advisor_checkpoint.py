@@ -372,7 +372,7 @@ async def test_rejection_survives_simultaneous_cost_refusal(make_service, clean_
         deadline=asyncio.get_running_loop().time() + 60,
         reserved_calls=0,
         validated_cost=Decimal("0"),
-        cost_known=True,
+        unknown_cost_calls=0,
     )
     budget.validate_for(
         session_id=fenced["session_id"],
@@ -422,13 +422,11 @@ async def test_rejection_survives_simultaneous_cost_refusal(make_service, clean_
 async def test_a_size_rejection_under_a_continuation_budget_is_withheld_with_the_rejection_kept(
     make_service, clean_runnable_state, physical_advisor, monkeypatch, dispatch_refused
 ):
-    """A size rejection under a continuation budget is withheld before any resend can be refused at dispatch.
+    """A size rejection under a continuation budget retains its own bounded resend policy.
 
-    The rejected call has no response, so its cost is unknown, and the cost check withholds the
-    pass before a second attempt reaches ``check_dispatch``. The dispatch-refusal handler with a
-    retained rejection is therefore not reached today; if a rejection ever carries a known cost,
-    the ``cost_known`` assertion fails and points at that handler. The budget, custody and
-    recorder are real; ``check_dispatch`` is wrapped only to count its refusals.
+    The rejected calls have no prices, so each uses one equal cost share. The size policy may
+    resend once without earlier history while the request still has cost headroom. The budget,
+    custody and recorder are real; ``check_dispatch`` is wrapped only to count its refusals.
 
     The ``control-dispatch-refused`` case controls that counter only: it forces one refusal on
     a first attempt, with no rejection retained, so the count is shown to see a refusal. It does
@@ -463,7 +461,7 @@ async def test_a_size_rejection_under_a_continuation_budget_is_withheld_with_the
         deadline=asyncio.get_running_loop().time() + 60,
         reserved_calls=0,
         validated_cost=Decimal("0"),
-        cost_known=True,
+        unknown_cost_calls=0,
     )
     budget.validate_for(
         session_id=fenced["session_id"],
@@ -508,10 +506,10 @@ async def test_a_size_rejection_under_a_continuation_budget_is_withheld_with_the
     if dispatch_refused:
         assert (len(refusals), len(calls), verdict.provider_failure) == (1, 0, None)
         return
-    assert (len(calls), len(recorder.llm_calls), len(refusals)) == (1, 1, 0)
-    assert recorder.llm_calls[0].provider_cost is None
-    assert budget.cost_known is False
-    assert (verdict.ok, verdict.failure_class, verdict.retryable) == (False, "budget_exhausted", False)
+    assert (len(calls), len(recorder.llm_calls), len(refusals)) == (2, 2, 0)
+    assert all(call.provider_cost is None for call in recorder.llm_calls)
+    assert budget.unknown_cost_calls == 2
+    assert (verdict.ok, verdict.failure_class, verdict.retryable) == (False, "request_rejected", False)
     assert verdict.provider_failure is not None
     assert verdict.provider_failure.original is size
     assert verdict.provider_failure.details.reason_code == "context_length_exceeded"
@@ -545,7 +543,7 @@ def _budgeted_advisor_review(make_service, physical_advisor, clean_runnable_stat
         deadline=asyncio.get_running_loop().time() + 60,
         reserved_calls=0,
         validated_cost=Decimal("0"),
-        cost_known=True,
+        unknown_cost_calls=0,
     )
     budget.validate_for(
         session_id=fenced["session_id"],
@@ -592,9 +590,10 @@ async def test_planner_decline_accounts_for_advisor_dispatch_before_cost(
         deadline=asyncio.get_running_loop().time() + 60,
         reserved_calls=1,
         validated_cost=Decimal("0.25"),
-        cost_known=True,
+        unknown_cost_calls=0,
     )
-    calls = _install_budget_advisor_transport(monkeypatch, [httpx.LocalProtocolError("synthetic transport failure")])
+    transport_failure = httpx.LocalProtocolError("synthetic transport failure")
+    calls = _install_budget_advisor_transport(monkeypatch, [transport_failure, transport_failure])
     if not entered:
         monkeypatch.setenv("ANTHROPIC_API_KEY", uuid.uuid4().hex + "é")
     recorder = make_recorder()
@@ -612,21 +611,25 @@ async def test_planner_decline_accounts_for_advisor_dispatch_before_cost(
             **fenced,
         )
 
-    assert len(calls) == int(entered)
-    [call] = recorder.llm_calls
-    assert call.error_class == ("ProviderTransportEncodingFailure" if entered else "InvalidHTTPHeaderValue")
-    assert call.provider_cost is None and call.provider_cost_source == "not_available"
-    assert budget.reserved_calls == 2 and budget.validated_cost == Decimal("0.25")
-    assert result.advisor_terminal_publication.reason == ("budget_exhausted" if entered else "unavailable")
-    assert ("existing request limits" in result.message) is entered
+    assert len(calls) == (2 if entered else 0)
+    assert len(recorder.llm_calls) == (2 if entered else 1)
+    assert all(
+        call.error_class == ("ProviderTransportEncodingFailure" if entered else "InvalidHTTPHeaderValue")
+        and call.provider_cost is None
+        and call.provider_cost_source == "not_available"
+        for call in recorder.llm_calls
+    )
+    assert budget.reserved_calls == (3 if entered else 2) and budget.validated_cost == Decimal("0.25")
+    assert result.advisor_terminal_publication.reason == "unavailable"
+    assert "existing request limits" not in result.message
     assert candidate not in result.message
-    assert budget.cost_known is not entered and budget.has_cost_headroom() is not entered
+    assert budget.unknown_cost_calls == (2 if entered else 0) and budget.has_cost_headroom()
     with pytest.raises(AuditIntegrityError, match="same advisor call twice"):
-        budget.consume_call(call, retained=True)
+        budget.consume_call(recorder.llm_calls[-1], retained=True)
 
 
 @pytest.mark.asyncio
-async def test_dispatched_rate_limit_withheld_by_unknown_cost_is_not_retryable(
+async def test_dispatched_rate_limit_keeps_its_own_nonretryable_end_with_an_unknown_price(
     make_service, clean_runnable_state, physical_advisor, monkeypatch
 ):
     from litellm.exceptions import RateLimitError
@@ -646,8 +649,8 @@ async def test_dispatched_rate_limit_withheld_by_unknown_cost_is_not_retryable(
         )
 
     assert len(calls) == len(recorder.llm_calls) == 1
-    assert budget.cost_known is False
-    assert (verdict.failure_class, verdict.retryable, verdict.provider_failure) == ("budget_exhausted", False, None)
+    assert budget.unknown_cost_calls == 1
+    assert (verdict.failure_class, verdict.retryable, verdict.provider_failure) == ("unavailable", False, None)
 
 
 @pytest.mark.asyncio
@@ -695,7 +698,7 @@ async def test_retained_size_rejection_survives_a_resend_refused_at_dispatch(
         )
 
     assert sends == 2 and dispatch_checks == 1
-    assert budget.cost_known is True
+    assert budget.unknown_cost_calls == 1
     assert (verdict.failure_class, verdict.retryable) == ("budget_exhausted", False)
     assert verdict.provider_failure is not None
     assert verdict.provider_failure.original is size
@@ -995,7 +998,7 @@ async def test_audit_only_request_rejection_paths_retain_closed_evidence(
                 deadline=deadline,
                 reserved_calls=0,
                 validated_cost=Decimal("0"),
-                cost_known=True,
+                unknown_cost_calls=0,
             )
             result = await service._planning_application._review_planner_decline(
                 declined=PlannerDeclined("declined", decline_text="Cannot assemble that pipeline.", continuation_budget=budget),
@@ -7826,7 +7829,7 @@ async def test_unsent_format_retry_keeps_first_actual_call_without_completed_rev
         deadline=asyncio.get_running_loop().time() + 60,
         reserved_calls=0,
         validated_cost=Decimal("0"),
-        cost_known=True,
+        unknown_cost_calls=0,
     )
     budget.validate_for(
         session_id=fenced["session_id"],
@@ -7850,7 +7853,7 @@ async def test_unsent_format_retry_keeps_first_actual_call_without_completed_rev
     assert verdict.failure_class == "budget_exhausted" and not verdict.ok and verdict.retryable
     assert verdict.publication_verdict is None and verdict.publication_binding is None
     assert len(calls) == 1 and len(recorder.llm_calls) == 1
-    assert budget.reserved_calls == 1 and budget.validated_cost == Decimal("0.01") and budget.cost_known
+    assert budget.reserved_calls == 1 and budget.validated_cost == Decimal("0.01") and budget.unknown_cost_calls == 0
     assert recorder.llm_calls[0].provider_cost == 0.01
     assert len(calls[0]["messages"][1]["content"]) > char_cap
     assert "The previous reply" not in calls[0]["messages"][1]["content"]

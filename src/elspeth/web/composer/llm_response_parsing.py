@@ -68,10 +68,7 @@ from elspeth.core.llm_pricing import (
     _token_usage_from_usage,
 )
 from elspeth.core.llm_pricing import (
-    provider_cost_from_captured_usage as _provider_cost_from_captured_usage,
-)
-from elspeth.core.llm_pricing import (
-    provider_cost_from_response as _provider_cost_from_response,
+    provider_cost_from_captured_usage as _admit_cost,
 )
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMProviderMetadata
 from elspeth.web.composer._response_json import FrozenResponseJSON, parse_response_json
@@ -589,7 +586,7 @@ def admit_llm_provider_metadata(
     response_fields = _provider_field_map(response)
     usage = _captured_field(response_fields, "usage")
     usage_projection = _token_usage_from_usage(usage)
-    provider_cost, provider_cost_source = _provider_cost_from_captured_usage(response, usage, pricing_model=pricing_model)
+    provider_cost, provider_cost_source, provider_cost_malformed = _admit_cost(response, usage, pricing_model=pricing_model)
 
     model_value = _captured_field(response_fields, "model")
     model_returned = (
@@ -619,6 +616,7 @@ def admit_llm_provider_metadata(
         usage=usage_projection,
         provider_cost=provider_cost,
         provider_cost_source=provider_cost_source,
+        provider_cost_malformed=provider_cost_malformed,
         provider_request_id=provider_request_id,
         reasoning_content=reasoning_metadata["reasoning_content"],
         reasoning_details=parse_response_json(reasoning_metadata["reasoning_details"], label="LLM reasoning_details"),
@@ -739,9 +737,10 @@ def build_llm_call_record(
     reasoning_details: JsonValue | FrozenResponseJSON
     provider_cost_source: ComposerCallCostSource
     if response_metadata is None:
-        usage = token_usage_from_response(response)
-        provider_cost, provider_cost_source = _provider_cost_from_response(
-            response, pricing_model=pricing_model if pricing_model is not None else model_requested
+        raw_usage = _provider_field(response, "usage")
+        usage = _token_usage_from_usage(raw_usage)
+        provider_cost, provider_cost_source, provider_cost_malformed = _admit_cost(
+            response, raw_usage, pricing_model=pricing_model or model_requested
         )
         if response is None and failure is not None:
             # Wording alone can trigger a smaller retry, but cannot prove that generation never started.
@@ -763,6 +762,7 @@ def build_llm_call_record(
         usage = response_metadata.usage
         provider_cost = response_metadata.provider_cost
         provider_cost_source = response_metadata.provider_cost_source
+        provider_cost_malformed = response_metadata.provider_cost_malformed
         reasoning_content = response_metadata.reasoning_content
         reasoning_details = response_metadata.reasoning_details
         thinking_blocks = response_metadata.thinking_blocks
@@ -842,6 +842,7 @@ def build_llm_call_record(
         strict_tool_count=strict_tool_count,
         request_byte_split=request_byte_split,
         context_budget=context_budget,
+        private_provider_cost_malformed=provider_cost_malformed,
     )
     return provider_custody.bind_call(call) if provider_custody is not None else bind_provider_attempt(call)
 

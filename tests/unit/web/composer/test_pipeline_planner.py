@@ -4798,7 +4798,7 @@ async def test_calculated_azure_cost_enforces_planner_continuation_cap(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_missing_provider_cost_is_audited_before_fail_closed(
+async def test_malformed_provider_cost_is_audited_before_fail_closed(
     tmp_path: Path,
     tool_context: ToolContext,
 ) -> None:
@@ -4813,30 +4813,96 @@ async def test_missing_provider_cost_is_audited_before_fail_closed(
 
 
 @pytest.mark.asyncio
-async def test_unknown_deployment_pricing_is_audited_before_fail_closed(tmp_path: Path, tool_context: ToolContext) -> None:
-    response = ModelResponse(
-        model="gpt-5.6-sol-2026-07-09",
-        usage=Usage(prompt_tokens=100, completion_tokens=20, total_tokens=120),
-        choices=[{"index": 0, "message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
+async def test_unknown_deployment_prices_use_exact_equal_call_shares(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(
+        _response(("list_sources", {}), cost=None),
+        _response(("list_sinks", {}), cost=None),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}), cost=None),
     )
-    response._hidden_params = {}
-    completion = _ScriptedCompletion(response)
     recorder = BufferingRecorder()
 
-    with pytest.raises(PipelinePlannerError, match="provider cost metadata"):
+    proposal = await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        recorder=recorder,
+        budget=_budget(max_total_provider_calls=3, max_cumulative_provider_cost=Decimal("2")),
+        model_overrides={"model_identifier": "openai/gpt-5.6-sol-datazone", "provider": "openai"},
+    )
+
+    assert deep_thaw(proposal.proposal.pipeline) == _pipeline(tmp_path)
+    assert len(completion.requests) == 3
+    assert [(call.provider_cost, call.provider_cost_source) for call in recorder.llm_calls] == [
+        (None, "not_available"),
+        (None, "not_available"),
+        (None, "not_available"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_unknown_price_share_can_be_the_marginal_mixed_cost_cap_charge(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(
+        _response(("list_sources", {}), cost=0.81),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}), cost=None),
+    )
+    recorder = BufferingRecorder()
+
+    with pytest.raises(PipelinePlannerError) as caught:
         await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,
             completion=completion,
             recorder=recorder,
+            budget=_budget(max_total_provider_calls=5, max_cumulative_provider_cost=Decimal("1")),
             model_overrides={"model_identifier": "openai/gpt-5.6-sol-datazone", "provider": "openai"},
         )
 
+    assert caught.value.code == ComposerPlannerCode.COST_CAP_EXCEEDED
+    assert "part of the total is estimated" in str(caught.value)
+    assert "enter a price or raise the cap" in str(caught.value)
+    assert [(call.provider_cost, call.provider_cost_source) for call in recorder.llm_calls] == [
+        (0.81, "response_usage.cost"),
+        (None, "not_available"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("cost", "cap"), [(0.0, "0"), (0.5, "0.5")])
+async def test_known_prices_at_the_cap_do_not_stop_the_next_call(tmp_path: Path, tool_context: ToolContext, cost: float, cap: str) -> None:
+    completion = _ScriptedCompletion(
+        _response(("list_sources", {}), cost=cost),
+        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}), cost=0.0),
+    )
+
+    proposal = await _plan(
+        tmp_path=tmp_path,
+        tool_context=tool_context,
+        completion=completion,
+        recorder=BufferingRecorder(),
+        budget=_budget(max_total_provider_calls=5, max_cumulative_provider_cost=Decimal(cap)),
+    )
+
+    assert deep_thaw(proposal.proposal.pipeline) == _pipeline(tmp_path)
+    assert len(completion.requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_zero_cap_has_no_share_for_an_unknown_price(tmp_path: Path, tool_context: ToolContext) -> None:
+    completion = _ScriptedCompletion(_response(("list_sources", {}), cost=None))
+
+    with pytest.raises(PipelinePlannerError) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=BufferingRecorder(),
+            budget=_budget(max_total_provider_calls=5, max_cumulative_provider_cost=Decimal("0")),
+            model_overrides={"model_identifier": "openai/gpt-5.6-sol-datazone", "provider": "openai"},
+        )
+
+    assert caught.value.code == ComposerPlannerCode.COST_CAP_EXCEEDED
+    assert "enter a price or raise the cap" in str(caught.value)
     assert len(completion.requests) == 1
-    assert len(recorder.llm_calls) == 1
-    assert recorder.llm_calls[0].model_requested == "openai/gpt-5.6-sol-datazone"
-    assert recorder.llm_calls[0].provider_cost is None
-    assert recorder.llm_calls[0].provider_cost_source == "not_available"
 
 
 def test_budget_policy_is_frozen_slotted_and_rejects_non_decimal_cost() -> None:
@@ -9291,13 +9357,14 @@ async def test_escape_hatch_retains_unexecuted_composition_call_for_review(
 
 
 @pytest.mark.asyncio
-async def test_escape_hatch_retains_truncated_visible_responses_without_executing_them(
+async def test_escape_hatch_retains_truncated_visible_responses_after_a_genuine_refusal(
     tmp_path: Path,
     tool_context: ToolContext,
 ) -> None:
     completion = _ScriptedCompletion(
         _truncated_response(completion_tokens=800),
         _truncated_response(completion_tokens=800),
+        _response(("emit_pipeline_proposal", {"pipeline": _invalid_pipeline(tmp_path)})),
         _response_with_call_id("hatch-proposal", "emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}),
     )
 
@@ -9307,15 +9374,15 @@ async def test_escape_hatch_retains_truncated_visible_responses_without_executin
         tool_context=tool_context,
         completion=completion,
         recorder=recorder,
-        repair_budget=1,
+        repair_budget=0,
         model_overrides={
             "escape_hatch_model": "openrouter/advisor-under-test",
             "escape_hatch_provider": "openrouter",
         },
     )
 
-    hatch_messages = completion.requests[2]["messages"]
-    events = _hatch_visible_events(completion.requests[2])
+    hatch_messages = completion.requests[3]["messages"]
+    events = _hatch_visible_events(completion.requests[3])
     received = [event for event in events if event.get("provider_call_id")]
     assert len(received) == 2
     assert [event["provider_call_id"] for event in received] == [call.call_id for call in recorder.llm_calls[:2]]
@@ -10171,7 +10238,7 @@ async def test_explicit_stop_text_at_completion_cap_is_a_conversational_exit(
 
 
 @pytest.mark.asyncio
-async def test_truncated_responses_exhaust_repair_budget_without_hatch(
+async def test_truncated_responses_keep_the_call_end_independent_of_repairs(
     tmp_path: Path,
     tool_context: ToolContext,
 ) -> None:
@@ -10181,9 +10248,15 @@ async def test_truncated_responses_exhaust_repair_budget_without_hatch(
     )
 
     with pytest.raises(PipelinePlannerError) as excinfo:
-        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, repair_budget=1)
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            repair_budget=0,
+            budget=_budget(max_total_provider_calls=2),
+        )
 
-    assert excinfo.value.code == "repair_exhausted"
+    assert excinfo.value.code == "provider_calls_exhausted"
     assert len(completion.requests) == 2
 
 

@@ -259,7 +259,7 @@ async def test_marked_payload_native_usage_and_continuation_cost_are_retained(
         deadline=time.monotonic() + 60,
         reserved_calls=1,
         validated_cost=Decimal("0"),
-        cost_known=True,
+        unknown_cost_calls=0,
     )
     service = MagicMock(spec=SessionServiceProtocol)
     service.begin_provider_attempt.return_value = ProviderAttempt("actual-admitted-attempt", datetime.now(UTC))
@@ -288,7 +288,7 @@ async def test_marked_payload_native_usage_and_continuation_cost_are_retained(
     assert call.tools_spec_hash is None
     assert call.cache_creation_input_tokens == creation and call.cache_read_input_tokens == read
     assert call.cached_prompt_tokens is None and metadata["cached_prompt_tokens"] is None
-    assert call.provider_cost == 0.012 and budget.validated_cost == Decimal("0.012") and budget.cost_known
+    assert call.provider_cost == 0.012 and budget.validated_cost == Decimal("0.012") and budget.unknown_cost_calls == 0
     assert call.provider_request_id == "native-request-canary"
     assert call.call_id == "actual-admitted-attempt"
     service.begin_provider_attempt.assert_awaited_once()

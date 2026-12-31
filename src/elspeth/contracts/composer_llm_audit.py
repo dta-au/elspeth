@@ -743,6 +743,7 @@ class ComposerLLMCall:
     private_failure: PrivateFailureFacts | None = field(default=None, repr=False)
     private_diagnostics: tuple[PrivateReceivedDiagnostic, ...] = field(default=(), repr=False)
     private_request: PrivateProviderContext | None = field(default=None, repr=False)
+    private_provider_cost_malformed: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.private_request is not None and type(self.private_request) is not PrivateProviderContext:

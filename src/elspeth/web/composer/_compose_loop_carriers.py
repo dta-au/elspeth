@@ -123,6 +123,7 @@ class _AdmittedLLMProviderMetadata:
     usage: TokenUsage
     provider_cost: float | None
     provider_cost_source: ComposerLLMProviderCostSource
+    provider_cost_malformed: bool
     provider_request_id: str | None
     reasoning_content: str | None
     reasoning_details: FrozenResponseJSON

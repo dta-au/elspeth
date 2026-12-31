@@ -51,6 +51,7 @@ def test_unknown_pricing_override_remains_unavailable_even_with_known_route() ->
     assert record.provider_cost is None
     assert record.provider_cost_source == "not_available"
     assert record.pricing_model == "openai/unknown-operator-billing-model"
+    assert not record.private_provider_cost_malformed
 
 
 @pytest.mark.parametrize("cost", [0.0, 0.123])
@@ -117,6 +118,7 @@ def test_impossible_token_subtotals_never_reach_calculator(monkeypatch: pytest.M
     record = _record(response)
     assert record.provider_cost is None
     assert record.provider_cost_source == "not_available"
+    assert not record.private_provider_cost_malformed
 
 
 @pytest.mark.parametrize("location", ["usage", "hidden"])
@@ -136,6 +138,7 @@ def test_present_invalid_cost_never_calls_calculator(monkeypatch: pytest.MonkeyP
 
     assert record.provider_cost is None
     assert record.provider_cost_source == "not_available"
+    assert record.private_provider_cost_malformed
 
 
 @pytest.mark.parametrize("hidden_cost", [0.0, 0.125])

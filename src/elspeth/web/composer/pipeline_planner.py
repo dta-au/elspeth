@@ -318,6 +318,7 @@ _AID_SUPPLIED_INFORMATION_KEYS: Final[frozenset[str]] = frozenset({"model.catalo
 _ALL_INFORMATION_GAPS_CLOSED_NOTICE: Final[str] = "All declared information gaps are closed; emit the terminal proposal now."
 _ARGUMENT_REJECTION_HINT_AFTER: Final[int] = 3
 _MAX_CONSECUTIVE_ARGUMENT_REJECTIONS: Final[int] = 6
+_ESTIMATED_COST_REMEDY: Final[str] = "; part of the total is estimated; enter a price or raise the cap"
 
 
 def _valid_information_key(key: str) -> bool:
@@ -1051,7 +1052,7 @@ class PlannerContinuationBudget:
     deadline: float
     reserved_calls: int
     validated_cost: Decimal
-    cost_known: bool
+    unknown_cost_calls: int
     _charged_call_ids: set[str] = field(default_factory=set, init=False, repr=False)
     _publication_binding: str | None = field(default=None, init=False, repr=False)
 
@@ -1079,17 +1080,18 @@ class PlannerContinuationBudget:
             or type(self.validated_cost) is not Decimal
             or not self.validated_cost.is_finite()
             or self.validated_cost < 0
-            or type(self.cost_known) is not bool
+            or type(self.unknown_cost_calls) is not int
+            or not 0 <= self.unknown_cost_calls <= self.reserved_calls
             or type(self.deadline) is not float
             or not math.isfinite(self.deadline)
         ):
             raise AuditIntegrityError("Planner continuation belongs to another request or has invalid accounting")
 
     def has_cost_headroom(self) -> bool:
-        return self.cost_known and self.validated_cost < self.policy.max_cumulative_provider_cost
+        return self.policy.cost_allows(self.validated_cost, self.unknown_cost_calls, inclusive=False)
 
     def within_cost_cap(self) -> bool:
-        return self.cost_known and self.validated_cost <= self.policy.max_cumulative_provider_cost
+        return self.policy.cost_allows(self.validated_cost, self.unknown_cost_calls, inclusive=True)
 
     def bind_publication(self, review: AdvisorPublicationReview) -> None:
         if type(review) is not AdvisorPublicationReview or (
@@ -1124,27 +1126,17 @@ class PlannerContinuationBudget:
             # The reservation stands. A local refusal incurred no provider
             # charge and leaves the cost of earlier calls unchanged.
             return
+        if call.private_provider_cost_malformed:
+            raise PlannerContinuationUnavailable("Planner continuation received malformed provider cost metadata")
         if call.provider_cost is None:
-            self.cost_known = False
+            self.unknown_cost_calls += 1
             return
-        cost = Decimal(str(call.provider_cost))
-        if not cost.is_finite() or cost < 0:
-            self.cost_known = False
-            return
-        self.validated_cost += cost
+        self.validated_cost += Decimal(str(call.provider_cost))
 
 
 @dataclass(frozen=True, slots=True)
 class PlannerBudgetPolicy:
-    """Request-wide hard bounds, except cost which is a continuation cap.
-
-    ``max_request_bytes`` covers the exact canonical UTF-8 bytes of the full
-    post-cache-marker ``{messages, tools}`` request payload.  Provider cost is
-    necessarily known only after a call: the call is audited first, then a
-    missing/malformed value or cumulative overage prevents all response
-    parsing, dispatch, custody, and proposal construction.  The final call may
-    therefore overshoot the configured amount; this is not a pre-spend cap.
-    """
+    """Request-wide hard bounds, except cost which is a continuation cap."""
 
     max_total_provider_calls: int
     max_request_bytes: int
@@ -1175,6 +1167,17 @@ class PlannerBudgetPolicy:
                 "max_cumulative_provider_cost": str(self.max_cumulative_provider_cost),
             }
         )
+
+    def cost_allows(self, known_cost: Decimal, unknown_cost_calls: int, *, inclusive: bool) -> bool:
+        if unknown_cost_calls and not self.max_cumulative_provider_cost:
+            return False  # A zero cap has no share for a call that may have cost something.
+        scaled_cap = self.max_cumulative_provider_cost * self.max_total_provider_calls
+        scaled_cost = known_cost * self.max_total_provider_calls + unknown_cost_calls * self.max_cumulative_provider_cost
+        return scaled_cost <= scaled_cap if inclusive else scaled_cost < scaled_cap
+
+    def cost_cap_error(self, estimated: bool) -> PipelinePlannerError:
+        detail = "planner provider cost continuation cap exceeded" + (_ESTIMATED_COST_REMEDY if estimated else "")
+        return _planner_error(detail, code=ComposerPlannerCode.COST_CAP_EXCEEDED)
 
 
 class _PlannerCatalogSchemaReference(TypedDict):
@@ -4025,7 +4028,7 @@ async def _plan_pipeline_inner(
     total_calls = 0
     private_response_namespace = str(uuid4())
     total_cost = Decimal("0")
-    continuation_cost_known = True
+    unknown_cost_calls = 0
     discovery_turns = 0
     composition_turns = 0
     repair_count = 0
@@ -4085,7 +4088,7 @@ async def _plan_pipeline_inner(
         provider_custody: ProviderCallCustody | None = None,
         shed_all_history: bool = False,
     ) -> _PlannerModelReply:
-        nonlocal total_calls, total_cost
+        nonlocal total_calls, total_cost, unknown_cost_calls
         effective_model = model_override or model_config.model_identifier
         effective_pricing_model = model_config.escape_hatch_pricing_model if model_override is not None else model_config.pricing_model
         # Endpoint affordance: select by the SAME condition that selects
@@ -4196,7 +4199,7 @@ async def _plan_pipeline_inner(
             ordinal: int,
             received: tuple[PrivateReceivedDiagnostic, ...] = (),
         ) -> ComposerLLMCall:
-            nonlocal continuation_cost_known
+            nonlocal unknown_cost_calls
             # A size rejection is a rejected request: named only on a call recorded as one.
             size_rejection = request_size_rejection(exc) if status is ComposerLLMCallStatus.BAD_REQUEST_ERROR else None
             header_refused = isinstance(exc, InvalidHTTPHeaderValue)
@@ -4227,10 +4230,10 @@ async def _plan_pipeline_inner(
                 provider_custody=provider_custody,
                 context_budget=context_budget,
             )
-            # A proven refusal costs zero. A later refusal cannot restore
-            # headroom lost to an earlier attempt whose cost is unknown.
-            if failed_call.provider_cost is None:
-                continuation_cost_known = False
+            # A proven local refusal costs zero. A later provider refusal
+            # cannot restore headroom lost to an attempt with unknown cost.
+            if failed_call.provider_cost is None and not failed_call.is_header_refusal:
+                unknown_cost_calls += 1
             if received:
                 failed_call = replace(
                     failed_call,
@@ -4304,6 +4307,8 @@ async def _plan_pipeline_inner(
         for attempt in range(1, model_config.max_api_attempts + 1):
             if total_calls >= budget_policy.max_total_provider_calls:
                 raise _planner_error("planner provider call budget exhausted", code=ComposerPlannerCode.PROVIDER_CALLS_EXHAUSTED)
+            if not budget_policy.cost_allows(total_cost, unknown_cost_calls, inclusive=True):
+                raise budget_policy.cost_cap_error(estimated=bool(unknown_cost_calls))
             remaining = deadline - _planner_deadline_time()
             if remaining <= 0:
                 raise _planner_error("planner wall-clock budget exhausted", code=ComposerPlannerCode.TIMEOUT)
@@ -4632,7 +4637,7 @@ async def _plan_pipeline_inner(
             record_response_with_transcript = partial(record_response_call, record_visible=record_visible_reply)
             # Diagnostic receipt filtering grants no admission authority.
             # Cost enforcement remains post-call and before semantic parsing.
-            if call.provider_cost is None:
+            if call.private_provider_cost_malformed:
                 record_response_with_transcript(call, ComposerPlannerCode.COST_UNAVAILABLE.value)
                 begin_response_attempt(call)
                 raise _planner_error("planner provider cost metadata is missing or malformed", code=ComposerPlannerCode.COST_UNAVAILABLE)
@@ -4659,11 +4664,12 @@ async def _plan_pipeline_inner(
                     "planner provider reported a completion token limit overage",
                     code=ComposerPlannerCode.COMPLETION_TOKENS_EXCEEDED,
                 )
-            total_cost += Decimal(str(call.provider_cost))
-            if total_cost > budget_policy.max_cumulative_provider_cost:
+            unknown_cost_calls += int(call.provider_cost is None)
+            total_cost += Decimal(str(call.provider_cost or 0))
+            if not budget_policy.cost_allows(total_cost, unknown_cost_calls, inclusive=True):
                 record_response_with_transcript(call, ComposerPlannerCode.COST_CAP_EXCEEDED.value)
                 begin_response_attempt(call)
-                raise _planner_error("planner provider cost continuation cap exceeded", code=ComposerPlannerCode.COST_CAP_EXCEEDED)
+                raise budget_policy.cost_cap_error(estimated=bool(unknown_cost_calls))
             if call.finish_reason == "length":
                 # A provider output-limit stop is authoritative even when its
                 # partial tool arguments happen to form valid JSON. Reject the
@@ -5045,24 +5051,6 @@ async def _plan_pipeline_inner(
                 )
                 assert hatch_error is not None
                 raise hatch_error from None
-            repair_count += 1
-            if repair_count > repair_budget:
-                if _hatch_available():
-                    trail.finish_attempt(
-                        ComposerPlannerAttemptPhase.REPAIR,
-                        ComposerPlannerAttemptOutcome.TRUNCATED,
-                        planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
-                        led_to=ComposerPlannerAttemptLedTo.HATCH,
-                    )
-                    _engage_escape_hatch(_planner_error("planner repair budget exhausted", code=ComposerPlannerCode.REPAIR_EXHAUSTED))
-                    continue
-                trail.finish_attempt(
-                    ComposerPlannerAttemptPhase.REPAIR,
-                    ComposerPlannerAttemptOutcome.TRUNCATED,
-                    planner_code=ComposerPlannerCode.REPAIR_EXHAUSTED,
-                    led_to=ComposerPlannerAttemptLedTo.TERMINAL,
-                )
-                raise _planner_error("planner repair budget exhausted", code=ComposerPlannerCode.REPAIR_EXHAUSTED) from None
             trail.finish_attempt(
                 ComposerPlannerAttemptPhase.REPAIR, ComposerPlannerAttemptOutcome.TRUNCATED, led_to=ComposerPlannerAttemptLedTo.REPAIR
             )
@@ -5130,7 +5118,7 @@ async def _plan_pipeline_inner(
                     deadline=deadline,
                     reserved_calls=total_calls,
                     validated_cost=total_cost,
-                    cost_known=continuation_cost_known,
+                    unknown_cost_calls=unknown_cost_calls,
                 ),
             )
         if terminal_calls and len(calls) > 1:
