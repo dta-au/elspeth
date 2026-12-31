@@ -223,14 +223,14 @@ def inspect_leaderless_run(db: LandscapeDB, run_id: str) -> LeaderlessRunPreflig
     if run.status is not RunStatus.RUNNING:
         refusal_cause = ResumeRefusalCause.RUN_NOT_RUNNING
         refusal = f"run status is {run.status.value!r}, already terminal; nothing to abandon" + (
-            " (it is resumable: use `elspeth resume`)" if resume_check.can_resume else ""
+            f" (it is resumable: use `elspeth resume {run_id} --settings <settings_file>`)" if resume_check.can_resume else ""
         )
     elif leader is not None and leader.seat_live:
         refusal_cause = ResumeRefusalCause.LEADER_LIVE
         refusal = (
             f"run is led by live leader {leader.leader_worker_id!r} "
             f"(seat expires {leader.leader_heartbeat_expires_at.isoformat()}) — "
-            "use `elspeth join` to attach as a follower, or wait for the seat to lapse"
+            f"use `elspeth join {run_id} --settings <settings_file>` to attach as a follower, or wait for the seat to lapse"
         )
     else:
         refusal = None

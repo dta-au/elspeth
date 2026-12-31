@@ -73,9 +73,11 @@ the same passwords and the same key too: with another one they end with exit
 code 4 and "Replay execution settings differ", and with the old values they run.
 A run does not depend on the key if its options hold no text under a
 credential-like name, such as `api_key` or `customer_key`, no database URL with a
-password, no configured `web_scrape` request headers and no web address
-with a credential in its query. Without a key, in
-developer mode, the id reads credential-named options as the audit record holds
+password, no configured `web_scrape` request headers, no web address
+with a credential in its query and no text values inside nested telemetry
+exporter options. The audit record stores those text values as fingerprints
+and by default requires `ELSPETH_FINGERPRINT_KEY` even when telemetry is disabled.
+Without a key, in developer mode, the id reads credential-named options as the audit record holds
 them. In developer mode without a fingerprint key, a changed password in a
 database URL is not noticed during resume.
 

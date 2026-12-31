@@ -66,6 +66,18 @@ def test_source_rejections_keep_each_input(tmp_path: Path, data: str, fmt: str) 
     assert [row.get("__raw_line__") or f"{row['id']},{row['name']}" for row in rows] == data.splitlines()
 
 
+@pytest.mark.parametrize("mode", ["write", "append"])
+def test_unmapped_source_rejection_keeps_its_field_name(tmp_path: Path, mode: str) -> None:
+    settings = _settings(tmp_path, "bad,A\n", mode=mode, headers="headers: {id: ID}")
+    expected = []
+    if mode == "append":
+        (tmp_path / "aux.csv").write_text("ID\nold\n")
+        expected.append({"ID": "old", "name": ""})
+    result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute"])
+    assert result.exit_code == 1, (result.output, result.exception)
+    assert _read(tmp_path) == [*expected, {"ID": "bad", "name": "A"}]
+
+
 _STEPS = """
 transforms:
   - name: add
@@ -140,13 +152,15 @@ gates:
 
 
 @pytest.mark.parametrize("mode", ["write", "append"])
-def test_resume_widens_mapped_failure_columns(tmp_path: Path, mode: str) -> None:
-    settings = _settings(
-        tmp_path, "0,A\n2,B\n0,C\n4,D\n", steps=_STEPS, mode=mode, headers="headers: {id: ID, name: Name, x__fallback: Extra}"
-    )
+@pytest.mark.parametrize(
+    ("headers", "heading"),
+    [("headers: {id: ID, name: Name, x__fallback: Extra}", "Extra"), ("headers: {id: ID, name: Name}", "x__fallback")],
+)
+def test_resume_widens_mapped_failure_columns(tmp_path: Path, mode: str, headers: str, heading: str) -> None:
+    settings = _settings(tmp_path, "0,A\n2,B\n0,C\n4,D\n", steps=_STEPS, mode=mode, headers=headers)
     run, _ = _stop_and_die(tmp_path, settings, stop_after=1, seam=SinkEffectExecutionSeam.AFTER_RETURN_BEFORE_FINALIZE, nth=1)
     result = CliRunner().invoke(app, ["resume", run, "--settings", str(settings), "--execute"])
     assert result.exit_code == 2, (result.output, result.exception)
     rows = _read(tmp_path)
-    assert list(rows[0]) == ["ID", "Name", "Extra"]
-    assert [(row["Name"], row["Extra"]) for row in rows] == [("A", ""), ("B", "5"), ("C", ""), ("D", "2.5")]
+    assert list(rows[0]) == ["ID", "Name", heading]
+    assert [(row["Name"], row[heading]) for row in rows] == [("A", ""), ("B", "5"), ("C", ""), ("D", "2.5")]

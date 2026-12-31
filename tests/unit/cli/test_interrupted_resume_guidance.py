@@ -137,7 +137,7 @@ def test_a_run_whose_end_was_not_recorded_says_when_its_resume_is_accepted(
     assert "Rows in work, waiting for resume: 2" in out
     assert (
         "The end of this run could not be recorded. A resume is refused until this process no longer counts as working on the run, "
-        f"at most 80 seconds from now. Then resume with: elspeth resume {run_id} --execute"
+        f"at most 80 seconds from now. Then resume with: elspeth resume {run_id} --execute --settings <settings_file>"
     ) in out
 
 
@@ -163,7 +163,7 @@ def test_complete_source_with_baseline_suggests_execute(db: LandscapeDB, capsys:
 
     _emit_interrupted_resume_guidance(db, run_id)
 
-    assert f"Resume with: elspeth resume {run_id} --execute" in capsys.readouterr().out
+    assert f"Resume with: elspeth resume {run_id} --execute --settings <settings_file>" in capsys.readouterr().out
 
 
 def test_canonical_version_change_prints_refusal_instead_of_execute(db: LandscapeDB, capsys: pytest.CaptureFixture[str]) -> None:

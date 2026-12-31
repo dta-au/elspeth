@@ -1139,6 +1139,27 @@ def test_replacing_successor_prepares_cumulative_predecessor_and_current_members
         db.close()
 
 
+def test_repeated_snapshots_keep_each_route_of_a_mixed_write() -> None:
+    with make_landscape_db() as db:
+        factory = make_factory(db, payload_store=MockPayloadStore())
+        run_id, sink_id, members = _pipeline_members(factory, 3)
+        coordinator = SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id))
+        sink = _CumulativeObservableSink(_CumulativeTarget())
+        first = _execution_request(run_id, sink_id, members[:2])
+        direct, routed = first.finalization_members
+        coordinator.execute(replace(first, finalization_members=(direct, replace(routed, path=TerminalPath.GATE_ROUTED))), sink)
+        successor = coordinator.execute(_execution_request(run_id, sink_id, members[2:]), sink)
+
+        current = replace(members[2], terminal_path=TerminalPath.DEFAULT_FLOW)
+        for _ in range(2):
+            snapshot, _count = coordinator._target_snapshot_members(successor.effect, (current,), known_members={})
+            assert [(member.token_id, member.terminal_path) for member in snapshot] == [
+                (members[0].token_id, TerminalPath.DEFAULT_FLOW),
+                (members[1].token_id, TerminalPath.GATE_ROUTED),
+                (members[2].token_id, TerminalPath.DEFAULT_FLOW),
+            ]
+
+
 def test_a_stream_longer_than_256_effects_keeps_publishing() -> None:
     """A stream's length is not a fault: every resume and every late drain legally adds an effect.
 

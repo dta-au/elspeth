@@ -280,7 +280,7 @@ class TestCheckRunStatusResumable:
         assert check.reason is not None
         assert leader_id in check.reason
         assert "seat expires" in check.reason
-        assert "elspeth join" in check.reason
+        assert "elspeth join run-seat-parity --settings <settings_file>" in check.reason
 
 
 class TestResumeEntryGuard:

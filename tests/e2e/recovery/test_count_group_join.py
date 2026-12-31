@@ -320,6 +320,8 @@ def test_join_depends_on_arrival(tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 )
 def test_join_while_grouping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trigger: str, refuse: bool, kill: bool) -> None:
     settings = _settings(tmp_path, trigger)
+    if kill:
+        settings = settings.rename(tmp_path / "grouping.yaml")
     spawn = multiprocessing.get_context("spawn")
     ready, release = spawn.Event(), spawn.Event()
     leader = spawn.Process(target=_lead, args=(["run", "-s", str(settings)], ready, release, refuse))
@@ -345,7 +347,7 @@ def test_join_while_grouping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tr
                 reason = (
                     'The step "pairs" groups rows by count. A second worker could change the groups and the results, '
                     "so this run takes one worker only. The worker that is running finishes it alone. "
-                    f"If that worker has stopped, wait 80 seconds, then use `elspeth resume {run_id}`."
+                    f"If that worker has stopped, wait 80 seconds, then use `elspeth resume {run_id} --settings <settings_file>`."
                 )
                 assert result.exit_code == 1, result.output
                 assert f"Cannot join run {run_id}: {reason}" in result.stderr
@@ -370,7 +372,9 @@ def test_join_while_grouping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tr
                 assert leader.exitcode is not None and leader.exitcode != 0
                 with closing(LandscapeDB.from_url(f"sqlite:///{tmp_path}/audit.db")) as store:
                     expire_leader_seat(store, run_id)
-                resume = ["resume", run_id, "-s", str(settings)]
+                advice = json.loads(result.stderr)["reason"].split("`")[1].split()
+                assert advice[0] == "elspeth" and advice[-1] == "<settings_file>"
+                resume = [*advice[1:-1], str(settings)]
                 result = runner.invoke(app, resume)
                 assert result.exit_code == 0 and "--execute" in result.output, result.output
                 # The run that goes on takes one worker only as well.

@@ -466,7 +466,7 @@ class TestAbandonRefusals:
 
         assert result.exit_code == 1, result.output
         assert LEADER_WORKER_ID in result.output
-        assert "elspeth join" in result.output
+        assert f"elspeth join {RUN_ID} --settings <settings_file>" in result.output
         assert _run_status(db_path) == "running"
         assert _abandoned_count(db_path) == 0
 
