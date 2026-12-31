@@ -157,6 +157,12 @@ stores only once, for this release.
   does not help. Ask for the pipeline with the first file, then ask to add
   the next one. Before you run it, check that every file is listed as a
   source.
+- In the Web, Composer takes a column whose name ends in `_key`, `_token`,
+  `_secret`, `_password` or `_credential` for a credential. The file can be
+  uploaded and connected, but Composer refuses to inspect it. A request or a
+  YAML import fails when a step option uses that name as a key, for example
+  in `truncate`. Rename the column before you upload the file, for example
+  from `customer_key` to `customer_id`.
 - In the Web, type the options of a source directly. An option that takes its
   text from a file can fail in validation or when the run starts. The data
   file of a source is not affected.
