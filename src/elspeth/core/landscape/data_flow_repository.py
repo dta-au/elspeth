@@ -628,9 +628,12 @@ class DataFlowRepository:
         *,
         member_token: WorkerMembershipToken,
         rendered_headers: Mapping[str, str] | None = None,
+        generated_keys: frozenset[str] = frozenset(),
     ) -> SchemaContract:
         """Update a node's output_contract after first-row inference or schema evolution."""
-        return self.graph.update_node_output_contract(node_id, contract, member_token=member_token, rendered_headers=rendered_headers)
+        return self.graph.update_node_output_contract(
+            node_id, contract, member_token=member_token, rendered_headers=rendered_headers, generated_keys=generated_keys
+        )
 
     # ── Error recording (ErrorAuditRepository) ─────────────────────────────
 

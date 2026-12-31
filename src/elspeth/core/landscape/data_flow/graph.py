@@ -23,7 +23,7 @@ from elspeth.contracts import (
 )
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, ContractMergeError, FrameworkBugError, PluginContractViolation
-from elspeth.contracts.header_modes import merge_original_header_contracts, with_rendered_headers
+from elspeth.contracts.header_modes import first_free_fallback_name, merge_original_header_contracts, with_rendered_headers
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.config import sanitize_node_config_for_audit
@@ -397,6 +397,7 @@ class GraphAuditRepository:
         *,
         member_token: WorkerMembershipToken,
         rendered_headers: Mapping[str, str] | None = None,
+        generated_keys: frozenset[str] = frozenset(),
     ) -> SchemaContract:
         """Update a node's output_contract after first-row inference or schema evolution.
 
@@ -405,8 +406,8 @@ class GraphAuditRepository:
         2. Transform adds fields during execution (schema evolution)
         3. Original-header sinks bind the names used to render a durable effect.
            The sink node accumulates spellings across producers under the same
-           row lock. A rendered column without upstream provenance keeps its
-           identity spelling in every subsequent publication.
+           row lock. Producer and declared titles take precedence over new
+           fallback details. Each recorded title holds for subsequent writes.
 
         Args:
             run_id: Run containing the node
@@ -478,6 +479,15 @@ class GraphAuditRepository:
                     merged_contract = with_rendered_headers(merged_contract, rendered_headers, rendered_headers)
                 except ValueError as conflict:
                     raise PluginContractViolation(str(conflict)) from conflict
+
+            if generated_keys:
+                occupied = {field.original_name for field in merged_contract.fields}
+                titles: dict[str, str] = {}
+                for key in sorted(generated_keys):
+                    if merged_contract.find_field(key) is None:
+                        titles[key] = first_free_fallback_name(key, occupied)
+                        occupied.add(titles[key])
+                merged_contract = with_rendered_headers(merged_contract, titles, titles)
 
             merged_hash = merged_contract.version_hash()
             if merged_hash == row.output_contract_hash:

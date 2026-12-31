@@ -267,6 +267,7 @@ class _FallbackRow(NamedTuple):
     enriched: _OutputRow
     caller_index: int
     primary_state: NodeState
+    generated_keys: tuple[str, str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -805,13 +806,22 @@ class SinkExecutor:
         tokens: list[TokenInfo],
         node_id: str,
         run_mode: RunMode,
+        generated_by_row: Sequence[tuple[str, ...]] | None = None,
     ) -> None:
         """Give a sink that writes original headers the names of the fields in these rows."""
         # Batch joins can normalize disagreeing spellings. Bind each member's
         # own contract, including only the diverted members for a failsink.
         if run_mode is RunMode.LIVE and sink.needs_resume_field_resolution:
             try:
-                descriptions = (with_rendered_headers(token.row_data.contract, row) for token, row in zip(tokens, rows, strict=True))
+                if generated_by_row is None:
+                    descriptions = (with_rendered_headers(token.row_data.contract, row) for token, row in zip(tokens, rows, strict=True))
+                    generated_keys: frozenset[str] = frozenset()
+                else:
+                    descriptions = (
+                        with_rendered_headers(token.row_data.contract, (name for name in row if name not in added))
+                        for token, row, added in zip(tokens, rows, generated_by_row, strict=True)
+                    )
+                    generated_keys = frozenset(key for added in generated_by_row for key in added)
                 candidate = reduce(merge_original_header_contracts, descriptions)
             except ValueError as conflict:
                 raise PluginContractViolation(str(conflict)) from conflict
@@ -820,6 +830,7 @@ class SinkExecutor:
                 candidate,
                 member_token=self._require_coordination_token().membership,
                 rendered_headers=sink.declared_display_headers(),
+                generated_keys=generated_keys,
             )
             sink.bind_original_header_contract(durable)
 
@@ -1492,16 +1503,19 @@ class SinkExecutor:
             diversion = diversion_by_index[index]
             reason_hash = diversion_reason_hashes[index]
             raw_row = dict(diversion.row_data)
-            raw_row[first_free_fallback_name(DIVERSION_REASON_FIELD, raw_row)] = f"effect-diversion:{reason_hash}"
-            raw_row[first_free_fallback_name(DIVERTED_FROM_FIELD, raw_row)] = sink_name
-            raw_row[first_free_fallback_name(DIVERSION_TIMESTAMP_FIELD, raw_row)] = stable_timestamp
+            reason_key = first_free_fallback_name(DIVERSION_REASON_FIELD, raw_row)
+            raw_row[reason_key] = f"effect-diversion:{reason_hash}"
+            source_key = first_free_fallback_name(DIVERTED_FROM_FIELD, raw_row)
+            raw_row[source_key] = sink_name
+            time_key = first_free_fallback_name(DIVERSION_TIMESTAMP_FIELD, raw_row)
+            raw_row[time_key] = stable_timestamp
             try:
                 row = normalize_for_canonical(raw_row)
             except (TypeError, ValueError) as exc:
                 raise AuditIntegrityError(
                     f"Sink effect lineage audit integrity violation: member {token.token_id!r} has non-canonical sink-boundary input"
                 ) from exc
-            fallback_rows.append(_FallbackRow(_OutputRow(token, row), index, primary_state))
+            fallback_rows.append(_FallbackRow(_OutputRow(token, row), index, primary_state, (reason_key, source_key, time_key)))
 
         enriched = [entry.enriched for entry in fallback_rows]
         check = self._check_rows(
@@ -1718,7 +1732,12 @@ class SinkExecutor:
             if ends_run is not None:
                 raise ends_run
             self._bind_original_headers(
-                sink=failsink, rows=enriched_rows, tokens=diverted_tokens, node_id=failsink_node_id, run_mode=ctx.run_mode
+                sink=failsink,
+                rows=enriched_rows,
+                tokens=diverted_tokens,
+                node_id=failsink_node_id,
+                run_mode=ctx.run_mode,
+                generated_by_row=[entry.generated_keys for entry in fallback_rows],
             )
             self._require_fields_at_commit(failsink, enriched_rows)
         except (DeclarationContractViolation, AggregateDeclarationContractViolation, PluginContractViolation) as violation:
@@ -1779,7 +1798,7 @@ class SinkExecutor:
                     else None
                 ),
             )
-            for (token, row), index, _state in fallback_rows
+            for (token, row), index, _state, _keys in fallback_rows
         )
         members = resolve_sink_effect_members(self._factory, candidates)
         config_hash, requested_target_hash = compute_pipeline_effect_request_hashes(

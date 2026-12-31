@@ -664,6 +664,8 @@ For each refused row, your fields keep their names. ELSPETH adds `__fallback`
 to each of its three names until it is free in that row. With normalized
 headers and no suffixed input keys, if a row has a value in
 `<name>__fallback`, that is ELSPETH’s value and `<name>` is yours.
+On a second refusal, original headings retain the earlier details and the new
+details use free headings with repeated `__fallback` suffixes.
 
 A CSV failsink adds new columns at the right of its header and leaves them
 empty in records that lack those fields. A row that the failsink cannot write

@@ -7,7 +7,7 @@ nothing. The checks run on any Landscape database; the PostgreSQL twin is
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -59,9 +59,17 @@ class _Worker:
         data_flow = MagicMock(wraps=factory.data_flow, spec=DataFlowRepository)
         update = factory.data_flow.update_node_output_contract
 
-        def recording(*, node_id: str, contract: SchemaContract, member_token: WorkerMembershipToken) -> SchemaContract:
+        def recording(
+            *,
+            node_id: str,
+            contract: SchemaContract,
+            member_token: WorkerMembershipToken,
+            rendered_headers: Mapping[str, str] | None = None,
+            generated_keys: frozenset[str] = frozenset(),
+        ) -> SchemaContract:
+            assert rendered_headers is None and not generated_keys
             self.calls.append(contract)
-            return update(node_id, contract, member_token=member_token)
+            return update(node_id, contract, member_token=member_token, rendered_headers=rendered_headers, generated_keys=generated_keys)
 
         data_flow.update_node_output_contract = recording
         self.executor = TransformExecutor(
