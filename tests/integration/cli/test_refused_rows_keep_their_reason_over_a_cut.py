@@ -95,7 +95,8 @@ def _prepare(root: Path, kind: str) -> Path:
     """``bad`` is an ASCII file that gets the rejected rows, or every row.
 
     It refuses the last two rows for different reasons: a letter that ASCII
-    does not have, and a field that its first row did not have.
+    does not have, and a field that the file has no column for. Rejected rows
+    may add columns to an observed file, so theirs names its headers.
     """
     settings = _settings(root, "csv", fallback={"mode": "observed"})
     config = yaml.safe_load(settings.read_text(encoding="utf-8"))
@@ -107,6 +108,7 @@ def _prepare(root: Path, kind: str) -> Path:
             {"id": "b", "name": "held"},
             {"id": "c", "name": "long", "note": "new"},
         ]
+        config["sinks"]["bad"]["options"]["headers"] = {"id": "id", "name": "name"}
     else:
         rows = [{"id": 1, "name": "held"}, {"id": 2, "name": "\u0142"}, {"id": 3, "name": "long", "note": "new"}]
         config["sources"]["rows"]["on_success"] = "bad"
