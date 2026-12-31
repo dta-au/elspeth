@@ -479,7 +479,7 @@ def test_complete_chat_and_exact_call_records(tmp_path: Path, monkeypatch: pytes
 def check_compactions(rows: list[JsonObject], questions: list[str], sent: list[Dispatch]) -> None:
     assert [r["content"] for r in rows if r["role"] == "user"] == questions
     assert len(set(questions)) == len(questions)
-    seen: set[str] = set()
+    most_omitted = 0
     compacted: set[int] = set()
     authored: set[int] = set()
     requests = iter(sent)
@@ -500,13 +500,15 @@ def check_compactions(rows: list[JsonObject], questions: list[str], sent: list[D
             authored.add(turn)
             estimates.append(budget["estimated_tokens_after"])
             sizes.append(budget["request_wire_bytes"])
-            # Count newly absent human requests, never repeated omissions or just prose.
+            # The user's earlier requests fit under this limit, so none may be absent.
             retained = {m["content"] for m in dispatch.messages if m["role"] == "user"}
-            missing = set(questions[: turn - 1]) - retained
-            if missing - seen:
-                assert budget["shed_history_indices"]
+            assert set(questions[: turn - 1]) <= retained, "missing earlier request"
+            # Count earlier replies that are newly absent from the request, never repeated omissions.
+            replies = [m for m in dispatch.messages if m["role"] == "assistant" and (m["content"] or "").startswith("Done as you asked.")]
+            if (omitted := turn - 1 - len(replies)) > most_omitted:
+                assert len(budget["shed_history_indices"]) >= omitted
                 compacted.add(turn)
-                seen.update(missing)
+                most_omitted = omitted
     assert next(requests, None) is None
     assert authored == set(range(1, len(questions) + 1))
     print(
@@ -517,7 +519,7 @@ def check_compactions(rows: list[JsonObject], questions: list[str], sent: list[D
 
 @pytest.mark.slow
 def test_whole_plan_compacts_repeatedly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every edit of the acceptance graph reaches every model call whole through at least five fresh compactions and restores the graph."""
+    """Every edit and every earlier request reach each model call whole through at least five fresh compactions, and the graph is restored."""
     settings = settings_for(tmp_path, monkeypatch, 145_000)
     model = RecordingModel()
     with running_app(settings, monkeypatch, model) as app:
@@ -534,7 +536,14 @@ def test_whole_plan_compacts_repeatedly(tmp_path: Path, monkeypatch: pytest.Monk
         questions = [edit["message"] for edit in checkpoint["edits"]]
         rows = run.rows_from(0)
         check_compactions(rows, questions, model.sent)
-        # Restore all prior user messages on the captured authoring calls only.
+        # One earlier request taken from the last authoring call must be noticed.
+        last = next(d for d in reversed(model.sent) if d.surface != "advisor")
+        whole = last.messages
+        last.messages = [m for m in whole if m["content"] != questions[0]]
+        with pytest.raises(AssertionError, match="missing earlier request"):
+            check_compactions(rows, questions, model.sent)
+        last.messages = whole
+        # Restore all earlier replies on the captured authoring calls only.
         # The omission records still claim compaction, so trusting those alone fails this control.
         turn = 0
         requests = iter(model.sent)
@@ -544,6 +553,6 @@ def test_whole_plan_compacts_repeatedly(tmp_path: Path, monkeypatch: pytest.Monk
             for _ in call_records([row]):
                 dispatch = next(requests)
                 if dispatch.surface != "advisor":
-                    dispatch.messages = [*({"role": "user", "content": q} for q in questions[: turn - 1]), *dispatch.messages]
+                    dispatch.messages = [*[{"role": "assistant", "content": "Done as you asked."}] * (turn - 1), *dispatch.messages]
         with pytest.raises(AssertionError, match="fewer than five"):
             check_compactions(rows, questions, model.sent)
