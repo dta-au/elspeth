@@ -1028,6 +1028,18 @@ def test_import_over_quota_archives_the_new_session(
     response = _import(client, actor, shared.token)
 
     assert response.status_code == 413, response.text
+    detail = response.json()["detail"]
+    assert UUID(detail.pop("request_id"))
+    assert detail == {
+        "error_type": "storage_quota_exceeded",
+        "dimension": "storage",
+        "scope": "session",
+        "limit": "1",
+        "cap": None,
+        "ceiling": None,
+        "usage": "0",
+    }
+    assert str(created_sessions[0]) not in response.text
     _assert_one_session_created_and_archived(client, actor, created_sessions, listed_before=listed_before)
     with client.app.state.session_engine.connect() as conn:
         archived = conn.execute(select(shared_imports_table)).one()

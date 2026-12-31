@@ -2936,8 +2936,10 @@ class TestExplainValidationCode:
         # The guidance teaches the planner an authorable row shape after a rejection.
         assert "user_term" in fix
         assert "kind" in fix and "draft" in fix
-        # Leaving a decision out never settles it, so the guidance names the only two reviews to leave out.
-        assert "Leave out only the reviews of an LLM prompt template and model choice" in fix
+        # Leaving a decision out never settles it, so the guidance still names
+        # the only two server-owned node reviews to leave out and when they return.
+        assert "Leave out only the server-owned reviews of an LLM prompt template and model choice" in fix
+        assert "the server adds them when applicable" in fix
         assert "decision does not settle it" in fix
         assert "user_term" in explanation or "malformed" in explanation.lower()
 

@@ -203,9 +203,20 @@ _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELD_ORDER: Final[tuple[str, ...]] = (
 )
 _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELDS: Final[frozenset[str]] = frozenset(_AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELD_ORDER)
 _SOURCE_INTERPRETATION_KINDS: Final = frozenset({InterpretationKind.INVENTED_SOURCE, InterpretationKind.SOURCE_DATA_CONTRACT})
-_SOURCE_REVIEW_OWNER_ERROR: Final[str] = (
-    "%s options.interpretation_requirements[%d] kind %s is owned by a node. Source review rows may only be invented_source or source_data_contract. Move this row to its owning node and retry."
-)
+
+
+def _source_review_owner_error(tool_name: str, index: int, kind: InterpretationKind) -> str:
+    repair = (
+        "Remove this row. The server adds it when applicable."
+        if kind in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE)
+        else "Move this row to its owning node and retry."
+    )
+    return (
+        f"{tool_name} options.interpretation_requirements[{index}] kind {kind.value} is owned by a node. "
+        f"Source review rows may only be invented_source or source_data_contract. {repair}"
+    )
+
+
 _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELDS_TEXT: Final[str] = (
     ", ".join(
         (
@@ -217,7 +228,7 @@ _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELDS_TEXT: Final[str] = (
 )
 _INTERPRETATION_REVIEW_FOLLOWUP: Final[str] = (
     "Author only vague_term and registered pipeline_decision rows; never author invented_source, "
-    "llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. "
+    "llm_prompt_template, llm_model_choice or source_data_contract rows. Remove any such row; the server owns it and adds it when applicable. "
     "Where request_interpretation_review is offered, call it as the review ownership rules direct; on a "
     "proposal-only surface the rows you author ride in the proposal and there is no review call."
 )
@@ -228,7 +239,7 @@ _INTERPRETATION_REQUIREMENTS_OWNERSHIP_SCHEMA_NOTE: Final[str] = (
     "Resolver-owned fields are not settable: "
     + ", ".join(sorted(_RESOLVER_OWNED_INTERPRETATION_REQUIREMENT_FIELDS))
     + ". Omit those fields. Author only vague_term and registered pipeline_decision rows; never author "
-    "invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. "
+    "invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows. Remove any such row; the server owns it and adds it when applicable. "
     "Where request_interpretation_review is offered, call it as the review ownership rules direct; on a "
     "proposal-only surface the rows you author ride in the proposal and there is no review call."
 )
@@ -3227,7 +3238,6 @@ def _resolver_owned_interpretation_requirement_error(
     tool_name: str,
     component_id: str | None = None,
     source: bool = False,
-    defer_source_owner_error: bool = False,
 ) -> str | None:
     """Validate the complete authoring shape for ``interpretation_requirements``.
 
@@ -3319,7 +3329,7 @@ def _resolver_owned_interpretation_requirement_error(
         except ValueError:
             return malformed_error
         if source and parsed_kind not in (*_SOURCE_INTERPRETATION_KINDS, InterpretationKind.PIPELINE_DECISION) and owner_error is None:
-            owner_error = _SOURCE_REVIEW_OWNER_ERROR % (tool_name, index, parsed_kind.value)
+            owner_error = _source_review_owner_error(tool_name, index, parsed_kind)
         if parsed_kind is InterpretationKind.VAGUE_TERM:
             try:
                 _validate_accepted_value_content(draft)
@@ -3355,8 +3365,7 @@ def _resolver_owned_interpretation_requirement_error(
             if projected_id in seen_projected_ids:
                 return collision_error
             seen_projected_ids.add(projected_id)
-    deferred_owner = defer_source_owner_error and _source_review_requirement_id("inline_source_data") in seen_projected_ids
-    return registration_error or (None if deferred_owner and owner_error is not None else owner_error)
+    return registration_error or owner_error
 
 
 @observation_boundary(
@@ -3405,7 +3414,7 @@ def _canonical_interpretation_requirement_error(
         seen_ids.add(requirement_id)
         seen_kind_terms.add(kind_term)
         if source and kind not in (*_SOURCE_INTERPRETATION_KINDS, InterpretationKind.PIPELINE_DECISION) and owner_error is None:
-            owner_error = _SOURCE_REVIEW_OWNER_ERROR % (tool_name, index, kind.value)
+            owner_error = _source_review_owner_error(tool_name, index, kind)
 
         if requirement["status"] == "pending":
             if type(requirement["draft"]) is not str or not requirement["draft"].strip():

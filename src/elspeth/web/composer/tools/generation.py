@@ -1083,7 +1083,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "A node's interpretation_requirements entry is malformed. interpretation_requirements is a list of review entry objects, each carrying string fields kind, user_term, and draft; the server-owned id and status fields are filled automatically.",
         "Correct the malformed entry and send it again: each entry is an object {kind, user_term, draft} with non-empty string values and optional display_title "
         f"(a human-readable name of 1-{DISPLAY_TITLE_MAX_LENGTH} characters)"
-        ' — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata. Leave out only the reviews of an LLM prompt template and model choice, which the server stages. '
+        ' — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata. Leave out only the server-owned reviews of an LLM prompt template and model choice; the server adds them when applicable. '
         "Leaving out a gate, web request identity or prompt shield decision does not settle it: it stays open until the user decides on its card.",
     ),
     (

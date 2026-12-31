@@ -746,6 +746,57 @@ def test_public_set_source_reopens_acknowledgement_when_guarantee_is_removed(tmp
     assert isinstance(materialize_state_for_execution(result.updated_state), InterpretationReviewPending)
 
 
+@pytest.mark.parametrize("row_supplied", [False, True], ids=["omitted", "echoed"])
+def test_public_set_source_drops_source_contract_card_from_explicit_schema(tmp_path: Path, row_supplied: bool) -> None:
+    previous = _resolved_source_contract_state(required_fields=["colour"])
+    options = {
+        "path": str(tmp_path / "blobs" / "session" / "rows.csv"),
+        "schema": {"mode": "flexible", "fields": ["colour: str"]},
+    }
+    if row_supplied:
+        options[INTERPRETATION_REQUIREMENTS_KEY] = deep_thaw(previous.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY])
+    context = _trained_context()
+
+    result = execute_tool(
+        "set_source",
+        {"plugin": "csv", "options": options, "on_success": "in", "on_validation_failure": "discard"},
+        previous,
+        context.catalog,
+        plugin_snapshot=context.plugin_snapshot,
+        data_dir=str(tmp_path),
+        session_id="session",
+        validate_arguments=True,
+        require_data_dir_for_paths=True,
+    )
+
+    assert result.success, result.data
+    assert INTERPRETATION_REQUIREMENTS_KEY not in result.updated_state.sources["source"].options
+    assert interpretation_sites(result.updated_state) == ()
+
+
+def test_patch_source_options_drops_source_contract_card_from_explicit_schema() -> None:
+    previous = _resolved_source_contract_state(required_fields=["colour"])
+
+    result = call_declared_tool(
+        "patch_source_options",
+        {
+            "patch": {
+                "schema": {
+                    "mode": "flexible",
+                    "fields": ["colour: str"],
+                    "guaranteed_fields": None,
+                }
+            }
+        },
+        previous,
+        _trained_context(),
+    )
+
+    assert result.success, result.data
+    assert INTERPRETATION_REQUIREMENTS_KEY not in result.updated_state.sources["source"].options
+    assert interpretation_sites(result.updated_state) == ()
+
+
 def test_planner_widening_of_acknowledged_guarantee_is_rejected() -> None:
     """John's ruling 2026-09-01 (elspeth-1dddcfee3a; supersedes the widening
     tolerance pinned earlier the same day in 915001735): even a SUPERSET over

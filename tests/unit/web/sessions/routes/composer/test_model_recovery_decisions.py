@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import create_autospec
 from uuid import UUID, uuid4
 
 import pytest
@@ -81,6 +81,7 @@ from elspeth.web.sessions.graph_recovery import GraphRecoverySettlement, checkpo
 from elspeth.web.sessions.models import composition_graph_parks_table, composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateRecord
 from elspeth.web.sessions.routes._helpers import _composer_chat_history
+from elspeth.web.sessions.routes.composer import state as composer_state_routes
 from elspeth.web.sessions.state_envelope import envelope_state_column
 
 execution_fixture = execution_custody.execution_fixture
@@ -582,11 +583,10 @@ async def test_finished_fork_survives_open_decision_surfacing_failure(tmp_path: 
     [point] = [message for message in messages if message.role == "user" and message.composition_state_id == parent.id]
 
     with monkeypatch.context() as isolated:
-        surface = AsyncMock(side_effect=RuntimeError("surface interrupted"))
-        isolated.setattr(
-            "elspeth.web.sessions.routes.composer.state._surface_reverted_interpretation_reviews",
-            surface,
+        surface = create_autospec(
+            composer_state_routes._surface_reverted_interpretation_reviews, side_effect=RuntimeError("surface interrupted")
         )
+        isolated.setattr(composer_state_routes, "_surface_reverted_interpretation_reviews", surface)
         forked = await _post(
             harness,
             "/fork",
