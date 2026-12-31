@@ -29,7 +29,7 @@ from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLim
 from elspeth.contracts.enums import CallEffect, RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identifiers import validate_field_names
-from elspeth.contracts.json_parser import check_json_depth
+from elspeth.contracts.json_parser import check_json_depth, load_source_json
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
@@ -419,7 +419,7 @@ class AzureBlobSource(BaseSource):
     name = "azure_blob"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:775db42d93039e78"
+    source_file_hash: str | None = "sha256:57e9a22dec30ed6d"
     config_model = AzureBlobSourceConfig
 
     usage_when_to_use: str = (
@@ -977,7 +977,7 @@ class AzureBlobSource(BaseSource):
             # C decoder raise RecursionError or decodes into rows too deep for
             # the schema walker and audit hashing. Both must quarantine here.
             check_json_depth(text_data, max_depth=MAX_JSON_DEPTH)
-            data = json.loads(text_data, parse_constant=reject_nonfinite_constant)
+            data = load_source_json(text_data, parse_constant=reject_nonfinite_constant)
         except ValueError as e:
             return self._end_early(ctx, json_document_fault(e, encoding))
 
@@ -1050,7 +1050,7 @@ class AzureBlobSource(BaseSource):
                 try:
                     # Same nesting bound as the JSON-array path, per line.
                     check_json_depth(line, max_depth=MAX_JSON_DEPTH)
-                    row = json.loads(line, parse_constant=reject_nonfinite_constant)
+                    row = load_source_json(line, parse_constant=reject_nonfinite_constant)
                 except (json.JSONDecodeError, ValueError) as e:
                     # External data parse failure - quarantine, don't crash
                     # Store raw line + metadata for audit traceability

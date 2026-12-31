@@ -187,6 +187,60 @@ def test_the_reason_gives_the_place_of_a_bad_byte_in_a_json_document(tmp_path: P
     assert reason.startswith("JSON decode error at byte 8: ")
 
 
+_REPEATED_KEYS = [
+    pytest.param(b'{"amount": 100, "amount": 5}', id="top"),
+    pytest.param(rb'{"items":[{"amount":100,"\u0061mount":5}]}', id="nested"),
+]
+
+
+@pytest.mark.parametrize("plugin", PLUGINS)
+@pytest.mark.parametrize("bad", _REPEATED_KEYS)
+def test_duplicate_key_costs_only_its_json_line(tmp_path: Path, plugin: str, bad: bytes) -> None:
+    source = _read(tmp_path, plugin, bad + b'\n{"amount":7}\n', "jsonl")
+    refused, good = source.rows()
+    assert refused.is_quarantined and refused.quarantine_destination == "quarantine"
+    assert refused.row["__raw_line__"] == bad.decode()
+    assert source.errors == [refused.quarantine_error]
+    assert not good.is_quarantined and good.row == {"amount": 7}
+    if plugin == "aws_s3":
+        assert source.errors == ["JSON parse error at line 1"]
+    else:
+        assert "'amount' appears twice in one object" in source.errors[0]
+
+
+@pytest.mark.parametrize("plugin", PLUGINS)
+@pytest.mark.parametrize("bad", _REPEATED_KEYS)
+def test_duplicate_key_stops_json_document(tmp_path: Path, plugin: str, bad: bytes) -> None:
+    source = _read(tmp_path, plugin, b"[" + bad + b',{"amount":7}]', "json")
+    rows, reason = rows_and_reason(source.rows())
+    assert len(rows) == 1 and rows[0].is_quarantined
+    assert rows[0].quarantine_destination == "quarantine"
+    assert source.errors == [reason]
+    if plugin == "aws_s3":
+        assert "amount" not in reason and "twice in one object" in reason
+    else:
+        assert "'amount' appears twice in one object" in reason
+
+
+@pytest.mark.parametrize("plugin", PLUGINS)
+@pytest.mark.parametrize("file_format", ["json", "jsonl"])
+def test_same_key_in_separate_objects_is_valid(tmp_path: Path, plugin: str, file_format: str) -> None:
+    records = [{"amount": 7, "items": [{"amount": 8}, {"amount": 9}]}, {"amount": 10, "items": []}]
+    text = json.dumps(records) if file_format == "json" else "\n".join(json.dumps(row) for row in records)
+    source = _read(tmp_path, plugin, text.encode(), file_format)
+    assert [row.row for row in source.rows()] == records
+    assert source.errors == []
+
+
+@pytest.mark.parametrize("plugin", PLUGINS)
+@pytest.mark.parametrize("extra", [b'"x":1,"x":2', b'"meta":{"x":1,"x":2}'], ids=["wrapper", "skipped"])
+def test_duplicate_key_outside_selected_array_stops_document(tmp_path: Path, plugin: str, extra: bytes) -> None:
+    source = _read(tmp_path, plugin, b'{"rows":[{"id":1}],' + extra + b"}", "json", data_key="rows")
+    rows, reason = rows_and_reason(source.rows())
+    assert rows[-1].is_quarantined and "twice in one object" in reason
+    assert [row.row for row in rows[:-1]] == ([{"id": 1}] if plugin == "aws_s3" else [])
+
+
 # One stop for each kind of fault that the S3 source tells apart.
 _S3_JSON: dict[str, tuple[bytes, dict[str, Any], str]] = {
     "no data key": (b'{"other":[]}', {"data_key": "rows"}, "JSON data_key was not found"),

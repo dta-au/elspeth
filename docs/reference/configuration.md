@@ -812,6 +812,8 @@ directing the operator to rewrite it as `sources: { <name>: { ... } }`.
 | `power_automate` | Read pages of rows from a [Power Automate flow](power-automate.md) |
 | `"null"` | Empty source for resume |
 
+If a key appears twice in one JSON object, `json`, `aws_s3` and `azure_blob` reject that line in JSON Lines or stop reading the array document.
+
 ### CSV field and record limits
 
 The `csv`, `azure_blob` and `aws_s3` sources accept up to 1,000,000
