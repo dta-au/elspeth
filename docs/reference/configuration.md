@@ -1437,7 +1437,8 @@ again. Other rows stay where they are, and the run goes on afterwards.
   - A 502 or 503 from Azure or Bedrock whose text mentions a content policy or
     a context window. It ends the row at once.
   - A busy or unavailable service (429 or 503) that is reported as an error
-    inside a 200. It is tried only `retry.max_attempts` times.
+    inside a 200. It is tried only `retry.max_attempts` times, and only once
+    if the answer also gives `error` as its finish reason.
   - The row's limit when a row asks more questions than `pool_size` and
     `pool_size` is above 1. A question that has to wait for a free place starts
     its own time, so the row can take a multiple of the limit. The row can then

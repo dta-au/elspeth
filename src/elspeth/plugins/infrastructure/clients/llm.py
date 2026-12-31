@@ -260,12 +260,17 @@ def completion_declares_tools(envelope: object) -> bool:
     return False
 
 
+def _reports_something(error: object) -> bool:
+    """Some services send an error field without content beside every good answer."""
+    return any(error.values()) if isinstance(error, Mapping) else bool(error)
+
+
 def completion_declares_error(envelope: object) -> bool:
     """A 200 can report a failed generation beside its text, on top or in the first choice."""
     match envelope:
-        case {"error": error} if error is not None:
+        case {"error": error} if _reports_something(error):
             return True
-        case {"choices": [{"error": error}, *_]} if error is not None:
+        case {"choices": [{"error": error}, *_]} if _reports_something(error):
             return True
     return False
 

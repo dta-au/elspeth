@@ -114,9 +114,12 @@ def test_the_answer_is_not_used(
 
 
 @pytest.mark.parametrize("route", _ROUTES)
-def test_an_empty_error_field_changes_nothing(tmp_path: Path, landscape_db: LandscapeDB, payload_store: PayloadStore, route: str) -> None:
+@pytest.mark.parametrize("empty", [None, "", {}, {"message": "", "code": None}], ids=["null", "text", "object", "members"])
+def test_an_empty_error_field_changes_nothing(
+    tmp_path: Path, landscape_db: LandscapeDB, payload_store: PayloadStore, route: str, empty: object
+) -> None:
     status, succeeded, failed, output, calls = _run(
-        route, _answer("Good answer.", "stop", top=None, choice=None), 1, tmp_path, landscape_db, payload_store
+        route, _answer("Good answer.", "stop", top=empty, choice=empty), 1, tmp_path, landscape_db, payload_store
     )
     assert (status, succeeded, failed) == (RunStatus.COMPLETED, 3, 0)
     assert "Good answer." in output
