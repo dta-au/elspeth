@@ -259,6 +259,12 @@ async def test_an_encoding_of_plain_bytes_does_not_condemn_sound_json(env: dict[
     assert not [warning for warning in (await _inspect(env, body))["warnings"] if "The JSON is malformed" in warning]
 
 
+async def test_wide_characters_without_a_mark_do_not_condemn_sound_json(env: dict[str, Any]) -> None:
+    body = ('{\n "rows": [' + ", ".join(f'{{"id": {number}}}' for number in range(900)) + "]}").encode("utf-16-le")
+    assert len(json.loads(body.decode("utf-16-le"))["rows"]) == 900
+    assert not [warning for warning in (await _inspect(env, body))["warnings"] if "The JSON is malformed" in warning]
+
+
 async def test_uncertain_encoding_does_not_condemn_sound_json(env: dict[str, Any]) -> None:
     body = ('[{"id":1},{"name":"表"},{"later":"' + "x" * 9000 + '"}]').encode("shift_jis")
     assert len(json.loads(body.decode("shift_jis"))) == 3
