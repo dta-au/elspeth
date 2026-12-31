@@ -1145,11 +1145,13 @@ limits direct rows to its declared fields.
 
 In a new local CSV file with an observed or flexible schema, the first ordinary
 row that can be written sets the columns for ordinary rows. Later ordinary
-rows with extra fields go to `on_write_failure`. Rows sent by
+rows with extra fields go to `on_write_failure` even if a rejected row has
+already added columns for those fields. Rows sent by
 `on_validation_failure` or `on_error` can add columns on the right, even when
 the same output also receives ordinary rows. Other records have empty cells
 in those columns. A refused row adds no columns. A fixed schema still limits
-source and step failures to the declared fields.
+source and step failures to the declared fields. Rows sent by another
+output's `on_write_failure` can add columns even with a fixed schema.
 
 For local, Azure Blob and S3 CSV outputs, map every field in a fixed or flexible schema (including optional fields) and every field in `required_fields` in `headers`, or use `headers: normalized`.
 In a CSV `headers` mapping, do not rename a field to a name ending in
@@ -3986,6 +3988,10 @@ telemetry:
 | `backpressure_mode` | string | `block` | How to handle slow exporters: `block` or `drop`. The runtime refuses `slow` |
 | `fail_on_total_exporter_failure` | bool | `true` | Crash run if all exporters fail repeatedly |
 | `exporters` | list | `[]` | Exporter configurations |
+
+The audit record stores text values inside nested exporter options as
+fingerprints. By default these require `ELSPETH_FINGERPRINT_KEY` even when
+telemetry is disabled.
 
 ### Granularity Levels
 

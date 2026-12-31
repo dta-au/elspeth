@@ -576,7 +576,13 @@ the result according to which row arrives first.
 An end-of-input group of unsplit rows, a split that goes straight to an
 output, and a merge that waits for all branches can all take another worker
 if no other step needs a single worker. If the leader has stopped, use
-`elspeth resume <run_id>` to check how to continue.
+`elspeth resume <run_id> --settings <settings_file>` to check how to continue.
+
+**Not yet met in 0.8.22.** With a second worker, steps between a split or
+group and a CSV output can finish in a different order. An observed or
+flexible schema takes its columns from the first ordinary row it can write.
+Later rows with extra fields can be refused. Use one worker or a fixed
+schema that declares all the fields.
 
 ### Leaderless Runs (`abandon`)
 

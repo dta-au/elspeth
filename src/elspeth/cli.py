@@ -1804,7 +1804,7 @@ def explain(
         try:
             loaded_explain_settings = _load_settings_with_secrets(Path(settings).expanduser())
             explain_settings = loaded_explain_settings.settings
-        except (FileNotFoundError, yaml.YAMLError, YamlParserError, YamlScannerError) as e:
+        except (FileNotFoundError, IsADirectoryError, yaml.YAMLError, YamlParserError, YamlScannerError) as e:
             if json_output:
                 machine_document().write(json_module.dumps({"error": f"Settings YAML error: {e}"}))
             else:
@@ -3568,9 +3568,9 @@ def _interrupted_resume_guidance(db: LandscapeDB, run_id: str, *, outputs_withou
     if end_not_recorded:
         return True, (
             "The end of this run could not be recorded. A resume is refused until this process no longer counts as working on the run, "
-            f"at most {DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:.0f} seconds from now. Then resume with: elspeth resume {run_id} --execute"
+            f"at most {DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:.0f} seconds from now. Then resume with: elspeth resume {run_id} --execute --settings <settings_file>"
         )
-    return True, f"Resume with: elspeth resume {run_id} --execute"
+    return True, f"Resume with: elspeth resume {run_id} --execute --settings <settings_file>"
 
 
 def _emit_interrupted_resume_guidance(

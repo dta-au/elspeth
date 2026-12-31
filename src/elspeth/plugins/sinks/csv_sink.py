@@ -412,7 +412,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7eb82e054998f86f"
+    source_file_hash: str | None = "sha256:26aef11999a73ea1"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -987,9 +987,6 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         known = set(direct).union(display_name_for(by_header, header) for header in existing)
         for member in emitted:
             if not self._widens(member) or member.row.keys() <= known:
-                continue
-            if member.primary_effect_id is None and (reason := missing_header_reason(self, member.row.keys() - known, self._schema_config)):
-                refusals[member.ordinal] = (reason, OutputRefusalKind.SCHEMA)
                 continue
             additions: dict[str, str] = {}
             for field in member.row:

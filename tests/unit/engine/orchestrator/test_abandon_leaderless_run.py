@@ -319,6 +319,8 @@ class TestAbandonLeaderlessRun:
         assert outcome.run_status is RunStatus.INTERRUPTED
         assert outcome.abandoned_tokens == 0
         assert _abandoned_token_ids(setup) == []
+        refusal = inspect_leaderless_run(setup.db, setup.run_id).refusal
+        assert refusal is not None and f"elspeth resume {setup.run_id} --settings <settings_file>" in refusal
 
     def test_refusal_mutates_nothing(self) -> None:
         setup, _token_ids = _leaderless_run(expire_seat=False)

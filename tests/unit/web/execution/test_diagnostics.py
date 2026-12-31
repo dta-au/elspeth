@@ -664,6 +664,25 @@ def test_correlation_refuses_corrupt_node_error(raw: str, refusal: type[AuditInt
         _node_state_error_correlating_exception(raw, "boom")
 
 
+def test_diagnostics_preview_follows_ingest_order_across_sources() -> None:
+    setup = make_recorder_with_run()
+    with setup.db as db:
+        first = setup.source_node_id
+        second = register_test_node(setup.data_flow, setup.run_id, "second", node_type=NodeType.SOURCE, plugin_name="source")
+        for sequence, (source, index) in enumerate([(first, 0), (first, 1), (second, 0)]):
+            setup.data_flow.create_row_with_token(
+                source,
+                index,
+                {"value": sequence},
+                source_row_index=index,
+                ingest_sequence=sequence,
+                coordination_token=setup.coordination_token,
+            )
+        preview = load_run_diagnostics_from_db(db, run_id=setup.run_id, landscape_run_id=setup.run_id, run_status="running", limit=2)
+        assert preview.summary.preview_truncated
+        assert [(token.source_node_id, token.row_index) for token in preview.tokens] == [(first, 0), (first, 1)]
+
+
 def test_diagnostics_returns_bounded_tokens_states_operations_and_artifacts(tmp_path) -> None:
     db_url = f"sqlite:///{tmp_path / 'audit.db'}"
     db = LandscapeDB.from_url(db_url)

@@ -24,6 +24,21 @@ runner = CliRunner()
 
 
 @pytest.mark.parametrize("mode", ["--no-tui", "--json"])
+@pytest.mark.parametrize("settings", ["", ".", "missing.yaml"])
+def test_explain_refuses_non_file_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settings: str, mode: str) -> None:
+    monkeypatch.chdir(tmp_path)
+    database = tmp_path / "audit.db"
+    LandscapeDB.from_url(f"sqlite:///{database}").close()
+    result = runner.invoke(app, ["explain", "--database", str(database), "--run", "latest", "--settings", settings, mode])
+    assert result.exit_code == 1
+    assert isinstance(result.exception, SystemExit)
+    if mode == "--json":
+        assert json.loads(result.stdout)["error"].startswith("Settings YAML error:")
+    else:
+        assert result.stderr.startswith("Error loading settings:")
+
+
+@pytest.mark.parametrize("mode", ["--no-tui", "--json"])
 @pytest.mark.parametrize("selector", [("--row", "row-1"), ("--token", "tok-1")])
 def test_damaged_attempt_ends_explanation_after_successful_retry(tmp_path: Path, mode: str, selector: tuple[str, str]) -> None:
     token = _make_token()

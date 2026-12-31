@@ -121,7 +121,13 @@ preceded by a filesystem-writability preflight. No supervisor daemon.
 > feeding another, or a merge that can finish without all branches.
 > See [which runs can take another
 > worker](../../guides/user-manual.md#adding-a-worker). Let the running worker finish
-> alone. If it has stopped, use `elspeth resume <run_id>` to check how to continue.
+> alone. If it has stopped, use `elspeth resume <run_id> --settings <settings_file>` to check how to continue.
+>
+> **Not yet met in 0.8.22.** A second worker can reorder rows at steps
+> between a split or group and a CSV output. With an observed or flexible
+> schema, the first writable ordinary row sets the columns, so later rows
+> with extra fields can be refused. Use one worker or a fixed schema that
+> declares all the fields.
 
 Identity is `worker:{run_id}:{uuid4().hex}`, registered in `run_workers` and
 used as the scheduler `lease_owner` — extending, never reshaping, ADR-026's
