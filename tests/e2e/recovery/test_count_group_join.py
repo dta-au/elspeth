@@ -1,5 +1,6 @@
 """Exercise the join command while a real leader holds a split row."""
 
+import csv
 import json
 import multiprocessing
 import sqlite3
@@ -24,6 +25,7 @@ from elspeth.core.landscape.run_coordination_repository import RunCoordinationRe
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.orchestrator.follower import FollowerProcessor
+from elspeth.engine.processor import RowProcessor
 from elspeth.plugins.transforms.passthrough import PassThrough
 from tests.e2e.recovery.test_follower_join_and_drain import _build_runtime_graph, _real_follower_settings
 from tests.fixtures.landscape import expire_leader_seat, leader_token_for, make_landscape_db
@@ -179,6 +181,138 @@ def _lead(command: list[str], ready: Event, release: Event, at_barrier: bool) ->
         else:
             patch.setattr(PassThrough, "process", before_process)
         app(args=[*command, "--execute"])
+
+
+def _column_settings(root: Path, case: str) -> Path:
+    path = _settings(root, "none")
+    config = yaml.safe_load(path.read_text())
+    source = config["sources"]["primary"]
+    explode, service = config["transforms"]
+    sinks = config["sinks"]
+    target = root / "results.csv"
+    options: dict[str, Any] = {"path": str(target), "schema": {"mode": "observed"}}
+    sinks["results"] = {"plugin": "csv", "on_write_failure": "discard", "options": options}
+    if case in ("observed", "fixed", "flexible", "append"):
+        (root / "in.jsonl").write_text(json.dumps({"items": list("abcdefghij")}) + "\n")
+        service["on_success"] = "parts"
+        config["gates"] = [
+            {
+                "name": "choose",
+                "input": "parts",
+                "condition": "row['item_index'] == 1",
+                "on_error": "discard",
+                "routes": {"true": "add", "false": "rest"},
+            },
+            {
+                "name": "keep",
+                "input": "rest",
+                "condition": "row['item_index'] > 0",
+                "on_error": "discard",
+                "routes": {"true": "results", "false": "output"},
+            },
+        ]
+        config["transforms"].append(
+            {
+                "name": "extra",
+                "plugin": "value_transform",
+                "input": "add",
+                "on_success": "results",
+                "on_error": "discard",
+                "options": {"schema": {"mode": "observed"}, "operations": [{"target": "extra", "expression": "1"}]},
+            }
+        )
+        if case in ("fixed", "flexible"):
+            options["schema"] = {"mode": case, "fields": ["item_index: int", "text: str", "extra: int?"]}
+        elif case == "append":
+            target.write_text("item_index,text,extra\n")
+            options.update(mode="append", collision_policy="append_or_create")
+    elif case == "errors":
+        service["on_error"] = source["options"]["on_validation_failure"] = sinks["output"]["on_write_failure"] = "results"
+    else:
+        del sinks["output"]
+        service["on_success"] = "results"
+        if case == "direct":
+            service.update(input="raw", on_success="before_split")
+            explode.update(input="before_split", on_success="results")
+            config["transforms"] = [service, explode]
+        else:
+            config["transforms"] = [service]
+            source["options"]["schema"] = {"mode": "observed"}
+            (root / "in.jsonl").write_text('{"value":1}\n{"value":2}\n')
+            if case == "plain":
+                source["on_success"] = "texts"
+            elif case == "group":
+                config["aggregations"] = [
+                    {
+                        "name": "rank",
+                        "plugin": "batch_rank",
+                        "input": "raw",
+                        "on_success": "texts",
+                        "on_error": "discard",
+                        "output_mode": "passthrough",
+                        "options": {"value_field": "value", "schema": {"mode": "observed"}},
+                    }
+                ]
+            else:
+                assert case == "fork"
+                config["gates"] = [
+                    {
+                        "name": "forker",
+                        "input": "raw",
+                        "condition": "True",
+                        "on_error": "discard",
+                        "routes": {"true": "fork", "false": "results"},
+                        "fork_to": ["texts", "other"],
+                    }
+                ]
+                config["transforms"].append(dict(service, name="second", input="other", options={"schema": {"mode": "observed"}}))
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+@pytest.mark.timing_sensitive
+@pytest.mark.parametrize("case", ["observed", "flexible", "append", "group", "fork", "fixed", "direct", "plain", "errors"])
+def test_join_when_output_columns_depend_on_arrival(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    settings = _column_settings(tmp_path, case)
+    spawn = multiprocessing.get_context("spawn")
+    ready, release = spawn.Event(), spawn.Event()
+    leader = spawn.Process(target=_lead, args=(["run", "-s", str(settings)], ready, release, False))
+    drain = RowProcessor.drain_follower_ready_work
+
+    def after_drain(*args: Any, **kwargs: Any) -> Any:
+        result = drain(*args, **kwargs)
+        release.set()
+        return result
+
+    monkeypatch.setattr(RowProcessor, "drain_follower_ready_work", after_drain)
+    leader.start()
+    try:
+        assert ready.wait(60), leader.exitcode
+        with closing(sqlite3.connect(tmp_path / "audit.db")) as db:
+            ((run_id,),) = db.execute("select run_id from runs").fetchall()
+            before = _snapshot(db)
+            result = CliRunner().invoke(app, ["join", run_id, "-s", str(settings)])
+            if case in ("fixed", "direct", "plain", "errors"):
+                assert result.exit_code == 0, result.output
+                assert db.execute("select status from run_workers where role='follower'").fetchall() == [("departed",)]
+            else:
+                assert result.exit_code == 1, result.output
+                assert 'The output "results" takes its columns from the first ordinary row' in result.stderr
+                assert "fixed schema" in result.stderr and "one worker only" in result.stderr
+                assert _snapshot(db) == before
+            release.set()
+            leader.join(60)
+            assert leader.exitcode == 0
+            assert db.execute("select status from runs").fetchall() == [("completed",)]
+        if case in ("observed", "flexible", "fixed", "append"):
+            with (tmp_path / "results.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            assert sorted((row["item_index"], row["extra"]) for row in rows) == [(str(i), "1" if i == 1 else "") for i in range(1, 10)]
+    finally:
+        release.set()
+        if leader.is_alive():
+            leader.kill()
+        leader.join()
 
 
 def _snapshot(db: sqlite3.Connection) -> tuple[list[tuple[Any, ...]], ...]:
