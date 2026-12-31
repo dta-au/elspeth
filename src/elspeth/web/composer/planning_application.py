@@ -1013,7 +1013,7 @@ class PlanningApplication:
             reason: AdvisorTerminalBlockReason
             if (
                 budget is None
-                or not budget.within_cost_cap()
+                or not budget.has_cost_headroom()
                 or asyncio.get_running_loop().time() >= budget.deadline
                 or verdict.failure_class == "budget_exhausted"
             ):

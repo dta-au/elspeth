@@ -9384,11 +9384,13 @@ async def test_escape_hatch_retains_truncated_visible_responses_after_a_genuine_
     hatch_messages = completion.requests[3]["messages"]
     events = _hatch_visible_events(completion.requests[3])
     received = [event for event in events if event.get("provider_call_id")]
-    assert len(received) == 2
-    assert [event["provider_call_id"] for event in received] == [call.call_id for call in recorder.llm_calls[:2]]
-    assert all(event["content"] == '{"pipeline": {"source": {"plugin": "csv", "opti' for event in received)
-    assert all(event["admission"] == "received_unadmitted" and event["tool_calls"] == [] for event in received)
-    assert not any(event["role"] == "tool" for event in events)
+    assert [event["provider_call_id"] for event in received] == [call.call_id for call in recorder.llm_calls[:3]]
+    assert all(event["content"] == '{"pipeline": {"source": {"plugin": "csv", "opti' for event in received[:2])
+    assert all(event["admission"] == "received_unadmitted" and event["tool_calls"] == [] for event in received[:2])
+    assert received[2]["admission"] == "admitted" and received[2]["content"] is None
+    [refused_call] = received[2]["tool_calls"]
+    assert refused_call["tool_name"] == "emit_pipeline_proposal"
+    assert [event["tool_call_id"] for event in events if event["role"] == "tool"] == [refused_call["tool_call_id"]]
     assert recorder.invocations == ()
     assert [call.error_message for call in recorder.llm_calls[:2]] == ["response_truncated", "response_truncated"]
     notice = next(

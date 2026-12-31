@@ -158,7 +158,7 @@ async def test_planner_decline_uses_estimated_cost_headroom_before_naming_the_te
     reviews: list[object] = []
 
     async def refused_review(**kwargs):
-        # The continuation budget refuses the review before any provider call.
+        # Isolate terminal-reason selection from the provider call itself.
         reviews.append(kwargs["continuation_budget"])
         return AdvisorCheckpointVerdict(
             ok=False,
@@ -224,6 +224,9 @@ async def test_planner_decline_uses_estimated_cost_headroom_before_naming_the_te
             ("trusted_system_notice", f"{_BUDGET_DETAIL} {suggestion}"),
             ("trusted_system_notice", "The completion review could not finish, so the reply was withheld."),
         ]
+    else:
+        assert _BUDGET_DETAIL not in blocked.message
+        assert blocked.message.endswith(policy._REVIEW_REPLY_UNREVIEWED_NOTICE)
     assert candidate not in blocked.message
 
 

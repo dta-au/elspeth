@@ -2366,8 +2366,10 @@ def test_planner_cost_follows_each_calls_own_answer(
     failed = [call for call in _llm_call_records(engine) if call["status"] != "success"]
     assert left == []
     assert [call["provider_cost"] for call in failed] == costs
-    assert reviews == 1
-    assert _DECLINE_TEXT in settled.final.text
+    # A request that is still too large without earlier history ends the turn, whatever its price.
+    published = len(answers) == 1
+    assert reviews == int(published)
+    assert (_DECLINE_TEXT in settled.final.text) is published
 
 
 @pytest.mark.parametrize(

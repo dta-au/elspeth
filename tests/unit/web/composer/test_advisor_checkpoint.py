@@ -422,11 +422,11 @@ async def test_rejection_survives_simultaneous_cost_refusal(make_service, clean_
 async def test_a_size_rejection_under_a_continuation_budget_is_withheld_with_the_rejection_kept(
     make_service, clean_runnable_state, physical_advisor, monkeypatch, dispatch_refused
 ):
-    """A size rejection under a continuation budget retains its own bounded resend policy.
+    """A size rejection under a continuation budget retains its own ending.
 
-    The rejected calls have no prices, so each uses one equal cost share. The size policy may
-    resend once without earlier history while the request still has cost headroom. The budget,
-    custody and recorder are real; ``check_dispatch`` is wrapped only to count its refusals.
+    The error carries no server response, so the call has no proven price and uses one equal
+    cost share. With no earlier history to shed, the request is not resent. The budget, custody
+    and recorder are real; ``check_dispatch`` is wrapped only to count its refusals.
 
     The ``control-dispatch-refused`` case controls that counter only: it forces one refusal on
     a first attempt, with no rejection retained, so the count is shown to see a refusal. It does
@@ -506,9 +506,9 @@ async def test_a_size_rejection_under_a_continuation_budget_is_withheld_with_the
     if dispatch_refused:
         assert (len(refusals), len(calls), verdict.provider_failure) == (1, 0, None)
         return
-    assert (len(calls), len(recorder.llm_calls), len(refusals)) == (2, 2, 0)
-    assert all(call.provider_cost is None for call in recorder.llm_calls)
-    assert budget.unknown_cost_calls == 2
+    assert (len(calls), len(recorder.llm_calls), len(refusals)) == (1, 1, 0)
+    assert [(call.provider_cost, call.provider_cost_source) for call in recorder.llm_calls] == [(None, "not_available")]
+    assert budget.unknown_cost_calls == 1
     assert (verdict.ok, verdict.failure_class, verdict.retryable) == (False, "request_rejected", False)
     assert verdict.provider_failure is not None
     assert verdict.provider_failure.original is size
@@ -611,19 +611,19 @@ async def test_planner_decline_accounts_for_advisor_dispatch_before_cost(
             **fenced,
         )
 
-    assert len(calls) == (2 if entered else 0)
-    assert len(recorder.llm_calls) == (2 if entered else 1)
+    assert len(calls) == int(entered)
+    assert len(recorder.llm_calls) == 1
     assert all(
         call.error_class == ("ProviderTransportEncodingFailure" if entered else "InvalidHTTPHeaderValue")
         and call.provider_cost is None
         and call.provider_cost_source == "not_available"
         for call in recorder.llm_calls
     )
-    assert budget.reserved_calls == (3 if entered else 2) and budget.validated_cost == Decimal("0.25")
+    assert budget.reserved_calls == 2 and budget.validated_cost == Decimal("0.25")
     assert result.advisor_terminal_publication.reason == "unavailable"
     assert "existing request limits" not in result.message
     assert candidate not in result.message
-    assert budget.unknown_cost_calls == (2 if entered else 0) and budget.has_cost_headroom()
+    assert budget.unknown_cost_calls == int(entered) and budget.has_cost_headroom()
     with pytest.raises(AuditIntegrityError, match="same advisor call twice"):
         budget.consume_call(recorder.llm_calls[-1], retained=True)
 
@@ -698,7 +698,7 @@ async def test_retained_size_rejection_survives_a_resend_refused_at_dispatch(
         )
 
     assert sends == 2 and dispatch_checks == 1
-    assert budget.unknown_cost_calls == 1
+    assert budget.unknown_cost_calls == 0
     assert (verdict.failure_class, verdict.retryable) == ("budget_exhausted", False)
     assert verdict.provider_failure is not None
     assert verdict.provider_failure.original is size
