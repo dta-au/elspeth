@@ -326,7 +326,12 @@
       "Recorded, not proved"
     ],
     [
-      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages.",
+      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Remove any such row; the server owns it and adds it when applicable.",
       "open",
       "Recorded, not proved"
     ],
@@ -441,7 +446,12 @@
       "Recorded, not proved"
     ],
     [
-      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages.",
+      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Remove any such row; the server owns it and adds it when applicable.",
       "open",
       "Recorded, not proved"
     ],
@@ -631,7 +641,12 @@
       "Recorded, not proved"
     ],
     [
-      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages.",
+      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Remove any such row; the server owns it and adds it when applicable.",
       "open",
       "Recorded, not proved"
     ],

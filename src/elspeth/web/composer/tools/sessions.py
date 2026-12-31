@@ -1135,7 +1135,6 @@ def _build_set_pipeline_candidate(
                 tool_name="set_pipeline",
                 component_id="source",
                 source=True,
-                defer_source_owner_error=source_blob_id is not None or inline_blob is not None,
             )
         )
         if review_metadata_error is not None:

@@ -176,6 +176,11 @@
       "recorded, not proved"
     ],
     [
+      "An aggregation routes the whole batch to `on_error`.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
       "An output that declares a field by its header spelling ends the run because the setting is wrong for every row.",
       "open",
       "recorded, not proved"

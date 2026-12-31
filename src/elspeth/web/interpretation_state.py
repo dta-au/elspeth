@@ -51,6 +51,7 @@ from elspeth.web.composer.source_demand import (
     parse_source_data_contract_accepted_fields,
     source_data_contract_artifact_hash,
     source_data_contract_fields_for_demand_recompute,
+    stamp_source_options_with_guarantees,
 )
 
 # ``SOURCE_AUTHORING_KEY`` is re-exported in the explicit ``X as X`` form on
@@ -4977,10 +4978,15 @@ def _reconcile_source_options(
     proposed_index = _validated_review_index(proposed.options)
     previous_index = _validated_review_index(previous.options) if previous is not None and previous.plugin == proposed.plugin else {}
     omitted_server_rows: set[_ReviewIdentity] = set()
-    for identity, stored_row in previous_index.items():
-        if identity[1] is InterpretationKind.SOURCE_DATA_CONTRACT and identity not in proposed_index:
-            proposed_index[identity] = stored_row
-            omitted_server_rows.add(identity)
+    if stamp_source_options_with_guarantees(proposed.options, ()) is None:
+        proposed_index = {
+            identity: row for identity, row in proposed_index.items() if identity[1] is not InterpretationKind.SOURCE_DATA_CONTRACT
+        }
+    else:
+        for identity, stored_row in previous_index.items():
+            if identity[1] is InterpretationKind.SOURCE_DATA_CONTRACT and identity not in proposed_index:
+                proposed_index[identity] = stored_row
+                omitted_server_rows.add(identity)
     proposed_authoring = _source_authoring_metadata(proposed.options)
     previous_authoring = _source_authoring_metadata(previous.options) if previous is not None else None
     proposed_invented = _requirement_for_kind(tuple(proposed_index.values()), InterpretationKind.INVENTED_SOURCE)
