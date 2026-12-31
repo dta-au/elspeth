@@ -316,6 +316,7 @@ def _diagnostics(count):
                 "token_id": token,
                 "row_id": f"row-{index}",
                 "row_index": index,
+                "source_node_id": "neutral_source",
                 "lineage": [],
                 "join_group_id": None,
                 "step_in_pipeline": 1,
