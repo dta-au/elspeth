@@ -11,7 +11,7 @@ with sink output configuration.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Container, Iterable, Mapping
 from enum import StrEnum, auto
 
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
@@ -23,6 +23,12 @@ class HeaderMode(StrEnum):
     NORMALIZED = auto()  # Python identifiers: "amount_usd"
     ORIGINAL = auto()  # Source headers: "'Amount USD'"
     CUSTOM = auto()  # Explicit mapping: "AMOUNT_USD"
+
+
+def first_free_fallback_name(name: str, occupied: Container[str]) -> str:
+    while name in occupied:
+        name += "__fallback"
+    return name
 
 
 def merge_original_header_contracts(existing: SchemaContract, incoming: SchemaContract) -> SchemaContract:

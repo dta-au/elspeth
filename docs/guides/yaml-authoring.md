@@ -656,13 +656,20 @@ sinks:
 Routing a failed row to a file preserves the data for inspection; it does not
 turn that row into a successful result. Failure reasons remain in Landscape,
 so do not assume an error sink adds an `error` column to the original row.
-A row that an output refused goes to its failsink with its own fields and
-`__diversion_reason`, `__diverted_from` and `__diversion_timestamp`; a CSV
-failsink puts the columns it does not have yet at the right of its header and
-leaves them empty in all other records. A row that the failsink cannot write
+
+If `on_write_failure` names a failsink, ELSPETH sends each refused row there
+with three added fields, `__diversion_reason`, `__diverted_from` and
+`__diversion_timestamp`.
+For each refused row, your fields keep their names. ELSPETH adds `__fallback`
+to each of its three names until it is free in that row. With normalized
+headers and no suffixed input keys, if a row has a value in
+`<name>__fallback`, that is ELSPETH’s value and `<name>` is yours.
+
+A CSV failsink adds new columns at the right of its header and leaves them
+empty in records that lack those fields. A row that the failsink cannot write
 either, or that lacks a field the failsink requires, is dropped with audit
 evidence, and the run goes on.
-`__diversion_reason` holds a checksum of the reason; the reason itself is in the
+The reason value ELSPETH adds is a checksum. The reason itself is in the
 audit record of the output that refused the row, which
 `elspeth explain --run <run id> --row <row id> --database <audit database> --json`
 shows under `node_states`. Without `--json` the command opens a full-screen view,

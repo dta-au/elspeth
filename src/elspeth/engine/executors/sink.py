@@ -49,7 +49,7 @@ from elspeth.contracts.errors import (
 from elspeth.contracts.field_spelling import DeclaredSpellings
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.hashing import canonical_json_loads, stable_hash
-from elspeth.contracts.header_modes import merge_original_header_contracts, with_rendered_headers
+from elspeth.contracts.header_modes import first_free_fallback_name, merge_original_header_contracts, with_rendered_headers
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract import SchemaContract
@@ -1491,12 +1491,10 @@ class SinkExecutor:
         for token, index, primary_state in primary_divert_states:
             diversion = diversion_by_index[index]
             reason_hash = diversion_reason_hashes[index]
-            raw_row = {
-                **diversion.row_data,
-                DIVERSION_REASON_FIELD: f"effect-diversion:{reason_hash}",
-                DIVERTED_FROM_FIELD: sink_name,
-                DIVERSION_TIMESTAMP_FIELD: stable_timestamp,
-            }
+            raw_row = dict(diversion.row_data)
+            raw_row[first_free_fallback_name(DIVERSION_REASON_FIELD, raw_row)] = f"effect-diversion:{reason_hash}"
+            raw_row[first_free_fallback_name(DIVERTED_FROM_FIELD, raw_row)] = sink_name
+            raw_row[first_free_fallback_name(DIVERSION_TIMESTAMP_FIELD, raw_row)] = stable_timestamp
             try:
                 row = normalize_for_canonical(raw_row)
             except (TypeError, ValueError) as exc:

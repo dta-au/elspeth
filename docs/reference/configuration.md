@@ -1137,10 +1137,16 @@ sinks:
 | `options` | object | No | Plugin-specific configuration |
 
 A failsink can also be a normal target of the same run. All its rows go to one
-output, in every mode. In a CSV failsink, a diverted row adds the columns it
-needs at the right of the header (its own fields, `__diversion_reason`,
-`__diverted_from` and `__diversion_timestamp`), and all other records have
-empty cells there, including those of an earlier file in `mode: append`.
+output, in every mode. For rows sent by `on_write_failure`, ELSPETH adds
+`__diversion_reason`, `__diverted_from` and `__diversion_timestamp`.
+For each refused row, your fields keep their names. ELSPETH adds `__fallback`
+to each of its three names until it is free in that row. With normalized
+headers and no suffixed input keys, if a row has a value in
+`<name>__fallback`, that is ELSPETH’s value and `<name>` is yours.
+
+A CSV failsink adds any new columns at the right of the header. Records that
+lack those fields have empty cells there, including records already in the
+file in `mode: append`.
 
 When an output appends to a file that already exists, a direct row may
 use an existing fallback column if its schema permits that field. This also
