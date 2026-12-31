@@ -11,6 +11,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import date
+from functools import partial
 from math import isfinite
 from typing import Any, Literal, cast
 
@@ -23,6 +24,7 @@ from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.config import MAX_IN_MEMORY_PIPELINE_YAML_DEPTH
+from elspeth.core.pipeline_yaml import pipeline_text
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
@@ -287,11 +289,6 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
             mapping[key] = self.construct_object(value_node, deep=deep)  # type: ignore[no-untyped-call]
         return mapping
 
-    def construct_yaml_str(self, node: yaml.nodes.ScalarNode) -> str:
-        # YAML reads a character written as two escapes, as JSON writes an emoji, as two halves. Join them as JSON does.
-        text = self.construct_scalar(node)
-        return text.encode("utf-16", "surrogatepass").decode("utf-16", "surrogatepass")
-
     def construct_yaml_timestamp(self, node: yaml.nodes.ScalarNode) -> date:
         # PyYAML also takes a mapping with the key ``=`` for the value of a scalar, and only this constructor then fails on it.
         if type(node) is not yaml.nodes.ScalarNode:
@@ -299,7 +296,7 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
         return super().construct_yaml_timestamp(node)
 
 
-_UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:str", _UniqueKeySafeLoader.construct_yaml_str)
+_UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:str", partial(pipeline_text, errors="surrogatepass"))
 _UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:timestamp", _UniqueKeySafeLoader.construct_yaml_timestamp)
 
 
@@ -1163,8 +1160,6 @@ def composition_state_from_runtime_yaml(pipeline_yaml: str, *, version: int = 1)
         raise RuntimeYamlImportError(f"pipeline YAML exceeds the {MAX_RUNTIME_YAML_IMPORT_CHARS} character import limit")
     try:
         _reject_yaml_aliases(pipeline_yaml)
-        # Explicit Loader= is intentional: _UniqueKeySafeLoader subclasses
-        # SafeLoader and only tightens mapping construction.
         parsed = yaml.load(pipeline_yaml, Loader=_UniqueKeySafeLoader)
     except _DuplicateYamlKeyError as exc:
         raise RuntimeYamlImportError(str(exc)) from exc

@@ -1860,6 +1860,7 @@ def _mutation_result(
     post_call_hints: tuple[ComposerHint, ...] = (),
     full_replacement: bool = False,
     component_echo: bool = True,
+    edge_origins: tuple[str, ...] = (),
     catalog: PolicyCatalogView | None = None,
 ) -> ToolResult:
     """Build a ToolResult for a successful mutation.
@@ -1905,9 +1906,9 @@ def _mutation_result(
     else:
         validation = catalog.validate_composition_state(new_state).validation
         validation_snapshot_hash = catalog.snapshot.snapshot_hash
-    echo = None if full_replacement or not component_echo else _applied_component_echo(new_state, affected)
-    if echo == ECHO_OMITTED_NO_EXACT_FORM:
-        # The graph has no exact set_pipeline form, so no mutation on it can echo.
+    echo = None if full_replacement or not component_echo else _applied_component_echo(new_state, affected, edge_origins)
+    if echo == ECHO_OMITTED:
+        # The graph has no exact set_pipeline form, or the component is over the ceiling.
         echo = None
         post_call_hints = (*post_call_hints, _ECHO_OMITTED_HINT)
     return ToolResult(
@@ -4406,7 +4407,7 @@ def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[_SetPipe
 # WHOLE state in the wider diagnostic serialization, so the cap bounds a
 # pathological single response — it is not a parsimony budget.
 _APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES: Final[int] = 16 * 1024
-ECHO_OMITTED_NO_EXACT_FORM: Final = "no_exact_form"
+ECHO_OMITTED: Final = "omitted"
 _ECHO_OMITTED_HINT: Final = ComposerHint(
     "The applied_component echo is omitted for this graph; get_pipeline_state for the component shows what was stored.",
     requires_tools=frozenset({"get_pipeline_state"}),
@@ -4416,7 +4417,8 @@ _ECHO_OMITTED_HINT: Final = ComposerHint(
 def _applied_component_echo(
     state: CompositionState,
     affected: tuple[str, ...],
-) -> AppliedComponentEcho | Literal["no_exact_form"] | None:
+    edge_origins: tuple[str, ...],
+) -> AppliedComponentEcho | Literal["omitted"] | None:
     """Project the components a successful mutation applied, post-finalizer.
 
     Alongside identities of structured prompt reviews, the echo gives the exact ``set_pipeline`` arguments that
@@ -4436,11 +4438,10 @@ def _applied_component_echo(
     exists to avoid.
 
     Returns ``None`` when nothing resolves (a removal whose subject is gone
-    from the new state) or when the canonical projection exceeds
-    ``_APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES``, and
-    ``ECHO_OMITTED_NO_EXACT_FORM`` when a component resolves but the state
-    cannot be represented as exact ``set_pipeline`` arguments (the caller
-    says so in one hint line). An oversized echo is dropped WHOLE, never
+    from the new state), and ``ECHO_OMITTED`` when a component resolves but the
+    state cannot be represented as exact ``set_pipeline`` arguments or the
+    canonical projection exceeds ``_APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES``
+    (the caller says so in one hint line). An oversized echo is dropped WHOLE, never
     truncated: half a component reads as a complete one and would author a
     wrong repair.
     """
@@ -4461,7 +4462,7 @@ def _applied_component_echo(
                 source_names.append(source_name)
             continue
         # A drawn edge names a source by its plain key. A step of the same name is shown beside it.
-        if component in state.sources and component not in source_names:
+        if component in edge_origins and component in state.sources and component not in source_names:
             source_names.append(component)
         if component in state_node_ids:
             node_ids.add(component)
@@ -4476,7 +4477,7 @@ def _applied_component_echo(
         # The public authoring payload is unavailable for this state; the
         # model can still get the diagnostic view (and the exact reason) from
         # get_pipeline_state. An echo is never worth a second projection.
-        return ECHO_OMITTED_NO_EXACT_FORM
+        return ECHO_OMITTED
     assert payload is not None
     # Storage-path redaction runs on the full authoring payload before the echo
     # is narrowed: same bytes redacted, and the echo is then assembled directly
@@ -4522,5 +4523,5 @@ def _applied_component_echo(
         return None
 
     if len(canonical_json(echo).encode("utf-8")) > _APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES:
-        return None
+        return ECHO_OMITTED
     return echo

@@ -272,9 +272,13 @@ _JSON_OTHER_ENCODING: Final[re.Pattern[str]] = re.compile(r"[\x00\x1b\ufffd]")
 _JSON_DOCUMENT_PARSE_FAILED: Final = "configured_json_document_parse_failed: bounded sample cannot establish the selected array"
 _BAD_FIRST = "The JSON is malformed before the first record."
 _ARRAY_ADVICE = (
-    "The fields come from the first top-level array of objects, {!r}. "
+    "The fields come from the first top-level array of objects, {}. "
     "If its entries are the records and this is one JSON document, set data_key to that name."
 )
+
+
+def _array_advice(name: str | None) -> str:
+    return _ARRAY_ADVICE.format(json.dumps(name)) if name else "An array without a name cannot be selected. Give it a name in the file."
 
 
 class _NonFiniteNumber(ValueError):
@@ -330,7 +334,7 @@ def _leading_json_records(text: str, data_key: str | None, warnings: list[str], 
                 break  # the sample may have cut this value short
             records.append(record)
             if discover and wrapped and len(records) == 1:
-                warnings.append(_ARRAY_ADVICE.format(data_key))
+                warnings.append(_array_advice(data_key))
             if separator not in ("", ",", "]"):
                 raise json.JSONDecodeError("Invalid array separator", text, position)
             if separator != ",":
@@ -1025,7 +1029,7 @@ def _inspect_json(
                 for item in value[:_MAX_ROWS]:
                     if isinstance(item, dict):
                         objects.append(item)
-                warnings.append(_ARRAY_ADVICE.format(name))
+                warnings.append(_array_advice(name))
                 break
         if not objects:
             # No list-of-dicts value found. Treating the wrapper as a single

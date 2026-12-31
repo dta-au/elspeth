@@ -27,7 +27,7 @@ pytestmark = pytest.mark.asyncio
 _BEGINNING = "Only the beginning of the file was inspected."
 _EMPTY = "No whole record was found at the start of the file; it may be longer than the sample, or the records may be elsewhere."
 _WRAPPED = (
-    "The fields come from the first top-level array of objects, {!r}. "
+    "The fields come from the first top-level array of objects, {}. "
     "If its entries are the records and this is one JSON document, set data_key to that name."
 )
 
@@ -127,7 +127,7 @@ async def test_stop_at_record_100_and_bind_the_selected_array(env: dict[str, Any
     assert data["inferred_types"] == {"id": "int"}
     assert _BEGINNING in data["warnings"]
     if prefix:
-        assert _WRAPPED.format("rows") in data["warnings"]
+        assert _WRAPPED.format('"rows"') in data["warnings"]
         if "\n" not in prefix:
             assert data["source_kind"] == "unknown"
             assert any(w.startswith("json_or_jsonl_undecided") for w in data["warnings"])
@@ -190,7 +190,7 @@ async def test_complete_documents_and_json_lines_keep_their_texts(env: dict[str,
     full = await _inspect(env, b'[{"id":1}]'.ljust(8192))
     assert full["inferred_types"] == {"id": "int"} and full["warnings"] == []
     wrapped = await _inspect(env, b'{"rows":[{"id":1}]}')
-    assert wrapped["warnings"] == [_WRAPPED.format("rows")]
+    assert wrapped["warnings"] == [_WRAPPED.format('"rows"')]
     bad = await _inspect(env, b'[{"id":1},')
     assert bad["sample_row_count"] == 0
     assert bad["warnings"] == [
@@ -202,19 +202,32 @@ async def test_complete_documents_and_json_lines_keep_their_texts(env: dict[str,
     assert lines["warnings"] == ["1 jsonl line(s) failed to parse as objects"]
 
 
-@pytest.mark.parametrize("key", ["fields", "a'\n\t\\b", "a" * 300])
+@pytest.mark.parametrize("large", [True, False])
+async def test_empty_array_name_needs_renaming(env: dict[str, Any], large: bool) -> None:
+    body = json.dumps({"": [{"id": 1}], "note": "x" * (9000 if large else 0)}).encode()
+    data = await _inspect(env, body)
+    assert data["observed_headers"] == ["id"]
+    assert "An array without a name cannot be selected. Give it a name in the file." in data["warnings"]
+    assert all("data_key" not in warning for warning in data["warnings"])
+
+
+@pytest.mark.parametrize("key", ["fields", "a'\n\t\\b", "a" * 300, 'München\\orders"\n'])
 @pytest.mark.parametrize("large", [True, False])
 async def test_named_array_advice_opens_the_records_that_supplied_the_fields(env: dict[str, Any], key: str, large: bool) -> None:
     entries = [{"id": "_id", "type": "int"}]
     body = json.dumps({key: entries, "records": [{"amount": 1}], "note": "x" * (270000 if large else 0)}).encode()
     data = await _inspect(env, body)
     assert data["observed_headers"] == ["id", "type"]
-    assert _WRAPPED.format(key) in data["warnings"]
+    [advice] = [warning for warning in data["warnings"] if "data_key" in warning]
+    prefix, suffix = _WRAPPED.split("{}")
+    selected = json.loads(advice.removeprefix(prefix).removesuffix(suffix))
+    assert selected == key
+    assert advice == _WRAPPED.format(json.dumps(key))
     file = {"blob_id": data["redacted_identity"]["blob_id"]}
     if large:
         refused = _execute("get_blob_content", file, _empty_state(), env)
         assert not refused.success and refused.validation.errors[0].error_code == "blob_content_size_limit"
-    options = {"schema": {"mode": "observed"}, "data_key": key}
+    options = {"schema": {"mode": "observed"}, "data_key": selected}
     bound = _execute(
         "set_source_from_blob",
         {**file, "options": options, "on_success": "rows", "on_validation_failure": "discard"},

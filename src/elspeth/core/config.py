@@ -59,6 +59,7 @@ from elspeth.core.llm_profiles import (
     require_lowered_llm_profile_alias,
     validate_profile_alias,
 )
+from elspeth.core.pipeline_yaml import pipeline_loader
 from elspeth.core.secrets import is_secret_field
 
 DynaconfKeyNormalizer = dynaconf_normalization.DynaconfKeyNormalizer
@@ -179,7 +180,7 @@ def load_bounded_pipeline_yaml(yaml_content: str) -> Any:
     """Parse in-memory pipeline YAML with safe construction and local limits."""
     if len(yaml_content.encode("utf-8")) > MAX_IN_MEMORY_PIPELINE_YAML_BYTES:
         raise ValueError(f"YAML content exceeds the {MAX_IN_MEMORY_PIPELINE_YAML_BYTES} byte YAML limit")
-    return _load_within_structure_limits(yaml_content)
+    return _load_within_structure_limits(yaml_content, pipeline_loader(_BoundedInMemoryYamlLoader))
 
 
 RenderedPipelineYamlText = NewType("RenderedPipelineYamlText", str)
@@ -209,14 +210,12 @@ def load_rendered_pipeline_yaml(rendered: RenderedPipelineYamlText) -> Any:
     produced only by :func:`render_pipeline_yaml`, so YAML a user or the CLI
     supplied cannot reach this loader without a visible cast.
     """
-    return _load_within_structure_limits(rendered)
+    return _load_within_structure_limits(rendered, _BoundedInMemoryYamlLoader)
 
 
-def _load_within_structure_limits(yaml_content: str) -> Any:
+def _load_within_structure_limits(yaml_content: str, loader: type[yaml.SafeLoader]) -> Any:
     try:
-        # Explicit Loader= is intentional: _BoundedInMemoryYamlLoader subclasses
-        # SafeLoader and only tightens alias/depth/node limits.
-        return yaml.load(yaml_content, Loader=_BoundedInMemoryYamlLoader)
+        return yaml.load(yaml_content, Loader=loader)
     except (yaml.YAMLError, RecursionError) as exc:
         raise ValueError(f"YAML parse failed: {exc.__class__.__name__}") from exc
 

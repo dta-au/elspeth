@@ -65,6 +65,7 @@ from elspeth.core.dag import ExecutionGraph, GraphValidationError
 from elspeth.core.ids import generate_id
 from elspeth.core.landscape.completion_failures import read_completion_failures, reason_text
 from elspeth.core.logging import route_elspeth_logs_to_stderr
+from elspeth.core.pipeline_yaml import pipeline_loader
 from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
 from elspeth.core.security.command_accesses import active_accesses, command_accesses, current_accesses
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
@@ -1000,7 +1001,7 @@ def _load_raw_yaml(config_path: Path) -> dict[str, Any]:
         ValueError: Parsed YAML root is not a mapping/object.
     """
     with open(config_path) as f:
-        raw_config = yaml.safe_load(f)
+        raw_config = yaml.load(f, Loader=pipeline_loader(yaml.SafeLoader))
 
     if raw_config is None:
         return {}

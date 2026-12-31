@@ -253,6 +253,18 @@ def test_source_route_takes_its_drawn_sink_edge(target: str, live: Any) -> None:
     assert not bare.post_call_hints
 
 
+@pytest.mark.parametrize(("tool", "field"), [("remove_node", "id"), ("remove_output", "sink_name")])
+def test_removal_does_not_echo_an_unrelated_source_of_the_same_name(live: Any, tool: str, field: str) -> None:
+    state = replace(draft(tool), edges=())
+    if tool == "remove_node":
+        state = replace(state, nodes=(*state.nodes, replace(state.nodes[0], id="orders", input="spare")))
+    else:
+        state = replace(state, outputs=(*state.outputs, replace(state.outputs[0], name="orders")))
+    result = execute_tool(tool, {field: "orders"}, state, live[1], plugin_snapshot=live[1].snapshot)
+    assert result.success and result.updated_state.sources == state.sources
+    assert "applied_component" not in result.to_dict()
+
+
 def test_an_edge_edit_shows_the_named_source_it_changed(live: Any) -> None:
     state = draft("upsert_edge")
     args = {"id": "side", "from_node": "orders", "to_node": "other", "edge_type": "on_success", "label": "Changed"}
