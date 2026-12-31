@@ -323,7 +323,7 @@ _PRODUCTION_ENDPOINT_PREAMBLE_AST_SHA256 = {
     # delete_blob: the docstring names the idempotent, cleanup-capable contract.
     "delete_blob": "24bded45619a8b1ff30e436119136e59b1a8e8427fd205cac69cd09d3a96a04e",
 }
-_PRODUCTION_IMPORTS_AST_SHA256 = "1396ecbd37b0ac981dfdb6f2fbc2620d8974bf22ab1d185e8ef41eceb0bf78e7"
+_PRODUCTION_IMPORTS_AST_SHA256 = "def1ea159c21295edc0500408c55adf01212ca3de9081b04fb16755f24d82c77"
 _DOWNLOAD_REGISTRATION = '@router.get("/{blob_id}/content", response_class=Response, responses={200: BLOB_DOWNLOAD_RESPONSE})'
 _SYNTHETIC_IMPORTS_AST_SHA256 = "bf22ef9fa736a3b377459ffb25425e51850ed2d339a2c51f72351e5375010eff"
 _SYNTHETIC_WRITE_IMPORTS_AST_SHA256 = "0431decf9ad787dbcdc2524b11016fcf8d7ff4777c6ed4881ee1c8a977c4bdb5"
@@ -336,9 +336,9 @@ _PRODUCTION_TOP_LEVEL_DEFINITIONS = (
 )
 _PRODUCTION_ENDPOINT_POST_ACQUIRE_AST_SHA256 = {
     # Both creates and the delete bind the user origin inside the lease. A full
-    # storage answers both creates with the limit and the usage as structured detail.
-    "create_blob_upload": "62056617fac56bfea9fe0ce70f0e2ddc616dd269b6d38639fa14cd71ea763fc5",
-    "create_blob_inline": "97607c2851177a92a0bfadd038d22ff54b6c98a803a2b9306f41888799884443",
+    # storage answers both creates with limit, usage and bytes needed from one formatter.
+    "create_blob_upload": "157029a0355ff7a85d5ac6271a3661bc504a96bfc7e661980764f2554e953d11",
+    "create_blob_inline": "be87ab51b339ddf481ceae1c64a62b03aa3720fffab5dc2efccb299c3aa427e3",
     "get_blob_metadata": "adb9f4e1d2d73c3acf7783031fcc1b70ba31776e277458cd0d51f753284356aa",
     # The download response exposes a digest of the same fenced bytes the editor shows.
     "download_blob_content": "bae2531d9f7a98b3df3008d6cfe4efba236a83a29cc3615b1cc947db799505bc",

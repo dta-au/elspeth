@@ -10,7 +10,7 @@ import {
 } from "react";
 import { Button, Icon, Input } from "@/components/ui";
 import { useSessionStore } from "@/stores/sessionStore";
-import { uploadRefusalMessage, useBlobStore } from "@/stores/blobStore";
+import { canRetryUpload, uploadRefusalMessage, useBlobStore } from "@/stores/blobStore";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { PREFILL_CHAT_INPUT_EVENT } from "@/components/catalog/PluginCard";
 import { MessageLengthNotice } from "@/components/chat/MessageLengthNotice";
@@ -203,7 +203,7 @@ export function ChatInput({
   const setText = isControlled
     ? (v: string) => controlledOnChange?.(v)
     : setInternalText;
-  const [uploadStatus, setUploadStatus] = useState<string | null>(null);
+  const [uploadStatus, setUploadStatus] = useState<React.ReactNode>(null);
   // The file being uploaded from this control, while the upload is in flight.
   const [uploadingName, setUploadingName] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -235,6 +235,7 @@ export function ChatInput({
   const setTextRef = useRef(setText);
   setTextRef.current = setText;
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
+  useEffect(() => setUploadStatus(null), [activeSessionId]);
   const composeTimeoutReady = useSessionStore((s) => s.compositionStateLoaded);
   const inconsistentConversation = useSessionStore((s) => s.inconsistentConversation);
   const needsRecovery = useSessionStore((s) => s.unavailableCompositionHead !== null);
@@ -339,8 +340,7 @@ export function ChatInput({
     }
   }
 
-  async function handleFileSelect(e: ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
+  async function handleFileSelect(e: ChangeEvent<HTMLInputElement>, file = e.target.files?.[0]) {
     if (!file || !activeSessionId) return;
 
     const uploadRequestId = crypto.randomUUID();
@@ -379,7 +379,8 @@ export function ChatInput({
       if (accepted) {
         // The reason is shown here: opening the file manager reloads the
         // list, which clears the store's copy of it.
-        setUploadStatus(uploadRefusalMessage(err));
+        setUploadStatus(<>{uploadRefusalMessage(err)}{canRetryUpload(err) &&
+          <Button onClick={() => void handleFileSelect(e, file)}>Retry {file.name}</Button>}</>);
       }
     } finally {
       setUploadingName(null);

@@ -11,7 +11,9 @@ export function formatBytes(bytes: number | string): string {
 }
 
 export function storageQuotaMessage(refusal: StorageQuotaRefusal): string {
-  const amount = `${formatBytes(refusal.usage)} used of ${formatBytes(refusal.limit)}`;
+  const free = BigInt(refusal.limit) - BigInt(refusal.usage);
+  const amount = `${formatBytes(refusal.usage)} used of ${formatBytes(refusal.limit)}` +
+    (refusal.needed === undefined ? "" : `. ${formatBytes(refusal.needed)} needed, ${formatBytes(String(free > 0n ? free : 0n))} free`);
   if (refusal.scope === "container") {
     return `Shared storage quota reached: ${amount} across this deployment. Free shared storage or ask an administrator to increase the shared limit, then try again.`;
   }

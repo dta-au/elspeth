@@ -201,6 +201,14 @@ it.each([
   expect(editor).toHaveValue("my draft");
 });
 
+it("shows needed and free bytes on a shared storage refusal and keeps the draft", async () => {
+  const { alert, editor } = await refuseSave({ status: 413, error_type: "storage_quota_exceeded", detail: "Storage quota reached",
+    storage_quota: { needed: "10", scope: "container", limit: "1000", usage: "995" } });
+  expect(alert).toHaveTextContent("10 B needed, 5 B free");
+  expect(alert).toHaveTextContent(/shared/i);
+  expect(editor).toHaveValue("my draft");
+});
+
 async function refuseSave(failure: unknown) {
   const writeText = vi.fn().mockResolvedValue(undefined);
   Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });

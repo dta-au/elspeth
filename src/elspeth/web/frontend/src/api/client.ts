@@ -1,5 +1,6 @@
 import { canonicalUuid, operationKind, validateComposerRecoveryBody, decodeComposerOperationAck, decodeComposerOperationSnapshot, decodeComposerOperationFailurePage, decodeCompositionProposal } from "./composerOperationDecoder";
 import { keyedRunId } from "@/utils/executionKeys";
+import { formatBytes } from "@/utils/bytes";
 import { authFetch, currentAuthGeneration, getPageToken, isCurrentAuthGeneration, responseOwnsCredential } from "./authSession";
 import { BLOB_LIST_MAX_FILES, BLOB_LIST_PAGE_SIZE, BlobListTruncatedError } from "./blobListing";
 // ============================================================================
@@ -428,6 +429,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
           const bindingLimit = scope === "identity" ? cap : scope === "container" ? ceiling : limit;
           if (bindingLimit !== null && BigInt(bindingLimit) === BigInt(limit)) {
             storageQuota = { cap, ceiling, usage, scope, limit };
+            if (validQuantity(nestedDetail?.needed)) storageQuota.needed = nestedDetail.needed;
           }
         }
       }
@@ -540,7 +542,7 @@ function buildApiError(status: number, errorBody: unknown, statusText: string, s
 
       const explicitDetail = firstStringField(
         [nestedDetail, body],
-        ["detail", "message"],
+        status === 413 ? ["detail", "message", "error"] : ["detail", "message"],
       );
       const firstErrorMessage = errors
         ?.map((entry) => ownField(entry, "message"))
@@ -743,6 +745,7 @@ export async function deleteAdminUser(userId: string, reason: string): Promise<v
   }
 }
 
+let uploadLimit: number | undefined;
 /** Return boot-time system readiness for the web UX. */
 export async function fetchSystemStatus(): Promise<SystemStatus> {
   // Health probe must be snappy: during a network drop a bare fetch can hang
@@ -752,7 +755,9 @@ export async function fetchSystemStatus(): Promise<SystemStatus> {
   const response = await authFetch("/api/system/status", {
     signal: AbortSignal.timeout(5000),
   });
-  return parseResponse<SystemStatus>(response);
+  const status = await parseResponse<SystemStatus & { max_upload_bytes?: number }>(response);
+  uploadLimit = status.max_upload_bytes;
+  return status;
 }
 
 // ── Sessions ────────────────────────────────────────────────────────────────
@@ -1722,6 +1727,10 @@ export async function uploadBlob(
   sessionId: string,
   file: File,
 ): Promise<BlobMetadata> {
+  if (uploadLimit !== undefined && Number.isSafeInteger(uploadLimit) && uploadLimit > 0 && file.size > uploadLimit) {
+    const size = formatBytes(file.size) === formatBytes(uploadLimit) ? file.size.toLocaleString("en-US") + " bytes" : formatBytes(file.size);
+    throw { error_type: "upload_limit", detail: `This file is ${size}. Choose a file of ${formatBytes(uploadLimit)} or less.` };
+  }
   const formData = new FormData();
   formData.append("file", file);
 

@@ -335,6 +335,41 @@ def test_mixed_use_and_binary_refuse(tmp_path) -> None:
         assert conn.execute(select(prompt_file_approvals_table)).all() == []
 
 
+@pytest.mark.parametrize("scope", ["session", "identity", "container"])
+def test_prompt_save_counts_only_the_growth_against_free_storage(tmp_path: Path, scope: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from elspeth.web.coordination.approval_lifecycle_authority import RepositoryApprovalLifecycleAuthority
+    from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
+    from elspeth.web.coordination.quota_policy_authority import RepositoryQuotaPolicyAuthority
+    from tests.unit.web.coordination.test_identity_authority import _actor, _bootstrap
+
+    client, service, _, sid, blob, _, _ = _live_prompt_setup(tmp_path)
+    policies = RepositoryQuotaPolicyAuthority(service._engine)
+    recorded = []
+    monkeypatch.setattr(service.session_operation_authority, "_quota_exceeded_recorder", recorded.append)
+    if scope == "session":
+        settings = client.app.state.settings
+        client.app.state.settings = settings.model_copy(update={"max_blob_storage_per_session_bytes": 14})
+    elif scope == "container":
+        policies.ensure_container_token_policy(tokens_per_day=None, storage_bytes=14, record=recorded.append)
+    else:
+        admin = _bootstrap(RepositoryIdentityAuthority(service._engine, lifecycle_effect=RepositoryApprovalLifecycleAuthority().apply))
+        policies.set_identity_policy(
+            actor=_actor(admin.record.identity_id),
+            identity_id="alice",
+            dimension="storage",
+            value=14,
+            default_tokens_per_day=1000,
+            default_storage_bytes=None,
+            record=recorded.append,
+        )
+    response = _save(client, sid, blob["id"], "é" * 8, blob["content_hash"])
+    print(response.status_code, response.text)
+    assert response.status_code == 413
+    detail = response.json()["detail"]
+    assert (detail["scope"], detail["limit"], detail["usage"], detail["needed"]) == (scope, "14", "12", "4")
+    assert _save(client, sid, blob["id"], "é" * 7, blob["content_hash"]).status_code == 200
+
+
 def test_oversized_text_refuses_without_approval(tmp_path) -> None:
     app, service, _ = _make_app(tmp_path)
     client = SyncASGITestClient(app)
@@ -344,6 +379,7 @@ def test_oversized_text_refuses_without_approval(tmp_path) -> None:
     response = _save(client, session_id, blob["id"], "x" * (256 * 1024 + 1), blob["content_hash"])
     assert response.status_code == 413
     assert response.json()["detail"]["error_code"] == "prompt_file_too_large"
+    assert response.json()["detail"]["message"] == "262,145 bytes. Use 256 KiB or less."
     assert client.get(f"/api/sessions/{session_id}/blobs/{blob['id']}/content").content == b"before"
     with service._engine.connect() as conn:
         assert conn.execute(select(prompt_file_approvals_table)).all() == []

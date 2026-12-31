@@ -3139,6 +3139,7 @@ def _create_app(
         tutorial_profile_row = next(row for row in plugin_policy_readiness.rows if row.id == "tutorial_profile")
         return {
             "composer_available": composer.available,
+            "max_upload_bytes": settings.max_upload_bytes,
             "composer_model": composer.model,
             # The advisor model that gates completion, beside the planner
             # model above and with the same (unauthenticated) disclosure

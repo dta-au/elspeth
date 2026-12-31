@@ -17,6 +17,7 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 import { render, screen, act, waitFor, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { ChatInput } from "./ChatInput";
+import { fetchSystemStatus } from "@/api/client";
 import {
   ACKNOWLEDGEMENT_ACCEPT_LABEL,
   ACKNOWLEDGEMENT_AMEND_LABEL,
@@ -439,6 +440,49 @@ describe("ChatInput upload identity", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
+  it.each([
+    [900 * 1024 ** 3, "900.0 GB"],
+    [2 * 1024 ** 2, "2.0 MB"],
+    [1024 ** 2 + 1, "1,048,577 bytes"],
+  ])("rejects %i bytes before sending", async (size, shown) => {
+    // reset() clears the file list but leaves actions installed by other tests.
+    useBlobStore.setState({ uploadBlob: useBlobStore.getInitialState().uploadBlob });
+    const request = vi.spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ max_upload_bytes: 1024 ** 2 }));
+    try {
+      await fetchSystemStatus();
+      request.mockClear();
+      request.mockImplementation(async () => Response.json({ error: "Request body too large (max 10 MB)" }, { status: 413 }));
+      useSessionStore.setState({ activeSessionId: "session-current" });
+      render(<ChatInput onSend={vi.fn()} disabled={false} inputRef={{ current: null }} />);
+      const input = document.querySelector<HTMLInputElement>('input[type="file"]')!;
+      const file = new File(["a"], "big.csv", { type: "text/csv" });
+      Object.defineProperty(file, "size", { configurable: true, value: size });
+      await userEvent.upload(input, file);
+      const alert = await screen.findByRole("alert");
+      expect([request.mock.calls.length, alert.textContent]).toEqual([0, `This file is ${shown}. Choose a file of 1.0 MB or less.`]);
+      Object.defineProperty(file, "size", { value: 1024 ** 2 });
+      await userEvent.upload(input, file);
+      await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    } finally { request.mockRestore(); }
+  });
+
+  it.each(["A run is active in this session. Wait for it to finish or stop it, then try again.",
+    "Composer is busy in this session. Wait for the turn or edit to finish, then try again."])("keeps the draft and file on refusal: %s", async (detail) => {
+    const upload = vi.fn().mockRejectedValueOnce({status: 409, detail}).mockResolvedValue({ filename: "keep.csv" });
+    useSessionStore.setState({ activeSessionId: "session-current" });
+    useBlobStore.setState({ uploadBlob: upload });
+    render(<ChatInput onSend={vi.fn()} disabled={false} inputRef={{ current: null }} />);
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "keep draft" } });
+    const file = new File(["x"], "keep.csv", {type: "text/csv"});
+    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, file);
+    expect(await screen.findByRole("alert")).toHaveTextContent(detail);
+    expect(input).toHaveValue("keep draft");
+    await userEvent.click(screen.getByRole("button", {name: /Retry keep.csv/}));
+    expect(upload.mock.calls[1][1]).toBe(file);
+    await waitFor(() => expect((input as HTMLTextAreaElement).value).toContain("keep.csv"));
+  });
+
   it("shows a current upload failure accepted by its owner fence", async () => {
     const uploadError = new Error("current upload failure");
     const onBlobUploadRejected = vi.fn().mockReturnValue(true);
@@ -470,9 +514,14 @@ describe("ChatInput upload identity", () => {
   });
 
   it.each([
-    [{ status: 415, detail: "Unsupported Media Type" }, "Unsupported file type. Please use CSV, JSON, JSONL, or plain text."],
-    [{ status: 413, detail: "Payload Too Large" }, "File exceeds the maximum upload size."],
-  ])("shows the upload refusal reason beside the chat upload control (%o)", async (refusal, reason) => {
+    [{ status: 422, detail: "Filename cannot be blank" }, "Filename cannot be blank", false],
+    [{ status: 408 }, "The upload timed out.", true],
+    [{ status: 503, detail: "Service Unavailable" }, "Uploads are busy.", true],
+    [new TypeError("Failed to fetch"), "Check your connection", true],
+    [{ status: 415, detail: "Unsupported Media Type" }, "Unsupported file type. Please use CSV, JSON, JSONL, or plain text.", false],
+    [{ status: 413, detail: "Payload Too Large" }, "File exceeds the maximum upload size.", false],
+    [{ status: 413, error_type: "storage_quota_exceeded" }, "Storage quota reached.", true],
+  ])("shows the upload refusal reason beside the chat upload control (%o)", async (refusal, reason, retry) => {
     useSessionStore.setState({ activeSessionId: "session-current" });
     useBlobStore.setState({ uploadBlob: vi.fn().mockRejectedValue(refusal) });
 
@@ -493,6 +542,7 @@ describe("ChatInput upload identity", () => {
     );
 
     expect(await screen.findByRole("alert")).toHaveTextContent(reason);
+    expect(screen.queryByRole("button", { name: "Retry current.csv" }) !== null).toBe(retry);
   });
 
   it("shows an upload in progress beside the input until it settles", async () => {

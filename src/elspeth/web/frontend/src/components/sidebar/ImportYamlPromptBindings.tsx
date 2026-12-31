@@ -32,7 +32,7 @@ export interface ImportYamlPromptBindingsProps {
   disabled: boolean;
   /** Progress of the files being added, for example "Uploading 3 of 32…"; null when idle. */
   uploadStatus: string | null;
-  uploadError: string | null;
+  uploadError: React.ReactNode;
   onAnswer: (fieldPath: string, answer: string) => void;
   onUseCommonForRest: (step: StepPrompts) => void;
   onAddFiles: (event: ChangeEvent<HTMLInputElement>) => void;

@@ -135,15 +135,22 @@ function focusWhenShown(trigger: HTMLElement): void {
   returnObserver = observer;
 }
 
+export function canRetryUpload(err: unknown): boolean {
+  const { status, error_type: type, storage_quota: quota } = (err ?? {}) as Partial<ApiError>;
+  return status === 413 ? !!quota || type === "storage_quota_exceeded" : type !== "upload_limit" && status !== 415 && status !== 422;
+}
 /** User-facing reason for a failed upload: storage quota, size, file type, or a generic retry. */
 export function uploadRefusalMessage(err: unknown): string {
   const refusal = (typeof err === "object" && err !== null ? err : {}) as Partial<ApiError>;
-  if (refusal.status === 409 && refusal.detail) return refusal.detail;
+  if (err instanceof TypeError) return "Check your connection and try again.";
+  if (refusal.status === 408) return "The upload timed out. Try again.";
+  if (refusal.status === 503) return "Uploads are busy. Try again shortly.";
+  if ((refusal.status === 409 || refusal.status === 422 || refusal.error_type === "upload_limit") && refusal.detail) return refusal.detail;
   if (refusal.status === 413 && refusal.storage_quota !== undefined) return storageQuotaMessage(refusal.storage_quota);
   if (refusal.status === 413 && refusal.error_type === "storage_quota_exceeded") {
     return "Storage quota reached. Free storage or ask an administrator to review the applicable limit, then try again.";
   }
-  if (refusal.status === 413) return "File exceeds the maximum upload size.";
+  if (refusal.status === 413) return `${refusal.detail ?? ""} File exceeds the maximum upload size.`.trim();
   if (refusal.status === 415) return "Unsupported file type. Please use CSV, JSON, JSONL, or plain text.";
   return "Upload failed. Please try again.";
 }
