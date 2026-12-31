@@ -45,6 +45,7 @@ from elspeth.web.secrets.service import ScopedSecretResolver
 from elspeth.web.secrets.wiring_policy import SecretWiringRuleSettings
 from elspeth.web.sessions import graph_recovery, models, prompt_file_review
 from tests.fixtures.factories import make_source_context
+from tests.helpers.app_session_engines import APP_SESSION_ENGINES
 from tests.helpers.composer_effect_origins import composer_origin, effect_binder
 from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.helpers.session_fences import acquire_compose_context
@@ -264,7 +265,7 @@ def seed(s: Any, n: str) -> None:
 async def session(root: Path, n: str, path: str) -> AsyncIterator[Any]:
     async with AsyncExitStack() as stack:
         app, ss = routes._make_app(root)
-        stack.callback(routes._APP_SESSION_ENGINES.remove, ss._engine)
+        stack.callback(APP_SESSION_ENGINES.remove, ss._engine)
         stack.callback(ss._engine.dispose)
         dialect = web._STRICT if path.endswith("strict") else ToolContractDialect.NONE
         settings = _make_settings(root, composer_model=_settings_for(dialect).composer_model, secret_wiring_allowlist=RULES)

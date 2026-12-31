@@ -12,9 +12,6 @@ from tests.fixtures.audit_hashing import fake_sha256
 from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.test_routes import (
-    _close_app_session_engines as _close_app_session_engines,
-)
-from tests.unit.web.sessions.test_routes import (
     _create_test_composition_proposal,
     _make_app,
     _save_test_composition_state,

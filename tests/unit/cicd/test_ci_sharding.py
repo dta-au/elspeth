@@ -1995,7 +1995,7 @@ def test_all_mode_manifest_refuses_boolean_and_float_integer_substitutes(tmp_pat
 def test_workflow_requires_all_shards_and_combined_unchanged_floors() -> None:
     jobs = _activation_workflow_jobs()
     matrix = jobs["test"]["strategy"]["matrix"]
-    assert matrix["shard"] == list(range(8))
+    assert matrix["shard"] == list(range(16))
     assert jobs["test"]["strategy"]["max-parallel"] == 4
     assert jobs["test"]["env"]["PYTEST_WORKERS"] == "2"
     aggregate = jobs["coverage"]
@@ -2037,7 +2037,7 @@ def _assert_activation_contract(jobs: dict[str, Any]) -> None:
         assert args[:3] == ["tests/", "-p", "scripts.ci_test_shards"]
         assert args.count("--ci-partition=ordinary") == 1
         assert args[args.index("-n") + 1] == "$PYTEST_WORKERS"
-        assert "--ci-shard-count=8" in args and "--ci-shard-index=${{ matrix.shard }}" in run
+        assert "--ci-shard-count=16" in args and "--ci-shard-index=${{ matrix.shard }}" in run
         assert "--ci-shard-report=shard-manifest.json" in args
         assert not any(arg == "-m" or arg.startswith("--markexpr") or arg in {"-o", "--override-ini"} for arg in args)
     upload = _activation_step(jobs["test"], "Upload shard coverage and selection evidence")
@@ -2086,7 +2086,7 @@ def _assert_activation_contract(jobs: dict[str, Any]) -> None:
         "--artifact-dir",
         f"proof-evidence/{LANE}",
         "--shard-count",
-        "8",
+        "16",
         "--partitioned",
         "--python-version",
         LANE,
@@ -2228,7 +2228,7 @@ def test_native_proof_result_must_succeed_before_evidence_or_ci_success(
 def test_yaml_partition_validation_consumes_real_tiny_evidence_and_refuses_missing_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, omit_proof: bool
 ) -> None:
-    artifacts = _long_run_artifacts(tmp_path, monkeypatch, count=8)
+    artifacts = _long_run_artifacts(tmp_path, monkeypatch, count=16)
     root = tmp_path / "proof-evidence"
     root.mkdir()
     artifacts.rename(root / LANE)
@@ -2250,5 +2250,5 @@ def test_yaml_partition_validation_consumes_real_tiny_evidence_and_refuses_missi
     if omit_proof:
         assert "Missing producer evidence" in completed.stderr
     else:
-        assert len(json.loads(completed.stdout)["selected_artifacts"]) == 12
+        assert len(json.loads(completed.stdout)["selected_artifacts"]) == 20
     assert (tmp_path / ".coverage").exists() is (not omit_proof)

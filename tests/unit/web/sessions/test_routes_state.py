@@ -80,7 +80,6 @@ from tests.unit.web.sessions.test_routes import (
     _ready_blob_record,
     _save_test_composition_state,
 )
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
 
 def test_merge_composer_meta_replaces_gates_in_place_and_thaws_opaque_values() -> None:

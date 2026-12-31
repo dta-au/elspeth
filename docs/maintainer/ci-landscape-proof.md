@@ -1,6 +1,6 @@
 # GitHub Actions CI and Landscape proofs
 
-[CI](../../.github/workflows/ci.yaml) runs eight ordinary shards and calls the
+[CI](../../.github/workflows/ci.yaml) runs sixteen ordinary shards and calls the
 [Landscape proof workflow](../../.github/workflows/landscape-long-run.yml).
 Both use GitHub-hosted `ubuntu-24.04` runners. Each ordinary and Integration
 shard runs two pytest workers. The three `Integration (shard N)` jobs feed
@@ -69,7 +69,7 @@ collection. Each proof must record a successful singleton call; pytest exit
 zero alone is insufficient. Coverage databases must match finalized hashes
 and contain executed source lines.
 
-The consumer requires eight ordinary and three proof producers for the 3.14
+The consumer requires sixteen ordinary and three proof producers for the 3.14
 lane, verifies their disjoint complete union and re-derives the weighted
 assignment. It also requires a separate, disjoint timing-sensitive selection
 with a recorded outcome for every test and at least one pass. It combines

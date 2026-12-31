@@ -29,6 +29,7 @@ from elspeth.web.composer.tools.wire_projection import wire_tool_definitions
 from elspeth.web.sessions import models
 from elspeth.web.sessions.converters import state_from_record
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
+from tests.helpers.app_session_engines import APP_SESSION_ENGINES
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.tool_calls import execute_tool, open_call
 from tests.unit.web.composer import test_prompt_patch_reviews as prompts
@@ -818,7 +819,7 @@ async def test_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request:
     h = await _gate_session(tmp_path, monkeypatch, decided=False)
     engine = h.service._engine
     request.addfinalizer(engine.dispose)
-    request.addfinalizer(partial(routes._APP_SESSION_ENGINES.remove, engine))
+    request.addfinalizer(partial(APP_SESSION_ENGINES.remove, engine))
     parked = await recovery._head(h)
     original = state_from_record(parked)
     assert len(original.nodes) == 1 and all(deep_thaw(original.to_dict()["nodes"][0])[k] == v for k, v in cards.GATE.items())

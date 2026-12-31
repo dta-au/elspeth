@@ -14,7 +14,6 @@ from elspeth.web.composer.yaml_generator import generate_public_yaml, generate_y
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.interpretation_state import materialize_state_for_authoring
 from tests.unit.web.sessions.test_import_source_binding_prompt_file import _yaml
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
 
 def draft(term: str = "very cool", *, repeated: bool = False) -> CompositionState:

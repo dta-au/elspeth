@@ -29,7 +29,6 @@ from tests.unit.web.sessions.routes.composer.test_block_outlasts_an_automatic_de
 from tests.unit.web.sessions.routes.composer.test_import_stored_form import _yaml
 from tests.unit.web.sessions.test_composer_worker_historical_controls import _wait_for_real_expiry
 from tests.unit.web.sessions.test_revert_checkpoint_recovery import _damage
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 from tests.unit.web.sessions.test_routes import _make_authoring_valid_partial, _make_composer_mock, _session_app
 
 from elspeth.web.composer.protocol import ComposerConvergenceError

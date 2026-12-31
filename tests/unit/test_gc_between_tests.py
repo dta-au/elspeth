@@ -5,8 +5,10 @@ import weakref
 from types import SimpleNamespace
 
 import pytest
+from sqlalchemy import create_engine
 
-from tests.conftest import pytest_runtest_protocol
+from tests.conftest import pytest_runtest_protocol, pytest_runtest_teardown
+from tests.helpers.app_session_engines import APP_SESSION_ENGINES
 
 
 def test_ordinary_heap_is_frozen_but_new_cycles_are_collectible() -> None:
@@ -33,3 +35,18 @@ def test_heap_is_refreshed_every_256_tests_and_thawed_for_a_separate_selection(m
     pytest_runtest_protocol(item)
     pytest_runtest_protocol(item)
     assert calls[6:] == ["unfreeze"]
+
+
+class TestFinishedTestsAreReleased:
+    def test_an_item_lets_go_of_its_instance_and_the_open_session_engines(self, request: pytest.FixtureRequest) -> None:
+        item = request.node
+        assert item.instance is self
+        engine = create_engine("sqlite://")
+        APP_SESSION_ENGINES.append(engine)
+        teardown = pytest_runtest_teardown(item, None)
+        next(teardown)
+        assert item.instance is self
+        with pytest.raises(StopIteration):
+            next(teardown)
+        assert not {"_instance", "_obj"} & item.__dict__.keys()
+        assert APP_SESSION_ENGINES == []
